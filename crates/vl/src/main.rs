@@ -36,6 +36,7 @@ mod hub;
 mod hub_cmd;
 mod hub_keys;
 mod hooks;
+mod import_cmd;
 mod mount;
 mod picker;
 mod render;
@@ -209,6 +210,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             None if test_remotes::enabled() && only.is_none() => test_remotes::clone(source, dest.as_deref()),
             None => bail!("{} is not a Veil server project: vl clones from a server URL, veil://host[:port]/project", safe(source)),
         },
+        Cmd::Import(c) => import_cmd::run(cli.repository.as_deref(), c),
         Cmd::Login { url, name, ca } => hub_cmd::login(url, name.as_deref(), ca.as_deref()),
         Cmd::Web { server, label, json } => hub_cmd::web(server.as_deref(), label.as_deref(), *json),
         // Through the server's API, not the working copy: no snapshot.
@@ -343,6 +345,7 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
     match &cli.cmd {
         Cmd::Init { .. }
         | Cmd::Clone { .. }
+        | Cmd::Import(_)
         | Cmd::Login { .. }
         | Cmd::Web { .. }
         | Cmd::Change(_)

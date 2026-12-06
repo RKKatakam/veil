@@ -20,7 +20,7 @@ Read `docs/OVERVIEW.md`, `docs/VISIBILITY.md`, `docs/HUB.md` (the server design)
 Veil automatically **encrypts secrets** (`.env`, keys), which follow the same permissions, and keeps **personal private keys** on the machine. There is no separate company or team tier.
 
 ## Invariants (never break these)
-- Veil does not interoperate with Git (no import, export, sync, colocation, submodules, Git file formats or Git-format patches). Owner decision, 2026-11-05: permanent.
+- Veil supports only one-way Git → Veil import (`vl import git`) to transfer projects over; no export, bidirectional sync, colocation, submodules, Git file formats or Git-format patches.
 - Private, secret and embargoed content never reaches public snapshots, public remotes, logs, JSON or error messages, and nobody receives a file they have no access to. Secrets are only ever stored encrypted. Personal private keys never leave the machine.
 - **Only secret files (`.env`, keys) are ever encrypted.** Never encrypt code, descriptions, tags, embargoes, PRs or attribution; they are plain text behind the server's permissions (`docs/VISIBILITY.md`, "What is encrypted").
 - Visibility labels are claims; objects are authority (`verify_sealing`).

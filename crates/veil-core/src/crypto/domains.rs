@@ -257,6 +257,11 @@ pub const HUB_WEB_PRF_KEY: &str = "veil 2026 hub web-prf-key v1";
 /// §13.40, milestone S26).
 pub const HUB_WEB_ENROLL: &str = "veil 2026 hub web-enroll v1";
 
+/// BLAKE3 `derive_key` context deriving a deterministic [`crate::id::ChangeId`]
+/// from an imported Git commit OID (first 16 bytes): one-way Git import
+/// (`crate::git_import`).
+pub const GIT_CHANGE_ID: &str = "veil 2026 git-change-id v1";
+
 /// Every BLAKE3 `derive_key` context, for the uniqueness test.
 pub const BLAKE3_CONTEXTS: &[&str] = &[
     LEGACY_SIV_NONCE,
@@ -279,6 +284,7 @@ pub const BLAKE3_CONTEXTS: &[&str] = &[
     HUB_WEB_CSRF,
     HUB_WEB_PRF_KEY,
     HUB_WEB_ENROLL,
+    GIT_CHANGE_ID,
 ];
 
 #[cfg(test)]
@@ -307,7 +313,8 @@ mod tests {
                 "veil 2026 hub web-session v1",
                 "veil 2026 hub web-csrf v1",
                 "veil 2026 hub web-prf-key v1",
-                "veil 2026 hub web-enroll v1"
+                "veil 2026 hub web-enroll v1",
+                "veil 2026 git-change-id v1"
             ],
             "a context changed or was reordered"
         );

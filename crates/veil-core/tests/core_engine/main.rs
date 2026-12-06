@@ -17,6 +17,7 @@ mod duplicate;
 mod embargo_release;
 mod engine;
 mod checkout_speed;
+mod git_import;
 mod graph_index;
 mod heads;
 mod history_rename;

@@ -106,6 +106,6 @@ The owner adopted the four synthetic workloads published by OpenScion, an indepe
 
 ## Non-goals
 
-- **Git interop.** No import, export, sync, colocation, submodules or Git-format patches. This is permanent.
+- **Bidirectional Git interop.** One-way Git → Veil import (`vl import git`) is supported to transfer projects over; no export, bidirectional sync, colocation, submodules or Git-format patches.
 - **Offline use, or plain-file remotes** (SFTP, shared drives).
 - **Encrypting code.** Only secrets (`.env`, keys) are encrypted. Embargoed changes are protected by the server's permissions and made public at their deadline.

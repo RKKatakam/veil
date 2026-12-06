@@ -27,6 +27,7 @@ Global options (accepted by every command):
 |---|---|
 | [`vl init`](init.md) | Create a repository in PATH (default: current directory) |
 | [`vl clone`](clone.md) | Copy a repository (and every tag you can see) into a new directory |
+| [`vl import`](import.md) | Import a project into Veil (one-way) |
 | [`vl login`](login.md) | Sign in to a Veil server with this device's identity key |
 | [`vl web`](web.md) | Enroll a browser passkey on a Veil server |
 | [`vl group`](group.md) | Groups of people on the Veil server (the origin remote's project) |

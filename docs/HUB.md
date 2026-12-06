@@ -62,7 +62,7 @@ Contents:
 
 ### 1.2 Non-goals
 
-* **Git interop** of any kind. Permanent (owner, 2026-11-05).
+* **Bidirectional Git interop.** One-way Git → Veil import (`vl import git`) is supported to transfer projects over; no export, bidirectional sync, colocation, submodules or Git-format patches.
 * **Offline use, or plain-file remotes** (SFTP, shared drives). The server
   is the only remote.
 * **Encrypting code.** Only secret files (`.env`, keys) are encrypted.

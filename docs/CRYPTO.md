@@ -571,6 +571,7 @@ are distinct and pins their exact bytes.
 | `HUB_WEB_CSRF` | `veil 2026 hub web-csrf v1` | BLAKE3 `derive_key` mode as a hash (256 bits) | Per-session CSRF token derived from a web session's stored `session_hash` (`HUB.md` §13.39) |
 | `HUB_WEB_PRF_KEY` | `veil 2026 hub web-prf-key v1` | BLAKE3 `derive_key` → 256-bit XChaCha20-Poly1305 key | C2: symmetric wrapping key derived from a passkey's 32-byte WebAuthn PRF output (`first`) to seal a browser device's private identity keys in IndexedDB (`HUB.md` §13.40) |
 | `HUB_WEB_ENROLL` | `veil 2026 hub web-enroll v1` | BLAKE3 `derive_key` mode as a hash (256 bits) | Single-use short-lived `vl web` passkey enrollment token hash (`HUB.md` §13.40): kept apart from session hashes |
+| `GIT_CHANGE_ID` | `veil 2026 git-change-id v1` | BLAKE3 `derive_key` mode (first 16 bytes) | Deterministic Veil `ChangeId` derived from an imported Git commit OID (one-way Git import) |
 | `WRAP_LABEL_PREFIX` | `wrap:` | AEAD associated data | C3, C3L |
 | `PREV_KEY_LABEL_PREFIX` | `prev-key:` | AEAD associated data | C2 |
 | `EMBARGO_WRAP_LABEL_PREFIX` | `embargo-wrap:` | AEAD associated data | C2, C7 (retired in format 8: reserved, never reused) |

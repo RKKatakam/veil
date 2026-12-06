@@ -14,6 +14,7 @@ mod adversarial_support;
 mod attributes_cli;
 mod conflicts_cli;
 mod duplicate_cli;
+mod git_import_cli;
 mod git_parity_stubs;
 mod history_cli;
 mod hooks_cli;

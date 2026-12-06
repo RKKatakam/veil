@@ -29,7 +29,7 @@ its first part.
 Veil is built as a stack of small layers. Each layer only depends on the ones
 below it, and nothing above the VFS layer knows a disk exists.
 
-Veil does not interoperate with Git (no import, export, sync, colocation, submodules, Git file formats or Git-format patches). Owner decision, 2026-11-05: permanent.
+Veil supports only one-way Git → Veil import (`vl import git`, `veil_core::git_import`) to transfer projects over; no export, bidirectional sync, colocation, submodules, Git file formats or Git-format patches.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐

@@ -67,6 +67,8 @@ pub mod embargo;
 pub mod error;
 pub mod fsck;
 pub mod gc;
+#[cfg(feature = "os")]
+pub mod git_import;
 pub mod graph_index;
 pub(crate) mod settled;
 pub mod hub;

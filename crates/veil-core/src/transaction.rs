@@ -737,7 +737,7 @@ impl<'r> Transaction<'r> {
 
     /// Drop any head in `self.view.heads` that another head already descends
     /// from, keeping `heads` the maximal tips of the visible DAG.
-    fn drop_ancestor_heads(&mut self) -> Result<()> {
+    pub(crate) fn drop_ancestor_heads(&mut self) -> Result<()> {
         self.settles = Some(self.repo.graph_voids());
         if self.view.heads.len() <= 1 {
             return Ok(());
