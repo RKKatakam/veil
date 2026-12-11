@@ -53,6 +53,7 @@ pub mod shares;
 pub mod store;
 pub mod sync;
 pub mod subtree;
+pub mod tenants;
 pub mod tls;
 pub mod web;
 

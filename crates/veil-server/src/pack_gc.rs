@@ -111,11 +111,14 @@ pub struct SweepReport {
 }
 
 /// Per-server background upload-container sweeper state on [`Hub`].
-#[derive(Default)]
 pub struct State {
     /// Projects with a sweeper task on this server ([`schedule_sweep`]),
     /// each with whether it was asked again since it last looked.
     sweeping: Mutex<HashMap<i64, bool>>,
+    /// Dedicated fair permit pool for upload-container sweeping (decoupled
+    /// from `hub.derive.permits` so sweeping never starves history
+    /// derivation).
+    permits: Arc<crate::limits::fair::FairPool<i64>>,
     /// Sweeper tasks currently running on this server ([`stop`]).
     at_work: std::sync::atomic::AtomicUsize,
     /// Notified when `at_work` reaches zero.
@@ -124,6 +127,19 @@ pub struct State {
     pub runs: AtomicU64,
     /// Sweeper passes that discarded or deleted containers (for tests).
     pub sweeps: AtomicU64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            sweeping: Mutex::new(HashMap::new()),
+            permits: crate::limits::fair::FairPool::new(2, 1),
+            at_work: std::sync::atomic::AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
+            runs: AtomicU64::new(0),
+            sweeps: AtomicU64::new(0),
+        }
+    }
 }
 
 struct AtWork(Arc<Hub>);
@@ -326,7 +342,7 @@ pub async fn sweep_project(hub: &Arc<Hub>, project: i64, opts: SweepOptions) -> 
                     ..SweepReport::default()
                 });
             }
-            p = hub.derive.permit() => p?,
+            p = hub.pack_gc.permits.acquire(project) => p,
         };
         let mut lock_conn = tokio::select! {
             biased;

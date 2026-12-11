@@ -1225,6 +1225,12 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     diffs_by_max[trigger].push(di);
                 }
                 let aborted = std::sync::atomic::AtomicBool::new(false);
+                let progress = (std::sync::Mutex::new(0u64), std::sync::Condvar::new());
+                let notify_progress = || {
+                    let mut g = progress.0.lock().unwrap();
+                    *g = g.wrapping_add(1);
+                    progress.1.notify_all();
+                };
                 let lease_ref = self.lease.as_deref();
                 let steps_counter = &self.f.g.cx.hub().query.blame_steps;
                 let base_ref = &parent_done;
@@ -1239,7 +1245,11 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                         if aborted.load(std::sync::atomic::Ordering::Acquire) {
                             return None;
                         }
-                        std::hint::spin_loop();
+                        let g = progress.0.lock().unwrap();
+                        if out_meta[idx].get().is_some() || aborted.load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
+                        let _ = progress.1.wait_timeout(g, Duration::from_millis(5)).unwrap();
                     }
                 };
                 let release_use = |idx: usize| {
@@ -1254,6 +1264,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                             loop {
                                 if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
                                     aborted.store(true, std::sync::atomic::Ordering::Release);
+                                    notify_progress();
                                     return;
                                 }
                                 let i = next_i.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1264,9 +1275,16 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                     while i > diffs_done.load(std::sync::atomic::Ordering::Acquire) + WORKERS * 2 {
                                         if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
                                             aborted.store(true, std::sync::atomic::Ordering::Release);
+                                            notify_progress();
                                             return;
                                         }
-                                        std::hint::spin_loop();
+                                        let g = progress.0.lock().unwrap();
+                                        if i <= diffs_done.load(std::sync::atomic::Ordering::Acquire) + WORKERS * 2
+                                            || aborted.load(std::sync::atomic::Ordering::Acquire)
+                                        {
+                                            break;
+                                        }
+                                        let _ = progress.1.wait_timeout(g, Duration::from_millis(5)).unwrap();
                                     }
                                 }
                                 let r = load_raw(&entries[i]).map(|opt| {
@@ -1277,6 +1295,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                 });
                                 if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
                                     aborted.store(true, std::sync::atomic::Ordering::Release);
+                                    notify_progress();
                                     return;
                                 }
                                 let meta_res = match r {
@@ -1293,9 +1312,11 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                 };
                                 let is_text = matches!(meta_res, Ok(Some(_)));
                                 let _ = out_meta[i].set(meta_res);
+                                notify_progress();
                                 for &di in &by_max_ref[i] {
                                     if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
                                         aborted.store(true, std::sync::atomic::Ordering::Release);
+                                        notify_progress();
                                         return;
                                     }
                                     let (vi, _, p_idx, ref done_pt) = specs_ref[di];
@@ -1308,6 +1329,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                         let m = crate::derive::blame::diff_parent(&pt, &text);
                                         if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
                                             aborted.store(true, std::sync::atomic::Ordering::Release);
+                                            notify_progress();
                                             return;
                                         }
                                         *out_d[di].lock().unwrap() = Some(m);
@@ -1317,6 +1339,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                         release_use(pi_idx);
                                     }
                                     diffs_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                                    notify_progress();
                                 }
                                 if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
                                     aborted.store(true, std::sync::atomic::Ordering::Release);

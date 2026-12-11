@@ -1310,7 +1310,10 @@ fn thin_query_log<'a>(
 
     let mut server_entries: Vec<LogEntry> = Vec::new();
     let mut server_has_more = false;
+    let mut server_searched = 0usize;
+    let mut saw_server_searched = false;
     if !server_roots.is_empty() {
+        let server_keys = crate::hub::server_keys(repo);
         let want = limit.map(|l| l.saturating_add(1));
         match &path_filter {
             Some((p, true)) => {
@@ -1338,7 +1341,7 @@ fn thin_query_log<'a>(
                             let e = remote_log_entry(
                                 item,
                                 &helper.signers,
-                                &crate::hub::server_keys(repo),
+                                &server_keys,
                                 &mut tags,
                                 &mut remote_tags,
                                 &mut workspaces,
@@ -1381,12 +1384,16 @@ fn thin_query_log<'a>(
                         Err((code, _)) if code == "no_path" || code == "not_found" => break,
                         Err((code, msg)) => anyhow::bail!("{msg} (server: {code})"),
                     };
+                    if let Some(w) = v["searched"].as_u64() {
+                        saw_server_searched = true;
+                        server_searched = server_searched.saturating_add(w as usize);
+                    }
                     if let Some(arr) = v["entries"].as_array() {
                         for item in arr {
                             let e = remote_log_entry(
                                 item,
                                 &helper.signers,
-                                &crate::hub::server_keys(repo),
+                                &server_keys,
                                 &mut tags,
                                 &mut remote_tags,
                                 &mut workspaces,
@@ -1506,25 +1513,31 @@ fn thin_query_log<'a>(
     }
     if path_filter.is_some() && !truncated && !server_roots.is_empty() {
         // When a path-filtered log walks to the root without stopping at
-        // `-n`, a full clone's `Searcher` visits every visible snapshot;
-        // ask `q/log` for the total visible snapshots from `server_roots`
-        // so `search.searched` matches.
-        let rev = server_roots.iter().map(ObjectId::hex).collect::<Vec<_>>().join(",");
-        let mut server_total = 0usize;
-        let mut after: Option<String> = None;
-        loop {
-            let mut params = vec![("n", "500".into())];
-            match &after {
-                Some(a) => params.push(("after", a.clone())),
-                None => params.push(("rev", rev.clone())),
+        // `-n`, a full clone's `Searcher` visits every visible snapshot.
+        // Prefer the `searched` count returned directly by `q/log` (0 extra
+        // HTTP round trips), falling back to paging `q/log` only for older
+        // servers or `--follow` (`q/history`).
+        let server_total = if saw_server_searched {
+            server_searched
+        } else {
+            let rev = server_roots.iter().map(ObjectId::hex).collect::<Vec<_>>().join(",");
+            let mut total = 0usize;
+            let mut after: Option<String> = None;
+            loop {
+                let mut params = vec![("n", "500".into())];
+                match &after {
+                    Some(a) => params.push(("after", a.clone())),
+                    None => params.push(("rev", rev.clone())),
+                }
+                let Ok(Ok(v)) = promisor.query("log", &params) else { break };
+                total += v["entries"].as_array().map_or(0, Vec::len);
+                after = v["next"].as_str().map(str::to_string);
+                if after.is_none() {
+                    break;
+                }
             }
-            let Ok(Ok(v)) = promisor.query("log", &params) else { break };
-            server_total += v["entries"].as_array().map_or(0, Vec::len);
-            after = v["next"].as_str().map(str::to_string);
-            if after.is_none() {
-                break;
-            }
-        }
+            total
+        };
         if server_total > 0 {
             searched = local_searcher.as_ref().map_or(0, |s| s.searched) + server_total;
         }

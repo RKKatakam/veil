@@ -442,9 +442,15 @@ pub struct Services {
     /// Each waiting ticket: where its answers go, and (once its request
     /// waits) the branch it lands on, for that branch's poller.
     waiters: Mutex<HashMap<String, Waiting>>,
+    /// O(1) count of active waiters across all tickets (avoids scanning the
+    /// whole `waiters` map on every submit).
+    waiters_count: std::sync::atomic::AtomicUsize,
     next_waiter: AtomicU64,
     /// How many tickets each person currently has actively waiting in [`wait`].
     waiting_by_person: Mutex<HashMap<i64, usize>>,
+    /// How many tickets each project currently has actively waiting in [`wait`],
+    /// so one noisy project cannot exhaust [`MAX_WAITING`] for all others.
+    waiting_by_project: Mutex<HashMap<i64, usize>>,
     /// The branches whose waiters here a poller answers (`poll`).
     pollers: Mutex<std::collections::HashSet<(i64, String)>>,
     /// What this server knows of each branch's queue, for early
@@ -462,6 +468,10 @@ pub struct Services {
     /// Leases this server has taken, ever: a poller reads the outcomes
     /// once more after each (BUG-2150).
     taken: AtomicU64,
+    /// Fair concurrency gate across projects for CPU-heavy landing batch
+    /// builds (`Service::build`), so one noisy project with many active
+    /// branches cannot starve other projects of CPU / blocking threads.
+    pub(super) build_pool: Arc<crate::limits::fair::FairPool<i64>>,
     /// What [`classify`] answered (`None`: a conflict the viewer sees), by
     /// project, view key, change and base (BUG-2271).
     classes: veil_core::cache::LruCache<Option<Class>>,
@@ -485,20 +495,24 @@ impl Default for Services {
     fn default() -> Self {
         let holder = format!("{}-{}", std::process::id(), hex::encode(veil_core::crypto::random_bytes::<8>()));
         let (stop_tx, _) = tokio::sync::watch::channel(false);
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         Services {
             locks: lease_lock::Session::new(&holder),
             holder,
             running: Mutex::new(HashMap::new()),
             held_elsewhere: Mutex::new(HashMap::new()),
             waiters: Mutex::new(HashMap::new()),
+            waiters_count: std::sync::atomic::AtomicUsize::new(0),
             next_waiter: AtomicU64::new(1),
             waiting_by_person: Mutex::new(HashMap::new()),
+            waiting_by_project: Mutex::new(HashMap::new()),
             pollers: Mutex::new(Default::default()),
             pressure: Default::default(),
             stats: Stats::default(),
             stopping: AtomicBool::new(false),
             stop_tx,
             taken: AtomicU64::new(0),
+            build_pool: crate::limits::fair::FairPool::new(cores.clamp(4, 16), 4),
             classes: veil_core::cache::LruCache::new(CLASSES),
         }
     }
@@ -507,6 +521,9 @@ impl Default for Services {
 /// Most landings waiting for their outcome on one server at once (they hold
 /// no bulkhead place while they wait, BUG-1635); the rest answer at once.
 pub const MAX_WAITING: usize = 10_000;
+/// Most landings one project may have waiting on one server at once so one
+/// noisy project cannot saturate [`MAX_WAITING`] for other tenants.
+pub const MAX_WAITING_PER_PROJECT: usize = MAX_WAITING / 2;
 /// Most landings one person may have waiting for their outcome on one server
 /// at once (S24): as many as the person may have queued in a project
 /// (`limits::landing::MAX_PERSON_OUTSTANDING`). It was 128, which one
@@ -536,13 +553,19 @@ impl Services {
             .or_insert_with(|| (Vec::new(), None))
             .0
             .push((id, tx));
+        self.waiters_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Waiter { id, ticket: ticket.to_string(), rx }
     }
 
     fn forget(&self, ticket: &str, id: u64) {
         let mut w = self.waiters.lock().unwrap();
         if let Some((txs, _)) = w.get_mut(ticket) {
+            let before = txs.len();
             txs.retain(|(i, _)| *i != id);
+            let removed = before - txs.len();
+            if removed > 0 {
+                self.waiters_count.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+            }
             if txs.is_empty() {
                 w.remove(ticket);
             }
@@ -552,12 +575,17 @@ impl Services {
     /// Give each waiter here its outcome.
     fn resolve(&self, outcomes: impl IntoIterator<Item = (String, LandResult)>) {
         let mut w = self.waiters.lock().unwrap();
+        let mut removed = 0usize;
         for (t, r) in outcomes {
             if let Some((txs, _)) = w.remove(&t) {
+                removed += txs.len();
                 for (_, tx) in txs {
                     let _ = tx.send(r.clone());
                 }
             }
+        }
+        if removed > 0 {
+            self.waiters_count.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -864,9 +892,45 @@ pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w
         person,
         active: !over_person,
     };
+    let over_project = {
+        let mut by_proj = hub.landing.waiting_by_project.lock().unwrap();
+        let n = by_proj.entry(project).or_insert(0);
+        if *n >= MAX_WAITING_PER_PROJECT {
+            true
+        } else {
+            *n += 1;
+            false
+        }
+    };
+    struct ProjectWaitGuard<'a> {
+        s: &'a Services,
+        project: i64,
+        active: bool,
+    }
+    impl Drop for ProjectWaitGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                let mut by_proj = self.s.waiting_by_project.lock().unwrap();
+                if let Some(n) = by_proj.get_mut(&self.project) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        by_proj.remove(&self.project);
+                    }
+                }
+            }
+        }
+    }
+    let _project_guard = ProjectWaitGuard {
+        s: &hub.landing,
+        project,
+        active: !over_project,
+    };
     // Waiters, not tickets: several may wait on one ticket (an embargo's
-    // release, S22).
-    if over_person || hub.landing.waiters.lock().unwrap().values().map(|(txs, _)| txs.len()).sum::<usize>() > MAX_WAITING {
+    // release, S22). Checked in O(1) via `waiters_count`.
+    if over_person
+        || over_project
+        || hub.landing.waiters_count.load(std::sync::atomic::Ordering::Relaxed) > MAX_WAITING
+    {
         let out = match read(hub, project, person, &w.ticket).await? {
             Some((_, r)) => r,
             None => queued(&w.ticket),
@@ -906,13 +970,26 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
     }
     let hub = hub.clone();
     tokio::spawn(async move {
-        // Rows finished since (servers' clocks differ: a margin, and what
-        // is read twice is answered once).
-        let mut since = veil_core::now_millis() - 60_000;
+        let mut tips_rx = hub.caches.subscribe_tips();
         let mut read_at = Instant::now();
         let mut taken = hub.landing.taken.load(std::sync::atomic::Ordering::SeqCst);
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Wake immediately when a branch-tip notice arrives for this
+            // project (cutting cross-server landing latency from ~125 ms to a
+            // few ms), falling back to a 250 ms timer when notices are absent.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            loop {
+                match tokio::time::timeout_at(deadline, tips_rx.recv()).await {
+                    Ok(Ok(p)) if p == key.0 => break,
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => break,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        tokio::time::sleep_until(deadline).await;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
             // A service here answers its waiters itself: the row is read
             // only as a fallback, every 5 s, and once after this server
             // takes a lease: a service answers only what it lands, and what
@@ -926,9 +1003,9 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
             }
             taken = took;
             read_at = Instant::now();
-            let waiting: std::collections::HashSet<String> = {
+            let waiting: Vec<String> = {
                 let w = hub.landing.waiters.lock().unwrap();
-                let waiting: std::collections::HashSet<String> =
+                let waiting: Vec<String> =
                     w.iter().filter(|(_, (_, at))| at.as_ref() == Some(&key)).map(|(t, _)| t.clone()).collect();
                 if waiting.is_empty() {
                     // Under the waiters' lock: a waiter registering now finds
@@ -938,23 +1015,21 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
                 }
                 waiting
             };
-            let now = veil_core::now_millis();
             hub.landing.stats.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Query only the tickets waiting on THIS server instead of
+            // scanning and re-deserializing 5+ seconds of resolved rows.
             let rows: std::result::Result<Vec<(String, String)>, _> = sqlx::query_as(
-                "SELECT ticket, result FROM landing_queue WHERE project_id = $1 AND branch = $2 AND done_at >= $3 \
+                "SELECT ticket, result FROM landing_queue WHERE project_id = $1 AND branch = $2 AND ticket = ANY($3) \
                  AND result IS NOT NULL AND state NOT IN ('queued', 'merging')",
             )
             .bind(key.0)
             .bind(&key.1)
-            .bind(since - 5_000)
+            .bind(&waiting)
             .fetch_all(&hub.db)
             .await;
             match rows {
                 Ok(rows) => {
-                    since = now;
-                    // Only the tickets waiting here.
-                    let mine = rows.into_iter().filter(|(t, _)| waiting.contains(t));
-                    hub.landing.resolve(mine.filter_map(|(t, r)| Some((t, serde_json::from_str(&r).ok()?))))
+                    hub.landing.resolve(rows.into_iter().filter_map(|(t, r)| Some((t, serde_json::from_str(&r).ok()?))))
                 }
                 Err(e) => eprintln!("veil-server: reading landing outcomes: {e:?}"),
             }
@@ -1628,7 +1703,7 @@ async fn classify(
     }
     hub.landing.stats.classified.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let r = classify_read(hub, project, viewer, x, against).await?;
-    hub.landing.classes.insert(memo, r.as_ref().ok().copied(), 1);
+    hub.landing.classes.insert_scoped(memo, project.id, r.as_ref().ok().copied(), 1);
     Ok(r)
 }
 

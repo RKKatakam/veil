@@ -223,6 +223,11 @@ pub enum Key {
     /// how long a request waits says nothing about hidden projects. Made-up
     /// names get gates of their own; the server's gate bounds them all.
     Project(String),
+    /// Requests naming a project the caller is not yet cached as seeing
+    /// (cold cache, unauthorized, or nonexistent): bounded together so a
+    /// flood of random project names cannot bypass the project bulkhead
+    /// without creating an existence oracle.
+    Uncached,
     /// Routes of no project: sign-in, devices, the epoch feeds.
     Server,
 }

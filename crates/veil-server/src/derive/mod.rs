@@ -118,8 +118,9 @@ pub struct Workers {
     /// The deriver's own pool ([`DERIVE_CONNECTIONS`]), apart from the
     /// requests' (BUG-911).
     pub db: PgPool,
-    /// One permit per run deriving or memoising ([`DERIVERS`]).
-    permits: tokio::sync::Semaphore,
+    /// Fair per-project permit pool ([`DERIVERS`] concurrent runs, at most 1
+    /// per project at once so one noisy project cannot starve others).
+    permits: Arc<crate::limits::fair::FairPool<i64>>,
     /// Projects being derived here, with the branches landed on meanwhile.
     active: Mutex<HashMap<i64, BTreeSet<String>>>,
     /// Graph rows by `(project, snapshot)` (rows never change).
@@ -143,7 +144,7 @@ impl Workers {
     pub fn new(db: PgPool) -> Workers {
         Workers {
             db,
-            permits: tokio::sync::Semaphore::new(DERIVERS),
+            permits: crate::limits::fair::FairPool::new(DERIVERS, 1),
             active: Mutex::new(HashMap::new()),
             rows: LruCache::new(64 << 20),
             not_below: LruCache::new(NOT_BELOW_ENTRIES),
@@ -172,11 +173,11 @@ impl Workers {
     /// `x` of `project` is not below `y` (never forgotten wrongly: only
     /// forgotten, the oldest first).
     pub(crate) fn set_not_below(&self, project: i64, x: &ObjectId, y: ObjectId) {
-        self.not_below.insert(not_below_key(project, x), y, 1);
+        self.not_below.insert_scoped(not_below_key(project, x), project, y, 1);
     }
 
-    pub(crate) async fn permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        self.permits.acquire().await.map_err(|e| Error::Other(e.into()))
+    pub(crate) async fn permit(&self, project: i64) -> crate::limits::fair::FairPermit<i64> {
+        self.permits.acquire(project).await
     }
 
     /// Forget the cached graph rows, as a restarted server would (the
@@ -352,7 +353,7 @@ impl Cx {
             skip: serde_json::from_str(&skip).map_err(bad)?,
             changed,
         });
-        self.hub().derive.rows.insert(k, r.clone(), 256);
+        self.hub().derive.rows.insert_scoped(k, self.project(), r.clone(), 256);
         Ok(Some(r))
     }
 
@@ -382,7 +383,7 @@ impl Cx {
                 skip: serde_json::from_str(&skip).map_err(bad)?,
                 changed,
             });
-            self.hub().derive.rows.insert(row_key(self.project(), &id), r, 256);
+            self.hub().derive.rows.insert_scoped(row_key(self.project(), &id), self.project(), r, 256);
             found.insert(id);
         }
         Ok(found)
@@ -541,7 +542,7 @@ async fn locked_landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> 
         let permit = tokio::select! {
             biased;
             _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            p = hub.derive.permit() => p?,
+            p = hub.derive.permit(project) => p,
         };
         let mut c = tokio::select! {
             biased;
@@ -890,7 +891,7 @@ async fn locked(hub: &Arc<Hub>, project: i64, scope: Scope) -> Result<Stats> {
         let permit = tokio::select! {
             biased;
             _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            p = hub.derive.permit() => p?,
+            p = hub.derive.permit(project) => p,
         };
         let mut c = tokio::select! {
             biased;
@@ -1744,7 +1745,7 @@ async fn write_derive_tx(
 
 fn cache_derive_rows(hub: &Hub, project: i64, w: &Writes) {
     for (id, r) in &w.graph {
-        hub.derive.rows.insert(row_key(project, id), r.clone(), 256);
+        hub.derive.rows.insert_scoped(row_key(project, id), project, r.clone(), 256);
     }
 }
 

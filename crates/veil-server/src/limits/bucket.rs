@@ -45,6 +45,9 @@ pub enum Key {
     /// A signed-in person (`people.id`): the 10× umbrella bucket over all
     /// of their devices and agent sessions.
     Person(i64),
+    /// A multitenant organization (`tenants.id`): optional per-tenant rate
+    /// umbrella over all devices and people acting on its projects.
+    Tenant(i64),
     /// An address: IPv4, or an IPv6 /56 (one subscriber's usual delegated
     /// prefix, RFC 6177: every /64 of it is routed to the one caller,
     /// BUG-1891).
@@ -149,8 +152,17 @@ impl Buckets {
         self.take_at(k, Instant::now())
     }
 
+    /// Take a token for `k` at an explicit per-key `rate` override (for
+    /// per-tenant quotas).
+    pub fn take_with_rate(&self, k: Key, rate: Rate) -> Result<(), Duration> {
+        self.take_at_rate(k, rate, Instant::now())
+    }
+
     pub(crate) fn take_at(&self, k: Key, now: Instant) -> Result<(), Duration> {
-        let r = self.rate;
+        self.take_at_rate(k, self.rate, now)
+    }
+
+    fn take_at_rate(&self, k: Key, r: Rate, now: Instant) -> Result<(), Duration> {
         let mut m = self.shard(&k).lock().unwrap();
         if m.len() >= SHARD_KEYS && !m.contains_key(&k) {
             m.retain(|_, b| {

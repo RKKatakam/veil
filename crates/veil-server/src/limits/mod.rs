@@ -39,6 +39,7 @@
 pub mod answers;
 pub mod body;
 pub mod bucket;
+pub mod fair;
 pub mod gate;
 pub mod health;
 pub mod landing;
@@ -197,6 +198,10 @@ pub struct Limits {
     /// at the device rate: a restarted server's people behind one address
     /// are looked up, made-up tokens are not looked up past it (BUG-1338).
     lookups: Buckets,
+    /// Per-tenant rate umbrella (checked when a cached project's tenant has
+    /// a configured `max_rate_per_second`, so one noisy tenant cannot exhaust
+    /// shared capacity for neighbors).
+    pub tenants: Buckets,
     pub bodies: body::Pools,
     pub answers: Arc<answers::Answers>,
     /// Each project's gate, and the server's.
@@ -225,6 +230,10 @@ impl Limits {
             newcomers: Buckets::new(person_rate),
             vouched_addresses: Buckets::new(person_rate),
             lookups: Buckets::new(settings.device),
+            tenants: Buckets::new(Rate {
+                per_second: settings.device.per_second.saturating_mul(100),
+                per_hour: settings.device.per_hour.saturating_mul(100),
+            }),
             bodies: body::Pools::new(settings.request_memory),
             answers: answers::Answers::new(settings.request_memory),
             projects: gate::Map::new(n - n / 4),
@@ -756,11 +765,24 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
     }
 
     // 4: the bulkheads: the project's for those known to see it, then the
-    // server's.
+    // server's. Uncached or unknown project names share `Key::Uncached` so
+    // a flood of made-up or unauthorized project names cannot bypass the
+    // project bulkhead and saturate `limits.server`.
     let deadline = tokio::time::Instant::now() + class.wait();
     let gate_key = match &name {
-        Some(n) if sees(&hub, n, &who) => Some(gate::Key::Project(n.clone())),
-        Some(_) => None,
+        Some(n) if sees(&hub, n, &who) => {
+            if let Some(entry) = hub.caches.project(n) {
+                if let Some(rps) = hub.caches.tenant_rate(entry.tenant_id) {
+                    let rps = rps.max(1) as u32;
+                    let rate = Rate { per_second: rps, per_hour: rps.saturating_mul(3600) };
+                    if let Err(wait) = limits.tenants.take_with_rate(Key::Tenant(entry.tenant_id), rate) {
+                        return finish(&hub, rate_limited(wait));
+                    }
+                }
+            }
+            Some(gate::Key::Project(n.clone()))
+        }
+        Some(_) => Some(gate::Key::Uncached),
         None => Some(gate::Key::Server),
     };
     let project_place = match gate_key {

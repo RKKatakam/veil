@@ -626,11 +626,17 @@ impl Service {
                 }
                 continue;
             }
-            // Retention runs whether or not the branch is busy (BUG-1303).
+            // Retention runs asynchronously off the hot batch loop so large
+            // deletes never stall batch production (BUG-1303).
             let t = Instant::now();
             if cleaned.is_none_or(|t| t.elapsed() > CLEAN_EVERY) {
-                self.clean().await?;
                 cleaned = Some(Instant::now());
+                let bg = self.clone_handle();
+                tokio::spawn(async move {
+                    if let Err(e) = bg.clean().await {
+                        eprintln!("veil-server: landing retention clean failed: {e:?}");
+                    }
+                });
             }
             let has_merging = self.reclaim_expired_merges().await?;
             let exclude = inflight.as_ref().map(|f| f.seqs.clone()).unwrap_or_default();
@@ -1238,18 +1244,29 @@ impl Service {
         let rt = tokio::runtime::Handle::current();
         // The default branch's tip, for a landing on another branch: the
         // landed work a change may take there (`sync::Landed`, BUG-1920).
-        let default_tip: Option<String> = sqlx::query_scalar(
-            "SELECT b.target FROM projects p JOIN branches b ON b.project_id = p.id AND b.name = p.default_branch \
-             WHERE p.id = $1 AND p.default_branch <> $2 AND b.hidden_for_embargo IS NULL",
-        )
-        .bind(project)
-        .bind(&branch)
-        .fetch_optional(&hub.db)
-        .await?;
+        // Skip the DB round trip when the cached project shows we are already
+        // on the default branch.
+        let on_default = hub
+            .caches
+            .project(&self.name)
+            .is_some_and(|p| p.project.id == project && p.project.default_branch == branch);
+        let default_tip: Option<String> = if on_default {
+            None
+        } else {
+            sqlx::query_scalar(
+                "SELECT b.target FROM projects p JOIN branches b ON b.project_id = p.id AND b.name = p.default_branch \
+                 WHERE p.id = $1 AND p.default_branch <> $2 AND b.hidden_for_embargo IS NULL",
+            )
+            .bind(project)
+            .bind(&branch)
+            .fetch_optional(&hub.db)
+            .await?
+        };
         let default_tip = match default_tip {
             Some(t) => Some(ObjectId::from_hex(&t).map_err(|e| Error::Other(e.into()))?),
             None => None,
         };
+        let _build_permit = hub.landing.build_pool.acquire(project).await;
         tokio::task::spawn_blocking(move || build(hub, rt, project, &branch, default_tip, inputs, on, threads)).await.map_err(|e| Error::Other(e.into()))?
     }
 
@@ -1467,20 +1484,40 @@ impl Service {
                 // Any submitting agent session whose entry lands or merges in
                 // this batch must still be active and at the epochs it was
                 // prepared under: if it expired or was revoked meanwhile, rebuild.
-                for (person_id, sh, expected_epochs) in &active_agents {
-                    if crate::auth::load_agent_session(&mut *c, sh, *person_id, pid).await?.is_none() {
+                // Verified in 2 batched queries instead of 2*N sequential queries.
+                if !active_agents.is_empty() {
+                    let pairs: Vec<(i64, String)> = active_agents
+                        .iter()
+                        .map(|(p, sh, _)| (*p, sh.clone()))
+                        .collect();
+                    if !crate::auth::verify_agent_sessions_batch(&mut *c, pid, &pairs).await? {
                         return Err(Error::conflict(MOVED));
                     }
-                    let cur: (i64, i64) = sqlx::query_as(
-                        "SELECT COALESCE((SELECT epoch FROM access_epochs WHERE project_id = 0 AND person_id = $1), 0), \
-                         COALESCE((SELECT epoch FROM access_epochs WHERE project_id = $2 AND person_id = 0), 0)",
+                    let mut person_ids: Vec<i64> = active_agents.iter().map(|(p, _, _)| *p).collect();
+                    person_ids.sort_unstable();
+                    person_ids.dedup();
+                    let epoch_rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+                        "SELECT project_id, person_id, epoch FROM access_epochs \
+                         WHERE (project_id = 0 AND person_id = ANY($1)) OR (project_id = $2 AND person_id = 0)",
                     )
-                    .bind(person_id)
+                    .bind(&person_ids)
                     .bind(pid)
-                    .fetch_one(&mut *c)
+                    .fetch_all(&mut *c)
                     .await?;
-                    if cur != *expected_epochs {
-                        return Err(Error::conflict(MOVED));
+                    let mut proj_epoch = 0i64;
+                    let mut person_epochs = std::collections::HashMap::with_capacity(person_ids.len());
+                    for (ep_proj, ep_person, ep_val) in epoch_rows {
+                        if ep_proj == pid && ep_person == 0 {
+                            proj_epoch = ep_val;
+                        } else if ep_proj == 0 {
+                            person_epochs.insert(ep_person, ep_val);
+                        }
+                    }
+                    for (person_id, _, expected_epochs) in &active_agents {
+                        let cur = (person_epochs.get(person_id).copied().unwrap_or(0), proj_epoch);
+                        if cur != *expected_epochs {
+                            return Err(Error::conflict(MOVED));
+                        }
                     }
                 }
                 // The branch is where the batch was judged, in the same
@@ -1808,25 +1845,27 @@ impl Service {
                 st.merging.fetch_add(1, Ordering::Relaxed);
             }
         }
-        for (meta, r) in b.rows.iter().zip(results.iter()) {
-            let (ev, st_str) = match r.state {
-                LandState::Landed => ("land.landed", "landed"),
-                LandState::Conflict => ("land.conflict", "conflict"),
-                LandState::Rejected => ("land.rejected", "rejected"),
-                LandState::Queued => ("land.queued", "queued"),
-            };
-            let mut ev_r = r.clone();
-            if ev_r.change_id.is_none() {
-                ev_r.change_id = meta.change_id;
+        if hub.events.has_subscribers(self.project) {
+            for (meta, r) in b.rows.iter().zip(results.iter()) {
+                let (ev, st_str) = match r.state {
+                    LandState::Landed => ("land.landed", "landed"),
+                    LandState::Conflict => ("land.conflict", "conflict"),
+                    LandState::Rejected => ("land.rejected", "rejected"),
+                    LandState::Queued => ("land.queued", "queued"),
+                };
+                let mut ev_r = r.clone();
+                if ev_r.change_id.is_none() {
+                    ev_r.change_id = meta.change_id;
+                }
+                if ev_r.state == LandState::Landed && ev_r.onto.is_none() {
+                    ev_r.onto = ev_r.landed.last().copied().or(b.after.tip);
+                }
+                crate::events::emit_ticket(hub, self.project, &self.branch, meta.person_id, ev, st_str, ev_r).await;
             }
-            if ev_r.state == LandState::Landed && ev_r.onto.is_none() {
-                ev_r.onto = ev_r.landed.last().copied().or(b.after.tip);
-            }
-            crate::events::emit_ticket(hub, self.project, &self.branch, meta.person_id, ev, st_str, ev_r).await;
-        }
-        if moved {
-            if let Some(new_tip) = b.after.tip {
-                crate::events::emit_moved(hub, self.project, &self.branch, b.old_tip, new_tip, &b.snapshots).await;
+            if moved {
+                if let Some(new_tip) = b.after.tip {
+                    crate::events::emit_moved(hub, self.project, &self.branch, b.old_tip, new_tip, &b.snapshots).await;
+                }
             }
         }
         let terminal: Vec<(String, LandResult)> = b
@@ -2559,10 +2598,14 @@ fn entry(
         }
         // The branch rules: an admin's only, judged against the default
         // branch's tip, never against a parent's (BUG-1102).
-        if !who.viewer.admin && sync::entry_at(src, &chain_tree, RULES_FILE)? != sync::entry_at(src, &tip_tree, RULES_FILE)? {
+        let chain_rules = sync::entry_at(src, &chain_tree, RULES_FILE)?;
+        let tip_rules = sync::entry_at(src, &tip_tree, RULES_FILE)?;
+        if !who.viewer.admin && chain_rules != tip_rules {
             return Ok(Some(Outcome::Rejected("only admins may change the branch rules (.veilrules)".into())));
         }
-        b.rules_file = Some(crate::prs::state::file_at(src, chain_tree)?);
+        if b.rules_file.is_none() || chain_rules != tip_rules {
+            b.rules_file = Some(crate::prs::state::file_at(src, chain_tree)?);
+        }
     }
     // Projections of every new snapshot for every kept view key, onto its
     // last memo.

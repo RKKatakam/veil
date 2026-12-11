@@ -72,3 +72,4 @@ mod conflict_retry;
 mod commits;
 mod branch_count;
 mod object_layout;
+mod tenants;

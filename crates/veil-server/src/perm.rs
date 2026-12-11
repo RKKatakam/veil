@@ -186,7 +186,13 @@ pub async fn load_viewer(c: &mut PgConnection, project: i64, person: &Person) ->
 /// binding change on any server bumps an epoch in its own transaction, so
 /// the answer is always the database's at the moment of the request.
 pub async fn open(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer)> {
-    open_at(hub, name, caller).await.map(|(p, v, _)| (p, v))
+    open_full(hub, name, caller).await.map(|(p, v, _, _)| (p, v))
+}
+
+/// [`open`], also returning the cached `projects.policy_version` so query
+/// handlers avoid a redundant uncached `SELECT policy_version` round trip.
+pub async fn open_with_version(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer, i64)> {
+    open_full(hub, name, caller).await.map(|(p, v, ver, _)| (p, v, ver))
 }
 
 /// [`open`], with the access epochs the view was built under: read before
@@ -194,6 +200,10 @@ pub async fn open(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Vi
 /// these, never a later read of the epochs, so it can never be newer than
 /// the access it was decided on.
 pub async fn open_at(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer, crate::caches::Epochs)> {
+    open_full(hub, name, caller).await.map(|(p, v, _, e)| (p, v, e))
+}
+
+async fn open_full(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer, i64, crate::caches::Epochs)> {
     let not_found = || Error::not_found(format!("no project '{name}' that you can see"));
     if !valid_project_name(name) {
         return Err(not_found());
@@ -214,16 +224,20 @@ pub async fn open_at(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project,
     let entry = match (cached, project_epoch) {
         (Some(e), Some(epoch)) if e.epoch == epoch => e,
         _ => {
-            // The row and its epoch in one statement.
-            let row: Option<(i64, String, String, String, String, i64)> = sqlx::query_as(
-                "SELECT id, name, default_branch, policy_text, policy_bindings, \
-                 COALESCE((SELECT epoch FROM access_epochs e WHERE e.project_id = projects.id AND e.person_id = 0), 0) \
-                 FROM projects WHERE name = $1",
+            // The row, its epoch, and its tenant's quotas in one statement.
+            type ProjectRow = (i64, String, String, String, String, i64, i64, i64, Option<i32>, Option<i64>);
+            let row: Option<ProjectRow> = sqlx::query_as(
+                "SELECT p.id, p.name, p.default_branch, p.policy_text, p.policy_bindings, p.policy_version, p.tenant_id, \
+                 COALESCE((SELECT epoch FROM access_epochs e WHERE e.project_id = p.id AND e.person_id = 0), 0), \
+                 t.max_rate_per_second, t.max_storage_bytes \
+                 FROM projects p LEFT JOIN tenants t ON t.id = p.tenant_id WHERE p.name = $1",
             )
             .bind(name)
             .fetch_optional(&hub.db)
             .await?;
-            let (id, name, default_branch, policy_text, bindings, epoch) = row.ok_or_else(not_found)?;
+            let (id, name, default_branch, policy_text, bindings, policy_version, tenant_id, epoch, max_rate, max_storage) =
+                row.ok_or_else(not_found)?;
+            hub.caches.put_tenant_quota(tenant_id, max_rate, max_storage);
             let e = crate::caches::ProjectEntry {
                 project: Project {
                     id,
@@ -233,6 +247,8 @@ pub async fn open_at(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project,
                     policy_text,
                     bindings: serde_json::from_str(&bindings).unwrap_or_default(),
                 },
+                policy_version,
+                tenant_id,
                 epoch,
             };
             hub.caches.put_project(e)
@@ -296,7 +312,7 @@ pub async fn open_at(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project,
         embargoes: caller.epochs.embargoes.filter(|(p, _)| *p == project.id),
         any_embargo: caller.epochs.any_embargo.filter(|(p, _)| *p == project.id),
     };
-    Ok((project, viewer, epochs))
+    Ok((project, viewer, entry.policy_version, epochs))
 }
 
 /// Bind every name of `policy`: to the project's group of that name if

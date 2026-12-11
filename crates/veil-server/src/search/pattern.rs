@@ -93,19 +93,47 @@ pub struct Pattern {
     pub max_line: usize,
 }
 
-/// The smallest power of two (from 1 KiB) the compiled pattern fits in.
+/// The smallest power of two (from 1 KiB) the compiled pattern fits in,
+/// found by binary search (at most 4 compilations instead of 10).
 fn compiled_size(pattern: &str, ignore_case: bool) -> u64 {
-    let mut size = 1u64 << 10;
-    while size < REGEX_SIZE as u64 {
-        if RegexBuilder::new(pattern).case_insensitive(ignore_case).size_limit(size as usize).build().is_ok() {
-            return size;
+    // Shifts 10..=20 -> 1 KiB ..= 1 MiB.
+    let mut lo = 10u32;
+    let mut hi = 20u32;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let lim = 1usize << mid;
+        if RegexBuilder::new(pattern).case_insensitive(ignore_case).size_limit(lim).build().is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
-        size <<= 1;
     }
-    REGEX_SIZE as u64
+    (1u64 << lo).min(REGEX_SIZE as u64)
+}
+
+fn pattern_cache() -> &'static veil_core::cache::LruCache<std::sync::Arc<Pattern>> {
+    static CACHE: std::sync::OnceLock<veil_core::cache::LruCache<std::sync::Arc<Pattern>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| veil_core::cache::LruCache::new(512))
 }
 
 impl Pattern {
+    /// Cached [`Pattern::parse`] (avoids recompiling repeated grep regexes).
+    pub fn parse_cached(pattern: &str, ignore_case: bool) -> Result<std::sync::Arc<Pattern>> {
+        if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
+            return Err(Error::bad_request(format!("a pattern is 1 to {MAX_PATTERN_BYTES} bytes")));
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(&[u8::from(ignore_case)]);
+        h.update(pattern.as_bytes());
+        let key = veil_core::ObjectId(*h.finalize().as_bytes());
+        if let Some(p) = pattern_cache().get(&key) {
+            return Ok(p);
+        }
+        let p = std::sync::Arc::new(Self::parse(pattern, ignore_case)?);
+        pattern_cache().insert(key, p.clone(), 1);
+        Ok(p)
+    }
+
     pub fn parse(pattern: &str, ignore_case: bool) -> Result<Pattern> {
         if pattern.is_empty() || pattern.len() > MAX_PATTERN_BYTES {
             return Err(Error::bad_request(format!("a pattern is 1 to {MAX_PATTERN_BYTES} bytes")));

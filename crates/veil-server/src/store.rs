@@ -266,11 +266,23 @@ fn file_range(path: &std::path::Path, start: u64, end: u64) -> Result<Option<(By
     Ok(Some((Bytes::from(buf), len)))
 }
 
+/// Extract the numeric project ID from a storage key (`p/<project>/...`) for
+/// per-project fair scheduling; returns `0` for non-project keys.
+fn s3_key_project(key: &str) -> i64 {
+    key.strip_prefix("p/")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(id, _)| id.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
 /// Objects in an S3 bucket (path-style URLs, as MinIO serves them).
 pub struct S3Store {
     bucket: rusty_s3::Bucket,
     credentials: rusty_s3::Credentials,
     http: reqwest::Client,
+    /// Per-project fair concurrency cap over S3 requests so one noisy project
+    /// cannot trigger S3 `503 SlowDown` across all neighbors.
+    in_flight: Arc<crate::limits::fair::FairPool<i64>>,
 }
 
 /// How long a signed request stays valid.
@@ -409,7 +421,7 @@ impl S3Store {
             .map_err(|e| anyhow!("S3 bucket: {e}"))?;
         // Idle connections are dropped before the store drops them (AWS
         // after about 20 s), so few requests meet a closed one.
-        let mut http = reqwest::Client::builder().pool_max_idle_per_host(64).pool_idle_timeout(Duration::from_secs(15));
+        let mut http = reqwest::Client::builder().pool_max_idle_per_host(256).pool_idle_timeout(Duration::from_secs(15));
         if let Some(ca) = std::env::var_os("VEIL_S3_CA").filter(|v| !v.is_empty()) {
             let pem = std::fs::read(&ca).with_context(|| format!("reading VEIL_S3_CA ({})", PathBuf::from(&ca).display()))?;
             let certs = reqwest::Certificate::from_pem_bundle(&pem).context("VEIL_S3_CA: PEM certificates")?;
@@ -424,6 +436,7 @@ impl S3Store {
             bucket,
             credentials: rusty_s3::Credentials::new(key, secret),
             http: http.build()?,
+            in_flight: crate::limits::fair::FairPool::new(256, 128),
         })
     }
 
@@ -443,6 +456,7 @@ impl S3Store {
 impl BlobStore for S3Store {
     async fn get(&self, key: &str) -> Result<Option<Bytes>> {
         use rusty_s3::S3Action;
+        let _permit = self.in_flight.acquire(s3_key_project(key)).await;
         let url = self.bucket.get_object(Some(&self.credentials), key).sign(S3_SIGN_FOR);
         match s3_send(|| self.http.get(url.clone())).await? {
             (200, body) => Ok(Some(body)),
@@ -453,6 +467,7 @@ impl BlobStore for S3Store {
 
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<(Bytes, u64)>> {
         use rusty_s3::S3Action;
+        let _permit = self.in_flight.acquire(s3_key_project(key)).await;
         let url = self.bucket.get_object(Some(&self.credentials), key).sign(S3_SIGN_FOR);
         // An open range is sent open: a store that does not parse a huge
         // end ignores the range and sends the whole object (BUG-1086).
@@ -477,6 +492,7 @@ impl BlobStore for S3Store {
 
     async fn put(&self, key: &str, data: Bytes) -> Result<()> {
         use rusty_s3::S3Action;
+        let _permit = self.in_flight.acquire(s3_key_project(key)).await;
         let url = self.bucket.put_object(Some(&self.credentials), key).sign(S3_SIGN_FOR);
         let (status, _) = s3_send(|| self.http.put(url.clone()).body(data.clone())).await?;
         if !(200..300).contains(&status) {
@@ -485,8 +501,13 @@ impl BlobStore for S3Store {
         Ok(())
     }
 
+    fn writes_at_once(&self) -> usize {
+        128
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         use rusty_s3::S3Action;
+        let _permit = self.in_flight.acquire(s3_key_project(key)).await;
         let url = self.bucket.delete_object(Some(&self.credentials), key).sign(S3_SIGN_FOR);
         match s3_send(|| self.http.delete(url.clone())).await?.0 {
             200..=299 | 404 => Ok(()),
@@ -1042,14 +1063,14 @@ impl Objects {
                 bump(&self.cache_hits);
                 let raw = decoded_cached(id, &enc)?;
                 if raw.len() <= RAW_CACHE_MAX_OBJECT {
-                    self.raw_cache.insert(ck, raw.clone(), raw.len());
+                    self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
                 }
                 Ok(Some(raw))
             }
             None => {
                 bump(&self.cache_misses);
                 let enc = self.load_encoding(project, id).await?;
-                self.load(ck, id, enc)
+                self.load(project, ck, id, enc)
             }
         }
     }
@@ -1077,21 +1098,21 @@ impl Objects {
         };
         let enc = owned(&enc);
         let raw = decoded(id, &enc)?;
-        self.cache.insert(ck, enc.clone(), enc.len());
+        self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
         if raw.len() <= RAW_CACHE_MAX_OBJECT {
-            self.raw_cache.insert(ck, raw.clone(), raw.len());
+            self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
         }
         Ok(Some(enc))
     }
 
     /// Check and cache the encoding the store answered; the object decoded.
-    fn load(&self, ck: ObjectId, id: &ObjectId, enc: Option<Bytes>) -> Result<Option<Bytes>> {
+    fn load(&self, project: i64, ck: ObjectId, id: &ObjectId, enc: Option<Bytes>) -> Result<Option<Bytes>> {
         let Some(enc) = enc else { return Ok(None) };
         let enc = owned(&enc);
         let raw = decoded(id, &enc)?;
-        self.cache.insert(ck, enc.clone(), enc.len());
+        self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
         if raw.len() <= RAW_CACHE_MAX_OBJECT {
-            self.raw_cache.insert(ck, raw.clone(), raw.len());
+            self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
         }
         Ok(Some(raw))
     }
@@ -1109,7 +1130,7 @@ impl Objects {
             bump(&self.cache_hits);
             let raw = decoded_cached(id, &enc)?;
             if raw.len() <= RAW_CACHE_MAX_OBJECT {
-                self.raw_cache.insert(ck, raw.clone(), raw.len());
+                self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
             }
             return Ok(Some(raw));
         }
@@ -1142,7 +1163,7 @@ impl Objects {
         };
         bump(&self.cache_misses);
         bump(&self.reads);
-        self.load(ck, id, r?)
+        self.load(project, ck, id, r?)
     }
 
     /// Read and verify object `id` from a blocking thread without inserting
@@ -1198,7 +1219,7 @@ impl Objects {
         let small = (raw.len() <= RAW_CACHE_MAX_OBJECT).then(|| raw.clone());
         self.put_encoded(project, id, encode(raw)).await?;
         if let Some(raw) = small {
-            self.raw_cache.insert(self.cache_key(project, id), raw.clone(), raw.len());
+            self.raw_cache.insert_scoped(self.cache_key(project, id), project, raw.clone(), raw.len());
         }
         Ok(())
     }
@@ -1207,7 +1228,7 @@ impl Objects {
     pub async fn put_encoded(&self, project: i64, id: &ObjectId, enc: Bytes) -> Result<()> {
         count_write(self, enc.len());
         self.store.put(&object_key(project, id), enc.clone()).await?;
-        self.cache.insert(self.cache_key(project, id), enc.clone(), enc.len());
+        self.cache.insert_scoped(self.cache_key(project, id), project, enc.clone(), enc.len());
         Ok(())
     }
 
@@ -1240,7 +1261,7 @@ impl Objects {
         };
         if staged_by.is_some() {
             for (id, enc) in &objects {
-                self.cache.insert(Self::staged_key(project, &name, id, false), enc.clone(), enc.len());
+                self.cache.insert_scoped(Self::staged_key(project, &name, id, false), project, enc.clone(), enc.len());
             }
         }
         let (bytes, index) = crate::pack::build(objects)?;
@@ -1299,7 +1320,7 @@ impl Objects {
         opts: KeepOpts,
     ) -> std::result::Result<(), KeepError> {
         const WHOLE_CONTAINER_MAX: u64 = 16 << 20;
-        const MADE_CHUNK_OBJECTS: usize = 1024;
+        const MADE_CHUNK_OBJECTS: usize = 128;
         const MADE_CHUNK_BYTES: usize = 16 << 20;
 
         let cx = KeepWriteCtx {
@@ -1329,7 +1350,7 @@ impl Objects {
                 return Err(KeepError::Discarded);
             }
             for (id, enc) in cached_entries {
-                self.enqueue_keep_write(cx, false, &mut set, id, enc, None).await?;
+                self.enqueue_keep_write(cx, false, false, &mut set, id, enc, None).await?;
             }
             if uncached.is_empty() {
                 continue;
@@ -1405,7 +1426,7 @@ impl Objects {
                 chunk_bytes = 0;
                 for (id, raw, enc) in encoded {
                     let raw_small = (raw.len() <= RAW_CACHE_MAX_OBJECT).then_some(raw);
-                    self.enqueue_keep_write(cx, false, &mut set, id, enc, raw_small).await?;
+                    self.enqueue_keep_write(cx, false, true, &mut set, id, enc, raw_small).await?;
                 }
             }
         }
@@ -1413,7 +1434,7 @@ impl Objects {
             let encoded = encode_many(chunk, opts.encode_threads).await.map_err(KeepError::Store)?;
             for (id, raw, enc) in encoded {
                 let raw_small = (raw.len() <= RAW_CACHE_MAX_OBJECT).then_some(raw);
-                self.enqueue_keep_write(cx, false, &mut set, id, enc, raw_small).await?;
+                self.enqueue_keep_write(cx, false, true, &mut set, id, enc, raw_small).await?;
             }
         }
 
@@ -1493,7 +1514,15 @@ impl Objects {
                 Some(ReadAhead::wait(enc_cost.saturating_add(need)).await)
             };
             let raw_small = if (declared as usize) <= RAW_CACHE_MAX_OBJECT {
-                let raw = decoded(&id, &enc).map_err(KeepError::Store)?;
+                let raw = if declared > 16 * 1024 {
+                    let enc_chk = enc.clone();
+                    tokio::task::spawn_blocking(move || decoded(&id, &enc_chk))
+                        .await
+                        .map_err(|e| KeepError::Store(e.into()))?
+                        .map_err(KeepError::Store)?
+                } else {
+                    decoded(&id, &enc).map_err(KeepError::Store)?
+                };
                 Some(raw)
             } else {
                 let enc_chk = enc.clone();
@@ -1504,16 +1533,18 @@ impl Objects {
                 None
             };
             drop(decode_held);
-            self.enqueue_keep_write(cx, run_held.is_some(), set, id, enc, raw_small).await?;
+            self.enqueue_keep_write(cx, run_held.is_some(), true, set, id, enc, raw_small).await?;
         }
         drop(loaded);
         self.drain_keep_writes(cx.project, set).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue_keep_write(
         &self,
         cx: KeepWriteCtx,
         covered_by_run: bool,
+        already_owned: bool,
         set: &mut KeepWriteSet,
         id: ObjectId,
         enc: Bytes,
@@ -1539,7 +1570,7 @@ impl Objects {
                 }
             }
         };
-        let enc = owned(&enc);
+        let enc = if already_owned { enc } else { owned(&enc) };
         count_write(self, enc.len());
         bump(&self.objects_kept);
         let store = self.store.clone();
@@ -1559,9 +1590,9 @@ impl Objects {
         let Some(done) = set.join_next().await else { return Ok(()) };
         let (id, enc, raw_small, _permit) = done.map_err(|e| KeepError::Store(e.into()))?.map_err(KeepError::Store)?;
         let ck = self.cache_key(project, &id);
-        self.cache.insert(ck, enc.clone(), enc.len());
+        self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
         if let Some(raw) = raw_small {
-            self.raw_cache.insert(ck, raw.clone(), raw.len());
+            self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
         }
         Ok(())
     }
@@ -1671,7 +1702,7 @@ impl Objects {
         }
         let enc = Bytes::copy_from_slice(crate::pack::entry(id, s, &b)?);
         let raw = decoded(id, &enc)?;
-        self.cache.insert(ck, enc.clone(), enc.len());
+        self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
         Ok(Some((enc, raw)))
     }
 
@@ -1755,7 +1786,7 @@ impl Objects {
                 let Some(_decoding) = ReadAhead::try_take(declared) else { continue };
                 let enc = Bytes::copy_from_slice(enc);
                 if decoded(&id, &enc).is_ok() {
-                    self.cache.insert(self.cache_key(project, &id), enc.clone(), enc.len());
+                    self.cache.insert_scoped(self.cache_key(project, &id), project, enc.clone(), enc.len());
                 }
             }
         }
@@ -1824,7 +1855,7 @@ impl Objects {
         for (name, index) in &packs {
             for (id, _) in index.iter().flat_map(|i| i.iter()) {
                 if let Some(enc) = self.cache.get(&Self::staged_key(project, name, id, false)) {
-                    self.cache.insert(self.cache_key(project, id), enc.clone(), enc.len());
+                    self.cache.insert_scoped(self.cache_key(project, id), project, enc.clone(), enc.len());
                 }
             }
         }

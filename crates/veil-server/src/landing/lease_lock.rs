@@ -56,9 +56,14 @@ fn epoch_key(epoch: i64) -> i32 {
     (epoch & 0x7fff_ffff) as i32
 }
 
-/// This server's connection that holds the locks of the leases it holds.
+/// Number of independent advisory-lock connections per server so multi-project
+/// lease acquisitions do not serialize on a single DB connection or share one
+/// failure blast radius.
+const LOCK_SHARDS: usize = 8;
+
+/// This server's sharded connections holding the locks of the leases it holds.
 pub(crate) struct Session {
-    conn: tokio::sync::Mutex<Option<PgConnection>>,
+    conns: Vec<tokio::sync::Mutex<Option<PgConnection>>>,
     /// Its `application_name`: `APPLICATION_NAME` and the lease holder.
     name: String,
 }
@@ -68,12 +73,19 @@ pub const APPLICATION_NAME: &str = "veil-landing-leases";
 
 impl Session {
     pub(super) fn new(holder: &str) -> Session {
-        Session { conn: Default::default(), name: format!("{APPLICATION_NAME} {holder}") }
+        Session {
+            conns: (0..LOCK_SHARDS).map(|_| Default::default()).collect(),
+            name: format!("{APPLICATION_NAME} {holder}"),
+        }
+    }
+
+    fn shard(&self, k1: i32) -> &tokio::sync::Mutex<Option<PgConnection>> {
+        &self.conns[(k1 as u32 as usize) % self.conns.len()]
     }
 
     /// Take the lock of `epoch` of the branch's lease, without waiting:
-    /// whether it is held now. A failed statement closes the session (its
-    /// locks go with it, and the leases they kept may be taken over).
+    /// whether it is held now. A failed statement closes that shard's session
+    /// (its locks go with it, and the leases they kept may be taken over).
     pub(super) async fn lock(&self, db: &PgPool, project: i64, branch: &str, epoch: i64) -> bool {
         self.run(db, "SELECT pg_try_advisory_lock($1, $2)", key(project, branch, epoch)).await
     }
@@ -84,7 +96,7 @@ impl Session {
     }
 
     async fn run(&self, db: &PgPool, sql: &str, (k1, k2): (i32, i32)) -> bool {
-        let mut s = self.conn.lock().await;
+        let mut s = self.shard(k1).lock().await;
         // Bounded: a session that hangs (a network gone quiet) must not hold
         // up every take of this server; it is dropped, and with it whatever
         // it held, which leaves those leases to their expiry at worst.

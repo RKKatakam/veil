@@ -697,7 +697,7 @@ impl GrepPage<'_> {
         let Some(content) = content else { return Ok(()) };
         let (mut matches, mut long, mut lines) = (0u64, 0u64, Vec::new());
         for (no, line) in content.split(|b| *b == b'\n').enumerate() {
-            if Instant::now() > self.deadline {
+            if (no & 0xff) == 0 && Instant::now() > self.deadline {
                 return Err(too_slow());
             }
             if line.len() > pat.max_line {
@@ -730,7 +730,11 @@ impl GrepPage<'_> {
 /// Lines matching a regular expression in a revision.
 pub async fn grep(hub: &Arc<Hub>, ask: &Ask, q: GrepParams, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
-    let pat = Pattern::parse(&q.pattern, q.i.unwrap_or(false))?;
+    let pat_str = q.pattern.clone();
+    let ignore_case = q.i.unwrap_or(false);
+    let pat = tokio::task::spawn_blocking(move || Pattern::parse_cached(&pat_str, ignore_case))
+        .await
+        .map_err(|e| Error::Other(anyhow::anyhow!("grep pattern task: {e}")))??;
     let dir = ask.file_path(q.path.as_deref())?;
     let after = clean_path(q.after.as_deref().unwrap_or(""))?;
     let want = q.n.unwrap_or(100).clamp(1, 1_000);

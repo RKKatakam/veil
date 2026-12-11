@@ -7,7 +7,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -46,6 +46,11 @@ pub fn router(hub: HubState) -> Router {
         .route("/v1/projects/{p}/invites/join", post(join))
         .route("/v1/projects/{p}/keys/pending", get(pending_keys))
         .route("/v1/projects/{p}", post(create_project))
+        .route("/v1/tenants", post(crate::tenants::create_route))
+        .route("/v1/tenants/{slug}", get(crate::tenants::get_route))
+        .route("/v1/tenants/{slug}/quotas", put(crate::tenants::update_quotas_route))
+        .route("/v1/tenants/{slug}/usage", get(crate::tenants::usage_route))
+        .route("/v1/tenants/{slug}/members", post(crate::tenants::add_member_route))
         .route("/v1/projects/{p}/tips", get(tips))
         .route("/v1/projects/{p}/history", post(history))
         .route("/v1/projects/{p}/fetch", post(fetch))
@@ -685,27 +690,42 @@ async fn vouch(State(hub): State<HubState>, caller: Caller, Json(req): Json<Vouc
     device_list(&hub, &me.name, None).await
 }
 
-async fn create_project(State(hub): State<HubState>, caller: Caller, Path(name): Path<String>) -> Result<Json<Tips>> {
+#[derive(Deserialize, Default)]
+struct CreateProjectQuery {
+    #[serde(default)]
+    tenant: Option<String>,
+}
+
+async fn create_project(
+    State(hub): State<HubState>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Query(q): Query<CreateProjectQuery>,
+) -> Result<Json<Tips>> {
     let me = caller.person_only()?.clone();
     if !perm::valid_project_name(&name) {
         return Err(Error::bad_request("a project name is 1 to 64 lowercase letters, digits, '-', '_' or '.'"));
     }
     let n = name.clone();
+    let tenant_slug = q.tenant.clone();
     // READ COMMITTED (BUG-847): the unique name decides a race, and on
     // YugabyteDB a SERIALIZABLE read blocks every insert into the table it
     // read until it commits, so project creations queued behind each other.
     crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let n = n.clone();
+        let tenant_slug = tenant_slug.clone();
         Box::pin(async move {
             let exists = || Error::conflict(format!("a project named '{n}' exists"));
+            let tenant_id = crate::tenants::resolve_for_new_project(c, me.id, tenant_slug.as_deref()).await?;
             // The creator is the admin; everything is private (no rules).
             let id: i64 = match sqlx::query_scalar(
-                "INSERT INTO projects (name, created_by, created_at, default_branch, policy_text, policy_bindings, policy_version) \
-                 VALUES ($1, $2, $3, 'main', '', '{}', 0) RETURNING id",
+                "INSERT INTO projects (name, created_by, created_at, default_branch, policy_text, policy_bindings, policy_version, tenant_id) \
+                 VALUES ($1, $2, $3, 'main', '', '{}', 0, $4) RETURNING id",
             )
             .bind(&n)
             .bind(me.id)
             .bind(veil_core::now_millis())
+            .bind(tenant_id)
             .fetch_one(&mut *c)
             .await
             {
@@ -842,9 +862,11 @@ async fn objects(
     if !project.participant(&viewer) {
         return Err(Error::forbidden("you are not in this project"));
     }
-    Ok(Json(
-        sync::upload(&hub, project.id, me, body, crate::db::body_limit("/objects") as u64).await?,
-    ))
+    let body_len = body.len() as i64;
+    crate::tenants::check_storage_quota(&hub, project.id, body_len).await?;
+    let uploaded = sync::upload(&hub, project.id, me, body, crate::db::body_limit("/objects") as u64).await?;
+    crate::tenants::record_storage(&hub, project.id, body_len, uploaded.stored as i64).await;
+    Ok(Json(uploaded))
 }
 
 async fn push(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Json(req): Json<PushRequest>) -> Result<Json<PushResult>> {
@@ -997,17 +1019,46 @@ pub async fn list_groups(State(hub): State<HubState>, caller: Caller, Path(p): P
     let me = caller.signed_in()?.id;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
     let mut c = hub.db.acquire().await?;
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM groups WHERE project_id = $1 ORDER BY name")
+    let groups: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM groups WHERE project_id = $1 ORDER BY name")
         .bind(project.id)
         .fetch_all(&mut *c)
         .await?;
-    let mut out = Vec::new();
-    for n in names {
-        let info = group_info(&mut c, project.id, &n).await?;
+    if groups.is_empty() {
+        let _ = me;
+        return Ok(Json(Vec::new()));
+    }
+    let ids: Vec<i64> = groups.iter().map(|(id, _)| *id).collect();
+    let member_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT gm.group_id, p.name FROM group_members gm JOIN people p ON p.id = gm.person_id \
+         WHERE gm.group_id = ANY($1) ORDER BY gm.group_id, p.name",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *c)
+    .await?;
+    let manager_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT gm.group_id, p.name FROM group_managers gm JOIN people p ON p.id = gm.person_id \
+         WHERE gm.group_id = ANY($1) ORDER BY gm.group_id, p.name",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *c)
+    .await?;
+    let mut members_by: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    for (gid, name) in member_rows {
+        members_by.entry(gid).or_default().push(name);
+    }
+    let mut managers_by: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    for (gid, name) in manager_rows {
+        managers_by.entry(gid).or_default().push(name);
+    }
+    let my_name = caller.person.as_ref().map(|p| p.name.as_str());
+    let mut out = Vec::with_capacity(groups.len());
+    for (gid, name) in groups {
+        let members = members_by.remove(&gid).unwrap_or_default();
+        let managers = managers_by.remove(&gid).unwrap_or_default();
         // Admins see every group; others the groups they are in or manage.
-        let mine = info.members.iter().chain(&info.managers).any(|m| caller.person.as_ref().is_some_and(|p| &p.name == m));
+        let mine = my_name.is_some_and(|mn| members.iter().chain(&managers).any(|m| m == mn));
         if viewer.admin || mine {
-            out.push(info);
+            out.push(GroupInfo { name, members, managers });
         }
     }
     let _ = me;

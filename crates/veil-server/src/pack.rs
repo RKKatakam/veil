@@ -766,7 +766,7 @@ type Recent = VecDeque<Arc<str>>;
 /// staged here.
 pub struct Packs {
     db: Option<sqlx::PgPool>,
-    projects: Mutex<HashMap<i64, Arc<ProjectPacks>>>,
+    projects: RwLock<HashMap<i64, Arc<ProjectPacks>>>,
     /// [`LOOKUP_BUDGET`] (smaller in tests).
     budget: usize,
     tick: AtomicU64,
@@ -873,7 +873,7 @@ impl Packs {
     pub fn new(db: Option<sqlx::PgPool>) -> Packs {
         Packs {
             db,
-            projects: Mutex::new(HashMap::new()),
+            projects: RwLock::new(HashMap::new()),
             budget: LOOKUP_BUDGET,
             tick: AtomicU64::new(0),
             gone: AtomicU64::new(0),
@@ -896,7 +896,11 @@ impl Packs {
     }
 
     fn project(&self, project: i64) -> Arc<ProjectPacks> {
-        let mut g = self.projects.lock().unwrap();
+        if let Some(p) = self.projects.read().unwrap().get(&project).cloned() {
+            p.used.store(self.now(), Ordering::Relaxed);
+            return p;
+        }
+        let mut g = self.projects.write().unwrap();
         let fresh = !g.contains_key(&project);
         let p = g
             .entry(project)
@@ -1042,7 +1046,7 @@ impl Packs {
     /// still the project's entry (an entry evicted meanwhile is only this
     /// lookup's: what it holds is not loaded into it).
     fn load(&self, p: &Arc<ProjectPacks>, project: i64, name: &str, index: &Arc<Index>) {
-        if !self.projects.lock().unwrap().get(&project).is_some_and(|q| Arc::ptr_eq(q, p)) {
+        if !self.projects.read().unwrap().get(&project).is_some_and(|q| Arc::ptr_eq(q, p)) {
             return;
         }
         {
@@ -1086,7 +1090,7 @@ impl Packs {
         for n in names {
             self.staged.insert(name_key(project, n), None, 64);
         }
-        let Some(p) = self.projects.lock().unwrap().get(&project).cloned() else {
+        let Some(p) = self.projects.read().unwrap().get(&project).cloned() else {
             return;
         };
         let mut m = p.map.write().unwrap();
@@ -1102,12 +1106,12 @@ impl Packs {
     /// changes so the next lookup refreshes `LISTED` packs from the database.
     pub fn invalidate_project(&self, project: i64) {
         if self.db.is_some() {
-            self.projects.lock().unwrap().remove(&project);
+            self.projects.write().unwrap().remove(&project);
         }
     }
 
     fn evict_now(&self, project: i64) {
-        let mut g = self.projects.lock().unwrap();
+        let mut g = self.projects.write().unwrap();
         Self::evict(&mut g, project, self.budget);
     }
 
@@ -1291,13 +1295,13 @@ impl Packs {
     pub fn staged_here(&self, project: i64, person: i64, name: &Arc<str>, mut held: Held) {
         held.unproject();
         let w = held.index.weight();
-        self.staged.insert(name_key(project, name), Some(Arc::new(held)), w);
+        self.staged.insert_scoped(name_key(project, name), project, Some(Arc::new(held)), w);
         let k = person_key(project, person);
         let mut q = self.recent.get(&k).unwrap_or_default();
         q.push_front(name.clone());
         q.truncate(RECENT_UPLOADS);
         let w = 96 + q.len() * 48;
-        self.recent.insert(k, q, w);
+        self.recent.insert_scoped(k, project, q, w);
     }
 
     /// Cache the index of a newly staged upload container without adding it to
@@ -1306,7 +1310,7 @@ impl Packs {
     pub fn staged_index_here(&self, project: i64, name: &Arc<str>, mut held: Held) {
         held.unproject();
         let w = held.index.weight();
-        self.staged.insert(name_key(project, name), Some(Arc::new(held)), w);
+        self.staged.insert_scoped(name_key(project, name), project, Some(Arc::new(held)), w);
     }
 
     /// Whether `name` was marked discarded in this server's staged-index cache.
@@ -2028,7 +2032,7 @@ mod tests {
     }
 
     fn total(packs: &Packs) -> usize {
-        packs.projects.lock().unwrap().values().map(|p| p.map.read().unwrap().weight()).sum()
+        packs.projects.read().unwrap().values().map(|p| p.map.read().unwrap().weight()).sum()
     }
 
     /// The lookup structures stay within their budget, every project's
@@ -2045,7 +2049,7 @@ mod tests {
         for p in 0..5 {
             packs.listed_here(p, vec![(Arc::from(new_name()), index(per, p as usize))]);
             assert!(total(&packs) <= budget, "{} bytes after project {p}", total(&packs));
-            assert!(packs.projects.lock().unwrap().contains_key(&p), "the project in use is kept");
+            assert!(packs.projects.read().unwrap().contains_key(&p), "the project in use is kept");
             assert!(matches!(packs.find(p, &obj(&format!("{p} 7")).0), Found::At(..)), "the index just used is loaded");
         }
         // Many projects touched once: bounded too.
@@ -2076,7 +2080,7 @@ mod tests {
         // `refresh`, with the listing a database answered.
         packs.add(7, vec![(name.clone(), Some(Arc::new(index)))], true);
         assert!(total(&packs) <= budget, "within the budget: {}", total(&packs));
-        assert!(packs.projects.lock().unwrap().contains_key(&7), "the project in use keeps its listing");
+        assert!(packs.projects.read().unwrap().contains_key(&7), "the project in use keeps its listing");
         // `Objects::in_pack`, right after: found, from storage if need be.
         let reads = AtomicU64::new(0);
         let found = match packs.find(7, &probe) {
@@ -2152,7 +2156,7 @@ mod tests {
         }
         assert!(total(&packs) <= budget, "within the budget: {}", total(&packs));
         let loaded = |packs: &Packs| -> Vec<Arc<str>> {
-            let p = packs.projects.lock().unwrap()[&7].clone();
+            let p = packs.projects.read().unwrap()[&7].clone();
             let m = p.map.read().unwrap();
             m.packs.iter().filter(|l| l.index.is_some()).map(|l| l.name.clone()).collect()
         };
@@ -2325,7 +2329,7 @@ mod tests {
             }
             let grew = rss().saturating_sub(before);
             let accounted = total(&packs);
-            println!("LOOKUP-MAPS projects={} accounted={accounted} grew={grew}", packs.projects.lock().unwrap().len());
+            println!("LOOKUP-MAPS projects={} accounted={accounted} grew={grew}", packs.projects.read().unwrap().len());
             return;
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())

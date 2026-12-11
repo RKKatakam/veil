@@ -592,9 +592,9 @@ fn active() -> &'static Active {
     A.get_or_init(Default::default)
 }
 
-fn permits() -> &'static tokio::sync::Semaphore {
-    static P: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-    P.get_or_init(|| tokio::sync::Semaphore::new(UPDATERS))
+fn permits() -> &'static Arc<crate::limits::fair::FairPool<i64>> {
+    static P: OnceLock<Arc<crate::limits::fair::FairPool<i64>>> = OnceLock::new();
+    P.get_or_init(|| crate::limits::fair::FairPool::new(UPDATERS, 1))
 }
 
 /// The updates at work in this process, per hub (by its address): what a
@@ -717,8 +717,6 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
     // Counted through all of it, its wait for a turn included ([`stop`]).
     let at_work = AtWork::new(hub);
     stopping(hub)?;
-    let _permit = permits().acquire().await.map_err(|e| Error::Other(e.into()))?;
-    stopping(hub)?;
     let targets: Vec<(String, String)> =
         sqlx::query_as("SELECT name, target FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL ORDER BY name")
             .bind(project)
@@ -753,7 +751,11 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
     // The default branch first: other new branches start from it.
     let mut wanted = wanted;
     wanted.sort_by_key(|(n, _)| *n != default);
+    // Derive any missing tips *before* taking a search updater permit so a
+    // slow derive never holds a search slot hostage (and avoids nested
+    // permit waits across pools).
     for (_, tip) in &wanted {
+        stopping(hub)?;
         let derived: Option<i32> = sqlx::query_scalar("SELECT 1 FROM graph WHERE project_id = $1 AND snapshot = $2")
             .bind(project)
             .bind(tip.hex())
@@ -763,6 +765,17 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
             crate::derive::ensure(hub, project, *tip).await?;
         }
     }
+    tokio::select! {
+        biased;
+        _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
+        _ = hub.limits.derive_turn() => {}
+    }
+    let _permit = tokio::select! {
+        biased;
+        _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
+        p = permits().acquire(project) => p,
+    };
+    stopping(hub)?;
     let cx = Cx {
         src: Source {
             hub: hub.clone(),

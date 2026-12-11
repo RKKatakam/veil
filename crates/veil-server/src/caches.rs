@@ -137,6 +137,8 @@ pub struct SessionEntry {
 
 pub struct ProjectEntry {
     pub project: Project,
+    pub policy_version: i64,
+    pub tenant_id: i64,
     pub epoch: i64,
 }
 
@@ -248,25 +250,57 @@ impl Tips {
         }
     }
 
-    /// Free expired rows, then the oldest until `room` more bytes fit.
+    /// Free expired rows, then the oldest until `room` more bytes fit in this shard.
     fn sweep(&mut self, room: usize) {
+        let budget = TIPS_SHARD_BUDGET.max(room);
         while let Some(&(at, project)) = self.order.front() {
-            if at.elapsed() < TIPS_TTL && self.bytes + room <= TIPS_BUDGET {
+            if at.elapsed() < TIPS_TTL && self.bytes + room <= budget {
                 break;
             }
             self.order.pop_front();
             self.free(project, Some(at));
         }
     }
+
+    /// Incrementally evict oldest idle slots when a shard exceeds its project
+    /// cap, instead of wiping every cached project at once.
+    fn trim_slots(&mut self) {
+        if self.slots.len() <= MAX_TIP_PROJECTS_PER_SHARD {
+            return;
+        }
+        let mut to_remove = self.slots.len().saturating_sub(MAX_TIP_PROJECTS_PER_SHARD * 3 / 4);
+        while to_remove > 0 {
+            let Some((at, project)) = self.order.pop_front() else {
+                break;
+            };
+            self.free(project, Some(at));
+            if self.slots.get(&project).is_some_and(|s| s.rows.is_none() && s.reading.is_none()) {
+                self.slots.remove(&project);
+                to_remove -= 1;
+            }
+        }
+        if self.slots.len() > MAX_TIP_PROJECTS_PER_SHARD {
+            self.slots.retain(|_, s| s.rows.is_some() || s.reading.is_some());
+        }
+    }
 }
 
-/// Most projects whose tips one server holds; past it, all are dropped.
+/// Number of shards partitioning branch-tip state across projects.
+const TIPS_SHARDS: usize = 32;
+/// Most projects whose tips one server holds across all shards.
 const MAX_TIP_PROJECTS: usize = 100_000;
+const MAX_TIP_PROJECTS_PER_SHARD: usize = MAX_TIP_PROJECTS / TIPS_SHARDS;
+/// Per-shard byte budget for branch tips.
+const TIPS_SHARD_BUDGET: usize = TIPS_BUDGET / TIPS_SHARDS;
+/// Maximum byte size of a single project's cached branch rows (prevents one
+/// giant project from evicting all other projects' tips).
+const MAX_SINGLE_PROJECT_TIPS_BYTES: usize = TIPS_BUDGET / 8;
 
 /// Byte budgets of the caches (BUG-913: every entry is weighed by what it
 /// holds, never counted as one, since its size is the asker's to choose).
 pub const SESSIONS_BUDGET: usize = 16 << 20;
 pub const DEVICES_BUDGET: usize = 4 << 20;
+pub const VOUCHED_BUDGET: usize = 2 << 20;
 pub const PROJECTS_BUDGET: usize = 32 << 20;
 pub const VIEWERS_BUDGET: usize = 32 << 20;
 pub const SNAPSHOTS_BUDGET: usize = 64 << 20;
@@ -335,16 +369,37 @@ fn rows_bytes(rows: &[BranchRow]) -> usize {
         .sum::<usize>()
 }
 
+/// Short TTL for cached per-tenant rate and storage quotas (invalidated
+/// locally on quota updates; refreshes quickly across multi-server clusters).
+const TENANT_QUOTA_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+struct TenantQuotaEntry {
+    max_rate_per_second: Option<i32>,
+    max_storage_bytes: Option<i64>,
+    cached_at: Instant,
+}
+
 pub struct Caches {
     sessions: LruCache<Arc<SessionEntry>>,
-    /// Immutable `devices.signing_key` (32 bytes) -> `person_id` for non-pending devices;
-    /// and the people someone else vouches for ([`Caches::put_vouched`]).
+    /// Immutable `devices.signing_key` (32 bytes) -> `person_id` for non-pending devices.
     devices: LruCache<i64>,
+    /// People someone else vouches for ([`Caches::put_vouched`]), kept separate
+    /// from [`Self::devices`] so device-key churn never demotes vouched users
+    /// into newcomer rate buckets.
+    vouched: LruCache<i64>,
     projects: LruCache<Arc<ProjectEntry>>,
+    /// `project_id -> tenant_id` lookup for storage-quota checks without extra DB reads.
+    project_tenants: LruCache<i64>,
+    /// `tenant_id -> (max_rate_per_second, max_storage_bytes)` with [`TENANT_QUOTA_TTL`].
+    tenant_quotas: std::sync::RwLock<HashMap<i64, TenantQuotaEntry>>,
     viewers: LruCache<Arc<ViewerEntry>>,
     /// Committed snapshots, projection memos and resolutions, by [`key`].
     snapshots: LruCache<ObjectId>,
-    tips: Mutex<Tips>,
+    tips: Vec<Mutex<Tips>>,
+    /// Broadcast channel for project tip changes (both local commits and
+    /// cross-server PG `NOTIFY`), allowing landing pollers to wake immediately.
+    tip_updates: tokio::sync::broadcast::Sender<i64>,
     /// Whether the database delivers this server's notices (checked when the
     /// listener starts); without them, tips expire after [`TIPS_TTL`] only.
     pub notices: AtomicBool,
@@ -370,10 +425,17 @@ pub struct Stats {
     pub embargo_asks: AtomicU64,
 }
 
+/// Precomputed 32-byte key derived once for internal request-cache hashing
+/// (avoids re-running BLAKE3 context key derivation on every cache lookup).
+fn cache_hash_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| blake3::derive_key("veil-server request cache 2026-11-07", b""))
+}
+
 /// A cache key: a hash of a tag and length-prefixed parts, so keys of
 /// different kinds never meet.
 fn key(tag: &str, parts: &[&[u8]]) -> ObjectId {
-    let mut h = blake3::Hasher::new_derive_key("veil-server request cache 2026-11-07");
+    let mut h = blake3::Hasher::new_keyed(cache_hash_key());
     h.update(tag.as_bytes());
     for p in parts {
         h.update(&(p.len() as u64).to_le_bytes());
@@ -384,13 +446,18 @@ fn key(tag: &str, parts: &[&[u8]]) -> ObjectId {
 
 impl Default for Caches {
     fn default() -> Self {
+        let (tip_updates, _) = tokio::sync::broadcast::channel(4096);
         Caches {
             sessions: LruCache::new(SESSIONS_BUDGET),
             devices: LruCache::new(DEVICES_BUDGET),
+            vouched: LruCache::new(VOUCHED_BUDGET),
             projects: LruCache::new(PROJECTS_BUDGET),
+            project_tenants: LruCache::new(VOUCHED_BUDGET),
+            tenant_quotas: std::sync::RwLock::new(HashMap::new()),
             viewers: LruCache::new(VIEWERS_BUDGET),
             snapshots: LruCache::new(SNAPSHOTS_BUDGET),
-            tips: Mutex::new(Tips::default()),
+            tips: (0..TIPS_SHARDS).map(|_| Mutex::new(Tips::default())).collect(),
+            tip_updates,
             notices: AtomicBool::new(false),
             pending_notices: Mutex::new(std::collections::BTreeSet::new()),
             notice_wake: tokio::sync::Notify::new(),
@@ -400,6 +467,15 @@ impl Default for Caches {
 }
 
 impl Caches {
+    fn tips_shard(&self, project: i64) -> &Mutex<Tips> {
+        &self.tips[(project as u64 as usize) % TIPS_SHARDS]
+    }
+
+    /// Subscribe to branch-tip change notifications (local commits and
+    /// cross-server `veil_tips` notices).
+    pub fn subscribe_tips(&self) -> tokio::sync::broadcast::Receiver<i64> {
+        self.tip_updates.subscribe()
+    }
     // ---- sessions and permissions: checked against the epochs -----------------
 
     pub fn session(&self, token_hash: &str) -> Option<Arc<SessionEntry>> {
@@ -426,16 +502,15 @@ impl Caches {
     /// Whether this server has seen that someone else vouches for `person`
     /// ([`Caches::put_vouched`]).
     pub fn vouched(&self, person: i64) -> bool {
-        self.devices.get(&key("vouched", &[&person.to_le_bytes()])).is_some()
+        self.vouched.get(&key("vouched", &[&person.to_le_bytes()])).is_some()
     }
 
     /// `person` is in a group of, or named by a rule of, a project they do
     /// not administer: its admin vouches for them, so their requests count
-    /// against them alone (`limits`, BUG-1890). Kept beside the devices
-    /// (as small, as long-lived); forgotten, it is seen again at the
-    /// person's next request to such a project.
+    /// against them alone (`limits`, BUG-1890). Kept in its own cache so
+    /// device-key churn never evicts vouched status.
     pub fn put_vouched(&self, person: i64) {
-        self.devices.insert(key("vouched", &[&person.to_le_bytes()]), person, ENTRY + 8);
+        self.vouched.insert(key("vouched", &[&person.to_le_bytes()]), person, ENTRY + 8);
     }
 
     pub fn project(&self, name: &str) -> Option<Arc<ProjectEntry>> {
@@ -445,8 +520,47 @@ impl Caches {
     pub fn put_project(&self, e: ProjectEntry) -> Arc<ProjectEntry> {
         let e = Arc::new(e);
         let weight = project_bytes(&e.project);
-        self.projects.insert(key("project", &[e.project.name.as_bytes()]), e.clone(), weight);
+        let scope = e.project.id;
+        self.put_project_tenant(e.project.id, e.tenant_id);
+        self.projects.insert_scoped(key("project", &[e.project.name.as_bytes()]), scope, e.clone(), weight);
         e
+    }
+
+    pub fn put_project_tenant(&self, project_id: i64, tenant_id: i64) {
+        self.project_tenants.insert(key("proj-tenant", &[&project_id.to_le_bytes()]), tenant_id, ENTRY + 8);
+    }
+
+    pub fn put_tenant_quota(&self, tenant_id: i64, max_rate_per_second: Option<i32>, max_storage_bytes: Option<i64>) {
+        let mut map = self.tenant_quotas.write().unwrap();
+        if map.len() >= 16_384 && !map.contains_key(&tenant_id) {
+            map.retain(|_, v| v.cached_at.elapsed() < TENANT_QUOTA_TTL);
+        }
+        map.insert(
+            tenant_id,
+            TenantQuotaEntry {
+                max_rate_per_second,
+                max_storage_bytes,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Cached per-tenant request-rate limit (`max_rate_per_second`), if known
+    /// and fresh.
+    pub fn tenant_rate(&self, tenant_id: i64) -> Option<i32> {
+        let map = self.tenant_quotas.read().unwrap();
+        map.get(&tenant_id)
+            .filter(|e| e.cached_at.elapsed() < TENANT_QUOTA_TTL)
+            .and_then(|e| e.max_rate_per_second)
+    }
+
+    /// Cached `(tenant_id, max_storage_bytes)` for `project_id`, if both the
+    /// project's tenant and that tenant's quota are fresh in memory.
+    pub fn project_tenant_storage_limit(&self, project_id: i64) -> Option<(i64, Option<i64>)> {
+        let tid = self.project_tenants.get(&key("proj-tenant", &[&project_id.to_le_bytes()]))?;
+        let map = self.tenant_quotas.read().unwrap();
+        let entry = map.get(&tid).filter(|e| e.cached_at.elapsed() < TENANT_QUOTA_TTL)?;
+        Some((tid, entry.max_storage_bytes))
     }
 
     pub fn viewer(&self, project: i64, person: &Person) -> Option<Arc<ViewerEntry>> {
@@ -456,7 +570,7 @@ impl Caches {
     pub fn put_viewer(&self, project: i64, person: &Person, e: ViewerEntry) -> Arc<ViewerEntry> {
         let weight = viewer_bytes(&e.viewer) + string_bytes(&person.device_key);
         let e = Arc::new(e);
-        self.viewers.insert(viewer_key(project, person), e.clone(), weight);
+        self.viewers.insert_scoped(viewer_key(project, person), project, e.clone(), weight);
         e
     }
 
@@ -470,8 +584,9 @@ impl Caches {
     }
 
     pub fn put_committed(&self, project: i64, id: &ObjectId) {
-        self.snapshots.insert(
+        self.snapshots.insert_scoped(
             key("committed", &[&project.to_le_bytes(), &id.0]),
+            project,
             *id,
             SNAPSHOT_ENTRY,
         );
@@ -494,14 +609,16 @@ impl Caches {
 
     pub fn put_memo_row(&self, project: i64, view_key: &str, real: &ObjectId, projected: &ObjectId, collapsed: bool) {
         let p = project.to_le_bytes();
-        self.snapshots.insert(
+        self.snapshots.insert_scoped(
             key("memo", &[&p, view_key.as_bytes(), &real.0]),
+            project,
             *projected,
             SNAPSHOT_ENTRY,
         );
         if !collapsed {
-            self.snapshots.insert(
+            self.snapshots.insert_scoped(
                 key("resolved", &[&p, view_key.as_bytes(), &projected.0]),
+                project,
                 *real,
                 SNAPSHOT_ENTRY,
             );
@@ -530,7 +647,7 @@ impl Caches {
     /// The project's branch rows, if read within [`TIPS_TTL`] and no notice
     /// came since; otherwise a read to wait for, or one to make.
     pub fn tips(&self, project: i64) -> TipsLookup {
-        let mut t = self.tips.lock().unwrap();
+        let mut t = self.tips_shard(project).lock().unwrap();
         t.sweep(0);
         let global = t.generation;
         let slot = t.slots.entry(project).or_default();
@@ -558,7 +675,7 @@ impl Caches {
 
     /// Is `done`'s read of `project` still in flight?
     pub fn tips_reading(&self, project: i64, done: &Arc<ReadInFlight>) -> bool {
-        let t = self.tips.lock().unwrap();
+        let t = self.tips_shard(project).lock().unwrap();
         t.slots.get(&project).and_then(|s| s.reading.as_ref()).is_some_and(|d| Arc::ptr_eq(d, done))
     }
 
@@ -567,15 +684,14 @@ impl Caches {
     /// hand them to whoever waits for it, and back.
     pub fn put_tips(&self, project: i64, read: TipsRead, read_at: Instant, rows: Vec<BranchRow>) -> BranchRows {
         let rows = Arc::new(rows);
-        let mut t = self.tips.lock().unwrap();
-        let fits = t.generation == read.generation.0 && t.slots.len() <= MAX_TIP_PROJECTS;
-        if t.slots.len() > MAX_TIP_PROJECTS {
-            Self::drop_slots(&mut t);
-        }
+        let mut t = self.tips_shard(project).lock().unwrap();
+        t.trim_slots();
+        let fits = t.generation == read.generation.0;
         let weight = rows_bytes(&rows);
         let fresh = t.slots.get(&project).is_none_or(|s| s.generation == read.generation.1);
-        // Rows heavier than the whole budget are not kept (BUG-913).
-        if fits && fresh && weight <= TIPS_BUDGET {
+        // Cap any single project's tip rows so one project with thousands of
+        // branches cannot evict all other projects' tips.
+        if fits && fresh && weight <= MAX_SINGLE_PROJECT_TIPS_BYTES {
             t.free(project, None);
             t.sweep(weight);
             // Its age counts from before the read: never older than TIPS_TTL.
@@ -591,7 +707,7 @@ impl Caches {
 
     /// The read failed: wake whoever waits for it (one of them reads again).
     pub fn tips_failed(&self, project: i64, read: TipsRead) {
-        let mut t = self.tips.lock().unwrap();
+        let mut t = self.tips_shard(project).lock().unwrap();
         let slot = t.slots.entry(project).or_default();
         Self::finish(slot, &read.done);
     }
@@ -617,9 +733,11 @@ impl Caches {
 
     /// A push moved a branch of `project` (a notice, or this server's own).
     pub fn tips_changed(&self, project: i64) {
-        let mut t = self.tips.lock().unwrap();
+        let mut t = self.tips_shard(project).lock().unwrap();
         t.free(project, None);
         t.slots.entry(project).or_default().generation += 1;
+        drop(t);
+        let _ = self.tip_updates.send(project);
     }
 
     /// This server committed a change to `project`'s branch rows: its own
@@ -635,7 +753,9 @@ impl Caches {
 
     /// Notices may have been missed (the listener's connection was lost).
     pub fn drop_all_tips(&self) {
-        Self::drop_slots(&mut self.tips.lock().unwrap());
+        for shard in &self.tips {
+            Self::drop_slots(&mut shard.lock().unwrap());
+        }
     }
 }
 

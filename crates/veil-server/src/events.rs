@@ -52,6 +52,10 @@ use crate::{
 pub const MAX_STREAMS_PER_PERSON: usize = 8;
 /// Most open event streams one connection/device key may hold at once.
 pub const MAX_STREAMS_PER_CONNECTION: usize = 8;
+/// Most open event streams across a single project (noisy-neighbor bound).
+pub const MAX_STREAMS_PER_PROJECT: usize = 512;
+/// Most open event streams across the entire server.
+pub const MAX_TOTAL_STREAMS: usize = 4096;
 /// Most unread event frames queued for one stream before it is evicted.
 pub const MAX_QUEUE_PER_STREAM: usize = 64;
 /// Most unread event bytes queued for one stream before it is evicted.
@@ -103,6 +107,9 @@ impl Subscriber {
 pub struct Events {
     next_id: AtomicU64,
     subscribers: Mutex<HashMap<u64, Arc<Subscriber>>>,
+    /// Subscribers indexed by `project_id` so `emit_*` only scans listeners on
+    /// the affected project (O(1) skip when none are listening).
+    by_project: Mutex<HashMap<i64, Vec<Arc<Subscriber>>>>,
     per_person: Mutex<HashMap<i64, usize>>,
     per_conn: Mutex<HashMap<(IpAddr, String), usize>>,
     total_bytes: Arc<AtomicUsize>,
@@ -113,6 +120,7 @@ impl Default for Events {
         Events {
             next_id: AtomicU64::new(1),
             subscribers: Mutex::new(HashMap::new()),
+            by_project: Mutex::new(HashMap::new()),
             per_person: Mutex::new(HashMap::new()),
             per_conn: Mutex::new(HashMap::new()),
             total_bytes: Arc::new(AtomicUsize::new(0)),
@@ -121,6 +129,14 @@ impl Default for Events {
 }
 
 impl Events {
+    /// Whether any SSE stream is currently listening to `project_id`.
+    pub fn has_subscribers(&self, project_id: i64) -> bool {
+        self.by_project.lock().unwrap().get(&project_id).is_some_and(|v| !v.is_empty())
+    }
+
+    fn project_subscribers(&self, project_id: i64) -> Vec<Arc<Subscriber>> {
+        self.by_project.lock().unwrap().get(&project_id).cloned().unwrap_or_default()
+    }
     /// Total number of active event streams on this server.
     pub fn open_total(&self) -> usize {
         self.subscribers.lock().unwrap().len()
@@ -141,6 +157,15 @@ impl Events {
     /// per-person and per-connection counters once.
     fn evict(&self, sub: &Arc<Subscriber>) {
         self.subscribers.lock().unwrap().remove(&sub.id);
+        {
+            let mut bp = self.by_project.lock().unwrap();
+            if let Some(list) = bp.get_mut(&sub.project_id) {
+                list.retain(|s| s.id != sub.id);
+                if list.is_empty() {
+                    bp.remove(&sub.project_id);
+                }
+            }
+        }
         {
             let mut q = sub.queue.lock().unwrap();
             if q.bytes > 0 {
@@ -231,13 +256,20 @@ pub async fn open(
     let sub = {
         let mut pp = hub.events.per_person.lock().unwrap();
         let mut pc = hub.events.per_conn.lock().unwrap();
+        let mut subs = hub.events.subscribers.lock().unwrap();
+        let mut bp = hub.events.by_project.lock().unwrap();
         let person_count = pp.get(&person.id).copied().unwrap_or(0);
         let conn_count = pc.get(&conn_key).copied().unwrap_or(0);
-        if person_count >= MAX_STREAMS_PER_PERSON || conn_count >= MAX_STREAMS_PER_CONNECTION {
+        let proj_count = bp.get(&project.id).map_or(0, Vec::len);
+        if person_count >= MAX_STREAMS_PER_PERSON
+            || conn_count >= MAX_STREAMS_PER_CONNECTION
+            || proj_count >= MAX_STREAMS_PER_PROJECT
+            || subs.len() >= MAX_TOTAL_STREAMS
+        {
             return Err(Error::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
-                "too many event streams open for this person or connection",
+                "too many event streams open",
             ));
         }
         *pp.entry(person.id).or_default() += 1;
@@ -265,7 +297,8 @@ pub async fn open(
             wake: Notify::new(),
             released: AtomicBool::new(false),
         });
-        hub.events.subscribers.lock().unwrap().insert(id, sub.clone());
+        subs.insert(id, sub.clone());
+        bp.entry(project.id).or_default().push(sub.clone());
         sub
     };
 
@@ -376,19 +409,17 @@ pub async fn emit_ticket(
     state_name: &str,
     result: LandResult,
 ) {
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| {
-                s.project_id == project_id
-                    && s.person.id == person_id
-                    && s.branch.as_deref().is_none_or(|b| b == branch)
-                    && s.ticket.as_deref().is_none_or(|t| t == result.ticket)
-                    && s.wants_type(event_name, state_name)
-            })
-            .cloned()
-            .collect()
-    };
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| {
+            s.person.id == person_id
+                && s.branch.as_deref().is_none_or(|b| b == branch)
+                && s.ticket.as_deref().is_none_or(|t| t == result.ticket)
+                && s.wants_type(event_name, state_name)
+        })
+        .collect();
     if subs.is_empty() {
         return;
     }

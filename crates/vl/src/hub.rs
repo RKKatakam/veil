@@ -522,10 +522,10 @@ impl Client {
     /// [`RETRY_FOR`] in all; then the server's last answer. A `warming`
     /// server that gets on is waited for as long as it does, and the
     /// person is told what for, on standard error ([`Waits`], BUG-1943).
-    fn send(&self, method: &str, path: &str, body: Option<(&str, Vec<u8>)>, auth: bool) -> Result<(u16, Vec<u8>)> {
+    fn send(&self, method: &str, path: &str, body: Option<(&str, &[u8])>, auth: bool) -> Result<(u16, Vec<u8>)> {
         let mut waits = Waits::new(std::time::Instant::now());
         loop {
-            let (status, out) = self.send_once(method, path, body.as_ref().map(|(ct, b)| (*ct, &b[..])), auth)?;
+            let (status, out) = self.send_once(method, path, body, auth)?;
             let jitter = u64::from(veil_core::crypto::random_bytes::<1>()[0]);
             let now = std::time::Instant::now();
             let Some(wait) = waits.next(status, &out, jitter, now) else { return Ok((status, out)) };
@@ -569,11 +569,11 @@ impl Client {
     }
 
     /// Send a request, signing in again once if the session expired.
-    fn call(&self, method: &str, path: &str, body: Option<(&str, Vec<u8>)>) -> Result<(u16, Vec<u8>)> {
+    fn call(&self, method: &str, path: &str, body: Option<(&str, &[u8])>) -> Result<(u16, Vec<u8>)> {
         if self.token.borrow().is_none() && self.known {
             self.login(None)?;
         }
-        let (status, out) = self.send(method, path, body.clone(), true)?;
+        let (status, out) = self.send(method, path, body, true)?;
         if status == 401 && self.known {
             self.login(None)?;
             return self.send(method, path, body, true);
@@ -581,7 +581,7 @@ impl Client {
         Ok((status, out))
     }
 
-    fn ok(&self, method: &str, path: &str, body: Option<(&str, Vec<u8>)>) -> Result<Vec<u8>> {
+    fn ok(&self, method: &str, path: &str, body: Option<(&str, &[u8])>) -> Result<Vec<u8>> {
         let (status, out) = self.call(method, path, body)?;
         if !(200..300).contains(&status) {
             return Err(Self::error(status, &out));
@@ -590,7 +590,8 @@ impl Client {
     }
 
     fn json<T: for<'de> Deserialize<'de>>(&self, method: &str, path: &str, req: Option<&impl Serialize>) -> Result<T> {
-        let body = req.map(|r| ("application/json", serde_json::to_vec(r).unwrap()));
+        let encoded = req.map(|r| serde_json::to_vec(r).unwrap());
+        let body = encoded.as_deref().map(|b| ("application/json", b));
         let out = self.ok(method, path, body)?;
         serde_json::from_slice(&out).context("the server's answer")
     }
@@ -612,10 +613,11 @@ impl Client {
 
     fn sign_in(&self, name: Option<&str>, accept_new_key: bool) -> Result<(Session, Option<String>)> {
         let key = self.identity.verifying_hex();
+        let challenge_body = serde_json::to_vec(&ChallengeRequest { key: key.clone() })?;
         let (status, out) = self.send(
             "POST",
             "/v1/auth/challenge",
-            Some(("application/json", serde_json::to_vec(&ChallengeRequest { key: key.clone() })?)),
+            Some(("application/json", &challenge_body)),
             false,
         )?;
         if status != 200 {
@@ -633,7 +635,8 @@ impl Client {
             identity: self.identity.public_id(),
             name: name.map(str::to_string),
         };
-        let (status, out) = self.send("POST", "/v1/auth/login", Some(("application/json", serde_json::to_vec(&req)?)), false)?;
+        let login_body = serde_json::to_vec(&req)?;
+        let (status, out) = self.send("POST", "/v1/auth/login", Some(("application/json", &login_body)), false)?;
         if status != 200 {
             if serde_json::from_slice::<ErrorBody>(&out).is_ok_and(|e| e.code == "device_pending") {
                 let fp = fingerprint(&self.identity.public_id()).unwrap_or_default();
@@ -723,10 +726,11 @@ impl Client {
     /// it, or one page of at most `limit` snapshots (and every tip; a
     /// server of revision 3).
     pub fn history(&self, tips: Vec<ObjectId>, stop: Vec<ObjectId>, limit: Option<usize>) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+        let body = serde_json::to_vec(&HistoryRequest { tips, stop, limit })?;
         let out = self.ok(
             "POST",
             &self.url.project_path("/history"),
-            Some(("application/json", serde_json::to_vec(&HistoryRequest { tips, stop, limit })?)),
+            Some(("application/json", &body)),
         )?;
         objects_of(&out)
     }
@@ -734,7 +738,7 @@ impl Client {
     /// A request whose status the caller interprets: `Err` only when the
     /// server could not be reached (the connection failed or timed out).
     pub(crate) fn post_status(&self, path: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
-        self.call("POST", &self.url.project_path(path), Some(("application/json", body)))
+        self.call("POST", &self.url.project_path(path), Some(("application/json", &body)))
     }
 
     /// [`Client::post_status`] of a GET.
@@ -744,10 +748,11 @@ impl Client {
 
     /// The answer to one fetch request: the object frames of `objects`.
     fn fetch_body(&self, snapshot: ObjectId, objects: Vec<Want>) -> Result<Vec<u8>> {
+        let body = serde_json::to_vec(&FetchRequest { snapshot, objects })?;
         self.ok(
             "POST",
             &self.url.project_path("/fetch"),
-            Some(("application/json", serde_json::to_vec(&FetchRequest { snapshot, objects })?)),
+            Some(("application/json", &body)),
         )
     }
 
@@ -824,9 +829,10 @@ impl Client {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let (agent, parts) = (&self.agent, &parts);
         std::thread::scope(|s| -> Result<()> {
-            // A part fetched waits here until the one before is written:
-            // at most one answer per request in flight, plus this one.
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Option<Vec<u8>>)>(0);
+            // Buffer up to `FETCH_REQUESTS` completed responses so network
+            // worker threads overlap fetching the next batch while the main
+            // thread decodes and writes the current batch to disk.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Option<Vec<u8>>)>(FETCH_REQUESTS);
             for _ in 0..FETCH_REQUESTS.min(parts.len()) {
                 let (tx, url, token, next) = (tx.clone(), &url, &token, &next);
                 s.spawn(move || loop {
@@ -870,16 +876,17 @@ impl Client {
     /// the server's answer: stored count, per-object receipts, and from
     /// revision 9 the staged pack names (BUG-1150).
     pub fn upload(&self, frames: Vec<u8>) -> Result<veil_core::hub::wire::Uploaded> {
-        let out = self.ok("POST", &self.url.project_path("/objects"), Some(("application/octet-stream", frames)))?;
+        let out = self.ok("POST", &self.url.project_path("/objects"), Some(("application/octet-stream", &frames)))?;
         Ok(serde_json::from_slice(&out)?)
     }
 
     /// Push; `Ok(None)` when a branch moved during the push (retry).
     pub fn push(&self, req: &PushRequest) -> Result<Option<PushResult>> {
+        let body = serde_json::to_vec(req)?;
         let (status, out) = self.call(
             "POST",
             &self.url.project_path("/push"),
-            Some(("application/json", serde_json::to_vec(req)?)),
+            Some(("application/json", &body)),
         )?;
         match status {
             200 => Ok(Some(serde_json::from_slice(&out)?)),
@@ -1022,10 +1029,11 @@ impl Client {
     /// following its ring (it moved on meanwhile, or diverged): fetch it and
     /// decide again.
     pub fn try_post_ring(&self, ring: &KeyRing) -> Result<std::result::Result<(), String>> {
+        let body = serde_json::to_vec(ring)?;
         let (status, out) = self.call(
             "POST",
             &self.url.project_path(&format!("/rings/{}", ring.scope)),
-            Some(("application/json", serde_json::to_vec(ring)?)),
+            Some(("application/json", &body)),
         )?;
         match status {
             200 => Ok(Ok(())),
@@ -1075,7 +1083,8 @@ impl Client {
     /// Store a new version of a share; `Err(why)` if the server's share
     /// moved on meanwhile (409): read it and decide again.
     pub fn put_share(&self, req: &veil_core::secret_share::SharePut) -> Result<std::result::Result<(), String>> {
-        let (status, out) = self.call("POST", &self.url.project_path("/shares"), Some(("application/json", serde_json::to_vec(req)?)))?;
+        let body = serde_json::to_vec(req)?;
+        let (status, out) = self.call("POST", &self.url.project_path("/shares"), Some(("application/json", &body)))?;
         match status {
             200 => Ok(Ok(())),
             409 => Ok(Err(Self::error(status, &out).to_string())),

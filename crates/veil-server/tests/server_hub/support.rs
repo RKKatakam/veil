@@ -796,6 +796,15 @@ impl Api {
         Self::finish(r.send(body))
     }
 
+    #[track_caller]
+    pub fn put_json(&self, token: Option<&str>, path: &str, v: &impl serde::Serialize) -> Reply {
+        let mut r = self.agent.put(format!("{}{path}", self.base)).header("content-type", "application/json");
+        if let Some(t) = token {
+            r = r.header("authorization", &format!("Bearer {t}"));
+        }
+        Self::finish(r.send(&serde_json::to_vec(v).unwrap()))
+    }
+
     /// POST JSON with extra headers (a cache's token, …).
     #[track_caller]
     pub fn post_with(&self, path: &str, body: &[u8], headers: &[(&str, &str)]) -> Reply {

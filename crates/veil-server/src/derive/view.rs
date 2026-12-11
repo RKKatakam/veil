@@ -310,7 +310,7 @@ impl<'a> Reader<'a> {
                 p.capped = c;
             }
         } else {
-            let readable_source = |path: &str| mine.iter().any(|p| p.path == path && p.old.is_some());
+            let readable_sources: std::collections::HashSet<&str> = mine.iter().filter(|p| p.old.is_some()).map(|p| p.path.as_str()).collect();
             let stored: HashMap<&str, &PathChange> = all.paths.iter().map(|p| (p.path.as_str(), p)).collect();
             let picks: Vec<Vec<changes::From>> = mine
                 .iter()
@@ -318,7 +318,12 @@ impl<'a> Reader<'a> {
                     if p.old.is_some() || p.new.is_none() {
                         return Vec::new();
                     }
-                    stored[p.path.as_str()].from.iter().filter(|f| readable_source(&f.path)).cloned().collect()
+                    stored[p.path.as_str()]
+                        .from
+                        .iter()
+                        .filter(|f| readable_sources.contains(f.path.as_str()))
+                        .cloned()
+                        .collect()
                 })
                 .collect();
             for (p, f) in mine.iter_mut().zip(picks) {

@@ -126,7 +126,7 @@ fn bug_913_caches_are_bounded_by_bytes_not_by_what_an_attacker_writes() {
         bindings: Default::default(),
     };
     let weight = project_bytes(&project);
-    c.put_project(ProjectEntry { project, epoch: 1 });
+    c.put_project(ProjectEntry { project, policy_version: 0, tenant_id: 0, epoch: 1 });
     let project = rss().saturating_sub(before);
     if project > 2 * weight {
         failures.push(format!(

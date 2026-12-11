@@ -197,7 +197,22 @@ pub async fn challenge(State(hub): State<HubState>, Json(req): Json<ChallengeReq
     }
     let now = veil_core::now_millis();
     let challenge = hex::encode(veil_core::crypto::random_bytes::<32>());
-    sqlx::query("DELETE FROM challenges WHERE expires_at < $1").bind(now).execute(&hub.db).await?;
+    // Sweep expired challenges at most once every 30s instead of issuing a
+    // table-wide DELETE on every single login challenge.
+    static LAST_CHALLENGE_SWEEP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let prev = LAST_CHALLENGE_SWEEP.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 30_000
+        && LAST_CHALLENGE_SWEEP
+            .compare_exchange(
+                prev,
+                now,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        let _ = sqlx::query("DELETE FROM challenges WHERE expires_at < $1").bind(now).execute(&hub.db).await;
+    }
     sqlx::query("INSERT INTO challenges (challenge, signing_key, expires_at) VALUES ($1, $2, $3)")
         .bind(&challenge)
         .bind(&req.key)
@@ -602,6 +617,44 @@ pub async fn load_agent_session<'c>(
         Some((agent, project, only, runner)) => Ok(agent_grant(session_hash.to_string(), agent, project, only, runner).ok().flatten()),
         None => Ok(None),
     }
+}
+
+/// Verify a batch of active agent sessions for `project_id` in one query
+/// (used inside the hot landing commit transaction to avoid N sequential
+/// round trips per batch).
+pub async fn verify_agent_sessions_batch<'c>(
+    c: impl sqlx::PgExecutor<'c>,
+    project_id: i64,
+    agents: &[(i64, String)],
+) -> Result<bool> {
+    if agents.is_empty() {
+        return Ok(true);
+    }
+    let now = veil_core::now_millis();
+    let hashes: Vec<&str> = agents.iter().map(|(_, h)| h.as_str()).collect();
+    type BatchRow = (String, i64, Option<String>, Option<i64>, Option<String>, bool);
+    let rows: Vec<BatchRow> = sqlx::query_as(
+        "SELECT s.token_hash, s.person_id, s.agent, s.agent_project, s.agent_only, s.agent_runner \
+         FROM sessions s \
+         JOIN devices d ON d.id = s.device_id \
+         LEFT JOIN sessions par ON par.token_hash = s.parent_hash \
+         WHERE s.token_hash = ANY($1) AND s.agent IS NOT NULL \
+         AND s.agent_project = $2 AND s.expires_at > $3 \
+         AND d.removed_at IS NULL AND NOT d.pending \
+         AND (s.parent_hash IS NULL OR par.expires_at > $3)",
+    )
+    .bind(&hashes)
+    .bind(project_id)
+    .bind(now)
+    .fetch_all(c)
+    .await?;
+    let mut valid = std::collections::HashSet::with_capacity(rows.len());
+    for (hash, person_id, agent, project, only, runner) in rows {
+        if agent_grant(hash.clone(), agent, project, only, runner).ok().flatten().is_some() {
+            valid.insert((person_id, hash));
+        }
+    }
+    Ok(agents.iter().all(|(p, h)| valid.contains(&(*p, h.clone()))))
 }
 
 impl Caller {

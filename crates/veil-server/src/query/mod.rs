@@ -127,14 +127,7 @@ pub struct Ask {
 
 impl Ask {
     pub async fn open(hub: &Hub, project: &str, caller: &Caller) -> Result<Ask> {
-        // Read before the policy itself: an answer is never labelled with a
-        // version newer than the policy it was computed under.
-        let policy_version: Option<i64> = sqlx::query_scalar("SELECT policy_version FROM projects WHERE name = $1")
-            .bind(project)
-            .fetch_optional(&hub.db)
-            .await?;
-        let (project, viewer) = perm::open(hub, project, caller).await?;
-        let policy_version = policy_version.unwrap_or(0);
+        let (project, viewer, policy_version) = perm::open_with_version(hub, project, caller).await?;
         Ok(Ask {
             project,
             viewer,
@@ -362,7 +355,26 @@ async fn on_graph(
 
 /// A snapshot as a log entry or a `show` shows it.
 fn snapshot_json(id: &ObjectId, s: &Snapshot, empty: bool) -> Value {
+    snapshot_json_with_parents(id, s, empty, &[])
+}
+
+/// [`snapshot_json`], including `change_short` on parents when already loaded
+/// so thin clients (`vl log`) need not issue follow-up `/q/show` requests per
+/// boundary parent.
+fn snapshot_json_with_parents(id: &ObjectId, s: &Snapshot, empty: bool, parent_changes: &[Option<String>]) -> Value {
     let is_root = *id == root();
+    let parents: Vec<Value> = s
+        .parents
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut obj = json!({ "snapshot_id": p.hex(), "snapshot_short": p.short() });
+            if let Some(Some(c)) = parent_changes.get(i) {
+                obj["change_short"] = json!(c);
+            }
+            obj
+        })
+        .collect();
     json!({
         "snapshot_id": id.hex(),
         "snapshot_short": id.short(),
@@ -375,7 +387,7 @@ fn snapshot_json(id: &ObjectId, s: &Snapshot, empty: bool) -> Value {
         "description": s.description.as_str(),
         "conflicts": s.conflicts,
         "empty": empty,
-        "parents": s.parents.iter().map(|p| json!({ "snapshot_id": p.hex(), "snapshot_short": p.short() })).collect::<Vec<_>>(),
+        "parents": parents,
         // Plain text behind the change's permissions (format 10).
         "agent": s.agent,
     })
@@ -626,12 +638,14 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
         // is no progress (BUG-1079), and a page that only reads them would
         // hand back the cursor it was given.
         let mut took = false;
+        let mut walked = 0u64;
         while entries.len() < n && g.work() - start < limits.work {
             if walk.read_one()? {
                 continue;
             }
             let Some((id, row)) = walk.take(limits.frontier) else { break };
             took = true;
+            walked += 1;
             if !path.is_empty() {
                 let (now, before) = t.roots_of(&row)?;
                 if !t.differs_at(now, before, &path)? {
@@ -639,11 +653,24 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
                 }
             }
             let s = g.snapshot(&id)?;
-            let empty = match s.parents.first() {
-                Some(p) => g.snapshot(p)?.tree == s.tree,
+            let first_parent = match s.parents.first() {
+                Some(p) => Some(g.snapshot(p)?),
+                None => None,
+            };
+            let empty = match &first_parent {
+                Some(ps) => ps.tree == s.tree,
                 None => true,
             };
-            let e = snapshot_json(&id, &s, empty);
+            let mut parent_changes = Vec::with_capacity(s.parents.len());
+            if let Some(ps) = &first_parent {
+                parent_changes.push(Some(ps.change_id.short()));
+            }
+            // Only load additional merge parents for ordinary 2-way merges so
+            // wide merges (BUG-1078) never exceed the page's work budget.
+            if s.parents.len() == 2 {
+                parent_changes.push(g.snapshot(&s.parents[1]).ok().map(|ps| ps.change_id.short()));
+            }
+            let e = snapshot_json_with_parents(&id, &s, empty, &parent_changes);
             bytes += e.to_string().len();
             entries.push(e);
             if bytes >= limits.page_bytes {
@@ -672,6 +699,7 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
             "entries": entries,
             "truncated": next.is_some(),
             "next": next,
+            "searched": walked,
         }))
     })
     .await

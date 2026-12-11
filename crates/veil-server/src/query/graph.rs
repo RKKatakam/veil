@@ -256,7 +256,7 @@ impl<'a> G<'a> {
             down: ObjectId::from_hex(&down).map_err(bad)?,
             real: ObjectId::from_hex(&real).map_err(bad)?,
         });
-        hub.query.rows.insert(k, r.clone(), 320);
+        hub.query.rows.insert_scoped(k, self.cx.project(), r.clone(), 320);
         self.local.borrow_mut().insert(*id, r.clone());
         Ok(Some(r))
     }
@@ -757,7 +757,7 @@ async fn walk_tips(
     tips: &[ObjectId],
     files: bool,
     progress: &Progress,
-    slots: Option<&Arc<tokio::sync::Semaphore>>,
+    slots: Option<&Arc<crate::limits::fair::FairPool<i64>>>,
 ) -> Result<Vec<ObjectId>> {
     stopping(hub)?;
     let ps = project_tips(hub, project, viewer, tips, progress).await?;
@@ -765,7 +765,7 @@ async fn walk_tips(
         Some(s) => Some(tokio::select! {
             biased;
             _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            p = s.clone().acquire_owned() => p.map_err(|e| Error::Other(e.into()))?,
+            p = s.acquire(project.id) => p,
         }),
         None => None,
     };
@@ -1455,7 +1455,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             Ok(())
         })?;
         for (i, r, _) in &graph {
-            hub.query.rows.insert(cache_key(project, vk, i), r.clone(), 320);
+            hub.query.rows.insert_scoped(cache_key(project, vk, i), project, r.clone(), 320);
         }
         if let Some(p) = &self.progress {
             p.wrote(graph.len() as u64);
@@ -1503,7 +1503,7 @@ async fn prefetch_trees_async(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>) 
                     };
                     if let Ok(Object::Tree(t)) = Object::decode(&raw) {
                         let w = tree_weight(&t);
-                        hub.trees.insert(ck, (Arc::new(t), enc), w);
+                        hub.trees.insert_scoped(ck, project, (Arc::new(t), enc), w);
                     }
                 });
             }
@@ -1710,12 +1710,13 @@ pub struct State {
     /// tests count them).
     started: Mutex<HashMap<i64, (u64, u64)>>,
     /// One per fill of file history running here: at most [`MAX_FILLS`] at
-    /// once.
-    slots: Arc<tokio::sync::Semaphore>,
+    /// once, scheduled fairly across projects so one project with many view
+    /// keys cannot starve neighbors.
+    slots: Arc<crate::limits::fair::FairPool<i64>>,
     /// One per fill of rows walking here: at most [`MAX_FILLS`] at once,
     /// apart from the file history's (which take minutes on a long
     /// history: no query's rows wait behind them).
-    row_slots: Arc<tokio::sync::Semaphore>,
+    row_slots: Arc<crate::limits::fair::FairPool<i64>>,
     /// Real snapshots the walks of the rows' fills read here: the tests
     /// count them, to show a fill reads what is new and nothing else
     /// (BUG-1943).
@@ -1740,8 +1741,8 @@ impl Default for State {
             rows: LruCache::new(64 << 20),
             fills: Mutex::new(HashMap::new()),
             started: Mutex::new(HashMap::new()),
-            slots: Arc::new(tokio::sync::Semaphore::new(MAX_FILLS)),
-            row_slots: Arc::new(tokio::sync::Semaphore::new(MAX_FILLS)),
+            slots: crate::limits::fair::FairPool::new(MAX_FILLS, (MAX_FILLS / 2).max(1)),
+            row_slots: crate::limits::fair::FairPool::new(MAX_FILLS, (MAX_FILLS / 2).max(1)),
             fill_reads: std::sync::atomic::AtomicU64::new(0),
             jobs: super::files::Jobs::default(),
             blame_steps: std::sync::atomic::AtomicU64::new(0),
@@ -1811,12 +1812,16 @@ impl State {
         self.started.lock().unwrap().get(&project).map_or(0, |s| s.1)
     }
 
-    /// Take every slot of the rows' fills until the permit is dropped: no
+    /// Take every slot of the rows' fills until the permits are dropped: no
     /// such fill walks here meanwhile, as on a server whose fills are all
     /// busy (the tests make a server answer `warming` this way: the rows'
     /// fills take no lease another server could be shown to hold).
-    pub async fn hold_row_fills(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.row_slots.clone().acquire_many_owned(MAX_FILLS as u32).await.expect("the semaphore is never closed")
+    pub async fn hold_row_fills(&self) -> Vec<crate::limits::fair::FairPermit<i64>> {
+        let mut held = Vec::with_capacity(MAX_FILLS);
+        for i in 0..MAX_FILLS {
+            held.push(self.row_slots.acquire(-(i as i64) - 1).await);
+        }
+        held
     }
 }
 
@@ -2086,16 +2091,31 @@ async fn leased_fill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &st
         Ok::<bool, Error>(got.is_some())
     };
     let wait = tokio::time::Instant::now() + FILL_LOCK_WAIT;
-    let mut leased = take().await?;
-    while !leased && tokio::time::Instant::now() < wait {
+    // Acquire a local fair slot before taking the DB lease so a queued server
+    // never holds `view_fills` idle; if another server holds the DB lease,
+    // drop the local slot before sleeping so waiting for another server holds
+    // neither a local slot nor a DB lease.
+    let (_slot, leased) = loop {
+        stopping(hub)?;
+        let slot = tokio::select! {
+            biased;
+            _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
+            s = hub.query.slots.acquire(project.id) => s,
+        };
+        stopping(hub)?;
+        if take().await? {
+            break (slot, true);
+        }
+        if tokio::time::Instant::now() >= wait {
+            break (slot, false);
+        }
+        drop(slot);
         tokio::select! {
             biased;
             _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
-        stopping(hub)?;
-        leased = take().await?;
-    }
+    };
     let renew = leased.then(|| {
         let (hub, id, vk, holder) = (hub.clone(), project.id, vk.to_string(), holder.clone());
         tokio::spawn(async move {
@@ -2118,14 +2138,7 @@ async fn leased_fill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &st
     let r = if hub.landing.stopping() {
         Err(stopping(hub).unwrap_err())
     } else {
-        tokio::select! {
-            biased;
-            _ = hub.landing.wait_stop() => Err(stopping(hub).unwrap_err()),
-            slot = hub.query.slots.clone().acquire_owned() => match slot {
-                Ok(_slot) => walk_tips(hub, project, viewer, tips, true, progress, None).await.map(|_| ()),
-                Err(e) => Err(Error::Other(e.into())),
-            }
-        }
+        walk_tips(hub, project, viewer, tips, true, progress, None).await.map(|_| ())
     };
     if let Some(renew) = renew {
         renew.abort();

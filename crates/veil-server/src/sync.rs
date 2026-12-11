@@ -579,7 +579,7 @@ impl Source {
         match self.decode_bytes(id, raw)? {
             Object::Tree(t) => {
                 let t = Arc::new(t);
-                self.hub.trees.insert(ck, (t.clone(), enc), tree_weight(&t));
+                self.hub.trees.insert_scoped(ck, self.project, (t.clone(), enc), tree_weight(&t));
                 if let Some(st) = &self.staged {
                     if st.is_named_found(id) {
                         let dirs: Vec<ObjectId> = t
@@ -4893,7 +4893,8 @@ async fn keep_uploads(
             &named_containers
         }
     };
-    let opts = crate::store::KeepOpts { encode_threads: 1, already_held: false };
+    let encode_threads = if made_objects.len() >= 32 { 4 } else { 1 };
+    let opts = crate::store::KeepOpts { encode_threads, already_held: false };
     hub.objects
         .keep(project, containers, touched, made_objects, opts)
         .await

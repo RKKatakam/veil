@@ -457,14 +457,17 @@ pub struct Holding<'a> {
 
 impl<'a> Holding<'a> {
     pub fn new(seg: &'a Segment, want: &[u32], lo: u32, hi: u32) -> Holding<'a> {
-        let mut lists = Vec::with_capacity(want.len());
+        let mut weighted: Vec<(usize, Posts<'a>)> = Vec::with_capacity(want.len());
         let mut done = lo >= hi;
         for g in want {
             match seg.posts(*g) {
-                Some(p) => lists.push(p),
+                Some(p) => weighted.push((seg.count(*g), p)),
                 None => done = true,
             }
         }
+        // Drive intersection from the rarest trigram first.
+        weighted.sort_unstable_by_key(|(c, _)| *c);
+        let lists: Vec<Posts<'a>> = weighted.into_iter().map(|(_, p)| p).collect();
         Holding {
             heads: vec![0; lists.len()],
             lists,
@@ -660,7 +663,7 @@ pub fn load(src: &crate::sync::Source, id: &ObjectId) -> Result<Arc<Segment>> {
     }
     let raw = src.raw_ephemeral(id)?;
     let s = Arc::new(Segment::decode(&raw)?);
-    src.hub.segments.insert(k, s.clone(), s.weight);
+    src.hub.segments.insert_scoped(k, src.project, s.clone(), s.weight);
     Ok(s)
 }
 
