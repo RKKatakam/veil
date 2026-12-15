@@ -1,8 +1,3 @@
-//! The working copy remembers what it could not materialise (secret files
-//! hidden for lack of a key) and fills it in once it becomes readable,
-//! instead of recording it as deleted; an embargoed fix arrives with its
-//! release, and nothing is recorded as reverted. Both flows run through the
-//! real `vl` binary.
 
 use crate::adversarial_support;
 
@@ -21,7 +16,6 @@ fn public_key(env: &Env, user: &str) -> String {
         .to_string()
 }
 
-/// `vl files -r <rev>` paths.
 fn files(env: &Env, user: &str, dir: &Path, rev: &str) -> Vec<String> {
     env.stdout(user, dir, &["files", "-r", rev])
         .lines()
@@ -29,7 +23,6 @@ fn files(env: &Env, user: &str, dir: &Path, rev: &str) -> Vec<String> {
         .collect()
 }
 
-/// What `vl diff` reports for the working-copy change (against its parent).
 fn wc_diff(env: &Env, user: &str, dir: &Path) -> String {
     env.stdout(user, dir, &["diff", "--stat"])
 }
@@ -42,9 +35,6 @@ fn embargo_id(env: &Env, user: &str, dir: &Path) -> String {
         .to_string()
 }
 
-/// Onboarding: Bob clones the team remote before he is granted the scope,
-/// then is granted and pulls. The cloaked files appear, and no snapshot
-/// along the way records them as deleted.
 #[test]
 fn cloaked_files_appear_after_a_grant_and_are_never_recorded_as_deleted() {
     let env = Env::new();
@@ -61,14 +51,12 @@ fn cloaked_files_appear_after_a_grant_and_are_never_recorded_as_deleted() {
     assert!(out.contains("2 cloaked file(s)"), "{out}");
     let bob = env.root.join("bob");
     assert!(!bob.join("internal/.env.plan").exists());
-    // Bob works meanwhile: the hidden files are carried, not deleted.
     write(&bob, "README", "hi from bob\n");
     env.ok("bob", &bob, &["status"]);
     env.ok("bob", &bob, &["commit", "-m", "bob's readme"]);
     let bob_files = files(&env, "bob", &bob, "@-");
     assert!(bob_files.iter().any(|p| p == "internal/.env.plan"), "{bob_files:?}");
 
-    // Granted; Alice pushes the new key ring; Bob pulls.
     let key = public_key(&env, "bob");
     env.ok("alice", &proj, &["scope", "grant", "team", &key, "--name", "bob"]);
     env.ok("alice", &proj, &["push", "-t", "main"]);
@@ -77,7 +65,6 @@ fn cloaked_files_appear_after_a_grant_and_are_never_recorded_as_deleted() {
     assert_eq!(read(&bob, "internal/deep/.env.notes"), "notes\n");
     assert_eq!(read(&bob, "README"), "hi from bob\n");
 
-    // Nothing recorded as deleted: not by the pull, not by later commands.
     env.ok("bob", &bob, &["status"]);
     let diff = wc_diff(&env, "bob", &bob);
     assert!(!diff.contains("internal"), "the working-copy change touches the cloaked files:\n{diff}");
@@ -94,8 +81,6 @@ fn cloaked_files_appear_after_a_grant_and_are_never_recorded_as_deleted() {
     assert!(!checkout.contains("hidden"), "the record still lists hidden files: {checkout}");
 }
 
-/// The record survives Bob working while he cannot read, and his own file at
-/// a hidden path is never overwritten when access arrives.
 #[test]
 fn a_local_file_at_a_hidden_path_is_not_overwritten_when_access_arrives() {
     let env = Env::new();
@@ -109,17 +94,11 @@ fn a_local_file_at_a_hidden_path_is_not_overwritten_when_access_arrives() {
     env.ok("alice", &proj, &["scope", "grant", "team", &key, "--name", "bob"]);
     env.ok("alice", &proj, &["push", "-t", "main"]);
 
-    // Bob writes his own file there before he pulls, without a command in
-    // between (so no snapshot sees it while the entry is unreadable).
     write(&bob, "internal/.env.plan", "bob's own plan\n");
     let out = env.ok("bob", &bob, &["pull"]);
     assert_eq!(read(&bob, "internal/.env.plan"), "bob's own plan\n", "{out}");
 }
 
-/// An embargoed merge is withheld from the public mirror until its
-/// release: Carol keeps the pre-merge tree. After the release and a pull,
-/// the fix's added file appears and the modified file switches to the
-/// released content; nothing is recorded as deleted or reverted.
 #[test]
 fn an_embargoed_merge_is_filled_in_after_its_release() {
     let env = Env::new();
@@ -147,7 +126,6 @@ fn an_embargoed_merge_is_filled_in_after_its_release() {
     let out = env.vl("alice", &proj, &["push", "mirror", "-t", "main"]);
     assert!(!out.status.success() && text(&out).contains("unreleased embargo"), "{}", text(&out));
 
-    // Carol only reads the public mirror: she has the pre-merge tree.
     env.ok("carol", &env.root, &["clone", "mirror", "carol"]);
     let carol = env.root.join("carol");
     assert_eq!(read(&carol, "auth.rs"), "fn check() -> bool { true }\n");
@@ -162,7 +140,6 @@ fn an_embargoed_merge_is_filled_in_after_its_release() {
     env.ok("alice", &proj, &["push", "mirror", "-t", "main"]);
     let out = env.ok("carol", &carol, &["pull"]);
     assert!(out.contains("updated main"), "{out}");
-    // Carol's work moves onto the released fix.
     env.ok("carol", &carol, &["rebase", "-s", "@", "-d", "main"]);
     assert_eq!(read(&carol, "auth.rs"), "fn check() -> bool { verify() }\n", "pull output:\n{out}");
     assert_eq!(read(&carol, "src/verify.rs"), "fn verify() -> bool { false }\n");

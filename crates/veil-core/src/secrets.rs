@@ -1,75 +1,10 @@
 //! Engine-level secret detection.
-//!
-//! Every *public* file is scanned when it is snapshotted. A hit quarantines
-//! the file: it is kept on the local machine (and in the encrypted local
-//! vault) but never enters the snapshot graph. This is enforced by the
-//! engine — there is no ignore file to forget.
-//!
-//! **Everything is scanned**, whatever its size or encoding:
-//!
-//! * The token rules (AWS, GitHub, … keys) search the raw bytes in one
-//!   linear pass over the whole file, as one alternation, so the regex
-//!   engine's SIMD literal prefilter (`AKIA`, `ghp_`, …) makes one pass for
-//!   all of them. There is no size limit. Binary files are not skipped: a
-//!   credential compiled into a binary is still a credential.
-//! * The `key = value` rule (also `key: value`, `<key>value</key>`) works
-//!   in 256 KiB chunks (16 KiB overlap) on an ASCII-lowercased copy of each
-//!   chunk, each starting at the start of a line. Case-insensitive keywords
-//!   have too many case variants for the prefilter; lowercasing is cheaper.
-//!   A pre-filter then finds the keywords (Aho-Corasick over the eight
-//!   words of `KEYWORD_PARTS`): a chunk without one is not searched, and
-//!   the search is limited to where they are. On the lines that have one,
-//!   it marks the `:` / `=` that ends the key of a configuration line, the
-//!   only place the rest-of-line value counts (code has thousands of
-//!   `key = expr` lines per MiB, see `lowercase_into`). Candidate matches
-//!   are rejected as cheaply as possible (the regex itself checks how an
-//!   unquoted value ends, and a match made only of words, whose keyword
-//!   its left context rules out, or whose value no key's rule could accept,
-//!   is dropped before its capture groups are computed).
-//! * Text in a NUL-padded encoding (UTF-16 LE/BE, UTF-32, with or without a
-//!   BOM) is searched again, chunk by chunk, with its NUL bytes removed,
-//!   which turns the ASCII range of those encodings back into ASCII. This
-//!   only happens for chunks that look like such text (a BOM, at least 1/32
-//!   NUL bytes, or a run of 8 ASCII characters in UTF-16 anywhere in the
-//!   chunk or its overlap: text in a non-Latin script has almost no NULs
-//!   in UTF-16), not for compressed or random binary data. Where the NUL
-//!   positions show the encoding (UTF-16/32, either byte order), a
-//!   non-ASCII character next to ASCII text becomes a space instead of
-//!   leaving one of its bytes glued to a token (`令牌ghp_…`).
-//!
-//! * Text whose lines end in NUL instead of newline (Vim's swap files) is
-//!   searched again with its lines joined by newlines, in file order and in
-//!   reverse (see `scan_nul_separated`). This needs up to twice the input
-//!   in memory, and only happens when such lines hold at least half of the
-//!   file's non-NUL bytes.
-//!
-//! Memory use beyond the input is otherwise bounded by the chunk size. Rules are
-//! matched on bytes with Unicode disabled, so they behave the same on valid
-//! and invalid UTF-8. Token boundaries are checked in code instead of in the
-//! patterns, which keeps each literal prefix visible to the prefilter.
-//!
-//! **Time is linear in the input size, whatever the input.** A search for
-//! the leftmost match reads on past the match it returns only while an
-//! earlier candidate could still grow, and a candidate can only grow over
-//! another match through a value, a comment or a token body, which the
-//! patterns bound (256 to 512 bytes): so every search reads at most about
-//! 1 KiB past its match. Whitespace and key words are not bounded; no
-//! match fits in them. The pre-filter and the marking of configuration
-//! lines read each line once (a key's line start is looked for at most 256
-//! bytes back, a configuration key at most 512 bytes in). A candidate
-//! rejected for the byte before it or for its key restarts the search
-//! inside itself (a real credential may start there), which crafted input
-//! can repeat at every byte. So the work done again is counted, and a
-//! search that has spent [`WORK_FACTOR`] times its input on it ends with a
-//! `scan-limit` finding, which quarantines the file. Ordinary files do almost none; crafted ones are scanned at 25+
-//! MiB/s before they are reported.
 
 use std::sync::OnceLock;
 
 use regex::bytes::Regex;
 
-/// Bumped whenever the rules change, so cached "scanned clean" facts (see
-/// `statcache`) from an older scanner are not reused.
+/// Bumped whenever the rules change, so cached "scanned clean" facts (see `statcache`) from an older scanner are not reused.
 pub const RULES_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,12 +15,10 @@ pub struct Finding {
     pub excerpt: String,
 }
 
-/// Bytes that may not directly precede or follow a token.
 #[derive(Clone, Copy)]
 enum Edge {
     None,
-    /// Not `[A-Za-z0-9]`. `_` and `-` are allowed, so `AWS_KEY_AKIA…` and
-    /// `TOKEN_ghp_…` match while `xAKIA…` inside a longer word does not.
+    /// Not `[A-Za-z0-9]`. `_` and `-` are allowed, so `AWS_KEY_AKIA…` and `TOKEN_ghp_…` match while `xAKIA…` inside a longer word does not.
     Alnum,
     /// Not `[A-Z0-9]` (AWS key ids: `aws_key=AKIA…`, `"AKIA…"`).
     UpperDigit,
@@ -110,19 +43,13 @@ enum Check {
     None,
     /// Minimum Shannon entropy (bits/char) of the token.
     Entropy(f64),
-    /// `key = value` assignment: the value must look like a credential, not
-    /// like code, a reference or a placeholder (see [`plausible_value`]),
-    /// and the key must name a credential (see [`credential_key`]).
+    /// `key = value` assignment: the value must look like a credential, not like code, a reference or a placeholder (see [`plausible_value`]), and the key must name a credential (see [`credential_key`]).
     Assignment,
     /// The password of a `scheme://user:password@host` URL.
     UrlPassword,
-    /// A PEM private-key header. In text that is enough; inside binary data
-    /// (NUL bytes nearby) it must be followed by key material, because
-    /// programs that read keys carry the bare header as a string constant.
+    /// A PEM private-key header. In text that is enough; inside binary data (NUL bytes nearby) it must be followed by key material, because programs that read keys carry the bare header as a string constant.
     PemHeader,
-    /// A JSON Web Token: the pattern covers the header and the start of the
-    /// payload; the rest of the payload and the signature are checked in
-    /// code, so the pattern stays short (see "linear" in the module docs).
+    /// A JSON Web Token: the pattern covers the header and the start of the payload; the rest of the payload and the signature are checked in code, so the pattern stays short (see "linear" in the module docs).
     Jwt,
 }
 
@@ -134,65 +61,19 @@ struct Rule {
     check: Check,
 }
 
-/// Keywords for `key = value` assignments, in lower case: they are matched
-/// on lowercased text, so case-insensitively, where `-` is also `_` (see
-/// [`lowercase_into`]), so `api_key` matches `API-KEY`. (Each variant is a
-/// literal for the prefilter, and short ones that occur everywhere in code,
-/// like `key`, cost the more the more there are: so `api_key` is `key`
-/// after `api`, see [`COMPOUNDS`].) `password` and `passwd` match anywhere
-/// in an identifier, so `DB_PASSWORD`, `spring.datasource.password`,
-/// `getPasswordFromEnv` and `$api_key` count.
-///
-/// The generic `secret`, `token` and `pwd` only count as a whole word, after
-/// `_` / `-` or at a camelCase boundary (`JWT_SECRET`, `GITLAB_TOKEN`,
-/// `githubToken`, `stripeSecret`, `dbPwd`; not `mytoken`, `OLDPWD`), and not
-/// after a word that names something other than a credential
-/// ([`TOKEN_NOT_CREDENTIAL`]: `csrf_token`, `nextPageToken`). So does `key`
-/// (and `salt`), which must also follow a word: one that names a secret
-/// ([`KEY_NAMES`]: `APP_KEY`, `RAILS_MASTER_KEY`, `appkey`, not
-/// `whatsappkey`; [`MORE_KEY_NAMES`]: `accessKey`, `LICENSE_KEY`), or any
-/// other word except those of [`KEY_NOT_CREDENTIAL`]
-/// (`primary_key`, `cacheKey`, `PUBLIC_KEY`), and then the value must be
-/// random enough for a key ([`key_value`]: `MAPBOX_KEY`, `stripeKey`).
-///
-/// The keyword may be plural or numbered (`API_KEYS`, `PASSWORD2`) and carry
-/// suffix words: up to six `_x` / `-x` (`DB_PASSWORD_PROD_EU_WEST_1`,
-/// `aws_secret_access_key`), and camelCase words glued to it (`apiKeyProd`,
-/// not `tokenizer`), unless one of them says the value is something else
-/// ([`NOT_A_CREDENTIAL`]: `password_hash`, `tokenUrl`, `secretName`). In
-/// the key of a configuration line or an XML entry, `.` separates words too
-/// (`stripe.api.key`, see [`lowercase_into`]).
-/// `identified by` only counts in SQL (`IDENTIFIED BY '…'`).
 const KEYWORDS: &str = r"password|passwd|(?P<gk>key|salt)|secret|token|pwd|identified[ \t]{1,8}by";
 
-/// Words that made one keyword with `key`, `secret` or `token` before
-/// scanner v6 (`api_?key`, `secret_?access_?key`, `client_?secret`,
-/// `access_?token`): before or glued to it they count anywhere in an
-/// identifier, as they did (`x_api_key`, `myapikey`, `clientsecret`). (One
-/// keyword each keeps the prefilter's literals few: see [`KEYWORDS`].)
 const COMPOUNDS: &[(&str, &[&str])] = &[("key", &["api", "private", "secret", "secret_access"]), ("secret", &["client"]), ("token", &["access", "auth"])];
 
-/// Words before `key` / `salt` that name a secret (`APP_KEY` of Laravel,
-/// `RAILS_MASTER_KEY`, `ENCRYPTION_KEY`, `SIGNING_KEY`, WordPress's
-/// `AUTH_KEY` … `NONCE_SALT`, Azure's `AccountKey` and `SharedAccessKey`).
-/// Their values are judged like any credential's, also glued to the key
-/// (`appkey`); a salt needs one of the WordPress words.
 const KEY_NAMES: &[&str] = &["account", "app", "auth", "encryption", "hmac", "logged_in", "master", "nonce", "secure_auth", "shared_access", "signing"];
 
-/// More words before `key` that name a secret (`MINIO_ACCESS_KEY`,
-/// `LICENSE_KEY`, `sessionKey`), added in scanner v6: only as their own
-/// word (not HTML's `accesskey`), and the value is held to more
-/// ([`Key::Strict`]).
 const MORE_KEY_NAMES: &[&str] = &[
     "access", "admin", "aes", "cipher", "crypt", "crypto", "decryption", "jwt", "license", "licence", "otp", "server", "service", "session",
     "totp", "webhook",
 ];
 
-/// The WordPress `*_SALT` names ([`KEY_NAMES`]).
 const SALT_NAMES: &[&str] = &["auth", "logged_in", "nonce", "secure_auth"];
 
-/// Words before `key` that make it something other than a secret: database
-/// and cache keys, public halves, identifiers, names of things.
 const KEY_NOT_CREDENTIAL: &[&str] = &[
     "attr", "attribute", "bucket", "cache", "candidate", "child", "col", "column", "composite", "compound", "config", "cursor", "dedup",
     "dedupe", "default", "dict", "dictionary", "entry", "env", "event", "field", "file", "first", "foreign", "gpg", "group", "hash",
@@ -204,8 +85,6 @@ const KEY_NOT_CREDENTIAL: &[&str] = &[
     "url", "verification", "verify", "verifying",
 ];
 
-/// Suffix words after a keyword that make the value not a credential: its
-/// hash, where it is, what it is called, its policy or metadata.
 const NOT_A_CREDENTIAL: &[&str] = &[
     "age", "algo", "algorithm", "arn", "callback", "check", "checksum", "class", "cmd", "command", "count", "created", "date", "delimiter",
     "desc", "description", "digest", "dir", "enabled", "endpoint", "env", "error", "expiration", "expires", "expiry", "field", "file",
@@ -217,8 +96,6 @@ const NOT_A_CREDENTIAL: &[&str] = &[
     "used", "validator", "var", "version", "visible",
 ];
 
-/// Words before `token` that make it not a credential (also AWS's
-/// idempotency tokens: `ClientToken`, `ChangeToken`).
 const TOKEN_NOT_CREDENTIAL: &[&str] = &[
     "abort", "cancel", "cancellation", "change", "client", "close", "continuation", "csrf", "current", "cursor", "device", "end", "expected", "first",
     "idempotency", "last", "lexer", "lookahead", "next", "open", "page", "pagination", "parser", "peek", "prev", "previous", "request",
@@ -226,35 +103,25 @@ const TOKEN_NOT_CREDENTIAL: &[&str] = &[
 ];
 
 struct Rules {
-    /// Token rules, searched together: one alternation of literal-prefixed
-    /// patterns is a single SIMD-prefiltered pass instead of one per rule.
-    /// Capture group `token_groups[i]` is `tokens[i]`.
+    /// Token rules, searched together: one alternation of literal-prefixed patterns is a single SIMD-prefiltered pass instead of one per rule. Capture group `token_groups[i]` is `tokens[i]`.
     tokens: Vec<Rule>,
     token_re: Regex,
     /// The alternation `token_re` was compiled from.
     token_pattern: String,
-    /// `token_re` unbounded, for capture groups (see [`Assignments::caps`]),
-    /// compiled for the first match.
+    /// `token_re` unbounded, for capture groups (see [`Assignments::caps`]), compiled for the first match.
     token_caps: OnceLock<Regex>,
     token_groups: Vec<usize>,
     /// Groups of `token_re` holding the part to judge and print.
     token_values: Vec<usize>,
-    /// `key = value` assignments, run on ASCII-lowercased text: `(?i)`
-    /// keywords have too many case variants for the literal prefilter.
+    /// `key = value` assignments, run on ASCII-lowercased text: `(?i)` keywords have too many case variants for the literal prefilter.
     assignment: Rule,
-    /// Compiled for the first text holding a keyword: only such text is
-    /// searched for assignments ([`search_assignments`]), and compiling
-    /// them costs more than all the rest of a one-file commit.
+    /// Compiled for the first text holding a keyword: only such text is searched for assignments ([`search_assignments`]), and compiling them costs more than all the rest of a one-file commit.
     assignments: OnceLock<Assignments>,
 }
 
-/// The assignment rule's regexes.
 struct Assignments {
     re: Regex,
-    /// The same pattern with its repetitions unbounded, for the capture
-    /// groups of a match already found: its smaller automaton computes them
-    /// several times faster on the match alone (where no bound is needed).
-    /// The groups are numbered the same.
+    /// The same pattern with its repetitions unbounded, for the capture groups of a match already found: its smaller automaton computes them several times faster on the match alone (where no bound is needed). The groups are numbered the same.
     caps: Regex,
     groups: AssignGroups,
 }
@@ -284,18 +151,12 @@ fn compile(p: &str) -> Regex {
         .expect("valid secret pattern")
 }
 
-/// Capture groups of an assignment pattern, by index. (Looking a group up
-/// by name hashes the name, and ordinary text has thousands of candidate
-/// matches per MiB.)
 struct AssignGroups {
     kw: usize,
     /// `key` or `salt` ([`KEY_NAMES`]).
     gk: usize,
     sfx: usize,
-    /// How the value is attached when it is not `key = value` (see
-    /// [`assignment_pattern`]): SQL (`WITH PASSWORD '…'`), an element
-    /// (`<key …>value</`, `<![CDATA[value]]>`) or a plist entry
-    /// (`<key>Password</key><string>value</string>`).
+    /// How the value is attached when it is not `key = value` (see [`assignment_pattern`]): SQL (`WITH PASSWORD '…'`), an element (`<key …>value</`, `<![CDATA[value]]>`) or a plist entry (`<key>Password</key><string>value</string>`).
     sql: usize,
     el: usize,
     /// An element whose key is an attribute (`<entry key="db.password">`).
@@ -315,8 +176,7 @@ struct AssignGroups {
     ut: usize,
     /// Groups that hold the value.
     values: Vec<usize>,
-    /// Those of them that hold a quoted value, an element's text or an app
-    /// password, not the rest of a line or an unquoted token.
+    /// Those of them that hold a quoted value, an element's text or an app password, not the rest of a line or an unquoted token.
     literal: Vec<usize>,
 }
 
@@ -347,46 +207,12 @@ fn group(re: &Regex, name: &str) -> usize {
     re.capture_names().position(|n| n == Some(name)).expect("named group")
 }
 
-/// The key of an assignment: a keyword, maybe plural or numbered, and
-/// suffix words.
 fn key_pattern() -> String {
     format!(r"(?P<kw>{KEYWORDS})(?:s|[0-9]{{1,3}})?(?P<sfx>[a-z0-9]*(?:[_-][a-z0-9]+){{0,6}})")
 }
 
-/// The rest of a line as a value: printable bytes up to the end of the
-/// line or a ` #` comment; `VALUEt`: its first 256 bytes, if longer.
 const LINE_VALUE: &str = r"(?:(?P<VALUE>[!-~\x80-\xff]{12,256})(?:[ \t]+#[^\r\n]{0,256})?[ \t]*(?:\r?\n|$)|(?P<VALUEt>[!-~\x80-\xff]{256})[!-~\x80-\xff])";
 
-/// The assignment pattern (matched on ASCII-lowercased text, so the
-/// keywords are case-insensitive). After the key and its suffix words:
-///
-/// * a quoted value after `=`, `:`, `:=`, `=>`, or after a quoted key and
-///   `,` / `]` (`define('KEY', '…')`, `env["KEY"] = "…"`), or on the next
-///   line's `value:` (Kubernetes env lists), in a `value="…"` attribute, or
-///   SQL's `PASSWORD '…'`, or after a string type (`: &str =`, `: string
-///   =`, `: str =`). Quoted values (`"…"`, `'…'`, JavaScript's `` `…` ``)
-///   may hold escaped quotes (`\"`, YAML's `''`);
-/// * a Google app password as Google shows it (`abcd efgh ijkl mnop`),
-///   quoted or not;
-/// * an unquoted value on the next line's `value:`, to the end of it;
-/// * the rest of the line (`.properties`, dotenv, YAML, INI): any printable
-///   bytes up to the end of the line or a ` #` comment, only in a
-///   configuration line, whose separator [`lowercase_into`] marks. Before
-///   the next kind, because it is the whole value there; where the key
-///   starts more than 256 bytes into the line ([`config_line`]), only the
-///   token the value starts with counts ([`code_token`]);
-/// * an unquoted value in code (kwargs, dotenv) made of credential
-///   characters, which must end the token (whitespace, `,;)]}"'` or the end
-///   follow it): `x = a(b)` is code. Checking that here keeps `password_hash
-///   = user.password_hash()` from even being a match;
-/// * the text of an XML element (with attributes, or CDATA) or plist entry,
-///   also where the key is the element's `key` or `name` attribute
-///   (`<entry key="db.password">…</entry>`, Spring's `<property
-///   name="password"><value>…`).
-///
-/// Every repetition that could hold another match (values, attribute
-/// values, comments) is bounded (see "linear" in the module docs); a value
-/// longer than its bound is judged on its first 256 bytes.
 fn assignment_pattern() -> String {
     let dq = r"(?:\\[!-~]|[!#-~\x80-\xff])"; // one unit of a "…" value
     let sq = r"(?:\\[!-~]|''|[!-&(-~\x80-\xff])"; // one unit of a '…' value
@@ -395,21 +221,14 @@ fn assignment_pattern() -> String {
     let uq1 = r"[a-z0-9!#$%&*+./=?@^_~|\-]"; // its first byte: not `:` (`Token::Str`)
     let xt = r"[!-;=?-~\x80-\xff]"; // element text: no `<`, `>`
     let xc = r"[!-\\^-~\x80-\xff]"; // CDATA: no `]`
-    // `:` and `=` may be the stand-ins of a configuration line
-    // ([`lowercase_into`]); only the rest-of-line value needs one.
     let sep = r"(?:[:C]=|[=E]>|[:=CE])";
     let k8s = r#"["']?[ \t]*\r?\n[ \t]*value[ \t]*[:C]"#;
     let attrs = r#"(?:\s+[a-z_:][a-z0-9_:.\-]*\s*[=E]\s*(?:"[^"<>]{0,128}"|'[^'<>]{0,128}')){0,4}"#;
     let key = key_pattern();
     let assign = format!(r#"(?:["']\]?\s*(?:,|{sep})|\]?\s*{sep})\s*"#);
-    // A declaration with a string type (`API_KEY: &str = "…"`, TypeScript's
-    // `apiKey: string = "…"`, Python's `api_key: str = "…"`).
     let typed = r#"["']?[ \t]*[:C][ \t]*(?:&(?:'static[ \t]+)?str|string|str|secretstr|optional\[str\])[?!]?[ \t]*[=E][ \t]*"#;
     let connector = format!(r#"{assign}|{typed}|(?P<k8q>{k8s})[ \t]*|["'][ \t]+value[ \t]*[=E][ \t]*|(?P<sql>[ \t]+)"#);
-    // As Google shows an app password: `abcd efgh ijkl mnop`.
     let app = format!(r#"{assign}["']?(?P<g>[a-z]{{4}} [a-z]{{4}} [a-z]{{4}} [a-z]{{4}})(?:[\s,;)\]}}"']|$)"#);
-    // A value longer than 256 bytes matches as its first 256 (`qt`, `st`,
-    // `ut`); see "linear" in the module docs.
     let quoted = format!(r#"(?:{connector})(?:"(?:(?P<q>{dq}{{12,256}})"|(?P<qt>{dq}{{256}}){dq})|'(?:(?P<s>{sq}{{12,256}})'|(?P<st>{sq}{{256}}){sq})|`(?:(?P<b>{bq}{{12,256}})`|(?P<bt>{bq}{{256}}){bq}))"#);
     let k8s_line = format!("{k8s}[ \\t]*{}", LINE_VALUE.replace("VALUE", "kl"));
     let unquoted = format!(r#"["']?[ \t]*{sep}[ \t]*(?:(?P<u>{uq1}{uq}{{11,255}})(?:[\s,;)\]}}"']|$)|(?P<ut>{uq1}{uq}{{255}}){uq})"#);
@@ -420,10 +239,6 @@ fn assignment_pattern() -> String {
     format!("{key}(?:{quoted}|{app}|{k8s_line}|{line}|{unquoted}|{element})")
 }
 
-/// `pattern` with every bounded repetition `{m,n}` made `{m,}` and every
-/// `{n}` of 12 or more `{12,}`, for computing the capture groups of a match
-/// already found: on the match alone the bounds change nothing (a
-/// truncated value matches whole), and the automaton is far smaller.
 fn unbounded(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut rest = pattern;
@@ -455,10 +270,6 @@ fn unbounded(pattern: &str) -> String {
 
 static RULES: OnceLock<Rules> = OnceLock::new();
 
-/// A literal that every match of some token rule contains, for each rule
-/// (in the order of [`Rules::tokens`]): text holding none of them holds no
-/// token, and is not searched. A test derives each rule's prefixes from
-/// its pattern and checks that every one contains a literal of its rule.
 const TOKEN_LITERALS: &[(&str, &[&str])] = &[
     ("private-key", &["-----BEGIN "]),
     ("aws-access-key-id", &["AKIA", "ASIA", "ABIA", "ACCA"]),
@@ -473,7 +284,6 @@ const TOKEN_LITERALS: &[(&str, &[&str])] = &[
     ("url-password", &["://", r":\/\/"]),
 ];
 
-/// Finds any of [`TOKEN_LITERALS`] (microseconds to build).
 fn token_literals() -> &'static aho_corasick::AhoCorasick {
     static FINDER: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
     FINDER.get_or_init(|| {
@@ -481,8 +291,6 @@ fn token_literals() -> &'static aho_corasick::AhoCorasick {
     })
 }
 
-/// Finds [`KEYWORD_PARTS`] (see `lowercase_into`), without compiling the
-/// rules.
 fn keyword_parts() -> &'static aho_corasick::AhoCorasick {
     static FINDER: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
     FINDER.get_or_init(|| {
@@ -493,12 +301,7 @@ fn keyword_parts() -> &'static aho_corasick::AhoCorasick {
     })
 }
 
-/// Compile the rules on another thread, for a command that may scan soon:
-/// the token rules take 2 to 3 ms to compile (the assignment rule's are
-/// compiled when a keyword is first found), about what the rest of a
-/// one-file commit's scan of the working copy takes, which it overlaps. A scan that comes
-/// first waits for that compilation instead of starting its own
-/// (`OnceLock`); a thread that cannot be started changes nothing.
+/// Compile the rules on another thread, for a command that may scan soon: the token rules take 2 to 3 ms to compile (the assignment rule's are compiled when a keyword is first found), about what the rest of a one-file commit's scan of the working copy takes, which it overlaps. A scan that comes first waits for that compilation instead of starting its own (`OnceLock`); a thread that cannot be started changes nothing.
 #[cfg(feature = "os")]
 pub fn prepare() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -520,8 +323,6 @@ fn rules() -> &'static Rules {
         };
         use Check as C;
         use Edge as E;
-        // Repetitions are bounded (see "linear" in the module docs): a
-        // longer token matches its first 255 characters.
         let tokens = vec![
             r("private-key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----", E::None, E::None, C::PemHeader),
             r("aws-access-key-id", r"(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}", E::UpperDigit, E::UpperDigit, C::None),
@@ -529,16 +330,10 @@ fn rules() -> &'static Rules {
             r("gitlab-token", r"glpat-[A-Za-z0-9_\-]{20,255}", E::Alnum, E::None, C::None),
             r("slack-token", r"xox[baprs]-[A-Za-z0-9\-]{10,255}", E::Alnum, E::None, C::None),
             r("stripe-secret-key", r"[sr]k_live_[0-9A-Za-z]{20,255}", E::Alnum, E::None, C::None),
-            // Before `openai-api-key`: at the same position the first
-            // alternative wins.
             r("anthropic-api-key", r"sk-ant-[A-Za-z0-9_\-]{32,255}", E::Alnum, E::None, C::None),
             r("openai-api-key", r"sk-(?:proj-)?[A-Za-z0-9_\-]{32,255}", E::Alnum, E::None, C::Entropy(3.5)),
             r("google-api-key", r"AIza[0-9A-Za-z_\-]{35}", E::Alnum, E::Base64Url, C::None),
             r("jwt", r"eyJ[A-Za-z0-9_\-]{10,256}\.eyJ[A-Za-z0-9_\-]{10,64}", E::Alnum, E::None, C::Jwt),
-            // `postgres://app:<password>@db`: matched from `://` (a literal
-            // for the prefilter; also `:\/\/`, JSON's escaped form); the
-            // scheme is not needed. The password is everything after the
-            // first `:` of the user info, so it may contain `:`.
             r(
                 "url-password",
                 r#":(?://|\\/\\/)[^\s:/?#@'"<>]{0,128}:(?P<pw>[^\s/?#@'"<>]{8,128})@[A-Za-z0-9\[]"#,
@@ -587,13 +382,8 @@ fn shannon_entropy(s: &[u8]) -> f64 {
         .sum()
 }
 
-/// Letters in a word from which [`english_like`] judges it.
 const ENGLISH_MIN: usize = 8;
 
-/// How common each pair of letters is inside words, as log2 of its
-/// frequency relative to a uniform distribution, clamped to −4…4 and stored
-/// as `b'e' + value`. Row: first letter. Counted over the camelCase humps
-/// (3+ letters) of the Python standard library's identifiers and prose.
 const BIGRAMS: [[u8; 26]; 26] = [
     *b"bfggbcfbfadhghafahghedddea", // a
     *b"fcdbeaaaedafbbecaeeceaaada", // b
@@ -623,12 +413,6 @@ const BIGRAMS: [[u8; 26]; 26] = [
     *b"caaaeaaacaaaaabaaabaaaaaaa", // z
 ];
 
-/// Do these letters read like words (`getPasswordFromEnv`, `XMLHttpRequest`,
-/// `changeme`) rather than random letters (`qzvxkwprmtfhjlnb`, a Google app
-/// password)? The mean score of the letter pairs inside each camelCase hump
-/// must not be below a uniform distribution's. Random letters pass ~1 % of
-/// the time at 16 letters; identifiers fail ~0.7 % of the time (by
-/// occurrence: mostly ioctl names and other abbreviations).
 fn english_like(letters: &[u8]) -> bool {
     let mut score = 0i32;
     let pairs = letters.len().saturating_sub(1) as i32;
@@ -640,19 +424,10 @@ fn english_like(letters: &[u8]) -> bool {
             score += i32::from(row[(w[1].to_ascii_lowercase() - b'a') as usize]) - i32::from(b'e');
         }
     }
-    // A long run of lower-case letters is held to a higher bar (a mean of
-    // 0.5): random ones (Google app passwords) otherwise pass ~2 % of the
-    // time (0.2 % with it); compounds in other languages (`adgangskoden`)
-    // still pass.
     let lower = letters.len() >= 12 && letters.iter().all(u8::is_ascii_lowercase);
     score * if lower { 2 } else { 1 } >= if lower { pairs } else { 0 }
 }
 
-/// Is the capitalisation that of words: lower-case, upper-case, or
-/// camelCase humps of 2+ lower-case letters (or a two-letter word: `OnDrop`,
-/// `userIdField`; the last hump may be a capital alone: `posX`), maybe
-/// after an acronym of 2+ capitals (`CFData`, `getHTTPClient`,
-/// `XMLHttpRequest`)? Random letters (`aEMexGAnEbQW`) are not.
 fn plain_case(word: &[u8]) -> bool {
     const TWO: &[&[u8; 2]] = &[
         b"on", b"no", b"id", b"of", b"to", b"in", b"by", b"is", b"at", b"or", b"up", b"do", b"go", b"my", b"if", b"as", b"be", b"an", b"it",
@@ -662,17 +437,12 @@ fn plain_case(word: &[u8]) -> bool {
     runs.iter().enumerate().all(|(i, run)| {
         let last = i + 1 == runs.len();
         match run[0].is_ascii_uppercase() {
-            // Followed by lower-case letters: one capital, or an acronym and one.
             true => last || run.len() == 1 || run.len() >= 3,
             false => i == 0 || last || run.len() >= 2 || TWO.iter().any(|w| **w == [runs[i - 1][runs[i - 1].len() - 1].to_ascii_lowercase(), run[0]]),
         }
     })
 }
 
-/// One word of an identifier: `get`, `Password`, `API`, `v2`, `accessToken`,
-/// `2024`. Random credentials mix case and digits in ways words do not.
-/// With `english`, a word of [`ENGLISH_MIN`]+ letters must read like words
-/// ([`english_like`]), with acronyms allowed ([`plain_case`]).
 fn wordlike(seg: &[u8], english: bool) -> bool {
     if number(seg) {
         return true;
@@ -688,12 +458,9 @@ fn wordlike(seg: &[u8], english: bool) -> bool {
     if word.is_empty() || word.iter().all(u8::is_ascii_uppercase) {
         return true;
     }
-    // lower, Capitalized or camelCase: no two upper-case letters in a row.
     !word.windows(2).any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
 }
 
-/// A number literal in code: `2147483648u32`, `0x7fff_ffff`, `1e9`,
-/// `3.0f64` (split at `.` and `_` before this is asked).
 fn number(seg: &[u8]) -> bool {
     let digits = seg.iter().take_while(|b| b.is_ascii_digit()).count();
     let (int, suffix) = seg.split_at(digits);
@@ -708,29 +475,15 @@ fn number(seg: &[u8]) -> bool {
     suffix.is_empty() || hex || typed || exp
 }
 
-/// Made of words (see [`wordlike`]) between `.`, `_`, `-`, `:`, `/`?
 fn identifier(v: &[u8]) -> bool {
     v.split(|b| matches!(b, b'.' | b'_' | b'-' | b':' | b'/')).all(|s| wordlike(s, true))
 }
 
-/// Does the value of a `key = value` assignment look like a credential?
-///
-/// Rejects what ordinary code and configuration put there: references
-/// (`$VAR`, `${VAR}`, `%(x)s`, `*yaml_alias`, `@ivar`, `{{ tmpl }}`, see
-/// [`whole_reference`] and [`strip_templates`]), placeholders
-/// (`<your-key>`), hashes, encrypted values and code ([`not_a_secret`]),
-/// identifiers and paths made of words (`settings.SECRET_KEY`,
-/// `os.environ.API_KEY_V2`, `your-api-key-here`, `/run/secrets/db_password`),
-/// and low-entropy strings. A sigil or a `${` *inside* a random password
-/// (`$Xk9mQ2…`, `Xk9m%(Q2…`) does not make it a reference.
 fn plausible_value(v: &[u8]) -> bool {
-    // (Also `&#39;…&#39;,`: HTML-quoted, then the end of an expression.)
     let v = match unquote(trim_code_end(v)) {
         u if u.len() < trim_code_end(v).len() => u,
         _ => unquote(v),
     };
-    // Text in another script (`パスワードを変更`), or numbers
-    // (`[62,70,27,163]`), not a credential.
     if v.is_empty()
         || v.iter().filter(|&&b| b >= 0x80).count() * 2 >= v.len()
         || !v.iter().any(u8::is_ascii_alphabetic)
@@ -739,41 +492,27 @@ fn plausible_value(v: &[u8]) -> bool {
     {
         return false;
     }
-    // Judged without its templates, but its entropy is the whole value's:
-    // the remainder of a random password with a `${x}` in it is short.
     let rest = strip_templates(v);
     let rest = match &rest {
         Some(rest) if rest.len() < 8 => return false,
         Some(rest) => rest.as_slice(),
         None => v,
     };
-    // A reference to a path is code too (`&Self::Checkpoint`, `*key`).
     let rest = trim_code_end(rest);
     let rest = rest.strip_prefix(b"&mut ").or_else(|| rest.strip_prefix(b"&")).or_else(|| rest.strip_prefix(b"*")).unwrap_or(rest);
     !identifier(rest) && shannon_entropy(v) >= min_entropy(v)
 }
 
-/// Is the value of a generic `<word>_key` ([`KEYWORDS`]) a secret key: a
-/// credential ([`plausible_value`]) as long as a key? It must be 16 bytes
-/// or more (hex: 32, a 128-bit key) and not a UUID (an identifier:
-/// `ROW_KEY = "123e4567-…"`).
 fn key_value(v: &[u8]) -> bool {
     let u = trim_code_end(unquote(v));
     let hex = u.iter().all(u8::is_ascii_hexdigit);
     plausible_value(v) && u.len() >= if hex { 32 } else { 16 } && !uuid(u)
 }
 
-/// `123e4567-e89b-12d3-a456-426614174000`.
 fn uuid(v: &[u8]) -> bool {
     v.len() == 36 && v.iter().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { *b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
-/// Are two thirds of the letters of `v` in words of three letters or more,
-/// as in names and text (`?NonExpressionParenKeyword`,
-/// `D3DKMT_PRESENTHISTORYTOKEN`, `my-app/stage.war`), rather than random
-/// (`Xk9mQ2vL7pR4wZt8`, base64, hex)? Random values pass for words about
-/// 0.2 % of the time at 16 characters (A-Za-z0-9), 0.1 % at 20, 2 % and
-/// 1 % if upper-case and digits only.
 fn wordy(v: &[u8]) -> bool {
     if v.iter().all(u8::is_ascii_hexdigit) {
         return false;
@@ -788,14 +527,6 @@ fn wordy(v: &[u8]) -> bool {
     letters > 0 && in_words * 3 >= letters * 2
 }
 
-/// Shannon entropy (bits per byte) a value needs to count as random: 3.2
-/// from 19 bytes, less for shorter values, whose measured entropy is noisy
-/// (3.0 at 16 bytes: about 1 in 20,000 random 16-character passwords from
-/// `A-Za-z0-9!@#$%^&*` or printable ASCII measures below). Hex has 16
-/// symbols, so less again (2.2 at 16 bytes, 2.9 from 32: a random
-/// `RAILS_MASTER_KEY` measures about 3.8); lower-case letters a little
-/// less (2.6 at 16: Google app passwords). Repetitive values
-/// (`abc123abc123`, `xxxx-xxxx-xxxx`, `deadbeefdeadbeef`) are below.
 fn min_entropy(v: &[u8]) -> f64 {
     let len = (v.len() as f64).log2();
     if v.iter().all(u8::is_ascii_hexdigit) {
@@ -807,8 +538,6 @@ fn min_entropy(v: &[u8]) -> f64 {
     }
 }
 
-/// `v` without the escaped or HTML-encoded quotes around it (`\"$x\"`,
-/// `&#39;…&#39;`, `&quot;…&quot;`).
 fn unquote(v: &[u8]) -> &[u8] {
     for q in [&b"\\\""[..], b"\\'", b"&quot;", b"&apos;", b"&#39;", b"&#34;", b"&#x27;", b"&#x22;"] {
         if let Some(inner) = v.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
@@ -818,9 +547,6 @@ fn unquote(v: &[u8]) -> &[u8] {
     v
 }
 
-/// A Google app password as Google shows it, four groups of four
-/// lower-case letters (`qzvx kwpr mtfh jlnb`): random, not words (`well
-/// done good luck`) or a sample (`abcd efgh ijkl mnop`, `xxxx xxxx …`).
 fn app_password(v: &[u8]) -> bool {
     let letters: Vec<u8> = v.iter().copied().filter(|&b| b != b' ').collect();
     let sequence = letters.windows(2).filter(|w| w[1] == w[0].wrapping_add(1)).count();
@@ -830,33 +556,23 @@ fn app_password(v: &[u8]) -> bool {
         && shannon_entropy(&letters) >= min_entropy(&letters)
 }
 
-/// Does `m` end with the shape of an app password ([`app_password`]),
-/// maybe quoted?
 fn app_password_shape(m: &[u8]) -> bool {
     let m = m.trim_ascii_end();
     let m = m.strip_suffix(b"\"").or_else(|| m.strip_suffix(b"'")).unwrap_or(m);
     m.len() >= 19 && m[m.len() - 19..].iter().enumerate().all(|(i, b)| if i % 5 == 4 { *b == b' ' } else { b.is_ascii_alphabetic() })
 }
 
-/// A reference or placeholder as the whole value: `$VAR`, `$this->pw`,
-/// `$HOME/.config/x`, `@ivar`, `*yaml_alias`, `&anchor`, `!tag`,
-/// `:symbol`, `%VAR%`, `<your-key>`. The name must be made of words, so `$Xk9mQ2vL7pR4` is not
-/// one.
 fn whole_reference(v: &[u8]) -> bool {
-    // A name made of words, from these characters.
     let name = |n: &[u8], extra: &[u8]| {
         !n.is_empty()
             && n.iter().all(|b| b.is_ascii_alphanumeric() || extra.contains(b))
             && n.split(|b| !b.is_ascii_alphanumeric()).all(|s| wordlike(s, true) && plain_case(&s[..s.iter().take_while(|b| b.is_ascii_alphabetic()).count()]))
     };
     match v {
-        // `<your-key>`, `<db password>`
         [b'<', inner @ .., b'>'] => name(inner, b"_-. "),
         [b'%', inner @ .., b'%'] => name(inner, b"_"),
-        // `$_ENV['X']`, `$this->pw`, `$HOME/.config/x`
         [b'$', rest @ ..] => name(rest, b"_.-:>[]'\"/"),
         [b'@' | b'*' | b'&', rest @ ..] => name(rest, b"_.-/"),
-        // YAML tags: `!vault`, `!!binary`, `!GetAtt`
         [b'!', rest @ ..] => {
             let tag = rest.strip_prefix(b"!").unwrap_or(rest);
             (1..=16).contains(&tag.len()) && tag.iter().all(u8::is_ascii_alphabetic) && plain_case(tag) && english_like(tag)
@@ -866,12 +582,6 @@ fn whole_reference(v: &[u8]) -> bool {
     }
 }
 
-/// `v` without the template expressions in it (`${VAR}`,
-/// `${VAR:-default}`, `${{ x }}`, `$(VAR)`, `{{ … }}`, `{% … %}`,
-/// `<%= … %>`, `#{…}`, `%{…}`, `@{…}`, `%(name)s`), or `None` if there are
-/// none. An expression must be closed, and those that take a name must
-/// start with one made of words, followed by the closer or an operator, so
-/// the `$(` or `%(` of a random password is left alone.
 fn strip_templates(v: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let (mut i, mut any) = (0, false);
@@ -890,11 +600,8 @@ fn strip_templates(v: &[u8]) -> Option<Vec<u8>> {
     any.then_some(out)
 }
 
-/// Length of the template expression at the start of `s`, if there is one
-/// (see [`strip_templates`]).
 fn template_end(s: &[u8]) -> Option<usize> {
     let close = |open: usize, closer: &[u8]| s[open..].windows(closer.len()).position(|w| w == closer).map(|p| open + p + closer.len());
-    // A name made of words right after the opener, then one of `then`.
     let named = |open: usize, then: &[u8]| {
         let rest = &s[open..];
         let n = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')).count();
@@ -915,10 +622,6 @@ fn template_end(s: &[u8]) -> Option<usize> {
     }
 }
 
-/// A value that is not a secret one could use, or not a literal at all: a
-/// password hash (`$2b$12$…`, `pbkdf2_sha256$…`, `{SSHA}…`), an encrypted
-/// value (`ENC(…)`, Spring's `{cipher}…`, Vault's `vault:v1:…`, AWS KMS's
-/// `AQICAH…`), a JSON object or array, or code ([`code_like`]).
 fn not_a_secret(v: &[u8]) -> bool {
     const CRYPT: &[&str] = &[
         "1", "2a", "2b", "2x", "2y", "5", "6", "7", "y", "gy", "apr1", "md5", "sha1", "bcrypt", "scrypt", "argon2i", "argon2d", "argon2id",
@@ -932,7 +635,6 @@ fn not_a_secret(v: &[u8]) -> bool {
     let prefix = |from: usize, end: u8, names: &[&str]| {
         v[from..].iter().position(|&b| b == end).is_some_and(|n| names.iter().any(|w| w.as_bytes().eq_ignore_ascii_case(&v[from..from + n])))
     };
-    // A hash has another `$` field and nothing but its base64 alphabet.
     let hash = || v.iter().filter(|&&b| b == b'$').count() >= 2 && v.iter().all(|b| b.is_ascii_alphanumeric() || b"$./=,+-_".contains(b));
     (v[0] == b'$' && prefix(1, b'$', CRYPT) && hash())
         || (prefix(0, b'$', DJANGO) && hash())
@@ -945,20 +647,11 @@ fn not_a_secret(v: &[u8]) -> bool {
         || expression(v)
 }
 
-/// A JSON object or array (maybe JSON-escaped), maybe followed by the `,`
-/// of its line: `{"type":"string"},` (JSON Schema), `["a","b"]`.
 fn json(v: &[u8]) -> bool {
     let v = v.strip_suffix(b",").unwrap_or(v);
     ((v.starts_with(b"{\"") || v.starts_with(b"{\\\"")) && v.ends_with(b"}")) || (v.starts_with(b"[\"") && v.ends_with(b"]"))
 }
 
-/// Code made of names (BUG-489): a call, an index or a list, with every
-/// name in it made of words and every string in it a name or short
-/// (`lookup(user)`, `len(self._input_token)`, `self.dirdbm[c.username]`,
-/// `[output_token]`, `cfg.get("password")`). Values have no blanks, so
-/// neither has the expression, and it has no operators. A random password
-/// practically never has this shape: its runs of letters and digits are no
-/// words (`Xk9m`, `q8Zr4`), and its punctuation is no grammar.
 #[inline(never)]
 fn expression(v: &[u8]) -> bool {
     let v = v.strip_suffix(b";").or_else(|| v.strip_suffix(b",")).unwrap_or(v);
@@ -966,7 +659,6 @@ fn expression(v: &[u8]) -> bool {
     p.term(0) && p.i == v.len() && p.structure
 }
 
-/// A parser for [`expression`].
 struct Expr<'a> {
     v: &'a [u8],
     i: usize,
@@ -989,9 +681,6 @@ impl Expr<'_> {
         ok
     }
 
-    /// A name, string, number (`-1`), `(…)` or `[…]`, maybe after one `&`,
-    /// `*` or `!`; then any `.name`, `::name`, `->name`, `(…)`, `[…]`, `?`
-    /// (not after a number).
     fn term(&mut self, depth: usize) -> bool {
         if depth > Self::DEPTH {
             return false;
@@ -1011,7 +700,6 @@ impl Expr<'_> {
                 return self.peek().is_some_and(|b| b.is_ascii_digit()) && self.number();
             }
             Some(b) if b.is_ascii_digit() => return self.number(),
-            // Python's `b"…"`, `r'…'`, `rb"…"`, `f"…"`.
             Some(b'b' | b'r' | b'u' | b'f' | b'B' | b'R' | b'U' | b'F')
                 if (1..=2).any(|n| self.v.get(self.i + n).is_some_and(|b| matches!(b, b'"' | b'\'')) && self.v[self.i..self.i + n].iter().all(|b| b"brufBRUF".contains(b))) =>
             {
@@ -1045,11 +733,9 @@ impl Expr<'_> {
         }
     }
 
-    /// `(a,b)` or `[a,b]`, maybe empty, maybe with `name=value` arguments.
     fn list(&mut self, close: u8, depth: usize) -> bool {
         self.i += 1;
         while self.peek() != Some(close) {
-            // A keyword argument.
             let at = self.i;
             if !(self.name() && self.eat(b"=") && self.peek() != Some(b'=')) {
                 self.i = at;
@@ -1064,7 +750,6 @@ impl Expr<'_> {
         self.eat(&[close])
     }
 
-    /// An identifier made of words (`_input_token`, `dirdbm`, `ed25519`).
     fn name(&mut self) -> bool {
         let rest = &self.v[self.i..];
         let n = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')).count();
@@ -1082,8 +767,6 @@ impl Expr<'_> {
         number(&rest[..n])
     }
 
-    /// A string literal holding a name, a path or a few characters, maybe
-    /// with Python's prefixes (`b"…"`, `r'…'`).
     fn string(&mut self) -> bool {
         let q = self.v[self.i];
         let Some(n) = memchr::memchr(q, &self.v[self.i + 1..]) else { return false };
@@ -1093,29 +776,16 @@ impl Expr<'_> {
     }
 }
 
-/// An ISO 8601 date or time stamp (`2016-09-08T21:47:36Z`).
 fn timestamp(v: &[u8]) -> bool {
     let d = |r: std::ops::Range<usize>| v.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
     d(0..4) && v.get(4) == Some(&b'-') && d(5..7) && v.get(7) == Some(&b'-') && d(8..10)
 }
 
-/// Code rather than a literal (random passwords practically never have
-/// these shapes, which all need names made of words):
-///
-/// * a method call (`re.compile(…`, `"x".format(…`, `input.parse()?`) or
-///   a member of a call's result (`import("m").Name`);
-/// * a call that goes on on the next line (`CFDataCreate(alloc,`);
-/// * a generic type (`Option<String>,`, `Rc<Cell<T>>`);
-/// * a call or index ending the value, brackets balanced, after a name:
-///   qualified (`os.getenv("PW")`, `Token::Str("x")`), or one word of 4+
-///   letters (`config["db"]`, `Aligned64(x)`, `Some(x)`), or `ENC(…)`
-///   (Jasypt), or a slice type (`&[AnsiString<'_>]`).
 fn code_like(raw: &[u8]) -> bool {
     let v = trim_code_end(raw);
     let goes_on = matches!(raw.last(), Some(b'(' | b',' | b'\\'));
     let ident = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
     let name_before = |end: usize| v[..end].iter().rev().take_while(|b| ident(b)).count();
-    // A name made of words: `compile`, `getenv`, `SharedSecret`, `Aligned64`.
     let word = |w: &[u8], min: usize| {
         w.iter().filter(|b| b.is_ascii_alphabetic()).count() >= min
             && w.first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
@@ -1135,7 +805,6 @@ fn code_like(raw: &[u8]) -> bool {
     };
     let member = |i: usize| {
         v[i] == b')' && v.get(i + 1) == Some(&b'.') && v[i + 2..].iter().take_while(|b| b.is_ascii_alphabetic()).count() >= 2 && {
-            // The call whose result it is: `name(…)`.
             let mut depth = 0usize;
             let open = (0..i).rev().find(|&j| match v[j] {
                 b')' => {
@@ -1164,8 +833,6 @@ fn code_like(raw: &[u8]) -> bool {
     if !matches!(v.last(), Some(b')' | b']' | b'>')) {
         return false;
     }
-    // Brackets balance. `<` and `>` count only in a type (elsewhere they
-    // are operators or macro input: `Token![<](span)`).
     let mut depth = Vec::new();
     for (i, &b) in v.iter().enumerate() {
         let arrow = i > 0 && matches!(v[i - 1], b'-' | b'=');
@@ -1198,7 +865,6 @@ fn code_like(raw: &[u8]) -> bool {
     if head.is_empty() {
         return sigils > 0 && v[open] == b'['; // `&[u8]`
     }
-    // A path: names joined by `.`, `::` or `->` (a macro name ends in `!`).
     let mut parts = Vec::new();
     let mut rest = head;
     loop {
@@ -1213,7 +879,6 @@ fn code_like(raw: &[u8]) -> bool {
         }
     }
     let type_name = parts.last().is_some_and(|p| p.first().is_some_and(u8::is_ascii_uppercase));
-    // A statement (`_wcsdup(password);`): any name.
     if raw.ends_with(b";") && parts.iter().all(|p| p.len() >= 2) && head.len() >= 3 {
         return true;
     }
@@ -1227,59 +892,39 @@ fn code_like(raw: &[u8]) -> bool {
     }
 }
 
-/// `v` without what ends an expression or line of code: `?`, `!`, `,`,
-/// `;`, and an opening bracket or `\` the expression continues after.
 fn trim_code_end(v: &[u8]) -> &[u8] {
     let n = v.iter().rev().take_while(|b| b"?!,;([{\\".contains(b)).count();
     &v[..v.len() - n]
 }
 
-/// What the key of an assignment says about its value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     /// Not a credential (`csrf_token`, `password_hash`, `primary_key`).
     No,
     /// A credential: its value is judged by [`plausible_value`].
     Credential,
-    /// A `<word>_key` that may be a secret (`MAPBOX_KEY`, `stripeKey`): its
-    /// value is judged by [`key_value`].
+    /// A `<word>_key` that may be a secret (`MAPBOX_KEY`, `stripeKey`): its value is judged by [`key_value`].
     Generic,
-    /// A credential found by a rule added in scanner v6 (`githubToken`,
-    /// `apiKeyProd`, `LICENSE_KEY`, `DB_PWD`, see [`credential_key`]): its
-    /// value is held to more than [`plausible_value`] (see `search_with`).
+    /// A credential found by a rule added in scanner v6 (`githubToken`, `apiKeyProd`, `LICENSE_KEY`, `DB_PWD`, see [`credential_key`]): its value is held to more than [`plausible_value`] (see `search_with`).
     Strict,
-    /// A credential found by an older rule, written in camelCase
-    /// (`dbPassword`, `apiKey`, `_authToken`): held to what `Key::Strict`
-    /// is, except that an unquoted value in code counts (`.npmrc`'s
-    /// `//host/:_authToken=…`, `?accessToken=…` in a URL, kwargs), as it
-    /// did before scanner v6 (BUG-487).
+    /// A credential found by an older rule, written in camelCase (`dbPassword`, `apiKey`, `_authToken`): held to what `Key::Strict` is, except that an unquoted value in code counts (`.npmrc`'s `//host/:_authToken=…`, `?accessToken=…` in a URL, kwargs), as it did before scanner v6 (BUG-487).
     Hump,
 }
 
-/// Is `b` part of a word in the lowercased text? (Not
-/// `is_ascii_alphanumeric`: `C` and `E` stand for `:` and `=` there, see
-/// [`lowercase_into`].)
 fn word_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
-/// Is `i` (> 0) a camelCase hump of `text`: a capital after a lower-case
-/// letter or digit (`githubToken`), or the last capital of an acronym
-/// before a lower-case letter (`APIToken`)?
 fn camel(text: &[u8], i: usize) -> bool {
     let (a, b) = (text[i - 1], text[i]);
     b.is_ascii_uppercase()
         && (a.is_ascii_lowercase() || a.is_ascii_digit() || (a.is_ascii_uppercase() && text.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
 }
 
-/// Does a word of an identifier start at `i`: at its start, after `_` /
-/// `-`, or at a camelCase hump? (`lower` is `text` lowercased.)
 fn word_start(lower: &[u8], text: &[u8], i: usize) -> bool {
     i == 0 || !word_byte(lower[i - 1]) || camel(text, i)
 }
 
-/// The word of an identifier that ends at `end`, lowercased: back to `_`,
-/// `-` or a camelCase hump (`next_page` and `nextPage` → `page`, `XSRF`).
 fn word_before<'a>(lower: &'a [u8], text: &[u8], end: usize) -> &'a [u8] {
     let mut j = end;
     while j > 0 && word_byte(lower[j - 1]) {
@@ -1291,9 +936,6 @@ fn word_before<'a>(lower: &'a [u8], text: &[u8], end: usize) -> &'a [u8] {
     &lower[j..end]
 }
 
-/// Does the identifier that ends at `end` end with the words of `name`
-/// (`shared_access`), starting at a word start, with or without `_` between
-/// them (`sharedAccess`, `SHARED_ACCESS`, `sharedaccess`)?
 fn ends_with_words(lower: &[u8], text: &[u8], end: usize, name: &str) -> bool {
     let mut j = end;
     for (n, w) in name.split('_').rev().enumerate() {
@@ -1308,8 +950,6 @@ fn ends_with_words(lower: &[u8], text: &[u8], end: usize, name: &str) -> bool {
     word_start(lower, text, j)
 }
 
-/// The words of an identifier: split at `_`, `-` and camelCase humps
-/// (`DB_PASSWORD_PROD`, `passwordHashV2` → `hash`, `v2`).
 fn words(s: &[u8]) -> impl Iterator<Item = &[u8]> {
     s.split(|b| matches!(b, b'_' | b'-')).flat_map(|part| {
         let mut from = 0;
@@ -1333,10 +973,6 @@ fn words(s: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// Is `glued`, what follows a keyword in `text` up to the next `_` / `-`, a
-/// plural or number (`API_KEYS`, `PASSWORD2`), camelCase words (`apiKeyProd`,
-/// `secretsManager`), or nothing? Not a longer word (`tokenizer`,
-/// `PASSWORDLESS`). `last` is the keyword's last character.
 fn glued_ok(glued: &[u8], last: u8) -> bool {
     let plural = plural_len(glued, last);
     let before = if plural > 0 { glued[plural - 1] } else { last };
@@ -1346,8 +982,6 @@ fn glued_ok(glued: &[u8], last: u8) -> bool {
     }
 }
 
-/// How many bytes of `glued` (see [`glued_ok`]) make the keyword plural or
-/// numbered (`s`, `S` after an upper-case keyword, up to three digits).
 fn plural_len(glued: &[u8], last: u8) -> usize {
     match glued {
         [b's'] => 1,
@@ -1357,12 +991,6 @@ fn plural_len(glued: &[u8], last: u8) -> usize {
     }
 }
 
-/// Is the keyword at `kw` (an assignment match starts with its keyword)
-/// one that [`credential_key`] rejects for what comes before it: `token`
-/// or `pwd` inside a word (`mytoken`, `OLDPWD`), `key` or `salt` glued to
-/// a word that is not a [`KEY_NAMES`] one (`monkey`), unless it is one of
-/// [`COMPOUNDS`] (`accesstoken`, `apikey`)? (No other keyword starts with
-/// `token`, `pwd`, `key` or `salt`.)
 fn rejected_by_context(lower: &[u8], text: &[u8], kw: usize) -> bool {
     if kw == 0 || !word_byte(lower[kw - 1]) || camel(text, kw) {
         return false;
@@ -1378,12 +1006,9 @@ fn rejected_by_context(lower: &[u8], text: &[u8], kw: usize) -> bool {
     !compound(lower, kw, k) && !names.iter().any(|n| ends_with_words(lower, text, kw, n))
 }
 
-/// Is the keyword `k` at `kw` (in `lower`) part of one of [`COMPOUNDS`]:
-/// right after one of its words, or after it and `_`?
 fn compound(lower: &[u8], kw: usize, k: &[u8]) -> bool {
     let end = if kw > 0 && lower[kw - 1] == b'_' { kw - 1 } else { kw };
     COMPOUNDS.iter().filter(|(c, _)| c.as_bytes() == k).flat_map(|(_, names)| names.iter()).any(|name| {
-        // Its words, with or without `_` between them, anywhere.
         let mut j = end;
         name.split('_').rev().enumerate().all(|(n, w)| {
             if n > 0 && j > 0 && lower[j - 1] == b'_' {
@@ -1400,16 +1025,12 @@ fn compound(lower: &[u8], kw: usize, k: &[u8]) -> bool {
     })
 }
 
-/// Does the key of an assignment name a credential? `caps` is a match of
-/// the assignment rule in `lower` (`text` lowercased). See [`KEYWORDS`].
 fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8], text: &[u8]) -> Key {
     let kw = caps.get(g.kw).expect("keyword group");
     let k = kw.as_bytes();
     let ident = |b: &u8| word_byte(*b);
     let after_ident = kw.start() > 0 && word_byte(lower[kw.start() - 1]);
-    // Bounded look-behind (see "linear" in the module docs).
     let before = &lower[kw.start().saturating_sub(256)..kw.start()];
-    // SQL: `WITH [ENCRYPTED] PASSWORD '…'`, `IDENTIFIED BY '…'`.
     let identified = k.starts_with(b"identified");
     let sql = caps.get(g.sql);
     let yes = |b: bool| if b { Key::Credential } else { Key::No };
@@ -1422,26 +1043,18 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
         let word = |w: &[u8]| words.strip_suffix(w).is_some_and(|r| !r.last().is_some_and(ident));
         return yes(identified || (k == b"password" && (word(b"with") || word(b"encrypted"))));
     }
-    // Where the word before the keyword ends (past a `_`), if there is one.
     let word_end = match kw.start().checked_sub(1) {
         Some(i) if lower[i] == b'_' => Some(i),
         _ if after_ident && camel(text, kw.start()) => Some(kw.start()),
         _ => None,
     };
-    // `api_key`, `clientSecret`, `accesstoken`: as before scanner v6.
     let compound = compound(lower, kw.start(), k);
-    // At a camelCase hump (`githubToken`), the word before must be a word:
-    // not the one-letter prefix of Hungarian notation (`nToken`, `pKey`).
     let at_hump = word_end == Some(kw.start());
     let hump = at_hump && !compound;
     if hump && word_before(lower, text, kw.start()).len() < 2 {
         return Key::No;
     }
     let mut kind = Key::Credential;
-    // Found by a rule older than scanner v6 (`password` anywhere, a compound,
-    // a `KEY_NAMES` key, `secret` / `token` as a word of their own): at a
-    // camelCase hump (`dbPassword`, `apiKey`, `_authToken`) that is
-    // `Key::Hump`, not `Key::Strict` (BUG-487).
     let mut old_rule = matches!(k, b"password" | b"passwd") || compound || (matches!(k, b"secret" | b"token") && !after_ident);
     if compound {
         if k == b"token" && word_end.is_some_and(|e| TOKEN_NOT_CREDENTIAL.iter().any(|w| w.as_bytes() == word_before(lower, text, e))) {
@@ -1458,7 +1071,6 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
             kind = Key::Strict; // (`pwd.getpwuid(…)` in Python)
         }
     } else if caps.get(g.gk).is_some() {
-        // `app_key`, `appKey`, `appkey`, `RAILS_MASTER_KEY`, not `whatsappkey`.
         let end = word_end.unwrap_or(kw.start());
         let names = if k == b"salt" { SALT_NAMES } else { KEY_NAMES };
         if !names.iter().any(|n| ends_with_words(lower, text, end, n)) {
@@ -1469,7 +1081,6 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
             if MORE_KEY_NAMES.iter().any(|n| ends_with_words(lower, text, end, n)) {
                 kind = Key::Strict;
             } else {
-                // Any other `<word>_key`, if the word is not one of a non-secret.
                 let word = word_before(lower, text, end);
                 if word.len() < 2 || KEY_NOT_CREDENTIAL.iter().any(|w| w.as_bytes() == word) {
                     return Key::No;
@@ -1480,7 +1091,6 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
             old_rule = true; // (as before scanner v6: `appKey`)
         }
     }
-    // The suffix words, from the original text (for camelCase).
     let sfx_end = caps.get(g.sfx).map_or(kw.end(), |m| m.end());
     let tail = &text[kw.end()..sfx_end];
     let glued = &tail[..tail.iter().position(|b| matches!(b, b'_' | b'-')).unwrap_or(tail.len())];
@@ -1491,17 +1101,9 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
     if words(tail).any(|w| is(w, NOT_A_CREDENTIAL)) {
         return Key::No;
     }
-    // `STRIPE_KEY_PASSWORD`: a keyword in the suffix decides.
     if kind == Key::Generic && words(tail).any(|w| is(w, &["password", "passwd", "pwd", "secret", "token"])) {
         return Key::No;
     }
-    // Found at a camelCase hump, by its camelCase words or by a v6 rule:
-    // the identifier must be made of words, so that base64 (`…xXD5KeY3ImI=`)
-    // does not count. Every word of the identifier is lower-case,
-    // capitalised or upper-case, maybe with digits after it, and those of
-    // the keyword have two letters or more (`Key`, `KEY`, `ApiKey`, not
-    // `KeY`).
-    // camelCase words glued to the keyword (`tokenProd`; not the plural of `API_KEYS`).
     let camel_tail = glued[plural_len(glued, text[kw.end() - 1])..].iter().any(u8::is_ascii_uppercase);
     if kind != Key::Credential || at_hump || camel_tail {
         let start = kw.start() - text[kw.start().saturating_sub(64)..kw.start()].iter().rev().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
@@ -1509,7 +1111,6 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
         if !keyword_words || !words(&text[start..sfx_end]).all(|w| wordlike(w, false)) {
             return Key::No;
         }
-        // (`pub GetToken: GetTokenFn,`, `tokenProd`; `accessToken`: `Key::Hump`.)
         if kind == Key::Credential && (at_hump || camel_tail) {
             kind = if camel_tail || !old_rule { Key::Strict } else { Key::Hump };
         }
@@ -1517,8 +1118,6 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
     if let Some(el) = caps.get(g.el) {
         let name = before.iter().rposition(|b| !(ident(b) || matches!(b, b'_' | b'-' | b'.' | b':')));
         if caps.get(g.ek).is_some() {
-            // `<entry key="db.password">`: the keyword is (part of) the
-            // value of a `key` or `name` attribute.
             let attr = |i: usize| {
                 let b = before[..=i].strip_suffix(b"\"").or_else(|| before[..=i].strip_suffix(b"'"));
                 let b = b.map(<[u8]>::trim_ascii_end).and_then(|b| b.strip_suffix(b"=").or_else(|| b.strip_suffix(&[CONFIG_EQUALS])));
@@ -1528,9 +1127,7 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
             return if name.is_some_and(attr) { kind } else { Key::No };
         }
         let ok = match el.as_bytes().starts_with(b"</key>") {
-            // A plist entry: the keyword is (part of) the `<key>`.
             true => name.is_some_and(|i| before[..=i].ends_with(b"<key>")),
-            // An element: the keyword is part of the name of the tag just opened.
             false => name.is_some_and(|i| before[i] == b'<'),
         };
         return if ok { kind } else { Key::No };
@@ -1538,10 +1135,6 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
     kind
 }
 
-/// The part of an assignment match to judge (see [`assignment_pattern`]).
-/// The rest of a line is the value only in a configuration line; in code,
-/// only the token it starts with. A value that runs to the end of the line
-/// is judged without its quotes (`- "DB_PASSWORD=…"`, `"token": "…",`).
 fn assignment_value(caps: &regex::bytes::Captures, g: &AssignGroups, text: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut span = g.values.iter().find_map(|&i| caps.get(i))?.range();
     let line = g.line.iter().any(|&i| caps.get(i).is_some());
@@ -1551,11 +1144,9 @@ fn assignment_value(caps: &regex::bytes::Captures, g: &AssignGroups, text: &[u8]
         let r = line_value(&text[span.clone()]);
         span = span.start + r.start..span.start + r.end;
     }
-    // `Token::Str(…)` (a path in code) is not `token: value`.
     if text[span.start] == b':' && text[span.start - 1] == b':' {
         return None;
     }
-    // In a URL's query string (`?apiKey=…&x=1`) the value ends at `&`.
     let kw = caps.get(g.kw).expect("keyword group").start();
     let key = kw - text[..kw].iter().rev().take(256).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count();
     if key > 0 && matches!(text[key - 1], b'?' | b'&') {
@@ -1563,7 +1154,6 @@ fn assignment_value(caps: &regex::bytes::Captures, g: &AssignGroups, text: &[u8]
             span.end = span.start + n;
         }
     }
-    // A type, not a value: `ENCRYPTION_KEY: KeyUsageFlags = 2i32;` (BUG-489).
     if [g.u, g.ut].iter().any(|&i| caps.get(i).is_some()) {
         let blanks = text[span.end..].iter().take(64).take_while(|b| matches!(b, b' ' | b'\t')).count();
         let after = &text[span.end + blanks..];
@@ -1574,10 +1164,6 @@ fn assignment_value(caps: &regex::bytes::Captures, g: &AssignGroups, text: &[u8]
     Some(span)
 }
 
-/// The part of a value that runs to the end of its line to judge (relative
-/// to it): without its quotes (`- "DB_PASSWORD=…"`), and without the `,` /
-/// `;` after a quoted one (`"token": "…",` in JSON-like lines); otherwise a
-/// trailing `,` / `;` is kept, as it tells code (`f(x,`, `g(x);`).
 fn line_value(v: &[u8]) -> std::ops::Range<usize> {
     let bare = v.strip_suffix(b",").or_else(|| v.strip_suffix(b";")).unwrap_or(v);
     let quoted = bare.len() > 1 && matches!(bare[0], b'"' | b'\'') && bare.last() == Some(&bare[0]);
@@ -1585,20 +1171,10 @@ fn line_value(v: &[u8]) -> std::ops::Range<usize> {
     usize::from(quoted)..end
 }
 
-/// Is the value of a match that runs to the end of its line, `rest` (from
-/// [`value_start`], without the line end), certainly no credential, whatever
-/// its key? Then its capture groups need not be computed (they cost more
-/// than the rest of the search: most such matches in code and configuration
-/// are references and code). Only where `rest` has no blanks: then the value
-/// is all of it, as the rest of a configuration line ([`line_value`]) or an
-/// unquoted token (if it is made of their characters), and
-/// [`plausible_value`] rejects both (every key's value must pass it). `kw`:
-/// where the key starts in `text`.
 fn line_value_rejected(text: &[u8], kw: usize, rest: &[u8], config: bool) -> bool {
     if rest.len() < 12 || rest.iter().any(u8::is_ascii_whitespace) {
         return false;
     }
-    // (In a query string the value ends at `&`: see `assignment_value`.)
     let key = kw - text[..kw].iter().rev().take(256).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count();
     if key > 0 && matches!(text[key - 1], b'?' | b'&') {
         return false;
@@ -1607,45 +1183,27 @@ fn line_value_rejected(text: &[u8], kw: usize, rest: &[u8], config: bool) -> boo
         true => &rest[line_value(rest)],
         false => &rest[..code_token(rest).unwrap_or(rest.len())],
     };
-    // (An unquoted token is made of these, and does not start with `:`.)
     let token = rest[0] != b':' && rest.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&*+./:=?@^_~|-".contains(b));
     (line.is_empty() || !plausible_value(line)) && (!token || !plausible_value(rest))
 }
 
-/// The token an unquoted value in code is: the run of credential characters
-/// it starts with, which must end the token (`f(password=Xk9…)`; `x = a(b)`
-/// is not one). Its length, if 12 or more.
 fn code_token(v: &[u8]) -> Option<usize> {
     let n = v.iter().take_while(|b| b.is_ascii_alphanumeric() || b"!#$%&*+./:=?@^_~|-".contains(b)).count();
     (n >= 12 && v.get(n).is_none_or(|b| b.is_ascii_whitespace() || b",;)]}\"'".contains(b))).then_some(n)
 }
 
-/// Where the value of a `key = value` match in `m` (lowercased) starts:
-/// after the key, a closing quote, blanks, the separator and blanks. `None`
-/// if the key is not followed by a separator on the same line (an element,
-/// a Kubernetes `value:`, SQL).
 fn value_start(m: &[u8]) -> Option<usize> {
-    // (Not `is_ascii_alphanumeric`: the stand-ins are upper-case letters.)
     let mut i = m.iter().take_while(|&&b| word_byte(b) || matches!(b, b'_' | b'-')).count();
     i += usize::from(matches!(m.get(i), Some(b'"' | b'\'')));
     let blanks = |i: usize| i + m[i..].iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
     i = blanks(i);
-    // (`C` and `E`: a configuration line's `:` and `=`, see `lowercase_into`.)
     let sep = [&b":="[..], b"C=", b"=>", b"E>", b":", b"C", b"=", b"E"].into_iter().find(|s| m[i..].starts_with(s))?;
     Some(blanks(i + sep.len()))
 }
 
-/// Does a key starting at `kw` start a configuration line: is the text
-/// before it on its line (after a newline or NUL) nothing but the rest of
-/// the key, maybe indented,
-/// quoted, a YAML list item, after `export` / `set` or a Dockerfile's
-/// `ENV` / `ARG` (`spring.datasource.`, `  DB_`, `- "`, `export `)? Looks
-/// back at most 256 bytes.
 fn config_line(text: &[u8], kw: usize) -> bool {
     let from = kw.saturating_sub(256);
     let before = &text[from..kw];
-    // (In binary data a NUL ends a line too: the first line of a file in
-    // a `.tar` follows the header's NUL padding.)
     let line = match before.iter().rposition(|&b| b == b'\n' || b == 0) {
         Some(i) => &before[i + 1..],
         None if from == 0 => before,
@@ -1662,20 +1220,6 @@ fn config_line(text: &[u8], kw: usize) -> bool {
     s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Is a `url-password` match (`://user:password@h`, or `:\/\/…`) URL
-/// syntax, not bytes of binary data that happen to fit the pattern's
-/// classes (BUG-1985)? A visible ASCII character comes right before the
-/// `:`: a scheme's last (`[A-Za-z0-9+.-]`, RFC 3986), or the end of what
-/// supplies the scheme (`${DB_SCHEME}://`, `{{ .Values.scheme }}://`,
-/// `$(SCHEME)://`, `%SCHEME%://`, `scheme + "://…`); the match has no
-/// control byte (C0 or DEL:
-/// never in a URL, and about one random byte in nine); and it is UTF-8
-/// (ASCII, or an IRI's UTF-8, RFC 3987). A match that is not UTF-8 (a
-/// Latin-1 `ä` typed into a URL) still counts in text: where no NUL is
-/// within 4 KiB around it (random and compressed data have a NUL every 256
-/// bytes on average). The pattern itself is unchanged, so the prefilter
-/// and the regex's size are too; and since a match holds no `/` after its
-/// `://`, no other URL starts inside one this rejects.
 fn url_syntax(prev: Option<u8>, text: &[u8], m: std::ops::Range<usize>) -> bool {
     let scheme = prev.is_some_and(|b| b.is_ascii_graphic());
     let bytes = &text[m.clone()];
@@ -1685,10 +1229,6 @@ fn url_syntax(prev: Option<u8>, text: &[u8], m: std::ops::Range<usize>) -> bool 
     std::str::from_utf8(bytes).is_ok() || memchr::memchr(0, &text[m.start.saturating_sub(4096)..(m.end + 4096).min(text.len())]).is_none()
 }
 
-/// Is the password of a `scheme://user:password@host` URL a credential,
-/// not a placeholder (`user:password@`, `postgres:postgres@`,
-/// `${USER}:${PASS}@`, `<user>:<password>@`, `****`)? It is judged
-/// percent-decoded (`%21Xk9…` is `!Xk9…`).
 fn plausible_url_password(v: &[u8]) -> bool {
     let decoded = percent_decode(v);
     let v = decoded.as_slice();
@@ -1701,8 +1241,6 @@ fn plausible_url_password(v: &[u8]) -> bool {
         Some(rest) => rest.as_slice(),
         None => v,
     };
-    // A password a person typed is shorter and less random than a token:
-    // a lower bar than `plausible_value`, but never a plain word or number.
     let identifier = v.split(|b| matches!(b, b'.' | b'_' | b'-' | b':')).all(|s| wordlike(s, false));
     !identifier && shannon_entropy(v) >= 2.5
 }
@@ -1726,15 +1264,11 @@ fn percent_decode(v: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Is `s` made only of words (see [`wordlike`]) between `.`, `_`, `-`,
-/// `:`, `/`, whitespace and quotes? (Then so is the value in it, which
-/// [`plausible_value`] would reject.)
 fn identifier_like(s: &[u8]) -> bool {
     s.split(|&b| matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'"' | b'\'') || b.is_ascii_whitespace())
         .all(|s| wordlike(s, true))
 }
 
-/// Does key material (or an encrypted-PEM header) follow a PEM header?
 fn pem_body_follows(rest: &[u8]) -> bool {
     let rest = rest.strip_prefix(b"\r").unwrap_or(rest);
     let Some(rest) = rest.strip_prefix(b"\n") else { return false };
@@ -1746,10 +1280,6 @@ fn pem_body_follows(rest: &[u8]) -> bool {
             >= 32
 }
 
-/// [`pem_body_follows`] for a key inside a string literal, where the
-/// newline is the two characters `\n` (a Google Cloud service-account key:
-/// `"private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQ…"`), e.g. inside a
-/// `.tar` archive or a database file.
 fn escaped_pem_body_follows(rest: &[u8]) -> bool {
     let rest = rest.strip_prefix(b"\\r").unwrap_or(rest);
     let Some(rest) = rest.strip_prefix(b"\\n") else { return false };
@@ -1759,13 +1289,8 @@ fn escaped_pem_body_follows(rest: &[u8]) -> bool {
         >= 32
 }
 
-/// Longest JWT payload looked at past the pattern's match.
 const JWT_MAX: usize = 64 << 10;
 
-/// Is the rest of a JWT there after the pattern's match (header, `.`, the
-/// start of the payload): the rest of the payload, then `.` and a signature
-/// of 10+ characters? (Reads at most [`JWT_MAX`]; a payload has no `.`, so
-/// the next match starts after what this read.)
 fn jwt_tail(rest: &[u8]) -> bool {
     let b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     let payload = rest.iter().take(JWT_MAX).take_while(|b| b64(b)).count();
@@ -1780,34 +1305,22 @@ fn redact(s: &[u8]) -> String {
 }
 
 const MAX_FINDINGS: usize = 16;
-/// Chunk size and overlap of the chunked passes. The overlap is far longer
-/// than the minimal match of any rule, so a token straddling a chunk
-/// boundary is still found in the chunk where it starts.
 const CHUNK: usize = 256 << 10;
 const OVERLAP: usize = 16 << 10;
 
-/// A finding before its line number is known: `offset` is into the buffer
-/// that was searched.
 struct Hit {
     rule: &'static str,
     offset: usize,
     excerpt: String,
 }
 
-/// Token rules over `hay`; only matches starting in `from..limit` are
-/// reported (before `from` is context, the end of the previous chunk; after
-/// `limit` overlap owned by the next chunk). `stripped`: `hay` is
-/// NUL-padded data with the NULs removed.
 fn search_tokens(hay: &[u8], from: usize, limit: usize, stripped: bool, out: &mut Vec<Hit>) {
-    // Text holding none of the token rules' literals holds no token: the
-    // rules (2 to 3 ms to compile) are not needed for it.
     if !token_literals().is_match(hay) {
         return;
     }
     search_all_tokens(hay, from, limit, stripped, out);
 }
 
-/// [`search_tokens`] without the literal check.
 fn search_all_tokens(hay: &[u8], from: usize, limit: usize, stripped: bool, out: &mut Vec<Hit>) {
     let rules = rules();
     search_with(&rules.token_re, &|| rules.token_caps(), &rules.token_values, None, stripped, hay, hay, from..limit, out, |caps| {
@@ -1816,13 +1329,6 @@ fn search_all_tokens(hay: &[u8], from: usize, limit: usize, stripped: bool, out:
     });
 }
 
-/// The assignment rule. `lower` is `text` ASCII-lowercased (same offsets):
-/// the keywords are matched there case-sensitively, which keeps the regex
-/// prefilter effective, and values are judged on the original `text`.
-/// `keywords`: where [`lowercase_into`] found keywords (none: nothing to
-/// search). Every match starts at a keyword, and ends within [`OVERLAP`]
-/// of the end of its line (only a run of 16 KiB of blanks between a key
-/// and its value could be longer), so the search is limited to that.
 fn search_assignments(text: &[u8], lower: &[u8], keywords: Option<(usize, usize)>, from: usize, limit: usize, out: &mut Vec<Hit>) {
     let Some((first, last)) = keywords else { return };
     let hay = &lower[..(last + OVERLAP).min(lower.len())];
@@ -1833,30 +1339,12 @@ fn search_assignments(text: &[u8], lower: &[u8], keywords: Option<(usize, usize)
     });
 }
 
-/// How much work a search may spend *again* (on bytes it has already
-/// searched or matched, after restarting inside a rejected match) per byte
-/// of its input before `search_with` gives up on it (`scan-limit`).
-/// Work is counted in units of about a nanosecond: a byte searched again
-/// is 1, starting such a search `FIND_COST` (256), a byte whose capture groups
-/// are computed again `CAPTURE_COST` (160). Work done once per byte is bounded
-/// by the input itself and not counted. Ordinary text does almost no work
-/// again; crafted input that hits the limit is still scanned at 25+ MiB/s.
+/// How much work a search may spend *again* (on bytes it has already searched or matched, after restarting inside a rejected match) per byte of its input before `search_with` gives up on it (`scan-limit`). Work is counted in units of about a nanosecond: a byte searched again is 1, starting such a search `FIND_COST` (256), a byte whose capture groups are computed again `CAPTURE_COST` (160). Work done once per byte is bounded by the input itself and not counted. Ordinary text does almost no work again; crafted input that hits the limit is still scanned at 25+ MiB/s.
 pub const WORK_FACTOR: usize = 16;
-/// Work every search may spend again regardless of its size.
 const WORK_SLACK: usize = 4 << 20;
 const FIND_COST: usize = 256;
 const CAPTURE_COST: usize = 160;
 
-/// Run `re` over `hay` and judge each match on `text` (`hay` itself, or the
-/// same bytes before lowercasing). `caps_re` computes the capture groups of
-/// a match of `re` (on the match alone). `values`: capture groups that hold
-/// the part of a match to judge (the whole match if none matched).
-/// `assign`: `re` is an assignment pattern with these groups.
-///
-/// Worst-case linear (see the module docs): each search reads at most
-/// about 1 KiB past the match it returns, and what is done again after a
-/// restart inside a rejected match is counted ([`WORK_FACTOR`]). Past the
-/// budget a `scan-limit` hit is reported and the search ends.
 #[allow(clippy::too_many_arguments)]
 fn search_with<'r>(
     re: &Regex,
@@ -1873,12 +1361,8 @@ fn search_with<'r>(
     let mut found = 0;
     let (mut at, limit) = (range.start, range.end);
     let budget = WORK_FACTOR * hay.len() + WORK_SLACK;
-    // Work done again so far, and how far the searches and the capture
-    // groups computed have reached.
     let (mut work, mut searched, mut captured) = (0usize, 0usize, 0usize);
     while at < limit {
-        // Judge the match span first; capture groups are much slower to
-        // compute and only needed for the few matches that survive.
         let Some(whole) = re.find_at(hay, at) else { break };
         if whole.start() >= limit {
             break;
@@ -1888,8 +1372,6 @@ fn search_with<'r>(
         }
         searched = searched.max(whole.end());
         if work > budget {
-            // Crafted input: report it (which quarantines the file) rather
-            // than spend more time on it.
             out.push(Hit {
                 rule: "scan-limit",
                 offset: whole.start(),
@@ -1897,39 +1379,42 @@ fn search_with<'r>(
             });
             break;
         }
-        // Where to go on after a match rejected for its context: inside it,
-        // where a real credential may start.
         let restart = whole.start() + 1;
         at = whole.end().max(whole.start() + 1);
+        let retry_inside = |at: &mut usize| {
+            if assign.is_some() {
+                if let Some(m) = keyword_parts().find(&hay[restart..whole.end()]) {
+                    *at = restart + m.start();
+                }
+            } else if token_literals().is_match(&hay[restart..whole.end()]) {
+                *at = restart;
+            }
+        };
         let prev = whole.start().checked_sub(1).map(|i| text[i]);
         let next = text.get(whole.end()).copied();
-        // `accessToken: this.accessToken` (minified code is full of them):
-        // if the whole match is made of words, so is its value, which is
-        // then not a credential (see `plausible_value`). The value never
-        // contains whitespace or quotes, and a separator glued to it
-        // (`=`, `>`, `</`) makes that segment not a word, so this never
-        // rejects what the full check would accept, nor a match inside it.
-        // (An unquoted value's match ends with the byte that ends it.)
-        // The rest of a line counts only in a configuration line, and code
-        // has many lines like `secret = config.secret_key.clone();`: where
-        // the key does not start the line, reject such a match unless its
-        // value starts with a token, before computing capture groups. Other
-        // keys on the line may still match. A value that no key's rule
-        // could accept (`os.environ["X"]`, `${X}`, `<your-key>`) is rejected
-        // there too ([`line_value_rejected`]).
         if assign.is_some() && (hay[whole.end() - 1] == b'\n' || whole.end() == hay.len()) {
             let m = &hay[whole.range()];
             if let Some(v) = value_start(m) {
-                let config = config_line(text, whole.start());
                 let rest = &text[whole.start() + v..whole.end()];
-                if !config && code_token(rest).is_none() {
-                    at = whole.start() + v;
-                    continue;
-                }
-                let rest = rest.strip_suffix(b"\n").unwrap_or(rest);
-                let rest = rest.strip_suffix(b"\r").unwrap_or(rest);
-                if line_value_rejected(text, whole.start(), rest, config) {
-                    continue;
+                let rest_trimmed = rest.strip_suffix(b"\n").unwrap_or(rest);
+                let rest_trimmed = rest_trimmed.strip_suffix(b"\r").unwrap_or(rest_trimmed);
+                let rest_app = match rest_trimmed.last() {
+                    Some(b',' | b';' | b')' | b']' | b'}') => &rest_trimmed[..rest_trimmed.len() - 1],
+                    _ => rest_trimmed,
+                };
+                let is_quoted_or_app = matches!(rest_trimmed.first(), Some(b'"' | b'\'' | b'`'))
+                    || matches!(rest_trimmed.last(), Some(b'"' | b'\'' | b'`'))
+                    || app_password_shape(rest_app);
+                if !is_quoted_or_app {
+                    let config = config_line(text, whole.start());
+                    if !config && code_token(rest).is_none() {
+                        at = whole.start() + v;
+                        continue;
+                    }
+                    if line_value_rejected(text, whole.start(), rest_trimmed, config) {
+                        at = whole.start() + v;
+                        continue;
+                    }
                 }
             }
         }
@@ -1939,16 +1424,13 @@ fn search_with<'r>(
                 Some(b',' | b';' | b')' | b']' | b'}') => &m[..m.len() - 1],
                 _ => m,
             };
-            // (An app password is words separated by spaces: judge it.)
             if identifier_like(body) && !app_password_shape(body) {
+                retry_inside(&mut at);
                 continue;
             }
         }
         work += CAPTURE_COST * captured.clamp(whole.start(), whole.end()).saturating_sub(whole.start());
         captured = captured.max(whole.end());
-        // A keyword that its left context alone rejects (`mytoken`,
-        // `monkey`; see `credential_key`) needs no capture groups. (Their
-        // work is still counted above, so the budget runs out as before.)
         if assign.is_some() && rejected_by_context(hay, text, whole.start()) {
             at = restart;
             continue;
@@ -1956,35 +1438,28 @@ fn search_with<'r>(
         let caps = caps_re().captures_at(&hay[..whole.end()], whole.start()).expect("the same match");
         let rule = rule_of(&caps);
         if !rule.before.allows(prev) {
-            // A real token may start inside this rejected match.
             at = restart;
             continue;
         }
         if !rule.after.allows(next) {
+            retry_inside(&mut at);
             continue;
         }
         let key = assign.map(|g| credential_key(&caps, g, hay, text));
         if key == Some(Key::No) {
-            // Another keyword may start inside (`mytoken_password = …`).
             at = restart;
             continue;
         }
         let span = match assign {
             Some(g) => match assignment_value(&caps, g, text) {
                 Some(span) => span,
-                None => continue,
+                None => {
+                    retry_inside(&mut at);
+                    continue;
+                }
             },
             None => values.iter().find_map(|&g| caps.get(g)).unwrap_or(whole).range(),
         };
-        // A key found by a v6 rule (`Key::Strict`, `Key::Generic`) or in
-        // camelCase (`Key::Hump`) needs a value that is clearly a literal:
-        // on the same line (base64 can look like `…abcKey=`, and the next
-        // line be anything) unless the shape is multi-line by nature (a
-        // Kubernetes `value:`, an XML element); quoted, or one token (not
-        // code: `nKey = pOp->p4.z;`, `keys = set(d.keys())`; an unquoted
-        // token in code only for `Key::Hump`); not made of words (type names,
-        // `Ipv6CidrAssociations`, `"?NonExpressionParenKeyword"`); not a
-        // UUID (`ChangeToken`, an identifier).
         if let (Some(g), Some(Key::Generic | Key::Strict | Key::Hump)) = (assign, key) {
             let kw_end = caps.get(g.kw).expect("keyword group").end();
             let multi = [g.k8q, g.k8s[0], g.k8s[1], g.el].iter().any(|&i| caps.get(i).is_some());
@@ -1992,15 +1467,10 @@ fn search_with<'r>(
             let literal = g.literal.iter().any(|&i| caps.get(i).is_some());
             let bare = v.strip_suffix(b";").or_else(|| v.strip_suffix(b",")).unwrap_or(v);
             let token = bare.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&*+./:=?@^_~|-".contains(b));
-            // An unquoted token in code is a name (`Key: TypeName,`,
-            // `isFlat?getAllKeys:keys`), except in a connection string
-            // (`;Pwd=…`).
             let ident = whole.start() - text[..whole.start()].iter().rev().take(256).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count();
             let unquoted = [g.u, g.ut].iter().any(|&i| caps.get(i).is_some());
             let code = key != Some(Key::Hump) && unquoted && !config_line(text, whole.start()) && ident.checked_sub(1).map(|i| text[i]) != Some(b';');
             if (!multi && text[kw_end..span.start].contains(&b'\n')) || !(literal || token) || code || wordy(v) || uuid(trim_code_end(unquote(v))) {
-                // A keyword inside may still count, under an older rule
-                // (`secretKey`: `key` after `secret`; `ACCESS_KEY_SECRET`).
                 at = restart;
                 continue;
             }
@@ -2031,6 +1501,8 @@ fn search_with<'r>(
             if found >= MAX_FINDINGS {
                 break;
             }
+        } else {
+            retry_inside(&mut at);
         }
     }
 }
@@ -2039,25 +1511,16 @@ fn newlines(s: &[u8]) -> usize {
     s.iter().filter(|&&b| b == b'\n').count()
 }
 
-/// Does this chunk look like text in a NUL-padded encoding? `window` is
-/// the chunk followed by its overlap.
 fn nul_padded(chunk: &[u8], window: &[u8], bom: bool) -> bool {
     if bom {
         return true;
     }
-    // (`memchr`: a plain count costs as much as the rest of a text scan.)
     let nuls = memchr::memchr_iter(0, chunk).count();
     nuls > 0 && nuls * 32 >= chunk.len() || utf16_run(window)
 }
 
-/// Code units of ASCII text in UTF-16 that make a run.
 const UTF16_RUN: usize = 8;
 
-/// Does `data` contain a run of ASCII text in UTF-16 (`p\0a\0s\0s\0…` or
-/// big-endian)? Catches UTF-16 that the NUL density misses: text in a
-/// non-Latin script (`数` is `70 65`, no NUL) around an ASCII credential,
-/// or UTF-16 that starts near the end of a chunk of plain text. Random and
-/// compressed data practically never has such a run.
 fn utf16_run(data: &[u8]) -> bool {
     let text = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e);
     let unit = |z: usize, k: usize, le: bool| {
@@ -2067,25 +1530,18 @@ fn utf16_run(data: &[u8]) -> bool {
             false => n + 1 < data.len() && data[n] == 0 && text(data[n + 1]),
         }
     };
-    // Both orders need a NUL two bytes on: most NULs fail that at once.
     memchr::memchr_iter(0, data).any(|z| {
         data.get(z + 2) == Some(&0)
             && ((z > 0 && (0..UTF16_RUN).all(|k| unit(z, k, true))) || (0..UTF16_RUN).all(|k| unit(z, k, false)))
     })
 }
 
-/// Code units of NUL-padded text: `size` bytes each, starting at multiples
-/// of `size` in the file, ASCII in byte `ascii` (UTF-16LE: 2, 0; UTF-16BE:
-/// 2, 1; UTF-32LE: 4, 0; UTF-32BE: 4, 3).
 #[derive(Clone, Copy)]
 struct Units {
     size: usize,
     ascii: usize,
 }
 
-/// The code units that the NUL bytes of `window` (at offset `at` of the
-/// file) point to, if they agree on one: in UTF-16LE text the NULs (high
-/// bytes of ASCII characters) are at odd offsets, and so on.
 fn units_of(window: &[u8], at: usize) -> Option<Units> {
     let mut c = [0usize; 4];
     for z in memchr::memchr_iter(0, window) {
@@ -2105,11 +1561,6 @@ fn units_of(window: &[u8], at: usize) -> Option<Units> {
     }
 }
 
-/// Append `data[from..to]` without its NUL bytes to `out`. With `units`,
-/// a non-ASCII code unit next to ASCII text becomes one space, so that
-/// none of its bytes is glued to a token as an "ASCII" neighbour (`令牌ghp_…`,
-/// `キAKIA…` in UTF-16LE); elsewhere bytes are kept as they are, which also
-/// keeps UTF-16 at another alignment and plain ASCII readable.
 fn strip_nuls(out: &mut Vec<u8>, data: &[u8], from: usize, to: usize, units: Option<Units>) {
     let keep = |out: &mut Vec<u8>, bytes: &[u8]| out.extend(bytes.iter().copied().filter(|&b| b != 0));
     let Some(Units { size, ascii }) = units else {
@@ -2139,17 +1590,6 @@ fn strip_nuls(out: &mut Vec<u8>, data: &[u8], from: usize, to: usize, units: Opt
     keep(out, &data[k..to]);
 }
 
-/// `s` ASCII-lowercased, with `-` as `_`, for the assignment rule: its
-/// keywords then need fewer variants (see [`KEYWORDS`]). Offsets are kept.
-///
-/// The `:` or `=` that ends the key of a configuration line (see
-/// [`config_line`]) becomes [`CONFIG_COLON`] or [`CONFIG_EQUALS`], so that
-/// the rest-of-line value of [`assignment_pattern`] only matches there: in
-/// code (`let secret = config.secret_key.clone();`) it would match every
-/// line with a keyword before `=`, only to be rejected (the pre-filter for
-/// code lines). The dots of that key become `_` (`stripe.api.key=`), as do
-/// those of the `key` and `name` attributes of an XML line
-/// ([`xml_key_attributes`]).
 fn lowercase_into(buf: &mut Vec<u8>, s: &[u8]) -> Option<(usize, usize)> {
     buf.clear();
     buf.extend(s.iter().map(|&b| if b == b'-' { b'_' } else { b.to_ascii_lowercase() }));
@@ -2157,22 +1597,12 @@ fn lowercase_into(buf: &mut Vec<u8>, s: &[u8]) -> Option<(usize, usize)> {
         match key_separator(&s[line..]) {
             Ok(i) => {
                 buf[line + i] = if s[line + i] == b':' { CONFIG_COLON } else { CONFIG_EQUALS };
-                // A dotted configuration key (`stripe.api.key=`, Spring's
-                // `spring.datasource.password`) is words, as `_` makes them
-                // (BUG-488). (What comes before the key has no `.`.)
                 dots_to_underscores(&mut buf[line..line + i]);
             }
             Err(first) if s.get(line + first) == Some(&b'<') => xml_key_attributes(buf, s, line),
             Err(_) => {}
         }
     };
-    // Looking at every line costs more than finding the keywords (most
-    // lines have none), and the rest-of-line value needs a keyword within
-    // 256 bytes of the start of its line (`config_line`): so only the lines
-    // with one are looked at, once each. The keywords are
-    // [`KEYWORD_PARTS`]. (The stand-ins are no part of any keyword, so
-    // marking does not change what is found next.) The keywords found also
-    // tell `search_assignments` where to search.
     let finder = keyword_parts();
     let mut pos = 0;
     let mut first = None;
@@ -2186,8 +1616,6 @@ fn lowercase_into(buf: &mut Vec<u8>, s: &[u8]) -> Option<(usize, usize)> {
         }
         pos = memchr::memchr(b'\n', &buf[end..]).map_or(buf.len(), |i| end + i + 1);
     }
-    // Every keyword is in `first..pos` (`pos`: the end of the last line
-    // with one).
     first.map(|first| (first, pos))
 }
 
@@ -2195,15 +1623,9 @@ fn dots_to_underscores(key: &mut [u8]) {
     key.iter_mut().filter(|b| **b == b'.').for_each(|b| *b = b'_');
 }
 
-/// In an XML line (`<` after blanks), the dots in the values of `key`
-/// and `name` attributes become `_` in `buf`, the lowercased `s`: they name
-/// a configuration key (`<entry key="api.key">`, `<add key="Stripe.Api.Key"
-/// value="…"/>`, `<property name="db.password">`). Looks at most 512 bytes
-/// into the line.
 #[inline(never)]
 fn xml_key_attributes(buf: &mut [u8], s: &[u8], line: usize) {
     let end = (line + 512).min(s.len());
-    // One pass over the `=` of the line (it is mostly HTML or XML text).
     for i in memchr::memchr2_iter(b'=', b'\n', &s[line..end]).map(|i| line + i) {
         if s[i] == b'\n' {
             break;
@@ -2223,12 +1645,8 @@ fn xml_key_attributes(buf: &mut [u8], s: &[u8], line: usize) {
     }
 }
 
-/// The words each keyword of [`KEYWORDS`] starts with.
 const KEYWORD_PARTS: &[&str] = &["password", "passwd", "secret", "token", "key", "salt", "pwd", "identified"];
 
-/// Stand-ins for the `:` and `=` after the key of a configuration line in
-/// the lowercased text (see [`lowercase_into`]): upper-case letters never
-/// occur there otherwise.
 const CONFIG_COLON: u8 = b'C';
 const CONFIG_EQUALS: u8 = b'E';
 
@@ -2237,16 +1655,7 @@ fn config_separator(line: &[u8]) -> Option<usize> {
     key_separator(line).ok()
 }
 
-/// Where the `:` or `=` after the key of a configuration line is, if `line`
-/// (to the end of the text) starts with one: what [`config_line`] accepts
-/// before a key, more key characters, maybe a quote and blanks, then the
-/// separator. Lines whose key starts more than 256 bytes in are marked too;
-/// `config_line` rejects them after the match. Otherwise, where the line's
-/// first byte other than a blank is.
 fn key_separator(line: &[u8]) -> Result<usize, usize> {
-    // (Hand-rolled, with a table: this runs on every line.) A key that
-    // starts more than 256 bytes in does not count anyway (`config_line`);
-    // one that ends after 512 bytes does not either.
     let line = &line[..line.len().min(512)];
     const BLANK: u8 = 1; // ` \t\r\x0c`
     const KEY: u8 = 2; // `[A-Za-z0-9_.-]`
@@ -2293,28 +1702,14 @@ fn key_separator(line: &[u8]) -> Result<usize, usize> {
     }
 }
 
-// ---- NUL-separated text ------------------------------------------------------
-
-/// Is `line` (between two NUL bytes) a line of text: valid UTF-8 without
-/// control characters other than tab and CR?
 fn text_line(line: &[u8]) -> bool {
     std::str::from_utf8(line).is_ok_and(|s| !s.chars().any(|c| c.is_control() && c != '\t' && c != '\r'))
 }
 
-/// The NUL-terminated lines of text in `data`, with their offsets, if such
-/// lines carry at least half of its non-NUL bytes. That is text whose lines
-/// are separated by NUL instead of newline, as in Vim's swap files
-/// (`.name.swp`: each line NUL-terminated, the lines of a block stored last
-/// to first, between binary headers and NUL padding), not code or
-/// compressed data, nor UTF-16 (whose "lines" are single characters, so
-/// only lines of 2 or more bytes count towards the share).
 fn nul_separated_lines(data: &[u8]) -> Option<Vec<(usize, &[u8])>> {
     memchr::memchr(0, data)?;
-    // Is a line of one byte text? (UTF-16 is all such lines: this is the
-    // hot path there, so no UTF-8 decoding.)
     let short = |b: u8| matches!(b, b'\t' | b'\r' | 0x20..=0x7e);
     let is_text = |line: &[u8]| if line.len() == 1 { short(line[0]) } else { text_line(line) };
-    // First count, then collect the lines only if they qualify.
     let (mut text, mut other) = (0usize, 0usize);
     let mut start = 0;
     for end in memchr::memchr_iter(0, data) {
@@ -2349,20 +1744,12 @@ fn nul_separated_lines(data: &[u8]) -> Option<Vec<(usize, &[u8])>> {
     Some(lines)
 }
 
-/// Defence in depth for NUL-separated text ([`nul_separated_lines`]): its
-/// lines are searched again joined by newlines, in file order and in
-/// reverse (a Vim swap file stores the last line of a block first), so a
-/// PEM header followed by its key material, or a `KEY=value` line ended by
-/// NUL, is found. The joined text counts as binary data for the PEM rule
-/// (key material must follow the header), as the NUL-stripped pass does.
-/// Findings carry the line number of the line they start in.
 fn scan_nul_separated(data: &[u8]) -> Vec<Finding> {
     let Some(lines) = nul_separated_lines(data) else { return Vec::new() };
     let mut found = Vec::new();
     let (mut lower, mut hits) = (Vec::new(), Vec::new());
     for order in [false, true] {
         let mut text = Vec::new();
-        // (offset in `text`, offset in `data`) of every line.
         let mut starts = Vec::with_capacity(lines.len());
         let mut push = |(at, line): &(usize, &[u8])| {
             starts.push((text.len(), *at));
@@ -2397,13 +1784,6 @@ fn scan_nul_separated(data: &[u8]) -> Vec<Finding> {
     found
 }
 
-/// Where the window of the chunk at `start` begins: at the start of the
-/// line `start` is in, so that the assignment rule sees the whole line (a
-/// key that only seems to start a line where a chunk starts is not a
-/// configuration line). If the line starts more than [`LINE_LOOKBACK`]
-/// bytes before (even in UTF-32, more than the 256 characters
-/// [`config_line`] looks back), the window starts there; a key in the
-/// chunk then never starts a configuration line.
 fn line_start(data: &[u8], start: usize) -> usize {
     let from = start.saturating_sub(LINE_LOOKBACK);
     memchr::memrchr(b'\n', &data[from..start]).map_or(from, |i| from + i + 1)
@@ -2413,13 +1793,9 @@ const LINE_LOOKBACK: usize = 2048;
 
 /// Scan file content for likely credentials.
 pub fn scan(data: &[u8]) -> Vec<Finding> {
-    // Token rules over the raw bytes, in one go (offsets into `data`).
     let mut hits = Vec::new();
     search_tokens(data, 0, data.len(), false, &mut hits);
 
-    // Chunked passes: assignments over the raw bytes, and every rule over
-    // NUL-padded text with the NULs removed. Removing NULs keeps every
-    // newline, so line numbers carry over.
     let bom = data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]);
     let mut stripped_found: Vec<Finding> = Vec::new();
     let (mut pos, mut line) = (0, 1);
@@ -2475,14 +1851,11 @@ pub fn scan(data: &[u8]) -> Vec<Finding> {
         found.push(Finding { rule: h.rule, line, excerpt: h.excerpt });
     }
     for f in stripped_found {
-        // Text without NULs inside it is found by both passes.
         if !found.contains(&f) {
             found.push(f);
         }
     }
     found.sort_by_key(|f| f.line);
-    // A line value and the token in it (`KEY=value`) are both matches of
-    // the assignment rule: report the line once.
     let mut lines = Vec::new();
     found.retain(|f| {
         if f.rule != rules().assignment.name {
@@ -2500,10 +1873,6 @@ pub fn scan(data: &[u8]) -> Vec<Finding> {
 mod tests {
     use super::*;
 
-    /// Every match of a token rule starts with one of the prefixes its
-    /// pattern allows (derived here from the pattern itself), and each of
-    /// those holds one of the rule's [`TOKEN_LITERALS`]: so text without
-    /// any of them can hold no token, and skipping it finds the same.
     #[test]
     fn every_token_prefix_holds_one_of_its_rules_literals() {
         use regex_syntax::hir::literal::{ExtractKind, Extractor};
@@ -2528,8 +1897,6 @@ mod tests {
         }
     }
 
-    /// The literal check never changes what the token rules find: random
-    /// text built from literals, near misses, real tokens and noise.
     #[test]
     fn token_literal_check_finds_what_the_full_search_finds() {
         let pieces: &[&str] = &[
@@ -2565,8 +1932,6 @@ mod tests {
         assert!(found > 1000, "the inputs exercise the rules: {found} findings");
     }
 
-    /// Whole files: `scan` finds the same with and without the literal
-    /// check (UTF-16 and NUL-separated text included).
     #[test]
     fn literal_check_skips_plain_text_and_keeps_utf16_tokens() {
         for text in ["change 1 0.123\n", "fn main() {}\n", "password = \"Xk9mQ2vL7pR4wZt8uY3n\"\n"] {
@@ -2579,12 +1944,6 @@ mod tests {
         assert!(!scan(b"x = 1\nkey AKIAIOSFODNN7EXAMPLE\n").is_empty());
     }
 
-    /// Adversarial pass, performance round 3: the literal check against
-    /// the full token search on adversarial pieces (case variants, split
-    /// and escaped prefixes, Unicode look-alikes, NUL padding), every
-    /// real token shape, NUL-stripped searches and windows with context
-    /// before `from` and overlap after `limit` (as the chunked passes
-    /// search them).
     #[test]
     fn token_literal_check_adversarial_windows() {
         let pieces: &[&[u8]] = &[
@@ -2613,7 +1972,6 @@ mod tests {
             for _ in 0..n {
                 text.extend_from_slice(pieces[(next() % pieces.len() as u64) as usize]);
             }
-            // NUL-padded variants, searched with the NULs removed.
             let stripped = round % 3 == 0;
             if stripped {
                 text.retain(|&b| b != 0);
@@ -2628,8 +1986,6 @@ mod tests {
             found += b.len();
         }
         assert!(found > 2000, "the inputs exercise the rules: {found} findings");
-        // UTF-16 (both orders) and UTF-32 files: the scan still finds every
-        // token kind through the NUL-stripped pass.
         for token in ["AKIAIOSFODNN7EXAMPLE", "ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789", "postgres://app:hunter2hunter2@db.example"] {
             let line = format!("value {token}\n");
             let le: Vec<u8> = line.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
@@ -2647,8 +2003,6 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-    /// A Vim-like swap file: a binary header block, then `text`'s lines
-    /// NUL-terminated, in file order or (as Vim stores them) last first.
     fn swap(text: &str, reversed: bool) -> Vec<u8> {
         let mut out = b"b0VIM 9.1".to_vec();
         out.resize(1024, 0);
@@ -2673,11 +2027,9 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
             let f = scan(&swap("x = 1\nDB_PASSWORD=Xk9mQ2vL7pR4wZt8\n", reversed));
             assert!(!f.is_empty(), "reversed: {reversed}");
         }
-        // A PEM header in binary data still needs key material after it.
         let f = scan(&swap("-----BEGIN RSA PRIVATE KEY-----\nPEM_read_bio\n", false));
         assert!(f.is_empty(), "{f:?}");
         assert!(scan(&swap("hello\nworld\n", true)).is_empty());
-        // Not NUL-separated text: code-like binary, and UTF-16.
         let mut bin: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         bin.extend_from_slice(b"short\0");
         assert!(nul_separated_lines(&bin).is_none());
@@ -2704,7 +2056,6 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
         assert!(!scan(b"x=AKIAIOSFODNN7EXAMPLE;").is_empty());
         assert!(scan(b"XAKIAIOSFODNN7EXAMPLE").is_empty(), "inside a longer upper-case word");
         assert!(scan(b"AKIAIOSFODNN7EXAMPLEXY").is_empty(), "too long for a key id");
-        // A real token right after a rejected look-alike is still found.
         assert!(!scan(b"task-0123456789abcdefghijABCDEFGHIJ_sk-0a9Zb8Yc7Xd6We5Vf4Ug3Th2Si1Rj0Qk").is_empty());
     }
 
@@ -2742,7 +2093,6 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
         ] {
             assert!(!plausible_value(v), "{}", String::from_utf8_lossy(v));
         }
-        // A sigil or template syntax inside a random value is no reference.
         for v in [&b"$Xk9mQ2vL7pR4wZt8"[..], b"@Xk9mQ2vL7pR4wZt8", b"Xk9m%(Q2vL7pR4wZt8", b"Xk9m${Q2v}L7pR4wZt8", b"qzvxkwprmtfhjlnb", b"%21Xk9mQ2vL7"] {
             assert!(plausible_value(v), "{}", String::from_utf8_lossy(v));
         }
@@ -2798,8 +2148,6 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
         assert!(glued_ok(b"S", b'N') && !glued_ok(b"PROD", b'N'));
     }
 
-    /// The cheap check before capture groups (`rejected_by_context`) only
-    /// rejects what `credential_key` rejects, over generated identifiers.
     #[test]
     fn context_rejection_agrees_with_the_key_check() {
         let parts = [
@@ -2895,7 +2243,6 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
         ] {
             assert!(expression(v), "{}", String::from_utf8_lossy(v));
         }
-        // Random passwords with brackets, and code that holds a literal.
         for v in [
             &b"Xk9(mQ2)vL7pR4wZt8"[..],
             b"q8Zr4XvT2mLpW9nB7kYd3HsJ",
@@ -2913,8 +2260,6 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
         assert!(json(b"{\"type\":\"string\"},") && json(b"[\"a\",\"b\"]") && !json(b"{\"type\""));
     }
 
-    /// The check before capture groups (`line_value_rejected`) only rejects
-    /// what the full check rejects, over generated lines.
     #[test]
     fn line_value_rejection_agrees_with_the_full_check() {
         let keys = ["password", "DB_PASSWORD", "apiKey", "secret_key", "_authToken", "MAPBOX_KEY", "db.password", "githubToken", "API_KEYS"];

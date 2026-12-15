@@ -1,22 +1,4 @@
-//! The project event stream: `GET /v1/projects/{p}/events` (milestone S18;
-//! `docs/HUB.md` §13.30; `docs/design/server/phase-4-agent-scale.md` §4.3,
-//! §5.4).
-//!
-//! Server-Sent Events (`text/event-stream`) telling a signed-in participant
-//! what happened to their landing submissions (`land.requeued`, `land.landed`,
-//! `land.conflict`, `land.rejected`) and when a branch moved (`main.moved`).
-//!
-//! **Guarantees:**
-//! * Every event is re-checked and projected for the receiver's current
-//!   [`View`](veil_core::hub::access::View) at delivery (`landing::seen`):
-//!   a branch move that collapsed for the viewer emits nothing, and a
-//!   conflict in a hidden path reports only `"conflicts with changes you
-//!   can't see"`, naming no hidden path, count or content.
-//! * Streams are bounded per person ([`MAX_STREAMS_PER_PERSON`]) and per
-//!   connection/device ([`MAX_STREAMS_PER_CONNECTION`]).
-//! * Each stream holds at most [`MAX_QUEUE_PER_STREAM`] frames and at most
-//!   [`MAX_BYTES_PER_STREAM`] bytes in memory; a slow or absent reader whose
-//!   queue overflows is evicted at once and its held memory freed to zero.
+//! The project event stream: `GET /v1/projects/{p}/events` (milestone S18; `docs/HUB.md` §13.30; `docs/design/server/phase-4-agent-scale.md` §4.3, §5.4).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -83,6 +65,7 @@ struct Subscriber {
     project_id: i64,
     project_name: String,
     person: Person,
+    session_hash: Option<String>,
     conn_key: (IpAddr, String),
     ticket: Option<String>,
     branch: Option<String>,
@@ -107,8 +90,7 @@ impl Subscriber {
 pub struct Events {
     next_id: AtomicU64,
     subscribers: Mutex<HashMap<u64, Arc<Subscriber>>>,
-    /// Subscribers indexed by `project_id` so `emit_*` only scans listeners on
-    /// the affected project (O(1) skip when none are listening).
+    /// Subscribers indexed by `project_id` so `emit_*` only scans listeners on the affected project (O(1) skip when none are listening).
     by_project: Mutex<HashMap<i64, Vec<Arc<Subscriber>>>>,
     per_person: Mutex<HashMap<i64, usize>>,
     per_conn: Mutex<HashMap<(IpAddr, String), usize>>,
@@ -137,24 +119,11 @@ impl Events {
     fn project_subscribers(&self, project_id: i64) -> Vec<Arc<Subscriber>> {
         self.by_project.lock().unwrap().get(&project_id).cloned().unwrap_or_default()
     }
-    /// Total number of active event streams on this server.
-    pub fn open_total(&self) -> usize {
-        self.subscribers.lock().unwrap().len()
-    }
-
-    /// Number of active event streams open for `person_id`.
-    pub fn open_for(&self, person_id: i64) -> usize {
-        self.per_person.lock().unwrap().get(&person_id).copied().unwrap_or(0)
-    }
-
-    /// Total bytes of unread event frames currently held in memory across all
-    /// open streams.
+    /// Total bytes of unread event frames currently held in memory across all open streams.
     pub fn held_bytes(&self) -> usize {
         self.total_bytes.load(Ordering::SeqCst)
     }
 
-    /// Remove subscriber `sub`, freeing its queued frames and decrementing its
-    /// per-person and per-connection counters once.
     fn evict(&self, sub: &Arc<Subscriber>) {
         self.subscribers.lock().unwrap().remove(&sub.id);
         {
@@ -199,9 +168,6 @@ impl Events {
         sub.wake.notify_waiters();
     }
 
-    /// Enqueue `frame` for `sub` without blocking; if `sub`'s bounded queue is
-    /// full or exceeds [`MAX_BYTES_PER_STREAM`], evict `sub` immediately so a
-    /// slow or absent reader never holds server memory.
     fn push_frame(&self, sub: &Arc<Subscriber>, frame: Bytes) {
         let len = frame.len();
         let overflow = {
@@ -280,11 +246,17 @@ pub async fn open(
             .as_ref()
             .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
             .filter(|v| !v.is_empty());
+        let session_hash = person
+            .agent
+            .as_ref()
+            .map(|a| a.session_hash.clone())
+            .or_else(crate::web::current_session_hash);
         let sub = Arc::new(Subscriber {
             id,
             project_id: project.id,
             project_name: project.name.clone(),
             person: person.clone(),
+            session_hash,
             conn_key,
             ticket: query.ticket.clone(),
             branch: query.branch.clone(),
@@ -302,8 +274,19 @@ pub async fn open(
         sub
     };
 
-    // If a specific ticket was requested and already has an outcome, enqueue
-    // it immediately so a caller subscribing after submit does not miss it.
+    struct SubGuard<'a> {
+        hub: &'a Arc<Hub>,
+        sub: Option<Arc<Subscriber>>,
+    }
+    impl Drop for SubGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(sub) = self.sub.take() {
+                self.hub.events.evict(&sub);
+            }
+        }
+    }
+    let mut guard = SubGuard { hub, sub: Some(sub) };
+
     if let Some(t) = &query.ticket {
         if let Ok(Some((branch, r))) = crate::landing::read(hub, project.id, person.id, t).await {
             if r.state != LandState::Queued {
@@ -314,9 +297,11 @@ pub async fn open(
                         LandState::Rejected => ("land.rejected", "rejected"),
                         LandState::Queued => ("land.queued", "queued"),
                     };
-                    if sub.wants_type(ev, st) {
-                        let frame = format_ticket_sse(ev, st, &branch, &seen);
-                        hub.events.push_frame(&sub, frame);
+                    if let Some(sub) = guard.sub.as_ref() {
+                        if sub.wants_type(ev, st) {
+                            let frame = format_ticket_sse(ev, st, &branch, &seen);
+                            hub.events.push_frame(sub, frame);
+                        }
                     }
                 }
             }
@@ -326,7 +311,7 @@ pub async fn open(
     crate::limits::leave_gates();
     let body = StreamBody {
         hub: hub.clone(),
-        sub,
+        sub: guard.sub.take().expect("sub guard"),
         initial: Some(Bytes::from_static(b": ready\n\n")),
         wait: None,
     };
@@ -397,9 +382,7 @@ fn format_ticket_sse(event_name: &str, state_name: &str, branch: &str, r: &LandR
     Bytes::from(format!("event: {event_name}\ndata: {data}\n\n"))
 }
 
-/// Emit a ticket lifecycle event (`land.requeued`, `land.landed`,
-/// `land.conflict`, `land.rejected`) to its submitter's active streams,
-/// re-checking and projecting `result` through the receiver's current view.
+/// Emit a ticket lifecycle event (`land.requeued`, `land.landed`, `land.conflict`, `land.rejected`) to its submitter's active streams, re-checking and projecting `result` through the receiver's current view.
 pub async fn emit_ticket(
     hub: &Arc<Hub>,
     project_id: i64,
@@ -420,38 +403,8 @@ pub async fn emit_ticket(
                 && s.wants_type(event_name, state_name)
         })
         .collect();
-    if subs.is_empty() {
-        return;
-    }
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        // Read current access epochs from the database before opening the
-        // subscriber's view so permission changes are seen at once and never
-        // poison the viewer cache with epoch 0.
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
-        let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
-            hub.events.evict(&sub);
-            continue;
-        };
-        if !project.participant(&viewer) {
-            hub.events.evict(&sub);
-            continue;
-        }
+        let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         let Ok(seen) = crate::landing::seen(hub, &project, &viewer, result.clone()).await else {
             continue;
         };
@@ -460,9 +413,57 @@ pub async fn emit_ticket(
     }
 }
 
-/// Emit `main.moved` to active streams on `project_id` whose viewer sees the
-/// branch tip change. If the batch only touched paths hidden from a viewer
-/// (their projected tip did not move), nothing is emitted to that viewer.
+async fn open_subscriber_caller(hub: &Arc<Hub>, project_id: i64, sub: &Arc<Subscriber>) -> Option<Caller> {
+    if let Some(a) = &sub.person.agent {
+        match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                hub.events.evict(sub);
+                return None;
+            }
+            Err(_) => return None,
+        }
+    } else if let Some(sh) = &sub.session_hash {
+        let now = veil_core::now_millis();
+        let alive: Option<i64> = sqlx::query_scalar(
+            "SELECT s.person_id FROM sessions s JOIN devices d ON d.id = s.device_id \
+             LEFT JOIN sessions par ON par.token_hash = s.parent_hash \
+             WHERE s.token_hash = $1 AND s.person_id = $2 AND s.expires_at > $3 \
+               AND d.removed_at IS NULL AND (s.parent_hash IS NULL OR par.expires_at > $3)",
+        )
+        .bind(sh)
+        .bind(sub.person.id)
+        .bind(now)
+        .fetch_optional(&hub.db)
+        .await
+        .ok()?;
+        if alive.is_none() {
+            hub.events.evict(sub);
+            return None;
+        }
+    }
+    let epochs = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await.ok()?;
+    Some(Caller { person: Some(sub.person.clone()), epochs })
+}
+
+async fn open_subscriber(
+    hub: &Arc<Hub>,
+    project_id: i64,
+    sub: &Arc<Subscriber>,
+) -> Option<(crate::perm::Project, crate::perm::Viewer)> {
+    let caller = open_subscriber_caller(hub, project_id, sub).await?;
+    let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
+        hub.events.evict(sub);
+        return None;
+    };
+    if !project.participant(&viewer) {
+        hub.events.evict(sub);
+        return None;
+    }
+    Some((project, viewer))
+}
+
+/// Emit `main.moved` to active streams on `project_id` whose viewer sees the branch tip change.
 pub async fn emit_moved(
     hub: &Arc<Hub>,
     project_id: i64,
@@ -471,56 +472,27 @@ pub async fn emit_moved(
     new_tip: ObjectId,
     snapshots: &[ObjectId],
 ) {
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| {
-                s.project_id == project_id
-                    && s.ticket.is_none()
-                    && s.branch.as_deref().is_none_or(|b| b == branch)
-                    && s.wants_type("main.moved", "moved")
-            })
-            .cloned()
-            .collect()
-    };
-    if subs.is_empty() {
-        return;
-    }
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type("main.moved", "moved"))
+        .collect();
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
-        let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
-            hub.events.evict(&sub);
-            continue;
-        };
-        if !project.participant(&viewer) {
-            hub.events.evict(&sub);
-            continue;
-        }
+        let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         let Ok(p_new) = crate::sync::projected(hub, &project, &viewer, new_tip).await else {
             continue;
         };
         let p_old = match old_tip {
-            Some(o) => crate::sync::projected(hub, &project, &viewer, o).await.ok(),
+            Some(o) => {
+                let Ok(po) = crate::sync::projected(hub, &project, &viewer, o).await else {
+                    continue;
+                };
+                Some(po)
+            }
             None => Some(crate::sync::root_snapshot_id()),
         };
         if p_old == Some(p_new) {
-            // The move is completely hidden from this viewer: emit nothing.
             continue;
         }
         let mut visible_snaps = Vec::new();
@@ -545,9 +517,7 @@ pub async fn emit_moved(
     }
 }
 
-/// Emit `check.requested` to active streams on `project_id` whose viewer can
-/// see the requested check (`can_see_check`) and where `real_snapshot` did not
-/// collapse into its parent's projection (`docs/VISIBILITY.md`, S20).
+/// Emit `check.requested` to active streams on `project_id` whose viewer can see the requested check (`can_see_check`) and where `real_snapshot` did not collapse into its parent's projection (`docs/VISIBILITY.md`, S20).
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_check_requested(
     hub: &Arc<Hub>,
@@ -559,47 +529,14 @@ pub async fn emit_check_requested(
     admin_only: bool,
     reason: &str,
 ) {
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| {
-                s.project_id == project_id
-                    && s.ticket.is_none()
-                    && s.branch.as_deref().is_none_or(|b| b == branch)
-                    && s.wants_type("check.requested", "requested")
-            })
-            .cloned()
-            .collect()
-    };
-    if subs.is_empty() {
-        return;
-    }
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type("check.requested", "requested"))
+        .collect();
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
-        let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
-            hub.events.evict(&sub);
-            continue;
-        };
-        if !project.participant(&viewer) {
-            hub.events.evict(&sub);
-            continue;
-        }
+        let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         if !crate::ci::can_see_check(&project, &viewer, session_paths, admin_only) {
             continue;
         }
@@ -612,14 +549,18 @@ pub async fn emit_check_requested(
         if (!viewer.admin || project.view(&viewer).is_narrowed())
             && real_snapshot != crate::sync::root_snapshot_id()
         {
-            let parent = crate::sync::blocking(hub, project.id, move |src| {
+            let Ok(parent) = crate::sync::blocking(hub, project.id, move |src| {
                 Ok(src.snapshot(&real_snapshot)?.parents.first().copied())
             })
             .await
-            .ok()
-            .flatten();
+            else {
+                continue;
+            };
             if let Some(p0) = parent {
-                if crate::sync::projected(hub, &project, &viewer, p0).await.ok() == Some(p_snap) {
+                let Ok(pp0) = crate::sync::projected(hub, &project, &viewer, p0).await else {
+                    continue;
+                };
+                if pp0 == p_snap {
                     continue;
                 }
             }
@@ -638,9 +579,7 @@ pub async fn emit_check_requested(
     }
 }
 
-/// Emit `reverted` (`event: reverted`) to active streams on `project_id` whose
-/// viewer sees the culprit and revert snapshots (`docs/VISIBILITY.md`, S20).
-/// The failing `check` name is included only if the viewer can see that check.
+/// Emit `reverted` (`event: reverted`) to active streams on `project_id` whose viewer sees the culprit and revert snapshots (`docs/VISIBILITY.md`, S20). The failing `check` name is included only if the viewer can see that check.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_reverted(
     hub: &Arc<Hub>,
@@ -653,93 +592,34 @@ pub async fn emit_reverted(
     session_paths: &[String],
     admin_only: bool,
 ) {
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| {
-                s.project_id == project_id
-                    && s.ticket.is_none()
-                    && s.branch.as_deref().is_none_or(|b| b == branch)
-                    && s.wants_type("reverted", "reverted")
-            })
-            .cloned()
-            .collect()
-    };
-    if subs.is_empty() {
-        return;
-    }
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type("reverted", "reverted"))
+        .collect();
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
-        let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
-            hub.events.evict(&sub);
-            continue;
-        };
-        if !project.participant(&viewer) {
-            hub.events.evict(&sub);
+        let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
+        if crate::embargo::is_withheld_from_viewer(hub, &project, &viewer, &culprit_real).await.unwrap_or(true) {
             continue;
         }
-        if crate::embargo::is_withheld_from_viewer(hub, &project, &viewer, &culprit_real).await.unwrap_or(true)
-            || crate::embargo::is_withheld_from_viewer(hub, &project, &viewer, &revert_real).await.unwrap_or(true)
-        {
-            continue;
-        }
+        let Some(p_revert) = visible_event_snapshot(hub, &project, &viewer, revert_real).await else { continue };
         let Ok(p_culprit) = crate::sync::projected(hub, &project, &viewer, culprit_real).await else {
             continue;
         };
-        let Ok(p_revert) = crate::sync::projected(hub, &project, &viewer, revert_real).await else {
-            continue;
-        };
         if !viewer.admin || project.view(&viewer).is_narrowed() {
-            let (policy_text, bindings, v) = (project.policy_text.clone(), project.bindings.clone(), viewer.clone());
-            let (c_parent, r_parent, touches_visible) = crate::sync::blocking(hub, project.id, move |src| {
-                let cs = src.snapshot(&culprit_real)?;
-                let rs = src.snapshot(&revert_real)?;
-                let cp = cs.parents.first().copied();
-                let rp = rs.parents.first().copied();
-                let p = crate::perm::Project {
-                    id: src.project,
-                    name: String::new(),
-                    default_branch: String::new(),
-                    policy: veil_core::hub::access::AccessPolicy::parse(&policy_text),
-                    policy_text,
-                    bindings,
-                };
-                let view = p.view(&v);
-                let step = match rp {
-                    Some(rp0) => crate::landing::edits::edit_set(src, rs.tree, src.snapshot(&rp0)?.tree)?,
-                    None => Vec::new(),
-                };
-                let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));
-                Ok((cp, rp, vis))
+            let Ok(c_parent) = crate::sync::blocking(hub, project.id, move |src| {
+                Ok(src.snapshot(&culprit_real)?.parents.first().copied())
             })
             .await
-            .unwrap_or((None, None, false));
-            if !touches_visible {
+            else {
                 continue;
-            }
+            };
             if let Some(cp0) = c_parent {
-                if crate::sync::projected(hub, &project, &viewer, cp0).await.ok() == Some(p_culprit) {
+                let Ok(p_cp0) = crate::sync::projected(hub, &project, &viewer, cp0).await else {
                     continue;
-                }
-            }
-            if let Some(rp0) = r_parent {
-                if crate::sync::projected(hub, &project, &viewer, rp0).await.ok() == Some(p_revert) {
+                };
+                if p_cp0 == p_culprit {
                     continue;
                 }
             }
@@ -761,40 +641,17 @@ pub async fn emit_reverted(
     }
 }
 
-/// Emit a PR lifecycle event (`pr.opened`, `pr.revision`, `pr.comment`,
-/// `pr.review`, `pr.closed`, `pr.landed`) only to subscribers whose fresh
-/// [`crate::prs::visible`] check succeeds (enforcing visibility classes,
-/// unreleased embargoes, and S11 agent narrowing).
+/// Emit a PR lifecycle event (`pr.opened`, `pr.revision`, `pr.comment`, `pr.review`, `pr.closed`, `pr.landed`) only to subscribers whose fresh [`crate::prs::visible`] check succeeds (enforcing visibility classes, unreleased embargoes, and S11 agent narrowing).
 pub async fn emit_pr(hub: &Arc<Hub>, project_id: i64, pr_id: &str, event_name: &str) {
     let state_name = event_name.strip_prefix("pr.").unwrap_or(event_name);
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| s.project_id == project_id && s.ticket.is_none() && s.wants_type(event_name, state_name))
-            .cloned()
-            .collect()
-    };
-    if subs.is_empty() {
-        return;
-    }
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| s.ticket.is_none() && s.wants_type(event_name, state_name))
+        .collect();
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
+        let Some(caller) = open_subscriber_caller(hub, project_id, &sub).await else { continue };
         let Ok(ask) = crate::query::Ask::open(hub, &sub.project_name, &caller).await else {
             hub.events.evict(&sub);
             continue;
@@ -809,13 +666,20 @@ pub async fn emit_pr(hub: &Arc<Hub>, project_id: i64, pr_id: &str, event_name: &
         if sub.branch.as_deref().is_some_and(|b| b != pr.target) {
             continue;
         }
+        let Ok((_, _, vn)) = crate::prs::viewer_revisions(hub, &ask, &pr.id, &pr.embargo).await else {
+            continue;
+        };
+        let viewer_rev = vn.get(&pr.revision).copied().unwrap_or(1);
+        if event_name == "pr.revision" && pr.revision > 1 && vn.get(&(pr.revision - 1)) == Some(&viewer_rev) {
+            continue;
+        }
         let mut obj = serde_json::Map::new();
         obj.insert("event".into(), serde_json::Value::String(event_name.into()));
         obj.insert("id".into(), serde_json::Value::String(pr.id));
         obj.insert("title".into(), serde_json::Value::String(pr.title));
         obj.insert("state".into(), serde_json::Value::String(pr.state));
         obj.insert("target".into(), serde_json::Value::String(pr.target));
-        obj.insert("revision".into(), serde_json::json!(pr.revision));
+        obj.insert("revision".into(), serde_json::json!(viewer_rev));
         if !pr.embargo.is_empty() {
             obj.insert("embargo".into(), serde_json::Value::String(pr.embargo));
         }
@@ -825,16 +689,14 @@ pub async fn emit_pr(hub: &Arc<Hub>, project_id: i64, pr_id: &str, event_name: &
     }
 }
 
-/// Emit `embargo.released` to active streams of members of that embargo's
-/// groups and project admins.
+/// Emit `embargo.released` to active streams of members of that embargo's groups and project admins.
 pub async fn emit_embargo_released(hub: &Arc<Hub>, project_id: i64, embargo_id: &str) {
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| s.project_id == project_id && s.ticket.is_none() && s.wants_type("embargo.released", "released"))
-            .cloned()
-            .collect()
-    };
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| s.ticket.is_none() && s.wants_type("embargo.released", "released"))
+        .collect();
     if subs.is_empty() {
         return;
     }
@@ -849,31 +711,7 @@ pub async fn emit_embargo_released(hub: &Arc<Hub>, project_id: i64, embargo_id: 
     .flatten()
     .unwrap_or_default();
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
-        let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
-            hub.events.evict(&sub);
-            continue;
-        };
-        if !project.participant(&viewer) {
-            hub.events.evict(&sub);
-            continue;
-        }
+        let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         if !crate::embargo::can_see_groups(hub, &project, &viewer, &groups).await.unwrap_or(false) {
             continue;
         }
@@ -887,9 +725,6 @@ pub async fn emit_embargo_released(hub: &Arc<Hub>, project_id: i64, embargo_id: 
     }
 }
 
-/// Visible projection of `real` for `viewer` (non-withheld, touches at least
-/// one path readable within `viewer`'s narrowing, and did not collapse into
-/// its first parent's projection).
 async fn visible_event_snapshot(
     hub: &Arc<Hub>,
     project: &crate::perm::Project,
@@ -904,21 +739,13 @@ async fn visible_event_snapshot(
     }
     let p_snap = crate::sync::projected(hub, project, viewer, real).await.ok()?;
     if !viewer.admin || project.view(viewer).is_narrowed() {
-        let (policy_text, bindings, v) = (project.policy_text.clone(), project.bindings.clone(), viewer.clone());
+        let (p, v) = (project.clone(), viewer.clone());
         let (parent, touches_visible) = crate::sync::blocking(hub, project.id, move |src| {
             let s = src.snapshot(&real)?;
             let Some(p0) = s.parents.first().copied() else {
                 return Ok((None, false));
             };
             let ps = src.snapshot(&p0)?;
-            let p = crate::perm::Project {
-                id: src.project,
-                name: String::new(),
-                default_branch: String::new(),
-                policy: veil_core::hub::access::AccessPolicy::parse(&policy_text),
-                policy_text,
-                bindings,
-            };
             let view = p.view(&v);
             let step = crate::landing::edits::edit_set(src, s.tree, ps.tree)?;
             let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));
@@ -930,7 +757,10 @@ async fn visible_event_snapshot(
             return None;
         }
         if let Some(p0) = parent {
-            if crate::sync::projected(hub, project, viewer, p0).await.ok() == Some(p_snap) {
+            let Ok(pp0) = crate::sync::projected(hub, project, viewer, p0).await else {
+                return None;
+            };
+            if pp0 == p_snap {
                 return None;
             }
         }
@@ -938,9 +768,7 @@ async fn visible_event_snapshot(
     Some(p_snap)
 }
 
-/// Emit `bisect.needs_person` (`state: "needs a person"`) when bisect names a
-/// server-made revert (`culprit_real`) of `original_real` as the culprit and
-/// stops without reverting (BUG-1884), filtered per viewer (`docs/VISIBILITY.md`).
+/// Emit `bisect.needs_person` (`state: "needs a person"`) when bisect names a server-made revert (`culprit_real`) of `original_real` as the culprit and stops without reverting (BUG-1884), filtered per viewer (`docs/VISIBILITY.md`).
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_needs_person(
     hub: &Arc<Hub>,
@@ -954,48 +782,18 @@ pub async fn emit_needs_person(
     session_paths: &[String],
     admin_only: bool,
 ) {
-    let subs: Vec<Arc<Subscriber>> = {
-        let map = hub.events.subscribers.lock().unwrap();
-        map.values()
-            .filter(|s| {
-                s.project_id == project_id
-                    && s.ticket.is_none()
-                    && s.branch.as_deref().is_none_or(|b| b == branch)
-                    && (s.wants_type("bisect.needs_person", "needs a person")
-                        || s.wants_type("needs_person", "bisect"))
-            })
-            .cloned()
-            .collect()
-    };
-    if subs.is_empty() {
-        return;
-    }
+    let subs: Vec<Arc<Subscriber>> = hub
+        .events
+        .project_subscribers(project_id)
+        .into_iter()
+        .filter(|s| {
+            s.ticket.is_none()
+                && s.branch.as_deref().is_none_or(|b| b == branch)
+                && (s.wants_type("bisect.needs_person", "needs a person") || s.wants_type("needs_person", "bisect"))
+        })
+        .collect();
     for sub in subs {
-        if let Some(a) = &sub.person.agent {
-            match crate::auth::load_agent_session(&hub.db, &a.session_hash, sub.person.id, project_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    hub.events.evict(&sub);
-                    continue;
-                }
-                Err(_) => continue,
-            }
-        }
-        let Ok(epochs) = crate::caches::read_epochs(&hub.db, sub.person.id, Some(project_id)).await else {
-            continue;
-        };
-        let caller = Caller {
-            person: Some(sub.person.clone()),
-            epochs,
-        };
-        let Ok((project, viewer)) = crate::perm::open(hub, &sub.project_name, &caller).await else {
-            hub.events.evict(&sub);
-            continue;
-        };
-        if !project.participant(&viewer) {
-            hub.events.evict(&sub);
-            continue;
-        }
+        let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         let p_culprit = visible_event_snapshot(hub, &project, &viewer, culprit_real).await;
         let p_original = visible_event_snapshot(hub, &project, &viewer, original_real).await;
         if p_culprit.is_none() && p_original.is_none() {
@@ -1077,8 +875,6 @@ impl hyper::body::Body for StreamBody {
                     this.wait = None;
                 }
                 Poll::Pending => {
-                    // Re-check once after registering the waker so a notification
-                    // between unlocking `queue` and polling `notified` is never missed.
                     let mut q = this.sub.queue.lock().unwrap();
                     if let Some(bytes) = q.frames.pop_front() {
                         let len = bytes.len();

@@ -1,6 +1,4 @@
-//! Running `vl` as a child process: wall time, CPU time and peak RSS (from
-//! `wait4`'s `rusage`, the child's own `ru_maxrss`), optionally under
-//! `strace` for the walk and lock analysis (see `trace.rs`).
+//! Running `vl` as a child process: wall time, CPU time and peak RSS (from `wait4`'s `rusage`, the child's own `ru_maxrss`), optionally under `strace` for the walk and lock analysis (see `trace.rs`).
 
 use std::{
     os::unix::process::ExitStatusExt,
@@ -15,8 +13,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 
-/// Set by SIGINT/SIGTERM: the harness stops after the current command and
-/// cleans up.
+/// Set by SIGINT/SIGTERM: the harness stops after the current command and cleans up.
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -38,8 +35,7 @@ pub fn check_stop() -> Result<()> {
     Ok(())
 }
 
-/// The syscalls the analysis needs: object opens, lock creation (link or
-/// `O_EXCL`) and release.
+/// The syscalls the analysis needs: object opens, lock creation (link or `O_EXCL`) and release.
 pub const STRACE_SYSCALLS: &str = "openat,openat2,open,linkat,link,unlinkat,unlink";
 
 /// Where a command's environment comes from.
@@ -63,8 +59,7 @@ pub struct Outcome {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
-    /// Bytes written to stdout (it is kept on disk, not in memory, when
-    /// large).
+    /// Bytes written to stdout (it is kept on disk, not in memory, when large).
     pub stdout_bytes: u64,
     /// The trace file, when run under strace.
     pub trace: Option<PathBuf>,
@@ -85,8 +80,6 @@ impl VlEnv {
             .env("VEIL_USER", "bench")
             .env("TMPDIR", &self.tmp)
             .env("NO_COLOR", "1")
-            // No background maintenance inside the benchmark: it measures
-            // `vl gc` and `vl gc --auto` as cases of their own.
             .env("VEIL_GC_AUTO", "0")
             .stdin(Stdio::null());
         c
@@ -101,8 +94,7 @@ impl VlEnv {
         self.run_full(cwd, args, strace, env, None)
     }
 
-    /// [`VlEnv::run_with`], killing the command after `timeout`
-    /// (`code` is then 137).
+    /// [`VlEnv::run_with`], killing the command after `timeout` (`code` is then 137).
     pub fn run_full(&self, cwd: &Path, args: &[&str], strace: bool, env: &[(&str, &str)], timeout: Option<Duration>) -> Result<Outcome> {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let out_path = self.logs.join(format!("{n}.out"));
@@ -177,8 +169,6 @@ pub fn spawn_measured(cmd: &mut Command, timeout: Option<Duration>) -> Result<Ou
     let t = Instant::now();
     let child = cmd.spawn()?;
     let pid = child.id() as libc::pid_t;
-    // The watchdog kills only under `reaped`'s lock, and the pid is reaped
-    // only after `reaped` is set under it: it never signals a reused pid.
     let reaped = Arc::new(std::sync::Mutex::new(false));
     if let Some(limit) = timeout {
         let reaped = reaped.clone();
@@ -198,8 +188,6 @@ pub fn spawn_measured(cmd: &mut Command, timeout: Option<Duration>) -> Result<Ou
             }
         });
     }
-    // Wait for the exit without reaping, then reap with `wait4` for the
-    // rusage.
     loop {
         // SAFETY: `siginfo_t` is plain old data, filled in by the call.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -220,7 +208,6 @@ pub fn spawn_measured(cmd: &mut Command, timeout: Option<Duration>) -> Result<Ou
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
         // SAFETY: we own `pid` (our child, not yet reaped: `child` is never
-        // waited on through std).
         let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
         if r == pid {
             break;
@@ -240,7 +227,6 @@ pub fn spawn_measured(cmd: &mut Command, timeout: Option<Duration>) -> Result<Ou
         secs,
         user_secs: tv(ru.ru_utime),
         sys_secs: tv(ru.ru_stime),
-        // Linux reports kilobytes.
         maxrss_kib: ru.ru_maxrss as u64,
         code,
         ..Outcome::default()
@@ -280,25 +266,20 @@ pub fn du(p: &Path) -> (u64, u64) {
     (bytes, files)
 }
 
-/// Remove a directory tree the harness created (always under the bench
-/// directory: refuses anything else).
+/// Remove a directory tree the harness created (always under the bench directory: refuses anything else).
 pub fn remove_tree(p: &Path, bench_root: &Path) -> Result<()> {
     let dotdot = p.components().any(|c| matches!(c, std::path::Component::ParentDir));
     if dotdot || !p.starts_with(bench_root) || p == bench_root {
         return Err(anyhow!("refusing to remove {} (outside {})", p.display(), bench_root.display()));
     }
     if p.exists() {
-        // Sandboxes may hold read-only directories.
         let _ = Command::new("chmod").arg("-R").arg("u+w").arg(p).status();
         std::fs::remove_dir_all(p).with_context(|| format!("remove {}", p.display()))?;
     }
     Ok(())
 }
 
-/// This process's peak RSS (VmHWM, KiB). A child spawned with vfork and
-/// exec starts its `ru_maxrss` at this value (Linux keeps the high-water
-/// mark of the mm it replaces at exec), so no measured RSS can read below
-/// it: the report states it as the floor.
+/// This process's peak RSS (VmHWM, KiB). A child spawned with vfork and exec starts its `ru_maxrss` at this value (Linux keeps the high-water mark of the mm it replaces at exec), so no measured RSS can read below it: the report states it as the floor.
 pub fn own_hwm_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()

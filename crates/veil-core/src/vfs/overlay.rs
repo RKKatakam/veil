@@ -11,15 +11,6 @@ use crate::{
 };
 
 /// Copy-on-write layer over an immutable lower backend.
-///
-/// Reads fall through to `lower` unless the path was written (lives in the
-/// in-memory `upper`) or deleted (recorded as a whiteout). The lower layer is
-/// never modified, so many overlays can share one base snapshot — this is how
-/// Veil spins up agent workspaces in microseconds without copying files.
-///
-/// The upper layer is a [`MemoryBackend`] by default; [`OverlayBackend::with_upper`]
-/// takes any backend instead (a `vl ws mount` keeps its upper layer on disk,
-/// so edits survive a crash of the mount).
 #[derive(Debug)]
 pub struct OverlayBackend {
     lower: Arc<dyn StorageBackend>,
@@ -39,9 +30,7 @@ impl OverlayBackend {
         Self::with_upper(lower, Arc::new(MemoryBackend::new()), [])
     }
 
-    /// An overlay whose upper layer is `upper` (which must not be written
-    /// by anyone else meanwhile) and whose lower layer is already hidden at
-    /// `whiteouts`: reopening an overlay that was persisted.
+    /// An overlay whose upper layer is `upper` (which must not be written by anyone else meanwhile) and whose lower layer is already hidden at `whiteouts`: reopening an overlay that was persisted.
     pub fn with_upper(
         lower: Arc<dyn StorageBackend>,
         upper: Arc<dyn StorageBackend>,
@@ -68,14 +57,12 @@ impl OverlayBackend {
         self.whiteouts.read().unwrap().iter().cloned().collect()
     }
 
-    /// Is `path` hidden from the lower layer, by a whiteout on it or on
-    /// one of its ancestors?
+    /// Is `path` hidden from the lower layer, by a whiteout on it or on one of its ancestors?
     pub fn is_whited_out(&self, path: &VPath) -> bool {
         self.hidden(path)
     }
 
-    /// Stop hiding the lower layer at `path` (only that whiteout; one on an
-    /// ancestor still hides it).
+    /// Stop hiding the lower layer at `path` (only that whiteout; one on an ancestor still hides it).
     pub fn remove_whiteout(&self, path: &VPath) -> bool {
         self.whiteouts.write().unwrap().remove(path)
     }
@@ -87,7 +74,6 @@ impl OverlayBackend {
         }
     }
 
-    /// Does the upper layer hold `path` or anything below it?
     fn upper_has_any_under(&self, path: &VPath) -> bool {
         if path.is_root() {
             return self.upper.list_dir(path).is_ok_and(|l| !l.is_empty());
@@ -95,7 +81,6 @@ impl OverlayBackend {
         self.upper.metadata(path).is_ok_and(|m| m.is_some())
     }
 
-    /// Is `path` hidden from the lower layer by a whiteout on it or an ancestor?
     fn hidden(&self, path: &VPath) -> bool {
         let w = self.whiteouts.read().unwrap();
         if w.is_empty() {
@@ -124,10 +109,6 @@ impl OverlayBackend {
         self.lower.metadata(path)
     }
 
-    /// Make sure every ancestor of `path` can be a directory in the merged
-    /// view. A *file* in the way is an error, exactly as on every other
-    /// backend: silently whiting it out would delete it from the snapshot
-    /// (e.g. an agent's `mkdir -p a` where `a` is a file).
     fn check_parents(&self, path: &VPath) -> Result<()> {
         for anc in path.ancestors() {
             let kind = match self.upper.metadata(&anc)? {
@@ -136,7 +117,6 @@ impl OverlayBackend {
             };
             match kind {
                 Some(NodeKind::File) => return Err(VeilError::InvalidPath(format!("{anc} is a file, not a directory"))),
-                // Never written through.
                 Some(NodeKind::Symlink) => {
                     return Err(VeilError::InvalidPath(format!("refusing to write below {anc}: it is a symbolic link")))
                 }
@@ -158,7 +138,6 @@ impl StorageBackend for OverlayBackend {
                 NodeKind::File => self.upper.read(path),
                 NodeKind::Dir if !path.is_root() => Err(VeilError::InvalidPath(format!("{path} is a directory"))),
                 NodeKind::Dir => self.lower.read(path),
-                // A link written over a lower file: never the file's bytes.
                 NodeKind::Symlink => Err(VeilError::NotFound(path.to_string())),
             };
         }
@@ -223,7 +202,6 @@ impl StorageBackend for OverlayBackend {
         self.check_parents(path)?;
         let existed_upper = self.upper.metadata(path)?.is_some();
         self.upper.write(path, data)?;
-        // Preserve the executable bit of a lower-layer file being replaced.
         if !existed_upper {
             if let Some(m) = lower {
                 if m.executable {
@@ -322,15 +300,11 @@ impl StorageBackend for OverlayBackend {
                 None => self.lower_meta(path)?,
             }
         };
-        // Upper and lower stamps come from unrelated clocks, so the merged
-        // view reports none (and `stat_clock` stays `None`): overlays rely on
-        // `known_id` hints instead of a stat cache.
         Ok(m.map(|m| Metadata::unstamped(m.kind, m.len, m.executable)))
     }
 
     fn set_executable(&self, path: &VPath, executable: bool) -> Result<()> {
         if self.upper.metadata(path)?.is_none() {
-            // copy up
             let data = self.read(path)?;
             self.check_parents(path)?;
             self.upper.write(path, &data)?;
@@ -371,8 +345,6 @@ mod tests {
         let a: Vec<_> = o.list_dir(&p("a")).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(a, vec!["x"]);
 
-        // a lower file is never silently replaced by a directory (as on
-        // every other backend); remove it first to make the swap explicit
         assert!(o.write(&p("b/inner"), b"5").is_err());
         assert!(o.create_dir_all(&p("b")).is_err());
         assert!(o.create_dir_all(&p("b/inner")).is_err());
@@ -382,7 +354,6 @@ mod tests {
         assert_eq!(o.metadata(&p("b")).unwrap().unwrap().kind, NodeKind::Dir);
         assert_eq!(o.read(&p("b/inner")).unwrap(), b"5");
 
-        // whiteout a dir then recreate a file inside it: old siblings stay hidden
         o.remove_dir_all(&p("a")).unwrap();
         o.write(&p("a/z"), b"6").unwrap();
         let a: Vec<_> = o.list_dir(&p("a")).unwrap().into_iter().map(|e| e.name).collect();

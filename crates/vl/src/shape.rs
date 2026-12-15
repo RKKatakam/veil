@@ -1,6 +1,4 @@
-//! `vl split` and `vl squash` on the command line: arguments to an
-//! `api::shape::Choice`, the interactive picker on standard input and
-//! standard error, and the text output.
+//! `vl split` and `vl squash` on the command line: arguments to an `api::shape::Choice`, the interactive picker on standard input and standard error, and the text output.
 
 use std::io::IsTerminal;
 
@@ -32,8 +30,6 @@ fn choice(ctx: &Ctx, paths: &[String], pick: &PickArgs) -> Result<Choice> {
     Ok(c)
 }
 
-/// The picker on standard input (a terminal or a pipe of answers) and
-/// standard error.
 fn interactive(purpose: Purpose) -> impl FnMut(&[Unit], &[VPath]) -> Result<Selection> {
     move |units, only| {
         let color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();

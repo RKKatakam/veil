@@ -1,40 +1,4 @@
-//! Rate limits, request bodies and answers under a budget, per-project
-//! bulkheads, load shedding and health metrics (milestone S24, part A;
-//! `docs/HUB.md` §13.25; design `docs/design/server/phase-4-agent-scale.md`
-//! §4.11). All in each server's memory: no database work per request but
-//! the session lookup a route would make anyway.
-//!
-//! [`admit`] runs before every route, in this order:
-//!
-//! 1. **Who** the request counts against ([`bucket::Key`]): the device of a
-//!    session this server knows, or finds (looked up once, as the route
-//!    would, the lookup itself under the address's own rate of lookups); of
-//!    a read grant whose signature verifies (the object routes); anyone
-//!    else by address. A request a regional cache forwards (with the
-//!    caches' token) counts against the device of the grant it carries, or
-//!    the address of the cache's client, never the cache's.
-//! 2. **Rate** ([`bucket`]): a token from the device's or the address's
-//!    buckets, else `429 rate_limited` with `retry_after_ms`, naming
-//!    nothing. A signed-in request, under a session or a grant, also pays
-//!    its person's umbrella, and their address's bucket — `Limits::newcomers`
-//!    for people nobody else vouches for (BUG-1890), or `Limits::vouched_addresses`
-//!    for people vouched for (BUG-1892), so mutual vouching cannot multiply one
-//!    address's rate while unvouched sign-ups cannot drain vouched teammates.
-//! 3. **The body** ([`body`]): read under a share of the memory budget that
-//!    grows as it arrives, at a minimum rate.
-//! 4. **Bulkheads** ([`gate`]): a place in the project's gate, for callers
-//!    this server already knows can see the project, then in the server's,
-//!    landings first and search last, else `503 busy` with
-//!    `retry_after_ms`.
-//! 5. The route, its counts added to its project's [`health`], and its
-//!    answer under the answers' budget ([`answers`]).
-//!
-//! The connection cap, the per-address share of it ([`Connections`]), the
-//! idle limit and the answer's time limit are the listener's
-//! (`crate::serve`). Landing limits (outstanding landings per agent
-//! session, the fair share of a batch) come with the landing service
-//! (S17), and per agent session buckets with S11: each agent session at
-//! [`Settings::device`]'s rate, under a per-person bucket of ten times it.
+//! Rate limits, request bodies and answers under a budget, per-project bulkheads, load shedding and health metrics (milestone S24, part A; `docs/HUB.md` §13.25; design `docs/design/server/phase-4-agent-scale.md` §4.11). All in each server's memory: no database work per request but the session lookup a route would make anyway.
 
 pub mod answers;
 pub mod body;
@@ -72,27 +36,21 @@ use gate::Class;
 pub struct Settings {
     /// Per signed-in device (and, with S11, per agent session).
     pub device: Rate,
-    /// Per address, for requests without a session: anonymous reads of
-    /// `public` folders, sign-in.
+    /// Per address, for requests without a session: anonymous reads of `public` folders, sign-in.
     pub anonymous: Rate,
-    /// Most connections open at once; an address (an IPv4 address, an IPv6
-    /// /56) has at most an eighth of them.
+    /// Most connections open at once; an address (an IPv4 address, an IPv6 /56) has at most an eighth of them.
     pub max_connections: usize,
-    /// Most bytes of request bodies held at once, and as many of answers
-    /// being written.
+    /// Most bytes of request bodies held at once, and as many of answers being written.
     pub request_memory: u64,
     /// Most queued landings waiting at once for one agent session.
     pub max_session_outstanding: usize,
     /// Most queued landings waiting at once for one person.
     pub max_person_outstanding: usize,
-    /// Most landings that may be due to land before a new one on a branch
-    /// (`pressure`): past it the submit is told to come back.
+    /// Most landings that may be due to land before a new one on a branch (`pressure`): past it the submit is told to come back.
     pub max_branch_waiting: usize,
 }
 
 impl Default for Settings {
-    /// The owner's defaults (S24 cycle 1, BUG-1339): a device runs one
-    /// person's agents (about 18 requests a commit, push and pull).
     fn default() -> Settings {
         Settings {
             device: Rate { per_second: 200, per_hour: 50_000 },
@@ -110,26 +68,16 @@ impl Default for Settings {
 #[derive(Clone, Copy, Debug)]
 pub struct Peer(pub IpAddr);
 
-/// The address a request counts against, set on each request by [`admit`]:
-/// the anonymous rate's key (an IPv4 address or an IPv6 /64; behind a
-/// regional cache, its client's). A route that stores something for a
-/// request without a session bounds it by this (BUG-1902).
+/// The address a request counts against, set on each request by [`admit`]: the anonymous rate's key (an IPv4 address or an IPv6 /64; behind a regional cache, its client's). A route that stores something for a request without a session bounds it by this (BUG-1902).
 #[derive(Clone, Copy, Debug)]
 pub struct Address(pub u128);
 
-/// The header a regional cache's listener sets to its client's address (it
-/// replaces any the client sent); the server believes it only beside the
-/// caches' token (BUG-1332).
+/// The header a regional cache's listener sets to its client's address (it replaces any the client sent); the server believes it only beside the caches' token (BUG-1332).
 pub const CLIENT_ADDRESS: &str = "veil-client-address";
 
-/// How long an address that sent the caches' token counts as a regional
-/// cache's for the per-address connection share.
 const TRUSTED_FOR: Duration = Duration::from_secs(300);
 
-/// Connections open per address ([`Key::ip`]: an IPv4 address, an IPv6
-/// /56, BUG-1336, BUG-1891), for the listener: at most an eighth of the cap from one,
-/// except a regional cache's (an address that sent the caches' token in the
-/// last 5 minutes), which serves many clients.
+/// Connections open per address ([`Key::ip`]: an IPv4 address, an IPv6 /56, BUG-1336, BUG-1891), for the listener: at most an eighth of the cap from one, except a regional cache's (an address that sent the caches' token in the last 5 minutes), which serves many clients.
 pub struct Connections {
     most: usize,
     open: Mutex<HashMap<Key, usize>>,
@@ -179,28 +127,16 @@ impl Drop for Slot {
 pub struct Limits {
     pub settings: Settings,
     devices: Buckets,
-    /// Per-person umbrella bucket at ten times [`Settings::device`]'s rate
-    /// (`docs/HUB.md` §13.25, §13.32).
+    /// Per-person umbrella bucket at ten times [`Settings::device`]'s rate (`docs/HUB.md` §13.25, §13.32).
     people: Buckets,
     addresses: Buckets,
-    /// The signed-in people behind one address whom nobody else vouches
-    /// for ([`vouched`]), together: one person's umbrella, so signing up
-    /// again and again from one address gains nothing (BUG-1890).
+    /// The signed-in people behind one address whom nobody else vouches for ([`vouched`]), together: one person's umbrella, so signing up again and again from one address gains nothing (BUG-1890).
     newcomers: Buckets,
-    /// The signed-in people behind one address whom a project vouches
-    /// for ([`vouched`]), together: one person's umbrella, separate from
-    /// [`Self::newcomers`] so unvouched sign-ups from the same address
-    /// cannot starve vouched teammates behind a NAT (BUG-1890), while
-    /// mutually-vouching sign-ups from one address still stay within one
-    /// person's umbrella rate (BUG-1892).
+    /// The signed-in people behind one address whom a project vouches for ([`vouched`]), together: one person's umbrella, separate from [`Self::newcomers`] so unvouched sign-ups from the same address cannot starve vouched teammates behind a NAT (BUG-1890), while mutually-vouching sign-ups from one address still stay within one person's umbrella rate (BUG-1892).
     vouched_addresses: Buckets,
-    /// Session lookups per address (tokens this server does not know yet),
-    /// at the device rate: a restarted server's people behind one address
-    /// are looked up, made-up tokens are not looked up past it (BUG-1338).
+    /// Session lookups per address (tokens this server does not know yet), at the device rate: a restarted server's people behind one address are looked up, made-up tokens are not looked up past it (BUG-1338).
     lookups: Buckets,
-    /// Per-tenant rate umbrella (checked when a cached project's tenant has
-    /// a configured `max_rate_per_second`, so one noisy tenant cannot exhaust
-    /// shared capacity for neighbors).
+    /// Per-tenant rate umbrella (checked when a cached project's tenant has a configured `max_rate_per_second`, so one noisy tenant cannot exhaust shared capacity for neighbors).
     pub tenants: Buckets,
     pub bodies: body::Pools,
     pub answers: Arc<answers::Answers>,
@@ -212,10 +148,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// With `db_connections` for requests: a project runs at most three
-    /// quarters of them at once (one flooded project leaves the others a
-    /// quarter), the server at most twice as many requests as it has
-    /// connections.
+    /// With `db_connections` for requests: a project runs at most three quarters of them at once (one flooded project leaves the others a quarter), the server at most twice as many requests as it has connections.
     pub fn new(settings: Settings, db_connections: u32) -> Limits {
         let n = db_connections.max(2) as usize;
         let person_rate = Rate {
@@ -248,9 +181,7 @@ impl Limits {
         self.server.load().1 > 0
     }
 
-    /// What derive work waits for (the second to be shed, design §4.11):
-    /// while the server is overloaded, at most [`DERIVE_PAUSE`] a run, so
-    /// derivation always progresses and only lags.
+    /// What derive work waits for (the second to be shed, design §4.11): while the server is overloaded, at most [`DERIVE_PAUSE`] a run, so derivation always progresses and only lags.
     pub async fn derive_turn(&self) {
         let until = tokio::time::Instant::now() + DERIVE_PAUSE;
         while self.overloaded() && tokio::time::Instant::now() < until {
@@ -258,8 +189,7 @@ impl Limits {
         }
     }
 
-    /// Requests running and waiting in the server's gate, and in a
-    /// project's (for tests).
+    /// Requests running and waiting in the server's gate, and in a project's (for tests).
     pub fn load(&self, project: Option<&str>) -> (usize, usize) {
         match project {
             Some(p) => self.projects.load(&gate::Key::Project(p.to_string())),
@@ -278,30 +208,20 @@ pub const DERIVE_PAUSE: Duration = Duration::from_secs(10);
 
 type Places = Arc<Mutex<Option<(Option<gate::Place>, gate::Place)>>>;
 
-/// Every task-local value a request carries: kept in one struct so
-/// [`in_request`] clones all of them together and a newly added field cannot
-/// be missed across `tokio::spawn` (BUG-1668, BUG-1863).
+/// Every task-local value a request carries: kept in one struct so [`in_request`] clones all of them together and a newly added field cannot be missed across `tokio::spawn` (BUG-1668, BUG-1863).
 #[derive(Clone, Default)]
 pub(crate) struct RequestLocals {
-    /// Set when a [`crate::db::transaction`] of the current request attempt
-    /// committed (or tried to): from then on [`crate::db::retry_requests`]
-    /// does not run the request again.
+    /// Set when a [`crate::db::transaction`] of the current request attempt committed (or tried to): from then on [`crate::db::retry_requests`] does not run the request again.
     pub committed: Option<Arc<AtomicBool>>,
-    /// The landing queue bounds (`(max_session_outstanding, max_person_outstanding)`)
-    /// of the server handling the current request.
+    /// The landing queue bounds (`(max_session_outstanding, max_person_outstanding)`) of the server handling the current request.
     pub bounds: Option<(usize, usize)>,
-    /// The bulkhead places held by the request being served: dropped when
-    /// the route answers, or sooner ([`leave_gates`]) before a wait for
-    /// something other than the request's own work (BUG-1635).
+    /// The bulkhead places held by the request being served: dropped when the route answers, or sooner ([`leave_gates`]) before a wait for something other than the request's own work (BUG-1635).
     pub places: Places,
     /// Cache hits and misses of the request being served.
     pub layers: Option<Arc<health::LayerCounts>>,
     /// Whether storage writes made here count in [`crate::store::Objects::own_writes`].
     pub own_writes: bool,
-    /// Whether the request is a browser's or web session's, and its session
-    /// (`web::session`): set by the web layer, shared by every clone, so a
-    /// task spawned with the request's locals ([`in_request`]) answers as
-    /// the request does (BUG-1926). `None` outside a request.
+    /// Whether the request is a browser's or web session's, and its session (`web::session`): set by the web layer, shared by every clone, so a task spawned with the request's locals ([`in_request`]) answers as the request does (BUG-1926). `None` outside a request.
     pub web: Option<Arc<Mutex<crate::web::WebCtx>>>,
 }
 
@@ -322,8 +242,7 @@ pub(crate) fn with_committed<F: std::future::Future>(
     REQUEST.scope(ctx, f)
 }
 
-/// Run `f` as the web layer's request: with its web context among the
-/// request's locals.
+/// Run `f` as the web layer's request: with its web context among the request's locals.
 pub(crate) fn with_web<F: std::future::Future>(web: crate::web::WebCtx, f: F) -> impl std::future::Future<Output = F::Output> {
     let mut ctx = current_request();
     ctx.web = Some(Arc::new(Mutex::new(web)));
@@ -368,18 +287,14 @@ pub(crate) fn request_bounds() -> Option<(usize, usize)> {
     REQUEST.try_with(|r| r.bounds).ok().flatten()
 }
 
-/// Give back the bulkhead places of the request being served before it
-/// waits for something other than its own work (a landing's outcome, a
-/// ticket, BUG-1635; nothing outside a request).
+/// Give back the bulkhead places of the request being served before it waits for something other than its own work (a landing's outcome, a ticket, BUG-1635; nothing outside a request).
 pub fn leave_gates() {
     let _ = REQUEST.try_with(|r| {
         r.places.lock().unwrap().take();
     });
 }
 
-/// Carry every request task-local (`RequestLocals`) into a spawned task
-/// that finishes the request's own work (`sync::push_with`, BUG-1668,
-/// BUG-1863).
+/// Carry every request task-local (`RequestLocals`) into a spawned task that finishes the request's own work (`sync::push_with`, BUG-1668, BUG-1863).
 pub fn in_request<F: std::future::Future>(hub: &crate::Hub, f: F) -> impl std::future::Future<Output = F::Output> {
     let mut ctx = current_request();
     if ctx.bounds.is_none() {
@@ -388,8 +303,6 @@ pub fn in_request<F: std::future::Future>(hub: &crate::Hub, f: F) -> impl std::f
     REQUEST.scope(ctx, f)
 }
 
-/// `s` percent-decoded, as the routes' `Path` decodes it; `None` if it does
-/// not decode to UTF-8.
 fn decoded(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -407,8 +320,6 @@ fn decoded(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The project a route names, as the route decodes it (BUG-1335; `None`
-/// for a name that is not one), and what the route does.
 fn route(method: &Method, path: &str) -> (Option<String>, Class) {
     let mut seg = path.split('/').skip(1);
     let first = seg.next();
@@ -441,9 +352,7 @@ fn route(method: &Method, path: &str) -> (Option<String>, Class) {
     (project, class)
 }
 
-/// An answer refusing a request: `status`, `code`, a message naming nothing
-/// but the caller's own wait, and when to come back. The connection is
-/// closed when the body was not read.
+/// An answer refusing a request: `status`, `code`, a message naming nothing but the caller's own wait, and when to come back. The connection is closed when the body was not read.
 pub(crate) fn refuse(status: StatusCode, code: &str, message: &str, retry: Option<Duration>, close: bool) -> Response {
     let mut v = serde_json::json!({ "code": code, "message": message });
     if let Some(r) = retry {
@@ -474,7 +383,6 @@ fn busy(close: bool) -> Response {
     refuse(StatusCode::SERVICE_UNAVAILABLE, "busy", "the server is busy; try again", Some(shed_wait()), close)
 }
 
-/// Who a request counts against.
 #[derive(Default)]
 struct Who {
     /// The device or agent session, if any (else the address counts).
@@ -488,16 +396,11 @@ struct Who {
 }
 
 impl Who {
-    /// Key for per-caller request-body and answer memory shares (BUG-1882):
-    /// the person when known, so one person's devices and agent sessions
-    /// share one quarter of the pool.
     fn budget_key(&self, address: Key) -> Key {
         self.person_id.map(Key::Person).or(self.device).unwrap_or(address)
     }
 }
 
-/// The device a read grant was issued to (if any) and its project, if its
-/// signature verifies and it has not expired (the route checks the rest).
 fn grant(hub: &HubState, token: &str) -> Option<(Option<Key>, String)> {
     let g = veil_core::hub::grant::Grant::verify(token, hub.grants.key_hex())?;
     if g.body.expires <= veil_core::now_millis() {
@@ -506,9 +409,6 @@ fn grant(hub: &HubState, token: &str) -> Option<(Option<Key>, String)> {
     Some((g.body.device.as_deref().and_then(Key::device), g.body.project))
 }
 
-/// The person owning `device` (`Key::Device`), from the request cache or the
-/// database (cached once found). Used for verified read grants, which carry
-/// the server's signature over the device's signing key.
 async fn device_person(hub: &HubState, device: Option<Key>) -> Option<i64> {
     let Some(Key::Device(k)) = device else { return None };
     if let Some(pid) = hub.caches.device_person(&k) {
@@ -527,9 +427,6 @@ async fn device_person(hub: &HubState, device: Option<Key>) -> Option<i64> {
     pid
 }
 
-/// Who `parts` counts against, its rate taken (`address`: the client's).
-/// A batch's grant is in its body: [`Who::default`] then, its rate taken
-/// once the body is read.
 async fn who(hub: &HubState, parts: &mut axum::http::request::Parts, address: Key, deferred: bool, free: bool) -> Result<Who, Duration> {
     let limits = &hub.limits;
     let charge = |device: Option<Key>, person: Option<i64>| -> Result<(), Duration> {
@@ -564,10 +461,6 @@ async fn who(hub: &HubState, parts: &mut axum::http::request::Parts, address: Ke
                 });
             }
         }
-        // Not known here yet (another server's, a restart, an evicted entry,
-        // or not a session): looked up as the route would (which caches it),
-        // under the address's rate of lookups; a session found pays its
-        // device (or agent session) and person, anything else the address (BUG-1338).
         limits.lookups.take(address)?;
         let found = crate::auth::authenticate_parts(parts, hub, false).await.ok();
         let person = found.and_then(|c| c.person.map(|p| (p, c.epochs.person)));
@@ -591,19 +484,6 @@ async fn who(hub: &HubState, parts: &mut axum::http::request::Parts, address: Ke
     Ok(Who::default())
 }
 
-/// Whether someone else vouches for the request's person, as far as this
-/// server's memory says: they are in a group of, or named by a rule of, a
-/// project they do not administer (seen now, in the permissions cached for
-/// the project the request names, or at an earlier request). Anyone can
-/// sign up, any number of times, and a new person's own buckets start
-/// full: so a person nobody vouches for also pays their address's
-/// [`Limits::newcomers`] bucket, and one address's sign-ups are served
-/// together what one person is (BUG-1890). Someone vouched for pays
-/// [`Limits::vouched_addresses`] instead, so unvouched floods behind the
-/// same address cannot drain vouched teammates while mutually-vouching
-/// sign-ups from one address still stay within one person's umbrella rate
-/// (BUG-1892). A person's first request to a server (nothing cached yet)
-/// pays [`Limits::newcomers`].
 fn vouched(hub: &HubState, name: Option<&str>, who: &Who) -> bool {
     let Some(id) = who.person_id else { return false };
     if hub.caches.vouched(id) {
@@ -624,11 +504,6 @@ fn vouched(hub: &HubState, name: Option<&str>, who: &Who) -> bool {
     member
 }
 
-/// The address's share of a signed-in request ([`vouched`]): taken after
-/// the device's and the person's own, so a caller past their own rate
-/// takes nothing from the others behind their address. Vouched callers
-/// pay [`Limits::vouched_addresses`]; unvouched callers pay
-/// [`Limits::newcomers`] (BUG-1890, BUG-1892).
 fn newcomer(hub: &HubState, name: Option<&str>, who: &Who, address: Key) -> Result<(), Duration> {
     match who.person_id {
         Some(_) if vouched(hub, name, who) => hub.limits.vouched_addresses.take(address),
@@ -637,12 +512,6 @@ fn newcomer(hub: &HubState, name: Option<&str>, who: &Who, address: Key) -> Resu
     }
 }
 
-/// Whether this server already knows, from memory alone, that the caller
-/// may see project `name`: a session whose permissions for it are cached
-/// and current, a grant for it, or anyone on Earth for a project with
-/// `public` folders. Only those wait in the project's gate (BUG-1334):
-/// anyone else's request goes through the server's gate alone, so its wait
-/// says nothing about the project.
 fn sees(hub: &HubState, name: &str, who: &Who) -> bool {
     if who.grant.as_deref() == Some(name) {
         return true;
@@ -684,9 +553,6 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
         resp
     };
 
-    // 1–2: who, and their rate. A request with the caches' token is a
-    // regional cache's: its client's address counts, not the cache's, and
-    // the cache's own feed counts against nobody.
     let from_cache = parts.headers.get(crate::cache::feed::TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(|t| blake3::hash(t.trim().as_bytes()))
         == Some(hub.cache_token);
     let client = match from_cache {
@@ -711,7 +577,6 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
     }
     let deferred = batch && who.device.is_none() && who.person.is_none() && who.grant.is_none();
 
-    // 3: the body, under the budget.
     let declared = hyper::body::Body::size_hint(&body).exact();
     let limit = crate::db::body_limit(parts.uri.path()) as u64;
     let body_key = who.budget_key(address);
@@ -719,9 +584,6 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
     let (bytes, _share) = match limits.bodies.read(body_key, who.device.is_some(), &mut body, declared, limit).await {
         Ok(b) => b,
         Err(r) => {
-            // What is left of a body refused for its size or a share is read
-            // and dropped (nothing held, at the minimum rate), so the client
-            // reads the refusal; a late or broken body is not.
             if matches!(r, body::Refused::TooLarge | body::Refused::Busy) {
                 body::drain(&mut body, limit).await;
             }
@@ -764,15 +626,22 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
         }
     }
 
-    // 4: the bulkheads: the project's for those known to see it, then the
-    // server's. Uncached or unknown project names share `Key::Uncached` so
-    // a flood of made-up or unauthorized project names cannot bypass the
-    // project bulkhead and saturate `limits.server`.
     let deadline = tokio::time::Instant::now() + class.wait();
     let gate_key = match &name {
         Some(n) if sees(&hub, n, &who) => {
             if let Some(entry) = hub.caches.project(n) {
-                if let Some(rps) = hub.caches.tenant_rate(entry.tenant_id) {
+                let rps = match hub.caches.tenant_rate_state(entry.tenant_id) {
+                    crate::caches::TenantRateLookup::Fresh(r) => r,
+                    crate::caches::TenantRateLookup::Stale(r) => {
+                        hub.caches.spawn_tenant_quota_refresh(&hub, entry.tenant_id);
+                        r
+                    }
+                    crate::caches::TenantRateLookup::Missing => {
+                        hub.caches.spawn_tenant_quota_refresh(&hub, entry.tenant_id);
+                        None
+                    }
+                };
+                if let Some(rps) = rps {
                     let rps = rps.max(1) as u32;
                     let rate = Rate { per_second: rps, per_hour: rps.saturating_mul(3600) };
                     if let Err(wait) = limits.tenants.take_with_rate(Key::Tenant(entry.tenant_id), rate) {
@@ -796,8 +665,6 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
         return finish(&hub, busy(false));
     };
 
-    // 5: the route, its cache hits counted for its project, its answer
-    // under the answers' budget.
     let answer_key = who.budget_key(address);
     let mut req = Request::from_parts(parts, Body::from(bytes));
     req.extensions_mut().insert(answers::For(answer_key));
@@ -826,23 +693,15 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
 mod tests {
     use super::*;
 
-    /// BUG-1926: whether a request is a browser's or web session's is one of
-    /// the request's locals, so a task spawned with them answers as the
-    /// request does; and with no context nothing is granted either way: it
-    /// is not known to be a web request (no web-only thing), and not known
-    /// not to be one (the web client's restrictions apply).
     #[tokio::test]
     async fn bug_1926_the_web_context_is_carried_with_the_requests_locals_and_closed_without_one() {
         use crate::web::{current_csrf, current_is_web, current_may_be_web, record_session, WebCtx};
-        // No context: outside a request, or in a task spawned without it.
         assert!(!current_is_web(), "no context is not a web request that may do web-only things");
         assert!(current_may_be_web(), "no context is never taken for a device's request");
         assert_eq!(current_csrf(), None);
-        // A device's request (an API route with no browser headers).
         with_web(WebCtx::default(), async {
             assert!(!current_is_web());
             assert!(!current_may_be_web(), "a request known not to be a web request");
-            // Its session turns out to be a web one: every clone sees it.
             let spawned = tokio::spawn(REQUEST.scope(current_request(), async {
                 record_session("00".repeat(32), false, true);
                 (current_is_web(), current_may_be_web())
@@ -850,13 +709,19 @@ mod tests {
             assert_eq!(spawned.await.unwrap(), (true, true), "a task spawned with the request's locals has its web context");
             assert!(current_is_web(), "what the spawned task recorded is the request's");
             assert!(current_csrf().is_some());
-            // A task spawned without them has no context.
             let bare = tokio::spawn(async { (current_is_web(), current_may_be_web()) });
             assert_eq!(bare.await.unwrap(), (false, true));
         })
         .await;
-        // The retry layer's own scope keeps it.
-        with_web(WebCtx { is_web: true, ..WebCtx::default() }, async {
+        with_web(WebCtx { is_web: true, is_web_session: false, ..WebCtx::default() }, async {
+            with_committed(Arc::new(AtomicBool::new(false)), async {
+                assert!(!current_is_web(), "unauthenticated browser headers must not grant web-session privileges");
+                assert!(current_may_be_web());
+            })
+            .await;
+        })
+        .await;
+        with_web(WebCtx { is_web: true, is_web_session: true, ..WebCtx::default() }, async {
             with_committed(Arc::new(AtomicBool::new(false)), async { assert!(current_is_web()) }).await;
         })
         .await;
@@ -891,8 +756,6 @@ mod tests {
         assert_eq!(r(&p, "/p/a/prs"), (a, Class::Write));
     }
 
-    /// BUG-1335: a project's name is keyed as the route decodes it, in any
-    /// spelling; one that does not decode, or is not a name, has no gate.
     #[test]
     fn project_names_are_keyed_as_the_route_decodes_them() {
         let g = Method::GET;
@@ -912,8 +775,6 @@ mod tests {
         }
     }
 
-    /// BUG-1336, BUG-1891: an IPv6 /56 is one address for the connection
-    /// share, as for the rates; a regional cache's address has no share.
     #[test]
     fn the_connection_share_groups_addresses_as_the_rates_do() {
         let c = Connections::new(16);
@@ -930,10 +791,6 @@ mod tests {
         drop(held);
     }
 
-    /// BUG-1891: the /64s of one delegated prefix are one caller's. A home
-    /// line's /56 (RFC 6177) is 256 of them: with `--max-connections 16`,
-    /// two connections from each of eight /64s of one /56 were every
-    /// connection of the server; the /56 now has the one share.
     #[test]
     fn bug_1891_one_delegated_ipv6_prefix_opens_every_connection() {
         let c = Connections::new(16);
@@ -951,7 +808,6 @@ mod tests {
         assert!(c.open(other).is_some(), "another /56 still connects");
     }
 
-    /// A refusal names nothing but the wait, in the body and the header.
     #[tokio::test]
     async fn refusals_say_when_to_come_back_and_nothing_else() {
         let r = rate_limited(Duration::from_millis(1500));
@@ -964,8 +820,6 @@ mod tests {
         assert_eq!(v.as_object().unwrap().len(), 3, "{v}");
     }
 
-    /// Derive work is shed second: it waits while requests wait for a place
-    /// in the server, but at most [`DERIVE_PAUSE`] a run, so it only lags.
     #[tokio::test(start_paused = true)]
     async fn derive_work_waits_while_the_server_sheds_but_not_for_ever() {
         let l = Arc::new(Limits::new(Settings::default(), 2));

@@ -1,5 +1,4 @@
-//! Safe HTML shell, strict Content-Security-Policy, URL encoding, and
-//! non-leaking error pages (`docs/HUB.md` §13.39).
+//! Safe HTML shell, strict Content-Security-Policy, URL encoding, and non-leaking error pages (`docs/HUB.md` §13.39).
 
 use std::fmt::Write as _;
 
@@ -141,8 +140,7 @@ pub fn page_shell(ctx: PageCtx<'_>, body_html: &str) -> Response {
     resp
 }
 
-/// Render a completely static, non-leaking HTML error page: never reflects
-/// unverified project names, hidden paths, PR ids, or query parameters.
+/// Render a completely static, non-leaking HTML error page: never reflects unverified project names, hidden paths, PR ids, or query parameters.
 pub fn error_page(status: StatusCode, code: &str, clear_cookie: bool) -> Response {
     let (title, heading, detail) = match (status, code) {
         (StatusCode::NOT_FOUND, _) => (
@@ -237,8 +235,7 @@ pub fn redirect_see_other(location: &str) -> Response {
     resp
 }
 
-/// Render projected diff JSON (`veil.diff/2`) into safe HTML cards, capping
-/// total rendered lines per page so huge diffs stay bounded.
+/// Render projected diff JSON (`veil.diff/2`) into safe HTML cards, capping total rendered lines per page so huge diffs stay bounded.
 pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_total_lines: usize) -> String {
     let Some(files) = diff["files"].as_array() else {
         return "<p class=\"muted\">No file changes.</p>".to_string();

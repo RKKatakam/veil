@@ -33,12 +33,13 @@ CREATE INDEX IF NOT EXISTS tenant_members_by_person
 ALTER TABLE projects
     ADD COLUMN IF NOT EXISTS tenant_id BIGINT NOT NULL DEFAULT 0;
 
-CREATE INDEX IF NOT EXISTS projects_by_tenant
-    ON projects (tenant_id, id);
-
 CREATE TABLE IF NOT EXISTS project_usage (
     project_id      BIGINT PRIMARY KEY,
     stored_bytes    BIGINT NOT NULL DEFAULT 0,
     object_count    BIGINT NOT NULL DEFAULT 0,
     updated_at      BIGINT NOT NULL DEFAULT 0
 );
+
+-- veil: online indexes
+CREATE INDEX CONCURRENTLY IF NOT EXISTS projects_by_tenant
+    ON projects (tenant_id, id);

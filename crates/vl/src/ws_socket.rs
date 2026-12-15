@@ -1,39 +1,4 @@
-//! The workspace socket: a `vl` inside a `vl ws exec` sandbox talks to the
-//! `vl` outside (milestone S8; `docs/design/server/phase-2-thin-clients.md`
-//! §4.6).
-//!
-//! Inside the sandbox there is no device key, no session and no Veil home,
-//! so a `vl` there cannot sign in or open the repository. `vl ws exec` gives
-//! the sandbox one Unix socket, named by [`ENV`] (at [`INSIDE`] in a
-//! confined run), served by the `vl ws exec` outside for as long as the
-//! command runs. A `vl` that finds [`ENV`] set sends its arguments there and
-//! prints what comes back; it runs nothing itself.
-//!
-//! **What the socket runs.** The `vl` outside parses the arguments as the
-//! command line would, and runs only the workspace commands of the design:
-//! `status`, `diff`, `log`, `show`, `blame` (reading), and `commit`,
-//! `describe` and `new` on the sandbox's own workspace ([`allowed`]):
-//! `describe` only of its working-copy change, `new` only on top of it.
-//! Everything else (access, groups, identity, other workspaces, pushes,
-//! `-R`) is refused, before anything is opened. A command runs as the
-//! person running `vl ws exec`, with that `vl`'s environment and identity
-//! (never the caller's), on that workspace only ([`crate::ctx::Ctx::open_for_workspace`]):
-//! the project directory is never touched. Hooks never run for it (they
-//! would run outside the sandbox). So the sandbox's `vl` can do only what
-//! its person may, and less.
-//!
-//! **What it sees.** Before each command, what the sandbox holds is
-//! recorded into the workspace (a mount's overlay, or the checked-out
-//! sandbox's files), so `vl status` and `vl commit` see the command's edits.
-//!
-//! **Access.** The socket is created `0600` in a `0700` directory of the
-//! user's; every connection's peer must be the same user (`SO_PEERCRED`).
-//! Only the run's own sandbox has it bound. Requests are at most
-//! [`MAX_REQUEST`] bytes, one at a time.
-//!
-//! **Protocol.** One JSON line, `{"argv": […], "cwd": "…"}`; then frames
-//! back, each a tag byte (`o` stdout, `e` stderr, `x` the exit status), a
-//! big-endian `u32` length, and that many bytes.
+//! The workspace socket: a `vl` inside a `vl ws exec` sandbox talks to the `vl` outside (milestone S8; `docs/design/server/phase-2-thin-clients.md` §4.6).
 
 use std::{
     ffi::OsString,
@@ -66,13 +31,11 @@ use crate::{
 pub const ENV: &str = "VEIL_WORKSPACE_SOCKET";
 /// Where the socket is inside a confined run.
 pub const INSIDE: &str = "/run/veil/workspace.sock";
-/// Hidden first argument: the `vl` the socket server runs for a request
-/// (`COMMAND_ARG ROOT WS -- ARGS…`).
+/// Hidden first argument: the `vl` the socket server runs for a request (`COMMAND_ARG ROOT WS -- ARGS…`).
 pub const COMMAND_ARG: &str = "__veil-workspace-command";
 /// The largest request line, in bytes.
 pub const MAX_REQUEST: usize = 1 << 20;
 
-/// The workspace commands, as a refusal names them.
 const ALLOWED: &str = "status, diff, log, show, blame, commit, describe (of @) and new (on top of @)";
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -81,8 +44,7 @@ struct Request {
     cwd: String,
 }
 
-/// May `cli` run through the socket? (Revisions are checked once the
-/// repository is open: [`check_revisions`].)
+/// May `cli` run through the socket? (Revisions are checked once the repository is open: [`check_revisions`].)
 pub fn allowed(cli: &Cli) -> Result<()> {
     if cli.repository.is_some() {
         bail!("-R is not available inside a sandbox: the workspace socket runs commands of this workspace only");
@@ -95,7 +57,6 @@ pub fn allowed(cli: &Cli) -> Result<()> {
     bail!("`vl {name}` is not available inside a sandbox: through the workspace socket, vl runs only {ALLOWED}")
 }
 
-/// The command's name, as typed.
 fn command_name(cmd: &Cmd) -> String {
     let dbg = format!("{cmd:?}");
     let word: String = dbg.chars().take_while(|c| c.is_alphanumeric()).collect();
@@ -109,25 +70,11 @@ fn command_name(cmd: &Cmd) -> String {
     out
 }
 
-/// Every revision a socket command takes is the workspace's working-copy
-/// change (`@`) or one of its ancestors: the sandbox reads only its own
-/// workspace's history, never another workspace's files or the project
-/// directory's (BUG-1361). `describe` only of `@`, `new` only on top of it:
-/// neither moves the workspace to another tree, nor rewrites a change some
-/// other workspace may hold. One exhaustive match, for every command the
-/// socket runs; anything else is refused here too.
-/// The check reads only what this replica holds (BUG-1803): a thin clone
-/// never asks its server to place a revision a sandboxed command named, so
-/// a name it cannot place locally is refused, and `--no-network` holds for
-/// the check too. Another workspace's revisions (`name@`) are refused by
-/// name, whatever their place in the history.
 fn check_revisions(ctx: &Ctx, ws: &str, cli: &Cli) -> Result<()> {
     let store = ctx.repo.store().clone();
     store.without_fetching(|| check_revisions_here(ctx, ws, cli))
 }
 
-/// Names another workspace's revision (`name@`, `name@-`, …): any `@`
-/// preceded by a name other than `ws` (excluding `<branch>@tested` tags).
 fn names_other_workspace(spec: &str, ws: &str) -> bool {
     let b = spec.as_bytes();
     (0..b.len()).filter(|&i| b[i] == b'@').any(|i| {
@@ -168,9 +115,6 @@ fn check_revisions_here(ctx: &Ctx, ws: &str, cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        // `::B`, `A..B`, `..B`: ancestors of B (and A, when given); `X`: X.
-        // (`parse_command` makes a plain `vl log` `::@`; `agent(…)` walks all
-        // refs and is refused in favour of `--agent`.)
         Cmd::Log { filter, .. } => {
             let spec = filter.revset.as_deref().unwrap_or("::@").trim();
             if spec.strip_prefix("agent(").and_then(|r| r.strip_suffix(')')).is_some() {
@@ -225,8 +169,6 @@ fn check_revisions_here(ctx: &Ctx, ws: &str, cli: &Cli) -> Result<()> {
     }
 }
 
-/// Active `--only` sparse set of workspace `ws`, when a persistent sandbox run
-/// is in progress (`m.pending.is_some()`).
 fn active_only(root: &Path, ws: &str) -> Result<Option<veil_core::vfs::SparseSet>> {
     let paths = veil_core::sandbox::SandboxPaths::new(root, ws);
     match paths.load_manifest() {
@@ -235,9 +177,6 @@ fn active_only(root: &Path, ws: &str) -> Result<Option<veil_core::vfs::SparseSet
     }
 }
 
-/// In a sparse (`--only`) sandbox, every explicit path a socket command names
-/// must lie inside `--only` (plus `.veilpolicy`), the same way revisions must
-/// lie inside the workspace's own history (BUG-1844).
 fn check_paths(ctx: &Ctx, cli: &Cli) -> Result<()> {
     let Some(set) = &ctx.only else { return Ok(()) };
     let within = |raw: &str, what: &str| -> Result<()> {
@@ -265,11 +204,6 @@ fn check_paths(ctx: &Ctx, cli: &Cli) -> Result<()> {
     }
 }
 
-/// Every description the socket accepts (`commit`, `describe`, `new`) is
-/// checked against the sandbox's secret-value guard (isolated files injected
-/// with `--with-isolated` and sealed files checked out or mounted), so no
-/// secret value enters history in plain text (BUG-1841). The refusal names
-/// the source file only, never echoing the value.
 fn check_description(ctx: &Ctx, root: &Path, ws: &str, cli: &Cli) -> Result<()> {
     let (what, message) = match &cli.cmd {
         Cmd::Commit { message, .. } => ("commit", message.as_str()),
@@ -314,10 +248,7 @@ fn check_description(ctx: &Ctx, root: &Path, ws: &str, cli: &Cli) -> Result<()> 
     Ok(())
 }
 
-// ---- inside the sandbox --------------------------------------------------------------
-
-/// The `vl` inside a sandbox: send the arguments to the socket and print
-/// what comes back.
+/// The `vl` inside a sandbox: send the arguments to the socket and print what comes back.
 pub fn client_main(socket: &std::ffi::OsStr, args: Vec<OsString>) -> ExitCode {
     let out = (|| -> Result<u8> {
         let argv = args
@@ -355,31 +286,27 @@ pub fn client_main(socket: &std::ffi::OsStr, args: Vec<OsString>) -> ExitCode {
     }
 }
 
-// ---- outside: the server -----------------------------------------------------------
-
-/// What the server does around each command: record what the sandbox
-/// holds first, and keep the sandbox's record in step after.
+/// What the server does around each command: record what the sandbox holds first, and keep the sandbox's record in step after.
 pub trait Around: Send + Sync {
     fn before(&self) -> Result<()>;
     fn after(&self);
 }
 
-/// No recording of its own: a mount's overlay is recorded by every command
-/// (`Ctx::open_for_workspace`).
-pub struct Mounted;
+/// Records a mounted workspace with this `vl ws exec` process's agent attribution before a workspace-socket command runs.
+pub struct Mounted {
+    pub root: PathBuf,
+    pub ws: String,
+}
 
 impl Around for Mounted {
     fn before(&self) -> Result<()> {
-        Ok(())
+        crate::mount::record_with_current_attr(&self.root, &self.ws)
     }
     fn after(&self) {}
 }
 
-/// The prefix of a socket server's private directory, `PREFIX<pid>-<random>`.
 const PREFIX: &str = "veil-ws-";
 
-/// Remove the socket directories of `vl` processes that are gone (killed
-/// before they could remove their own).
 fn sweep(base: &Path) {
     let Ok(rd) = std::fs::read_dir(base) else { return };
     for e in rd.flatten() {
@@ -403,9 +330,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// Serve workspace `ws` of the project at `root`, whose sandbox is the
-    /// directory `sandbox` (where an unconfined command runs), restricted to
-    /// `only` when sparse.
+    /// Serve workspace `ws` of the project at `root`, whose sandbox is the directory `sandbox` (where an unconfined command runs), restricted to `only` when sparse.
     pub fn start(
         root: &Path,
         ws: &str,
@@ -413,8 +338,6 @@ impl Server {
         only: Option<veil_core::vfs::SparseSet>,
         around: Box<dyn Around>,
     ) -> Result<Server> {
-        // A socket's path must fit `sun_path` (104 bytes on macOS, whose
-        // `$TMPDIR` alone is long): the first of these where it does.
         let name_len = PREFIX.len() + 10 + 1 + 12 + "/sock".len();
         let base = [std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from), Some(std::env::temp_dir()), Some(PathBuf::from("/tmp"))]
             .into_iter()
@@ -428,8 +351,6 @@ impl Server {
             hex::encode(veil_core::crypto::random_bytes::<6>())
         ));
         veil_core::vfs::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        // This `vl`, for an unconfined command's `PATH` (a confined one
-        // gets it bound at `/run/veil/bin`).
         let bin = dir.join("bin");
         veil_core::vfs::private_dir(&bin)?;
         if let Ok(exe) = std::env::current_exe() {
@@ -483,7 +404,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the accept loop.
         let _ = UnixStream::connect(&self.path);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -493,7 +413,6 @@ impl Drop for Server {
     }
 }
 
-/// Is the peer of `conn` this user?
 fn same_user(conn: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: 0 };
@@ -550,8 +469,6 @@ impl Served {
         }
         let cli = match Cli::try_parse_from(std::iter::once("vl".to_string()).chain(req.argv.iter().cloned())) {
             Ok(c) => c,
-            // `--help`, `--version` and usage errors, as the command line
-            // prints them.
             Err(e) => {
                 let code = e.exit_code();
                 let text = e.render().to_string();
@@ -566,10 +483,7 @@ impl Served {
         if let Err(e) = self.around.before() {
             return refuse(&mut conn, format!("could not record the sandbox first: {e:#}"), 1);
         }
-        // Where the command was run, as a folder of the project.
         let cwd = Path::new(&req.cwd);
-        // The sandbox first: an unconfined command's lies inside the
-        // project (`.veil/local/sandboxes`), a mount's outside it.
         let rel = [&self.sandbox, &self.root]
             .iter()
             .find_map(|base| cwd.strip_prefix(base).ok())
@@ -585,8 +499,8 @@ impl Served {
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let dir = Some(self.root.join(&rel)).filter(|d| d.is_dir()).unwrap_or_else(|| self.root.clone());
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg(COMMAND_ARG)
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(COMMAND_ARG)
             .arg(&self.root)
             .arg(&self.ws)
             .arg("--")
@@ -595,9 +509,9 @@ impl Served {
             .env_remove(ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("running the command")?;
+            .stderr(Stdio::piped());
+        crate::agent::apply_to_command(&mut cmd)?;
+        let mut child = cmd.spawn().context("running the command")?;
         let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
         let mut readers = Vec::new();
         for (tag, pipe) in [(b'o', child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)), (b'e', child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>))] {
@@ -616,7 +530,6 @@ impl Served {
         let mut gone = false;
         for (tag, chunk) in rx {
             if !gone && frame(&mut conn, tag, &chunk).is_err() {
-                // The caller went away: stop the command.
                 gone = true;
                 let _ = child.kill();
             }
@@ -637,8 +550,7 @@ impl Served {
     }
 }
 
-/// The `vl` a request runs (`COMMAND_ARG ROOT WS -- ARGS…`): the command,
-/// checked again, on workspace `WS` only, with hooks off.
+/// The `vl` a request runs (`COMMAND_ARG ROOT WS -- ARGS…`): the command, checked again, on workspace `WS` only, with hooks off.
 pub fn parse_command(args: Vec<OsString>) -> Result<(PathBuf, String, Cli)> {
     let mut it = args.into_iter();
     let (Some(root), Some(ws), Some(sep)) = (it.next(), it.next(), it.next()) else {
@@ -650,9 +562,6 @@ pub fn parse_command(args: Vec<OsString>) -> Result<(PathBuf, String, Cli)> {
     let ws = ws.into_string().map_err(|_| anyhow!("the workspace name is not valid UTF-8"))?;
     let mut cli = Cli::try_parse_from(std::iter::once(OsString::from("vl")).chain(it))?;
     allowed(&cli)?;
-    // Hooks would run outside the sandbox; a commit moves no tag (the
-    // person's next push would send it: BUG-1362); a plain `vl log` shows
-    // the workspace's own history, not every workspace's (BUG-1361).
     match &mut cli.cmd {
         Cmd::Commit { hooks, no_advance, .. } => {
             hooks.no_verify = true;
@@ -665,8 +574,7 @@ pub fn parse_command(args: Vec<OsString>) -> Result<(PathBuf, String, Cli)> {
     Ok((PathBuf::from(root), ws, cli))
 }
 
-/// Open the repository for `cli` through the socket: workspace `ws` only
-/// (and its `--only` paths, when sparse).
+/// Open the repository for `cli` through the socket: workspace `ws` only (and its `--only` paths, when sparse).
 pub fn open(root: &Path, ws: &str, cli: &Cli) -> Result<Ctx> {
     let mut ctx = Ctx::open_for_workspace(root, ws)?;
     ctx.only = active_only(root, ws)?;

@@ -1,33 +1,17 @@
-//! Agent sessions (`docs/HUB.md` §13.27; phase 2 §5.6): the messages of
-//! `POST /v1/sessions/agent` and the narrowing of a session to files.
-//!
-//! * An agent session is made from a person's own session, for one
-//!   project. It is never an API key: nobody creates, stores or rotates
-//!   one; it ends after at most [`MAX_AGENT_SESSION_MS`], and never after
-//!   the session it was made from.
-//! * It sees at most what its person sees, and with `only` less: it reads
-//!   and writes files only at or below those paths. Its history (which
-//!   changes, with their descriptions) is its person's projection.
-//! * The server stamps every commit made with it through the API with its
-//!   attribution, and ignores any the caller sends (the request has no
-//!   field for one).
+//! Agent sessions (`docs/HUB.md` §13.27; phase 2 §5.6): the messages of `POST /v1/sessions/agent` and the narrowing of a session to files.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{hub::access::covers, object::Attribution};
 
-/// The names of the files that decide who may see, write or approve
-/// (`.veilpolicy`'s access lines; `.veilrules`, review rules). An agent
-/// session never changes one, by any route: its own commit, a merge that
-/// takes someone else's change, or a branch move that lands one
-/// ([`decides_access`]). A new file of that kind joins this list.
+/// The names of the files that decide who may see, write or approve (`.veilpolicy`'s access lines; `.veilrules`, review rules). An agent session never changes one, by any route: its own commit, a merge that takes someone else's change, or a branch move that lands one ([`decides_access`]). A new file of that kind joins this list.
 pub const ACCESS_FILES: &[&str] = &[crate::policy::POLICY_FILE, ".veilrules"];
 
-/// Is `path` (a file, from the project root) a file that decides access or
-/// review, in any folder ([`ACCESS_FILES`])?
+/// Is `path` (a file, from the project root) a file that decides access or review, in any folder ([`ACCESS_FILES`])?
 pub fn decides_access(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    ACCESS_FILES.contains(&name)
+    let folded = crate::vpath::NameFolding::MACOS.key(name);
+    ACCESS_FILES.contains(&folded.as_ref())
 }
 
 /// The longest an agent session lasts.
@@ -43,22 +27,18 @@ pub struct AgentSessionRequest {
     pub project: String,
     /// Who the session's commits through the API are attributed to.
     pub attribution: Attribution,
-    /// Narrow it to these folders or files (from the project root); empty:
-    /// all its person sees.
+    /// Narrow it to these folders or files (from the project root); empty: all its person sees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only: Vec<String>,
-    /// How long it lasts, in seconds (default and most: 12 hours, and never
-    /// past the person's own session).
+    /// How long it lasts, in seconds (default and most: 12 hours, and never past the person's own session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<i64>,
-    /// A CI runner session: reads only what its grant allows and writes only
-    /// check results (cannot push, create changes or land).
+    /// A CI runner session: reads only what its grant allows and writes only check results (cannot push, create changes or land).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner: bool,
 }
 
-/// The answer: the session's token (shown once, kept only as a hash by the
-/// server) and what it is.
+/// The answer: the session's token (shown once, kept only as a hash by the server) and what it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSession {
     pub token: String,
@@ -70,15 +50,12 @@ pub struct AgentSession {
     pub attribution: Attribution,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner: bool,
-    /// The project's `main@tested` snapshot in the caller's view, when one
-    /// exists: where new agent work starts by default.
+    /// The project's `main@tested` snapshot in the caller's view, when one exists: where new agent work starts by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested: Option<crate::id::ObjectId>,
 }
 
-/// `only` normalised: root-relative folder or file paths, no glob, no
-/// `..`, sorted, a path below another one dropped. An error says why,
-/// naming the path by its position only (it may hold escapes).
+/// `only` normalised: root-relative folder or file paths, no glob, no `..`, sorted, a path below another one dropped. An error says why, naming the path by its position only (it may hold escapes).
 pub fn normalize_only(only: &[String]) -> Result<Vec<String>, String> {
     if only.len() > MAX_ONLY {
         return Err(format!("a session is narrowed to at most {MAX_ONLY} paths"));
@@ -100,14 +77,17 @@ pub fn normalize_only(only: &[String]) -> Result<Vec<String>, String> {
 
 /// Is `path` (a file, or a folder as a whole) at or below one of `only`?
 pub fn within(only: &[String], path: &str) -> bool {
-    only.iter().any(|o| covers(o, path))
+    let path = crate::vpath::nfc(path);
+    only.iter().any(|o| covers(o, &path))
 }
 
-/// Is folder `dir` on the way to one of `only` (the root, or a folder
-/// above one of them)? Its tree is needed to walk there; nothing below it
-/// but the way is.
+/// Is folder `dir` on the way to one of `only` (the root, or a folder above one of them)? Its tree is needed to walk there; nothing below it but the way is.
 pub fn toward(only: &[String], dir: &str) -> bool {
-    dir.is_empty() || only.iter().any(|o| o.len() > dir.len() && covers(dir, o))
+    if dir.is_empty() {
+        return true;
+    }
+    let dir = crate::vpath::nfc(dir);
+    only.iter().any(|o| o.len() > dir.len() && covers(&dir, o))
 }
 
 #[cfg(test)]

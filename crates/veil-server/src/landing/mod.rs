@@ -1,23 +1,4 @@
-//! The landing service (milestone S17; `docs/HUB.md` §13.19;
-//! `docs/design/server/phase-4-agent-scale.md` §4.1–4.6).
-//!
-//! **Submitting** (`POST …/land`, and `vl push` to a protected branch): the
-//! change is built and checked exactly as a push or an API commit is (the
-//! same code: `sync::complete` and check 9, through `sync::push` or
-//! `changes::create`), its snapshots become committed history, and one row
-//! joins the queue, all in the request's one database commit. The answer is
-//! a ticket.
-//!
-//! **Landing** (`service`): one landing service per branch, on whichever
-//! server holds the branch's lease, takes every ready entry (in order, at
-//! most [`MAX_BATCH`]) and lands those whose edited paths still hold, on
-//! the tip, what their base had ([`edits::fast_path`]): each change becomes
-//! its own snapshot on top of the one before, and the branch moves **once**
-//! per batch, in one transaction. A change that overlaps is answered
-//! `conflict`, never landed over (content merges are S18).
-//!
-//! **Protected branches** ([`mod@rules`]): only the landing service moves them;
-//! a push to one lands its new changes instead.
+//! The landing service (milestone S17; `docs/HUB.md` §13.19; `docs/design/server/phase-4-agent-scale.md` §4.1–4.6).
 
 pub mod edits;
 pub mod lease_lock;
@@ -49,18 +30,11 @@ use crate::{
     Hub,
 };
 
-/// Most entries one batch takes. The design says up to 500; measured, a
-/// batch's object writes cost more per landing the more there are at once
-/// (about 0.9 ms a landing in batches of 10–25, 1.5 ms in batches of
-/// 150–300: synced writes contend), so a service that once fell behind
-/// stayed behind with large batches, at a p50 of seconds. At 64 it drains a
-/// backlog in small batches (`docs/design/scale/LOAD.md`, "The landing
-/// service"); the branch still moves once for up to 64 changes.
+/// Most entries one batch takes. The design says up to 500; measured, a batch's object writes cost more per landing the more there are at once (about 0.9 ms a landing in batches of 10–25, 1.5 ms in batches of 150–300: synced writes contend), so a service that once fell behind stayed behind with large batches, at a p50 of seconds. At 64 it drains a backlog in small batches (`docs/design/scale/LOAD.md`, "The landing service"); the branch still moves once for up to 64 changes.
 pub const MAX_BATCH: usize = 64;
 /// How long a submit waits for its outcome before answering `queued`.
 pub const WAIT: Duration = Duration::from_secs(30);
-/// How long a lease lasts unless renewed, in milliseconds: another server
-/// takes the branch over this long after its holder stops.
+/// How long a lease lasts unless renewed, in milliseconds: another server takes the branch over this long after its holder stops.
 pub const LEASE_MS: i64 = 2_000;
 
 /// Who submitted, and the access epochs the submit's checks ran under.
@@ -70,25 +44,18 @@ pub struct Submitter {
     pub epochs: crate::caches::Epochs,
 }
 
-/// What satisfied (or must satisfy) the protected-branch review gate when this
-/// stack was submitted (`BUG-1880`). Stored on `stack[0]` so it survives S18
-/// content-merges (`merge_stack`), which rewrite merged blob IDs while keeping
-/// the submitted change's review identity.
+/// What satisfied (or must satisfy) the protected-branch review gate when this stack was submitted (`BUG-1880`). Stored on `stack[0]` so it survives S18 content-merges (`merge_stack`), which rewrite merged blob IDs while keeping the submitted change's review identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewClaim {
     /// Submitted via `POST /prs/{id}/land` for `id` at `revision` (`patch`).
     Pr { id: String, revision: i32, patch: String },
     /// Submitted via push / `POST /land` / API commit with original `patch`.
     Patch { patch: String },
-    /// An embargo's release of its line, with original `patch`: a PR of
-    /// `embargo` may carry the approvals (BUG-1861).
+    /// An embargo's release of its line, with original `patch`: a PR of `embargo` may carry the approvals (BUG-1861).
     Embargo { embargo: String, patch: String },
 }
 
-/// One change of a stack ([`stack`]): its real snapshot, and its base (the
-/// change below it that lands, or the snapshot on the branch where the
-/// stack starts). Its edits are its diff against its first parent (a merge
-/// based on another parent: that one).
+/// One change of a stack ([`stack`]): its real snapshot, and its base (the change below it that lands, or the snapshot on the branch where the stack starts). Its edits are its diff against its first parent (a merge based on another parent: that one).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub id: ObjectId,
@@ -129,9 +96,7 @@ struct EncodedStackWithClaim {
     patch: String,
 }
 
-/// A stack as its queue row holds it: `[snapshot, base]` pairs, or an object
-/// carrying [`ReviewClaim`] (`BUG-1880`; `patch` is split so `pack_gc` never
-/// scans it as a 64-hex `ObjectId`).
+/// A stack as its queue row holds it: `[snapshot, base]` pairs, or an object carrying [`ReviewClaim`] (`BUG-1880`; `patch` is split so `pack_gc` never scans it as a 64-hex `ObjectId`).
 pub fn encode_stack(stack: &[Entry]) -> String {
     let rows: Vec<[String; 2]> = stack.iter().map(|e| [e.id.hex(), e.base.hex()]).collect();
     match stack.first().and_then(|e| e.review.as_ref()) {
@@ -196,19 +161,13 @@ pub struct Queued {
     pub branch: String,
     /// The stack, oldest first ([`stack`]).
     pub stack: Vec<Entry>,
-    /// The branch's lineage the stack was judged under: it lands only under
-    /// that one (BUG-1300).
+    /// The branch's lineage the stack was judged under: it lands only under that one (BUG-1300).
     pub lineage: i64,
-    /// Changes of the line left out as landed already with the same edits
-    /// (`Judged::skipped`; not stored): the submit's answer names them.
+    /// Changes of the line left out as landed already with the same edits (`Judged::skipped`; not stored): the submit's answer names them.
     pub skipped: Arc<Mutex<Vec<ObjectId>>>,
 }
 
-/// What an answer says of the changes a stack left out as landed already
-/// with the same edits: never silent.
-///
-/// `staged`: what the request holds that is not stored yet (an API
-/// commit's own change, read here before its commit stores it, BUG-1948).
+/// What an answer says of the changes a stack left out as landed already with the same edits: never silent.
 pub async fn skipped_warnings(
     hub: &Arc<Hub>,
     project: i64,
@@ -229,19 +188,12 @@ pub fn ticket() -> String {
     format!("land-{}", hex::encode(veil_core::crypto::random_bytes::<16>()))
 }
 
-/// Insert `q` for `who` into the queue of `project`, in the caller's
-/// transaction, under `who`'s outstanding-landing bounds (`limits::landing`).
+/// Insert `q` for `who` into the queue of `project`, in the caller's transaction, under `who`'s outstanding-landing bounds (`limits::landing`).
 pub async fn insert(c: &mut PgConnection, project: i64, who: &Submitter, q: &Queued) -> Result<()> {
     crate::limits::landing::admit_queue(c, project, who, q).await
 }
 
-/// Record, in the caller's transaction, that the changes `changes` (their
-/// ids, by `authors`: the person whose signature is on each) landed on
-/// `branch` in its lineage `lineage` as the snapshots `landed` (BUG-1522,
-/// BUG-1527, BUG-1547, BUG-1548, BUG-1579, BUG-1580: "already landed" asks
-/// by change id and author, whatever route moved the branch: the landing
-/// service, a push, an API commit `onto`). The first landing of a change by
-/// an author on a lineage is kept.
+/// Record, in the caller's transaction, that the changes `changes` (their ids, by `authors`: the person whose signature is on each) landed on `branch` in its lineage `lineage` as the snapshots `landed` (BUG-1522, BUG-1527, BUG-1547, BUG-1548, BUG-1579, BUG-1580: "already landed" asks by change id and author, whatever route moved the branch: the landing service, a push, an API commit `onto`). The first landing of a change by an author on a lineage is kept.
 pub async fn record_changes(
     c: &mut PgConnection,
     project: i64,
@@ -270,11 +222,7 @@ pub async fn record_changes(
     Ok(())
 }
 
-/// The person (`people.id`) whose change `x` is: recorded in `snapshots`
-/// by `x`'s own id whenever the server commits a snapshot (a push, an API
-/// commit, the landing service, BUG-1581; `fresh` before the commit), or
-/// from `x`'s own device signature (or its `origins` row's). Answered in
-/// one lookup with no bound, and never by change id alone.
+/// The person (`people.id`) whose change `x` is: recorded in `snapshots` by `x`'s own id whenever the server commits a snapshot (a push, an API commit, the landing service, BUG-1581; `fresh` before the commit), or from `x`'s own device signature (or its `origins` row's). Answered in one lookup with no bound, and never by change id alone.
 pub(crate) async fn snapshot_author(
     hub: &Arc<Hub>,
     project: i64,
@@ -320,9 +268,7 @@ pub(crate) async fn snapshot_author(
     Ok(None)
 }
 
-
-/// The rules of a project: `.veilrules` at its default branch's tip
-/// `default_tip` (real), if it has one.
+/// The rules of a project: `.veilrules` at its default branch's tip `default_tip` (real), if it has one.
 pub fn rules(src: &Source, default_tip: Option<ObjectId>) -> Result<rules::Rules> {
     let Some(tip) = default_tip else { return Ok(Default::default()) };
     let tree = src.snapshot(&tip)?.tree;
@@ -335,10 +281,7 @@ pub fn rules(src: &Source, default_tip: Option<ObjectId>) -> Result<rules::Rules
     })
 }
 
-/// The protected branches of a project: the rules of its default branch's
-/// tip `default_tip` (real), if it has one. A `.veilrules` that does not
-/// parse protects nothing (only admins write it, and their push refuses one
-/// that does not parse; an older project's may predate the rules).
+/// The protected branches of a project: the rules of its default branch's tip `default_tip` (real), if it has one. A `.veilrules` that does not parse protects nothing (only admins write it, and their push refuses one that does not parse; an older project's may predate the rules).
 pub fn protected(src: &Source, default_tip: Option<ObjectId>) -> Result<std::collections::BTreeSet<String>> {
     Ok(rules(src, default_tip)?.protected)
 }
@@ -350,33 +293,22 @@ pub struct Stats {
     pub landed: AtomicU64,
     pub conflicts: AtomicU64,
     pub rejected: AtomicU64,
-    /// Microseconds spent building batches (the landing service's CPU on
-    /// the request path), storing their objects, and committing them (the
-    /// transaction).
+    /// Microseconds spent building batches (the landing service's CPU on the request path), storing their objects, and committing them (the transaction).
     pub build_us: AtomicU64,
-    /// Microseconds spent reading what a batch needs before it is built
-    /// (who lands as whom, memos, view keys to attach).
+    /// Microseconds spent reading what a batch needs before it is built (who lands as whom, memos, view keys to attach).
     pub prepare_us: AtomicU64,
     pub store_us: AtomicU64,
     pub commit_us: AtomicU64,
-    /// Microseconds of the parts of a batch's time that are waits
-    /// (docs/design/server/landing-network.md): choosing it (retention, the
-    /// merges reclaimed, the ready rows); the service's loop waiting for the
-    /// batch before it to commit (the commit, not the build, sets the pace);
-    /// its transaction (every run of it); and the transaction waiting for
-    /// the batch's objects to be stored, in it or outside it.
+    /// Microseconds of the parts of a batch's time that are waits (docs/design/server/landing-network.md): choosing it (retention, the merges reclaimed, the ready rows); the service's loop waiting for the batch before it to commit (the commit, not the build, sets the pace); its transaction (every run of it); and the transaction waiting for the batch's objects to be stored, in it or outside it.
     pub ready_us: AtomicU64,
     pub wait_us: AtomicU64,
     pub tx_us: AtomicU64,
     pub store_wait_us: AtomicU64,
     /// Batches refused at commit because the lease had moved (fencing).
     pub lease_lost: AtomicU64,
-    /// Projections the services made (each new snapshot, for each view key
-    /// kept, and the recent line for a key attached).
+    /// Projections the services made (each new snapshot, for each view key kept, and the recent line for a key attached).
     pub projected: AtomicU64,
-    /// View keys attached from the recent line, handed to the background
-    /// fill, and dropped (a projection they needed was not stored); batches
-    /// rolled back for a memo stored meanwhile; the keys the last batch kept.
+    /// View keys attached from the recent line, handed to the background fill, and dropped (a projection they needed was not stored); batches rolled back for a memo stored meanwhile; the keys the last batch kept.
     pub attached: AtomicU64,
     pub prefilled: AtomicU64,
     pub dropped: AtomicU64,
@@ -386,35 +318,21 @@ pub struct Stats {
     pub rechecked: AtomicU64,
     /// Statements the branches' pollers made (`poll`).
     pub polls: AtomicU64,
-    /// Statements the services made to choose their batches, and the queue
-    /// rows those returned (`limits::landing::pick_batch`, BUG-1941).
+    /// Statements the services made to choose their batches, and the queue rows those returned (`limits::landing::pick_batch`, BUG-1941).
     pub pick_statements: AtomicU64,
     pub pick_rows: AtomicU64,
-    /// Times a batch asked the database whether its entries meet the review
-    /// rules (`prs::verify_landing_reviews`, BUG-1942): one statement for
-    /// all of a batch's entries, or one entry asked alone. Of the batches
-    /// that committed, when they were read and in the transaction's run
-    /// that committed: a run rolled back and run again (a store slower than
-    /// `STORE_IN_TRANSACTION`, a lost race) or a batch built again counts
-    /// once, as in `batches` (BUG-2465).
+    /// Times a batch asked the database whether its entries meet the review rules (`prs::verify_landing_reviews`, BUG-1942): one statement for all of a batch's entries, or one entry asked alone. Of the batches that committed, when they were read and in the transaction's run that committed: a run rolled back and run again (a store slower than `STORE_IN_TRANSACTION`, a lost race) or a batch built again counts once, as in `batches` (BUG-2465).
     pub review_asks: AtomicU64,
-    /// Submits whose stack asked the derived graph, or walked, whether a
-    /// change is on the branch: neither its tip nor a landing (BUG-1275).
+    /// Submits whose stack asked the derived graph, or walked, whether a change is on the branch: neither its tip nor a landing (BUG-1275).
     pub walks: AtomicU64,
-    /// Snapshots of the derived graph those walks read
-    /// (`derive::graph::Graph::is_below`, BUG-2221).
+    /// Snapshots of the derived graph those walks read (`derive::graph::Graph::is_below`, BUG-2221).
     pub graph_reads: AtomicU64,
     /// Changes `classify` read, not remembered (BUG-2271).
     pub classified: AtomicU64,
-    /// Submits told to come back because the branch's queue was full
-    /// (`limits::pressure`, BUG-1955), and entries landed merged by
-    /// content (BUG-1956).
+    /// Submits told to come back because the branch's queue was full (`limits::pressure`, BUG-1955), and entries landed merged by content (BUG-1956).
     pub queue_full: AtomicU64,
     pub merging: AtomicU64,
-    /// Microseconds of a batch's build by part (BUG-2220): its entries'
-    /// reads ahead, the write rule's checks, content merges, conflict
-    /// reports, applying and the landing check, the push's checks again,
-    /// and the view keys' projections.
+    /// Microseconds of a batch's build by part (BUG-2220): its entries' reads ahead, the write rule's checks, content merges, conflict reports, applying and the landing check, the push's checks again, and the view keys' projections.
     pub read_us: AtomicU64,
     pub write_rule_us: AtomicU64,
     pub merge_us: AtomicU64,
@@ -424,7 +342,6 @@ pub struct Stats {
     pub project_us: AtomicU64,
 }
 
-/// A waiting ticket's answer channels, and the branch it waits on.
 type Waiting = (Vec<(u64, oneshot::Sender<LandResult>)>, Option<(i64, String)>);
 
 struct Running {
@@ -436,56 +353,42 @@ pub struct Services {
     /// This server's name as a lease holder (random per start).
     holder: String,
     running: Mutex<HashMap<(i64, String), Running>>,
-    /// When a service here last failed to take a branch's lease (another
-    /// server holds it): not tried again sooner than [`RETRY_LEASE`].
+    /// When a service here last failed to take a branch's lease (another server holds it): not tried again sooner than [`RETRY_LEASE`].
     held_elsewhere: Mutex<HashMap<(i64, String), Instant>>,
-    /// Each waiting ticket: where its answers go, and (once its request
-    /// waits) the branch it lands on, for that branch's poller.
+    /// Each waiting ticket: where its answers go, and (once its request waits) the branch it lands on, for that branch's poller.
     waiters: Mutex<HashMap<String, Waiting>>,
-    /// O(1) count of active waiters across all tickets (avoids scanning the
-    /// whole `waiters` map on every submit).
+    /// O(1) count of active waiters across all tickets (avoids scanning the whole `waiters` map on every submit).
     waiters_count: std::sync::atomic::AtomicUsize,
     next_waiter: AtomicU64,
     /// How many tickets each person currently has actively waiting in [`wait`].
     waiting_by_person: Mutex<HashMap<i64, usize>>,
-    /// How many tickets each project currently has actively waiting in [`wait`],
-    /// so one noisy project cannot exhaust [`MAX_WAITING`] for all others.
+    /// How many tickets each project currently has actively waiting in [`wait`], so one noisy project cannot exhaust [`MAX_WAITING`] for all others.
     waiting_by_project: Mutex<HashMap<i64, usize>>,
     /// The branches whose waiters here a poller answers (`poll`).
     pollers: Mutex<std::collections::HashSet<(i64, String)>>,
-    /// What this server knows of each branch's queue, for early
-    /// back-pressure (`limits::pressure`, BUG-1955).
+    /// What this server knows of each branch's queue, for early back-pressure (`limits::pressure`, BUG-1955).
     pub pressure: crate::limits::pressure::Gauges,
     pub stats: Stats,
-    /// The server is stopping cleanly ([`stop`]): no service starts, and
-    /// each running one ends after its batch being committed.
+    /// The server is stopping cleanly ([`stop`]): no service starts, and each running one ends after its batch being committed.
     stopping: AtomicBool,
-    /// Broadcasts `true` when [`stop`] begins so background workers parked on
-    /// sleeps, semaphores, or lock-retry loops wake immediately (BUG-2635).
+    /// Broadcasts `true` when [`stop`] begins so background workers parked on sleeps, semaphores, or lock-retry loops wake immediately (BUG-2635).
     stop_tx: tokio::sync::watch::Sender<bool>,
     /// The locks of the leases this server holds (`lease_lock`).
     locks: lease_lock::Session,
-    /// Leases this server has taken, ever: a poller reads the outcomes
-    /// once more after each (BUG-2150).
+    /// Leases this server has taken, ever: a poller reads the outcomes once more after each (BUG-2150).
     taken: AtomicU64,
-    /// Fair concurrency gate across projects for CPU-heavy landing batch
-    /// builds (`Service::build`), so one noisy project with many active
-    /// branches cannot starve other projects of CPU / blocking threads.
+    /// Fair concurrency gate across projects for CPU-heavy landing batch builds (`Service::build`), so one noisy project with many active branches cannot starve other projects of CPU / blocking threads.
     pub(super) build_pool: Arc<crate::limits::fair::FairPool<i64>>,
-    /// What [`classify`] answered (`None`: a conflict the viewer sees), by
-    /// project, view key, change and base (BUG-2271).
+    /// What [`classify`] answered (`None`: a conflict the viewer sees), by project, view key, change and base (BUG-2271).
     classes: veil_core::cache::LruCache<Option<Class>>,
 }
 
-/// [`Services::classes`]: at most this many answers, the oldest forgotten
-/// first.
 const CLASSES: usize = 262_144;
 
 const RETRY_LEASE: Duration = Duration::from_millis(500);
 
 impl Services {
-    /// This server's name as a lease holder (`stats.json`'s `landing_holder`:
-    /// how the failover gate finds the server a lease row names).
+    /// This server's name as a lease holder (`stats.json`'s `landing_holder`: how the failover gate finds the server a lease row names).
     pub fn holder(&self) -> &str {
         &self.holder
     }
@@ -518,43 +421,41 @@ impl Default for Services {
     }
 }
 
-/// Most landings waiting for their outcome on one server at once (they hold
-/// no bulkhead place while they wait, BUG-1635); the rest answer at once.
+/// Most landings waiting for their outcome on one server at once (they hold no bulkhead place while they wait, BUG-1635); the rest answer at once.
 pub const MAX_WAITING: usize = 10_000;
-/// Most landings one project may have waiting on one server at once so one
-/// noisy project cannot saturate [`MAX_WAITING`] for other tenants.
+/// Most landings one project may have waiting on one server at once so one noisy project cannot saturate [`MAX_WAITING`] for other tenants.
 pub const MAX_WAITING_PER_PROJECT: usize = MAX_WAITING / 2;
-/// Most landings one person may have waiting for their outcome on one server
-/// at once (S24): as many as the person may have queued in a project
-/// (`limits::landing::MAX_PERSON_OUTSTANDING`). It was 128, which one
-/// person's agents reach at 1,000 landings a second as soon as a landing
-/// takes over an eighth of a second: the rest were answered `queued` at once
-/// (BUG-1940; behind the lock that made them go one at a time it never
-/// showed).
+/// Most landings one person may have waiting for their outcome on one server at once (S24): as many as the person may have queued in a project (`limits::landing::MAX_PERSON_OUTSTANDING`). It was 128, which one person's agents reach at 1,000 landings a second as soon as a landing takes over an eighth of a second: the rest were answered `queued` at once (BUG-1940; behind the lock that made them go one at a time it never showed).
 pub const MAX_WAITING_PER_PERSON: usize = crate::limits::landing::MAX_PERSON_OUTSTANDING;
 
-/// A submitter's wait for its ticket, registered before the submit commits
-/// so that the outcome is never missed.
+/// A submitter's wait for its ticket, registered before the submit commits so that the outcome is never missed.
 pub struct Waiter {
+    hub: Arc<Hub>,
     id: u64,
     ticket: String,
     rx: oneshot::Receiver<LandResult>,
 }
 
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.hub.landing.forget(&self.ticket, self.id);
+    }
+}
+
 impl Services {
     /// Wait here for `ticket`'s outcome.
-    pub fn register(&self, ticket: &str) -> Waiter {
+    pub fn register(&self, hub: &Arc<Hub>, ticket: &str) -> Waiter {
         let (tx, rx) = oneshot::channel();
         let id = self.next_waiter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.waiters
-            .lock()
-            .unwrap()
-            .entry(ticket.to_string())
-            .or_insert_with(|| (Vec::new(), None))
-            .0
-            .push((id, tx));
-        self.waiters_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Waiter { id, ticket: ticket.to_string(), rx }
+        {
+            let mut w = self.waiters.lock().unwrap();
+            w.entry(ticket.to_string())
+                .or_insert_with(|| (Vec::new(), None))
+                .0
+                .push((id, tx));
+            self.waiters_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Waiter { hub: hub.clone(), id, ticket: ticket.to_string(), rx }
     }
 
     fn forget(&self, ticket: &str, id: u64) {
@@ -572,7 +473,6 @@ impl Services {
         }
     }
 
-    /// Give each waiter here its outcome.
     fn resolve(&self, outcomes: impl IntoIterator<Item = (String, LandResult)>) {
         let mut w = self.waiters.lock().unwrap();
         let mut removed = 0usize;
@@ -590,8 +490,7 @@ impl Services {
     }
 }
 
-/// Make sure a landing service runs for `branch` of `project` (here, if no
-/// other server holds its lease), and wake it.
+/// Make sure a landing service runs for `branch` of `project` (here, if no other server holds its lease), and wake it.
 pub fn ensure(hub: &Arc<Hub>, project: i64, branch: &str) {
     let key = (project, branch.to_string());
     let s = &hub.landing;
@@ -622,7 +521,6 @@ pub fn ensure(hub: &Arc<Hub>, project: i64, branch: &str) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("veil-server: the landing service of project {project} stopped: {e:?}");
-                // Not straight back into the same failure.
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 false
             }
@@ -631,11 +529,6 @@ pub fn ensure(hub: &Arc<Hub>, project: i64, branch: &str) {
             hub.landing.held_elsewhere.lock().unwrap().insert(key.clone(), Instant::now());
         }
         hub.landing.running.lock().unwrap().remove(&key);
-        // An entry submitted while it was stopping (or held by another server
-        // that may stop before answering, `BUG-1883`) is not left waiting.
-        // Held elsewhere, the lease is asked for again as often as a submit
-        // here would ask (`RETRY_LEASE`): a server that stops cleanly gives
-        // it up at once (BUG-1970), and it is taken over as soon.
         if !hub.landing.stopping() && service::has_ready(&hub, project, &key.1).await.unwrap_or(false) {
             if held_elsewhere {
                 tokio::time::sleep(RETRY_LEASE).await;
@@ -645,17 +538,9 @@ pub fn ensure(hub: &Arc<Hub>, project: i64, branch: &str) {
     });
 }
 
-/// Most a clean stop waits for this server's landing services to end.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 
-/// Stop this server's landing services for a clean stop (BUG-1970): none
-/// starts again; each running one commits the batch it is committing (or
-/// that batch fails), builds no other, and gives its lease up (`expires_at
-/// = 0`, its fencing epoch kept: whoever takes it next has a later one, and
-/// this server lands nothing more), so another server takes the branch over
-/// at once instead of after the lease runs out. Waits for them, at most
-/// `STOP_WAIT` (a crash, or a service still running then, relies on the
-/// lease's expiry).
+/// Stop this server's landing services for a clean stop (BUG-1970): none starts again; each running one commits the batch it is committing (or that batch fails), builds no other, and gives its lease up (`expires_at = 0`, its fencing epoch kept: whoever takes it next has a later one, and this server lands nothing more), so another server takes the branch over at once instead of after the lease runs out. Waits for them, at most `STOP_WAIT` (a crash, or a service still running then, relies on the lease's expiry).
 pub async fn stop(hub: &Arc<Hub>) {
     let s = &hub.landing;
     s.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -690,9 +575,7 @@ impl Services {
     }
 }
 
-/// Start the services of every branch with queued or merging entries (a server
-/// starting after another stopped). Only resets `merging` rows owned by this
-/// holder, unclaimed, or expired (`BUG-1883`), never live claims of other servers.
+/// Start the services of every branch with queued or merging entries (a server starting after another stopped). Only resets `merging` rows owned by this holder, unclaimed, or expired (`BUG-1883`), never live claims of other servers.
 pub async fn resume(hub: Arc<Hub>) {
     let _ = sqlx::query(
         "UPDATE landing_queue SET state = 'queued', result = NULL \
@@ -716,11 +599,7 @@ pub async fn resume(hub: Arc<Hub>) {
     }
 }
 
-/// `r` as `viewer` sees it: the snapshots it landed, projected, and any
-/// conflict report filtered and projected for `viewer` (S18). (Outcomes
-/// hold real snapshots; each answer is projected for its asker, from the
-/// memo the landing stored where it kept their view key, else as a pull
-/// would, in the asker's own request.)
+/// `r` as `viewer` sees it: the snapshots it landed, projected, and any conflict report filtered and projected for `viewer` (S18). (Outcomes hold real snapshots; each answer is projected for its asker, from the memo the landing stored where it kept their view key, else as a pull would, in the asker's own request.)
 pub async fn seen(hub: &Arc<Hub>, project: &crate::perm::Project, viewer: &crate::perm::Viewer, mut r: LandResult) -> Result<LandResult> {
     let mut out = Vec::with_capacity(r.landed.len());
     for x in &r.landed {
@@ -769,19 +648,11 @@ pub async fn seen(hub: &Arc<Hub>, project: &crate::perm::Project, viewer: &crate
             if !viewer.admin || view.is_narrowed() {
                 let y = *x;
                 let (p0, touches_visible) = crate::sync::blocking(hub, project.id, {
-                    let (policy_text, bindings, v) = (project.policy_text.clone(), project.bindings.clone(), viewer.clone());
+                    let (p, v) = (project.clone(), viewer.clone());
                     move |src| {
                         let s = src.snapshot(&y)?;
                         let Some(p0) = s.parents.first().copied() else { return Ok((None, false)) };
                         let ps = src.snapshot(&p0)?;
-                        let p = crate::perm::Project {
-                            id: src.project,
-                            name: String::new(),
-                            default_branch: String::new(),
-                            policy: veil_core::hub::access::AccessPolicy::parse(&policy_text),
-                            policy_text,
-                            bindings,
-                        };
                         let view = p.view(&v);
                         let step = edits::edit_set(src, s.tree, ps.tree)?;
                         let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));
@@ -808,8 +679,7 @@ pub async fn seen(hub: &Arc<Hub>, project: &crate::perm::Project, viewer: &crate
     Ok(r)
 }
 
-/// The outcome of `ticket` as stored (real snapshots: [`seen`]), if it is
-/// `person`'s.
+/// The outcome of `ticket` as stored (real snapshots: [`seen`]), if it is `person`'s.
 pub async fn read(hub: &Hub, project: i64, person: i64, ticket: &str) -> Result<Option<(String, LandResult)>> {
     let row: Option<(String, String, Option<String>, i64)> =
         sqlx::query_as("SELECT branch, state, result, merges FROM landing_queue WHERE ticket = $1 AND project_id = $2 AND person_id = $3")
@@ -849,15 +719,7 @@ pub fn queued(ticket: &str) -> LandResult {
     }
 }
 
-/// Wait for `w`'s outcome until `deadline`: from the service here as soon as
-/// it commits; else from the branch's poller here, which reads the rows of
-/// the branch finished since it last looked, in one statement (every
-/// 250 ms while another server runs the branch's service, every 5 s as a
-/// fallback while this one does): its cost follows the landings, never the
-/// number of waiters (BUG-1108). Gives the request's bulkhead places back
-/// before waiting (BUG-1635), so the waiters here are bounded by
-/// [`MAX_WAITING`] instead: past it, the answer is the row as it is now
-/// (`queued` and its ticket, for `vl land --status`), without a wait.
+/// Wait for `w`'s outcome until `deadline`: from the service here as soon as it commits; else from the branch's poller here, which reads the rows of the branch finished since it last looked, in one statement (every 250 ms while another server runs the branch's service, every 5 s as a fallback while this one does): its cost follows the landings, never the number of waiters (BUG-1108). Gives the request's bulkhead places back before waiting (BUG-1635), so the waiters here are bounded by [`MAX_WAITING`] instead: past it, the answer is the row as it is now (`queued` and its ticket, for `vl land --status`), without a wait.
 pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w: Waiter, deadline: tokio::time::Instant) -> Result<LandResult> {
     let over_person = {
         let mut by_p = hub.landing.waiting_by_person.lock().unwrap();
@@ -925,8 +787,6 @@ pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w
         project,
         active: !over_project,
     };
-    // Waiters, not tickets: several may wait on one ticket (an embargo's
-    // release, S22). Checked in O(1) via `waiters_count`.
     if over_person
         || over_project
         || hub.landing.waiters_count.load(std::sync::atomic::Ordering::Relaxed) > MAX_WAITING
@@ -951,7 +811,6 @@ pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w
     poll(hub, project, branch);
     let out = match tokio::time::timeout_at(deadline, &mut w.rx).await {
         Ok(Ok(r)) => r,
-        // The deadline: the row as it is now.
         _ => match read(hub, project, person, &w.ticket).await? {
             Some((_, r)) => r,
             None => queued(&w.ticket),
@@ -961,8 +820,6 @@ pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w
     Ok(out)
 }
 
-/// Make sure a poller answers this server's waiters of `branch` (see
-/// [`wait`]); it stops once none waits, and keeps a service running.
 fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
     let key = (project, branch.to_string());
     if !hub.landing.pollers.lock().unwrap().insert(key.clone()) {
@@ -974,9 +831,6 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
         let mut read_at = Instant::now();
         let mut taken = hub.landing.taken.load(std::sync::atomic::Ordering::SeqCst);
         loop {
-            // Wake immediately when a branch-tip notice arrives for this
-            // project (cutting cross-server landing latency from ~125 ms to a
-            // few ms), falling back to a 250 ms timer when notices are absent.
             let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
             loop {
                 match tokio::time::timeout_at(deadline, tips_rx.recv()).await {
@@ -990,12 +844,6 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
                     Err(_) => break,
                 }
             }
-            // A service here answers its waiters itself: the row is read
-            // only as a fallback, every 5 s, and once after this server
-            // takes a lease: a service answers only what it lands, and what
-            // the lease's last holder landed is committed by then (its
-            // batch's transaction holds the lease's row, which the take
-            // waits for), unanswered here (BUG-2150).
             let local = hub.landing.running.lock().unwrap().contains_key(&key);
             let took = hub.landing.taken.load(std::sync::atomic::Ordering::SeqCst);
             if local && read_at.elapsed() < Duration::from_secs(5) && took == taken {
@@ -1008,16 +856,12 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
                 let waiting: Vec<String> =
                     w.iter().filter(|(_, (_, at))| at.as_ref() == Some(&key)).map(|(t, _)| t.clone()).collect();
                 if waiting.is_empty() {
-                    // Under the waiters' lock: a waiter registering now finds
-                    // no poller and starts one.
                     hub.landing.pollers.lock().unwrap().remove(&key);
                     return;
                 }
                 waiting
             };
             hub.landing.stats.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Query only the tickets waiting on THIS server instead of
-            // scanning and re-deserializing 5+ seconds of resolved rows.
             let rows: std::result::Result<Vec<(String, String)>, _> = sqlx::query_as(
                 "SELECT ticket, result FROM landing_queue WHERE project_id = $1 AND branch = $2 AND ticket = ANY($3) \
                  AND result IS NOT NULL AND state NOT IN ('queued', 'merging')",
@@ -1048,12 +892,7 @@ pub fn abandon(hub: &Hub, w: Waiter) {
     hub.landing.forget(&w.ticket, w.id);
 }
 
-/// `POST …/land`: build and check the change as a push (an uploaded
-/// `snapshot`) or an API commit (`edits` on `base`) is, queue it in the
-/// same commit, and answer with its ticket: at once with `wait: false`,
-/// else once it is decided (up to [`WAIT`]). `Err`: the branch's queue is
-/// full for this submitter, who is told when to come back
-/// (`limits::pressure`).
+/// `POST …/land`: build and check the change as a push (an uploaded `snapshot`) or an API commit (`edits` on `base`) is, queue it in the same commit, and answer with its ticket: at once with `wait: false`, else once it is decided (up to [`WAIT`]). `Err`: the branch's queue is full for this submitter, who is told when to come back (`limits::pressure`).
 pub async fn submit(
     hub: &Arc<Hub>,
     project: &crate::perm::Project,
@@ -1082,8 +921,6 @@ pub async fn submit(
     if !req.packs.is_empty() && !req.receipts.is_empty() {
         return Err(Error::bad_request("a landing names either `packs` or `receipts`, not both"));
     }
-    // Past what the branch's service lands in time, the submitter is told
-    // to come back, before anything is done for the submit (BUG-1955).
     if let Some(refused) = crate::limits::pressure::admit(hub, project.id, &req.onto, &who).await? {
         return Ok(Err(refused));
     }
@@ -1111,11 +948,6 @@ pub async fn submit(
                 }
             };
             match landings.pop() {
-                // Projected for the pusher by `push_with`. Landed: the
-                // branch it came from goes, when asked and its work is all
-                // on `onto` (`docs/HUB.md` §13.41). Best effort: the landing
-                // is committed, so a failure here (`warming`, `busy`) is a
-                // warning on its answer, never the answer (BUG-2449).
                 Some(mut l) => {
                     if let (Some(b), LandState::Landed) = (&req.delete_branch, l.state) {
                         match crate::branches::delete_merged_into(hub, project, viewer, b, snapshot, &onto, who.person.id).await {
@@ -1129,7 +961,6 @@ pub async fn submit(
                     }
                     Ok(Ok(l))
                 }
-                // Refused before it was queued (nothing new, no branch, …).
                 None => Err(Error::bad_request(
                     pushed.results.into_iter().find_map(|r| r.message).unwrap_or_else(|| "nothing to land".into()),
                 )),
@@ -1147,7 +978,7 @@ pub async fn submit(
                 lineage: 0,
                 skipped: Default::default(),
             };
-            let w = hub.landing.register(&q.ticket);
+            let w = hub.landing.register(hub, &q.ticket);
             let receipts = req.receipts.clone();
             let change = ChangeRequest {
                 base,
@@ -1186,21 +1017,14 @@ pub async fn submit(
     }
 }
 
-/// The answer to a landing with nothing in it to land: every change is on
-/// the branch already, or one its submitter does not see whole (left for
-/// someone who does).
+/// The answer to a landing with nothing in it to land: every change is on the branch already, or one its submitter does not see whole (left for someone who does).
 pub const NOTHING_TO_LAND: &str =
     "nothing to land: every change here is on the branch already, or holds edits you cannot see (whoever sees all of it can land it)";
 
-/// Most snapshots one submit reads, of its submitted line and of its walk
-/// down the branch (`Ancestry`), when neither `landings` nor the derived
-/// graph answers; past it the submit is answered `warming` (changes hidden
-/// from the submitter count toward nothing they are told, BUG-1313).
+/// Most snapshots one submit reads, of its submitted line and of its walk down the branch (`Ancestry`), when neither `landings` nor the derived graph answers; past it the submit is answered `warming` (changes hidden from the submitter count toward nothing they are told, BUG-1313).
 pub const WALK_BUDGET: usize = 4_096;
-///Most frontier snapshots of that walk the derived graph is asked about.
 const FRONTIER_LIMIT: usize = 64;
 
-/// Whether a change of a stack landed already ([`Ancestry::landed`]).
 #[derive(Clone, Copy, PartialEq)]
 enum Landed {
     No,
@@ -1212,35 +1036,13 @@ enum Landed {
     Many,
 }
 
-/// Most snapshots the server already held that one move of a branch may
-/// bring for their changes to be written to `landed_changes` at the move
-/// (`reached`); a move that reaches more leaves the branch's
-/// `changes_recorded` false (BUG-1524).
+/// Most snapshots the server already held that one move of a branch may bring for their changes to be written to `landed_changes` at the move (`reached`); a move that reaches more leaves the branch's `changes_recorded` false (BUG-1524).
 pub const REACH_BUDGET: usize = 256;
 
-/// Most revisions of one change by one author the derived graph is asked
-/// about, on a branch whose changes are not all recorded
-/// (`Ancestry::revision_on_branch`).
+/// Most revisions of one change by one author the derived graph is asked about, on a branch whose changes are not all recorded (`Ancestry::revision_on_branch`).
 pub const MAX_REVISIONS: usize = 256;
 
-/// The changes a move of `branch` brings with snapshots the server already
-/// held (BUG-1524: a fast-forward to another branch's snapshots, a merge of
-/// another line), as [`record_changes`] takes them: `(change ids, authors,
-/// snapshots)`, with the branch's lineage they were read under. `starts`
-/// are the held snapshots the move reaches first (the new tip, or the held
-/// parents of the new snapshots); `stop` is the tip it moves from. Each
-/// snapshot below them is brought until one the branch's rows say is on it
-/// already (`landed_changes.landed`, in its lineage), `stop`, or the root.
-///
-/// `None`, with nothing read, when the branch's changes are not all recorded
-/// (`branches.changes_recorded`); `None` as well when the move reaches more
-/// than [`REACH_BUDGET`] held snapshots: the caller then turns
-/// `changes_recorded` off with the move, and "already landed" asks the
-/// derived graph instead ([`Ancestry::revision_on_branch`]). At most
-/// [`REACH_BUDGET`] snapshots are read, in one pass (breadth first, so a
-/// start that is on the branch already spends some of it), and three
-/// statements run however long the history (one more for each snapshot
-/// whose author only its signature tells).
+/// The changes a move of `branch` brings with snapshots the server already held (BUG-1524: a fast-forward to another branch's snapshots, a merge of another line), as [`record_changes`] takes them: `(change ids, authors, snapshots)`, with the branch's lineage they were read under. `starts` are the held snapshots the move reaches first (the new tip, or the held parents of the new snapshots); `stop` is the tip it moves from. Each snapshot below them is brought until one the branch's rows say is on it already (`landed_changes.landed`, in its lineage), `stop`, or the root.
 pub(crate) async fn reached(
     hub: &Arc<Hub>,
     project: i64,
@@ -1256,7 +1058,6 @@ pub(crate) async fn reached(
     let Some((lineage, true)) = row else { return Ok(None) };
     let root = crate::sync::root_snapshot_id();
     let ends = move |y: &ObjectId| *y == root || Some(*y) == stop;
-    // Breadth first from the starts, whatever is on the branch already.
     let from = starts.clone();
     let read: HashMap<ObjectId, (String, Vec<ObjectId>)> = crate::sync::blocking(hub, project, move |src| {
         let mut out = HashMap::new();
@@ -1276,8 +1077,6 @@ pub(crate) async fn reached(
         Ok(out)
     })
     .await?;
-    // Those the branch's rows hold as themselves are on it: nothing below
-    // them is brought.
     let ids: Vec<String> = read.keys().map(ObjectId::hex).collect();
     let cids: Vec<String> = read.values().map(|(c, _)| c.clone()).collect();
     let on: Vec<String> = sqlx::query_scalar(
@@ -1298,14 +1097,10 @@ pub(crate) async fn reached(
         if ends(&y) || on.contains(&y) || !seen.insert(y) {
             continue;
         }
-        // Past what was read: the move brings more than the budget.
         let Some((_, parents)) = read.get(&y) else { return Ok(None) };
         brought.push(y);
         todo.extend(parents.iter().copied());
     }
-    // Whose each is: `snapshots.author`, one statement for all of them, else
-    // its signature's (`snapshot_author`); one with no known author has no
-    // row, as on every other route.
     let ids: Vec<String> = brought.iter().map(ObjectId::hex).collect();
     let authors: Vec<(String, i64)> = sqlx::query_as("SELECT id, author FROM snapshots WHERE project_id = $1 AND id = ANY($2) AND author <> 0")
         .bind(project)
@@ -1329,35 +1124,26 @@ pub(crate) async fn reached(
     Ok(Some((lineage, (cs, aus, ls))))
 }
 
-/// A stack, and the branch's lineage it was judged under (`branch`:
-/// false when there is no such branch: the service answers so).
+/// A stack, and the branch's lineage it was judged under (`branch`: false when there is no such branch: the service answers so).
 pub struct Judged {
     pub stack: Vec<Entry>,
     pub lineage: i64,
     pub branch: bool,
-    /// Changes of the line landed already with the same edits, left out
-    /// (real ids): the answer names them, never silent.
+    /// Changes of the line landed already with the same edits, left out (real ids): the answer names them, never silent.
     pub skipped: Vec<ObjectId>,
 }
 
-/// How far the walk down from the tip reads while the line is read (a base
-/// a few landings below a tip the deriver has not reached yet); the rest of
-/// [`WALK_BUDGET`] is spent only once the line is read.
 const NEAR_WALK: usize = 256;
 
-/// One change of a submitted line the submitter sees.
 struct Link {
     id: ObjectId,
     held: bool,
     /// It is theirs to land (seen whole, not landed already).
     lands: bool,
-    /// Whether it is on the branch was not decided while the line was read
-    /// (the derived graph is behind the tip).
+    /// Whether it is on the branch was not decided while the line was read (the derived graph is behind the tip).
     unknown: bool,
 }
 
-/// What a held change is to its submitter (its own edits, against its
-/// first parent or the base it lands on).
 #[derive(Clone, Copy)]
 enum Class {
     /// Every edit at a path they cannot read: not in their history.
@@ -1368,28 +1154,7 @@ enum Class {
     Part,
 }
 
-/// The stack a landing of `new` (real) on `branch` lands (§4.6), whichever
-/// route submits it (a push, `vl land`, edits on a base): the changes
-/// between the branch and `new` **that the submitter sees whole**, oldest
-/// first (`docs/HUB.md` §13.19). `new`'s first-parent line is read change by
-/// change as the submitter sees it:
-///
-/// * a held change on the branch (the branch's real ancestry in its current
-///   lineage: `Ancestry::near`, then `Ancestry::has`) ends it; a merge
-///   with a parent on the branch ends it with that parent as its base
-///   (BUG-1271);
-/// * a run of changes hidden from the submitter is stepped over in one step
-///   by their projection and the derived graph (`Ancestry::below_hidden`),
-///   counting toward nothing (BUG-1409); while the graph is behind it, each
-///   is read, at most [`WALK_BUDGET`], then `warming`;
-/// * a change whose edits are on the branch already (`landings`, or a
-///   revision of it there by the same author: `Ancestry::landed`) is skipped
-///   (BUG-1408); one the submitter sees only in part is left for whoever sees
-///   it whole; one with conflicts they can see is refused;
-/// * at most [`WALK_BUDGET`] changes they see are read, and at most
-///   `MAX_LAND_STACK` land.
-///
-/// `Err(why)` to refuse (naming no path).
+/// The stack a landing of `new` (real) on `branch` lands (§4.6), whichever route submits it (a push, `vl land`, edits on a base): the changes between the branch and `new` **that the submitter sees whole**, oldest first (`docs/HUB.md` §13.19). `new`'s first-parent line is read change by change as the submitter sees it:
 pub async fn stack(
     hub: &Arc<Hub>,
     project: &crate::perm::Project,
@@ -1440,7 +1205,6 @@ pub async fn stack_for_embargo(
     let too_many = || Ok(Err(format!("more than {max} changes between the branch's tip and this one: land them in parts, or have an admin push with --force")));
     let key = (!viewer.admin).then(|| project.view(viewer).key());
     let mut line: Vec<Link> = Vec::new();
-    // Changes landed already with the same edits, left out (and said so).
     let mut skipped: Vec<ObjectId> = Vec::new();
     let (mut seen, mut hidden, mut kept) = (0usize, 0usize, 0usize);
     let mut reached_tip = false;
@@ -1476,13 +1240,11 @@ pub async fn stack_for_embargo(
             }
             if let Some(k) = &key {
                 match anc.below_hidden(project, viewer, k, x).await? {
-                    // A run hidden from them, stepped over.
                     Some(v) if v != x => {
                         x = v;
                         continue;
                     }
                     Some(_) => {}
-                    // The derived graph is behind: the change itself is read.
                     None => {
                         let c = classify(hub, project, viewer, x, parents[0]).await?;
                         match c {
@@ -1509,7 +1271,6 @@ pub async fn stack_for_embargo(
         if seen > WALK_BUDGET {
             return Err(crate::query::graph::warming());
         }
-        // A merge with a parent on the branch ends the stack (BUG-1271).
         let mut ends = None;
         if parents.len() > 1 && !anc.has(parents[0]).await? {
             for p in &parents[1..] {
@@ -1519,9 +1280,6 @@ pub async fn stack_for_embargo(
                 }
             }
         }
-        // Theirs to land: a change seen whole (their own, or held and seen
-        // whole); one seen in part or hidden is left out, and is never
-        // judged as landed by edits they cannot see (BUG-1526).
         let whole = !held
             || viewer.admin
             || {
@@ -1566,8 +1324,6 @@ pub async fn stack_for_embargo(
         }
         x = parents[0];
     }
-    // Changes whose place was not decided as the line was read: above the
-    // tip none is on the branch; else the first that is cuts the line.
     if !reached_tip {
         for i in 0..line.len() {
             if line[i].unknown && line[i].held && anc.has(line[i].id).await? {
@@ -1581,8 +1337,6 @@ pub async fn stack_for_embargo(
     if lands.len() > max {
         return too_many();
     }
-    // Oldest first, each on the one below it that lands (or where the stack
-    // starts).
     let mut stack = Vec::with_capacity(lands.len());
     let mut base = floor;
     for id in lands.into_iter().rev() {
@@ -1592,14 +1346,7 @@ pub async fn stack_for_embargo(
     Ok(Ok(Judged { stack, lineage, branch: true, skipped }))
 }
 
-/// The one rule of every tip an agent session sets (`sync::agent_tip`), for a
-/// landing stack `judged` up to real `to` on `branch` (BUG-1636): judged from
-/// the stack's base (the parent of its first change, which the service diffs
-/// against to apply the stack on the tip) to `to`, before the landing is
-/// queued. With `per_branch` (a push to a protected branch), a narrowing
-/// refusal comes back as `Ok(Some(NARROWED_MOVE))` for the branch's
-/// `BranchResult`; on `POST …/land` (`per_branch == false`), every refusal is
-/// `403 agent_session`, matching `sync::agent_tip_of` and `changes`.
+/// The one rule of every tip an agent session sets (`sync::agent_tip`), for a landing stack `judged` up to real `to` on `branch` (BUG-1636): judged from the stack's base (the parent of its first change, which the service diffs against to apply the stack on the tip) to `to`, before the landing is queued. With `per_branch` (a push to a protected branch), a narrowing refusal comes back as `Ok(Some(NARROWED_MOVE))` for the branch's `BranchResult`; on `POST …/land` (`per_branch == false`), every refusal is `403 agent_session`, matching `sync::agent_tip_of` and `changes`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_stack(
     hub: &Arc<Hub>,
@@ -1615,13 +1362,7 @@ pub(crate) async fn agent_stack(
         return Ok(None);
     }
     let default = branch == project.default_branch;
-    let (view_policy, view_bindings, v, j_branch, entries) = (
-        project.policy_text.clone(),
-        project.bindings.clone(),
-        viewer.clone(),
-        judged.branch,
-        judged.stack.clone(),
-    );
+    let (p, v, j_branch, entries) = (project.clone(), viewer.clone(), judged.branch, judged.stack.clone());
     let refused = crate::sync::blocking_staged(hub, project.id, staged, move |src| {
         let base = if !j_branch && default {
             None
@@ -1634,14 +1375,6 @@ pub(crate) async fn agent_stack(
             })
         } else {
             return Ok(None);
-        };
-        let p = crate::perm::Project {
-            id: src.project,
-            name: String::new(),
-            default_branch: String::new(),
-            policy: veil_core::hub::access::AccessPolicy::parse(&view_policy),
-            policy_text: view_policy,
-            bindings: view_bindings,
         };
         let view = p.view(&v);
         if let Some(r) = crate::sync::agent_tip(src, &view, default, base, to)? {
@@ -1670,17 +1403,6 @@ pub(crate) async fn agent_stack(
     }
 }
 
-/// What held change `x` is to `viewer`: its own edits against `against`
-/// (its first parent, or the base a merge lands on). `Err` to refuse it
-/// (conflicts they can see).
-///
-/// Each answer is remembered ([`Services::classes`], BUG-2271): it is a
-/// function of the two snapshots (history never changes) and of the paths
-/// the viewer reads, which their view key names exactly (`View::key`; a
-/// change of policy or of their groups is another key). A branch that never
-/// takes its target back is read down to where it left it at every landing,
-/// and the edit set of each of its changes read its trees again: in the
-/// many-branch headline, most of the server's storage reads.
 async fn classify(
     hub: &Arc<Hub>,
     project: &crate::perm::Project,
@@ -1716,16 +1438,8 @@ async fn classify_read(
     x: ObjectId,
     against: ObjectId,
 ) -> Result<std::result::Result<Class, String>> {
-    let (view_policy, view_bindings, v) = (project.policy_text.clone(), project.bindings.clone(), viewer.clone());
+    let (p, v) = (project.clone(), viewer.clone());
     crate::sync::blocking(hub, project.id, move |src| {
-        let p = crate::perm::Project {
-            id: src.project,
-            name: String::new(),
-            default_branch: String::new(),
-            policy: veil_core::hub::access::AccessPolicy::parse(&view_policy),
-            policy_text: view_policy,
-            bindings: view_bindings,
-        };
         let view = p.view(&v);
         let s = src.snapshot(&x)?;
         if s.conflicts.iter().any(|c| view.read(c)) {
@@ -1747,13 +1461,7 @@ async fn classify_read(
     .await
 }
 
-/// Is a real snapshot on a branch at `tip` (its real ancestry, in its
-/// current `lineage`)? Cheapest first, for one submit ([`stack`]): the tip;
-/// a snapshot `landings` says is on it (one the service landed, or moved
-/// the branch from); the derived commit graph when it holds the tip; else
-/// one walk down from the tip, shared by every question of the submit, at
-/// most [`WALK_BUDGET`] snapshots, whose frontier the graph then answers
-/// for, else `warming` (BUG-1302).
+/// Is a real snapshot on a branch at `tip` (its real ancestry, in its current `lineage`)? Cheapest first, for one submit ([`stack`]): the tip; a snapshot `landings` says is on it (one the service landed, or moved the branch from); the derived commit graph when it holds the tip; else one walk down from the tip, shared by every question of the submit, at most [`WALK_BUDGET`] snapshots, whose frontier the graph then answers for, else `warming` (BUG-1302).
 pub(crate) struct Ancestry {
     hub: Arc<Hub>,
     project: i64,
@@ -1765,23 +1473,16 @@ pub(crate) struct Ancestry {
     graph: Option<bool>,
     walk: Option<Walk>,
     staged: Option<Arc<crate::sync::Staged>>,
-    /// `branches.changes_recorded`: every change on the branch has its
-    /// `landed_changes` row (BUG-1524); else [`Ancestry::landed`] also asks
-    /// the derived graph.
+    /// `branches.changes_recorded`: every change on the branch has its `landed_changes` row (BUG-1524); else [`Ancestry::landed`] also asks the derived graph.
     recorded: bool,
-    /// The derived graph's walks down from the tip (or the frontier),
-    /// shared by every question of the submit (BUG-2221).
+    /// The derived graph's walks down from the tip (or the frontier), shared by every question of the submit (BUG-2221).
     walks: Vec<crate::derive::graph::Descent>,
-    /// While the derived graph does not hold the tip: the snapshots below
-    /// it that it does not hold yet, and the ones it holds where they end
-    /// (`Ancestry::top`; `Some(None)`: more than `NEAR_WALK`).
+    /// While the derived graph does not hold the tip: the snapshots below it that it does not hold yet, and the ones it holds where they end (`Ancestry::top`; `Some(None)`: more than `NEAR_WALK`).
     top: Option<Option<(std::collections::HashSet<ObjectId>, Vec<ObjectId>)>>,
 }
 
-/// More than [`MAX_REVISIONS`] revisions of a change to look through.
 struct TooMany;
 
-/// The walk down from the tip: what it found, what is left to read.
 struct Walk {
     seen: std::collections::HashSet<ObjectId>,
     todo: std::collections::VecDeque<ObjectId>,
@@ -1816,8 +1517,6 @@ impl Ancestry {
         }
     }
 
-    /// Is `x` a snapshot `landings` says is on the branch (`landed`: one the
-    /// service landed, or moved the branch from)?
     async fn recorded(&self, x: ObjectId) -> Result<bool> {
         let n: Option<i32> =
             sqlx::query_scalar("SELECT 1 FROM landings WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND landed = $4 LIMIT 1")
@@ -1830,8 +1529,6 @@ impl Ancestry {
         Ok(n.is_some())
     }
 
-    /// Does the derived graph hold the tip (then it answers every question
-    /// of ancestry, by its jump table)?
     async fn graph(&mut self) -> Result<bool> {
         if self.graph.is_none() {
             let tip = self.tip;
@@ -1840,8 +1537,6 @@ impl Ancestry {
         Ok(self.graph == Some(true))
     }
 
-    /// Is `x` the tip or below it, as far as a short walk tells while the
-    /// line is read? `None`: not decided yet (`Ancestry::has` decides).
     async fn near(&mut self, x: ObjectId) -> Result<Option<bool>> {
         if x == self.tip || x == crate::sync::root_snapshot_id() {
             return Ok(Some(true));
@@ -1866,8 +1561,6 @@ impl Ancestry {
             self.known.insert(x, v);
             return Ok(Some(v));
         }
-        // The deriver a few landings behind (BUG-2221): below the part of
-        // the line it does not hold yet, the graph answers.
         if let Some((above, base)) = self.top().await? {
             let v = above.contains(&x) || {
                 let base = base.clone();
@@ -1891,13 +1584,6 @@ impl Ancestry {
         Ok(None)
     }
 
-    /// The snapshots below the tip (and it) that the derived graph does not
-    /// hold, read down to the first ones it holds on every line, which are
-    /// returned too: everything below the tip is one of the first or below
-    /// one of the second (a derived snapshot's parents are derived). Read
-    /// once per submit; `None` past `NEAR_WALK` snapshots (the deriver far
-    /// behind): the older walks then, as before, after at most `NEAR_WALK`
-    /// reads here (not `WALK_BUDGET`: the walks would read it all again).
     async fn top(&mut self) -> Result<Option<&(std::collections::HashSet<ObjectId>, Vec<ObjectId>)>> {
         if self.top.is_none() {
             let tip = self.tip;
@@ -1938,18 +1624,6 @@ impl Ancestry {
         Ok(v)
     }
 
-    /// Has change `x` landed on the branch already (BUG-1522, BUG-1527,
-    /// BUG-1547, BUG-1548, BUG-1579, BUG-1580: by its change id and author,
-    /// whatever its snapshot or predecessors)? `landings` first (a fast path
-    /// whose absence means nothing), then the branch's record of its changes
-    /// in its lineage (`landed_changes` keyed on `(project, branch, lineage,
-    /// change_id, author)`: one lookup no bound limits, BUG-1521; no
-    /// predecessor list is read), the landed revision then checked to be the
-    /// tip or below it ([`Ancestry::has`]: `warming` when that cannot be
-    /// told). `Same`: its own edits are among the landed revision's (the
-    /// same change, or rebased on a tip that holds it: skip it); `Other`:
-    /// it brings further edits (refused: they are a new change's). A row
-    /// with another author is ignored (`No`).
     async fn landed(&mut self, x: ObjectId, held: bool, fresh: &HashMap<ObjectId, (Vec<ObjectId>, i64)>) -> Result<Landed> {
         let n: Option<i32> = if !held {
             None
@@ -1987,7 +1661,6 @@ impl Ancestry {
         let r = match row.and_then(|r| ObjectId::from_hex(&r).ok()) {
             Some(r) => r,
             None if self.recorded => return Ok(Landed::No),
-            // Not every change on the branch has a row (BUG-1524).
             None => match self.revision_on_branch(x, change, author, fresh).await? {
                 Ok(Some(r)) => r,
                 Ok(None) => return Ok(Landed::No),
@@ -2000,9 +1673,6 @@ impl Ancestry {
         if !self.has(r).await? {
             return Ok(Landed::No);
         }
-        // Nothing beyond the landed revision's edits (paths and what they
-        // become), whatever the base: the same change, or one rebased on a
-        // tip that holds it already (no edits of its own).
         let same = crate::sync::blocking_staged(&self.hub, self.project, self.staged.clone(), move |src| {
             let own = |id: ObjectId| -> Result<Vec<(String, Option<veil_core::TreeEntry>)>> {
                 let s = src.snapshot(&id)?;
@@ -2025,20 +1695,6 @@ impl Ancestry {
         Ok(if same { Landed::Same } else { Landed::Other })
     }
 
-    /// A revision of `change` by `author`, other than `x`, on a branch
-    /// whose changes are not all in `landed_changes` (BUG-1524:
-    /// `branches.changes_recorded` is false after a move that reached more
-    /// held snapshots than are read at a move: a new branch on held
-    /// history, a forced move, a long fast-forward). The derived graph
-    /// lists the change's revisions (`graph_by_change`, at most
-    /// [`MAX_REVISIONS`] by this author, else `Err(TooMany)`); where the
-    /// graph does not hold the tip yet, the part of the branch above what
-    /// it holds is read too (the shared walk, `warming` past its budget).
-    /// A revision by someone else is never one (as a `landed_changes` row
-    /// with another author is not), nor is one reverted on the branch, nor
-    /// one on an unreleased embargo line (never on a branch, and never
-    /// counted: the answer says nothing of an embargo).
-    /// The oldest on the branch is the answer ([`Ancestry::has`]).
     async fn revision_on_branch(
         &mut self,
         x: ObjectId,
@@ -2051,9 +1707,6 @@ impl Ancestry {
             return Ok(Ok(None));
         }
         if !self.graph().await? {
-            // Down from the tip until it ends or its frontier is derived:
-            // every revision on the branch is then one read here or one the
-            // graph holds.
             let (_, done) = self.walk_until(crate::sync::root_snapshot_id(), WALK_BUDGET).await?;
             if !done && !self.frontier_derived().await? {
                 return Err(crate::query::graph::warming());
@@ -2103,9 +1756,6 @@ impl Ancestry {
         Ok(Ok(None))
     }
 
-    /// Does the derived graph hold every snapshot the shared walk has still
-    /// to read (at most [`FRONTIER_LIMIT`] are asked about)? Then it holds
-    /// everything below them.
     async fn frontier_derived(&self) -> Result<bool> {
         let frontier: Vec<ObjectId> = self.walk.as_ref().map(|w| w.todo.iter().copied().collect()).unwrap_or_default();
         if frontier.len() > FRONTIER_LIMIT {
@@ -2122,13 +1772,6 @@ impl Ancestry {
         .await
     }
 
-    /// The change of `viewer`'s history that held `x` stands for (view key
-    /// `key`): `x` itself when it is one, else (`x` hidden from them) the
-    /// one its projection is: of that view's real snapshots with `x`'s
-    /// projection, the one that did not collapse into its parent's
-    /// (`projections_own`: one index row, however long the run, BUG-1468).
-    /// `None` when that is not one row (memos older than the column, or two
-    /// changes alike for the view): the caller reads `x` itself.
     async fn below_hidden(&mut self, project: &crate::perm::Project, viewer: &crate::perm::Viewer, key: &str, x: ObjectId) -> Result<Option<ObjectId>> {
         let px = crate::sync::projected(&self.hub, project, viewer, x).await?;
         let Some(v) = crate::sync::own_projection(&self.hub, project, viewer, key, &px).await? else {
@@ -2137,8 +1780,6 @@ impl Ancestry {
         if v == x {
             return Ok(Some(x));
         }
-        // The step goes down, where the derived graph can tell (memos older
-        // than the column count as collapsed, so one row is unique).
         let below = crate::derive::read(&self.hub, self.project, move |g| {
             Ok(match (g.row(&x)?, g.row(&v)?) {
                 (Some(_), Some(_)) => g.is_ancestor(v, x)?,
@@ -2149,8 +1790,6 @@ impl Ancestry {
         Ok(below.then_some(v))
     }
 
-    /// The shared walk down from the tip, on until it finds `x`, ends, or has
-    /// read `budget` snapshots in all: (found, ended).
     async fn walk_until(&mut self, x: ObjectId, budget: usize) -> Result<(bool, bool)> {
         let root = crate::sync::root_snapshot_id();
         let w = self.walk.take().unwrap_or_else(|| Walk {
@@ -2187,8 +1826,6 @@ impl Ancestry {
         Ok(out)
     }
 
-    /// The shared walk, on until it finds `x`, ends, or spends its budget;
-    /// then its frontier by the derived graph, else `warming`.
     async fn walk_to(&mut self, x: ObjectId) -> Result<bool> {
         let (found, done) = self.walk_until(x, WALK_BUDGET).await?;
         let frontier: Vec<ObjectId> = self.walk.as_ref().map(|w| w.todo.iter().copied().collect()).unwrap_or_default();
@@ -2217,9 +1854,7 @@ impl Ancestry {
     }
 }
 
-/// The branch rules (`.veilrules`) a move of the default branch to real tree
-/// `new` would change, against its tip's `tip` (BUG-1102): only an admin's
-/// move may. The accepted rules are the tip's, never a parent's.
+/// The branch rules (`.veilrules`) a move of the default branch to real tree `new` would change, against its tip's `tip` (BUG-1102): only an admin's move may. The accepted rules are the tip's, never a parent's.
 pub fn rules_changed(src: &Source, new: &ObjectId, tip: Option<&ObjectId>) -> Result<bool> {
     let at = |t: &ObjectId| crate::sync::entry_at(src, t, rules::RULES_FILE);
     let before = match tip {

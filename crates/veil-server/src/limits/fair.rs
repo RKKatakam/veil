@@ -1,11 +1,4 @@
-//! Round-robin fair concurrency pool (`FairPool<K>`) for multitenant
-//! background and I/O schedulers (`derive`, `search::index`, `query::graph`,
-//! `landing`, `pack_gc`).
-//!
-//! Replaces raw FIFO `tokio::sync::Semaphore`s so one noisy project/tenant
-//! queueing dozens of heavy jobs (large initial imports, search re-indexes,
-//! many view-key fills, multi-branch landings) can never monopolize all worker
-//! slots or starve unrelated tenants waiting behind them.
+//! Round-robin fair concurrency pool (`FairPool<K>`) for multitenant background and I/O schedulers (`derive`, `search::index`, `query::graph`, `landing`, `pack_gc`).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -39,7 +32,6 @@ impl<K: Eq + Hash + Clone> Inner<K> {
             tries -= 1;
             let cur = self.running_by.get(&k).copied().unwrap_or(0);
             if cur >= self.max_per_key {
-                // Key is at its per-key cap; keep it in the ring for later.
                 if self.waiters.get(&k).is_some_and(|q| !q.is_empty()) {
                     self.order.push_back(k);
                 }
@@ -62,7 +54,6 @@ impl<K: Eq + Hash + Clone> Inner<K> {
             if handed {
                 self.running += 1;
                 *self.running_by.entry(k.clone()).or_insert(0) += 1;
-                // Round-robin: move this key to the back if it still has waiters.
                 if still_waiting {
                     self.order.push_back(k);
                 }
@@ -85,8 +76,7 @@ impl<K: Eq + Hash + Clone> Inner<K> {
     }
 }
 
-/// A fair round-robin concurrency limiter keyed by `K` (typically `project_id`
-/// or `tenant_id`).
+/// A fair round-robin concurrency limiter keyed by `K` (typically `project_id` or `tenant_id`).
 pub struct FairPool<K: Eq + Hash + Clone> {
     inner: Mutex<Inner<K>>,
 }
@@ -129,8 +119,6 @@ impl<K: Eq + Hash + Clone> Drop for WaitGuard<K> {
             false
         };
         drop(g);
-        // If we were already removed from `waiters`, our permit was handed
-        // over under the lock; give it back so no slot is ever lost.
         if !removed && rx.try_recv().is_ok() {
             self.pool.inner.lock().unwrap().release(&self.key);
         }
@@ -138,8 +126,7 @@ impl<K: Eq + Hash + Clone> Drop for WaitGuard<K> {
 }
 
 impl<K: Eq + Hash + Clone> FairPool<K> {
-    /// Create a pool with `cap` total slots and at most `max_per_key` slots
-    /// held concurrently by any single key.
+    /// Create a pool with `cap` total slots and at most `max_per_key` slots held concurrently by any single key.
     pub fn new(cap: usize, max_per_key: usize) -> Arc<Self> {
         let cap = cap.max(1);
         let max_per_key = max_per_key.clamp(1, cap);
@@ -160,8 +147,6 @@ impl<K: Eq + Hash + Clone> FairPool<K> {
     pub async fn acquire(self: &Arc<Self>, key: K) -> FairPermit<K> {
         let maybe_wait = {
             let mut g = self.inner.lock().unwrap();
-            // Grant immediately only when `key` has no prior waiters of its own
-            // and no other eligible key is ahead in the round-robin queue.
             let any_other_waiting = !g.order.is_empty();
             if !any_other_waiting && g.can_run(&key) {
                 g.running += 1;
@@ -198,7 +183,7 @@ impl<K: Eq + Hash + Clone> FairPool<K> {
     /// Try to acquire a slot immediately without waiting.
     pub fn try_acquire(self: &Arc<Self>, key: K) -> Option<FairPermit<K>> {
         let mut g = self.inner.lock().unwrap();
-        if !g.order.is_empty() || !g.can_run(&key) {
+        if !g.can_run(&key) || g.waiters.contains_key(&key) {
             return None;
         }
         g.running += 1;
@@ -221,9 +206,7 @@ mod tests {
     async fn noisy_tenant_cannot_starve_innocent_tenant() {
         let pool = FairPool::<i64>::new(2, 1);
 
-        // Tenant 1 takes its max_per_key (1) and queues 10 more jobs.
         let p1 = pool.acquire(1).await;
-        // Tenant 2 takes the second global slot.
         let p2 = pool.acquire(2).await;
 
         let order = Arc::new(Mutex::new(Vec::new()));
@@ -239,7 +222,6 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // Tenant 3 arrives AFTER tenant 1 queued 10 jobs.
         let t3 = {
             let pool = pool.clone();
             let order = order.clone();
@@ -250,8 +232,6 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        // Release initial permits: tenant 3 must run immediately alongside
-        // tenant 1's first queued job, NOT after all 10 of tenant 1's jobs!
         drop((p1, p2));
         t3.await.unwrap();
         let pos_of_3 = order.lock().unwrap().iter().position(|&k| k == 3).unwrap();

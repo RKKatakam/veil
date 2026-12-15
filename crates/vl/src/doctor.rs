@@ -1,10 +1,4 @@
 //! `vl doctor`: check this machine's setup and explain every problem.
-//!
-//! Doctor never changes anything a user cares about: it does not create an
-//! identity, take the repository lock or snapshot the working copy. The only
-//! thing it writes is a short-lived probe directory under `.veil/local/`
-//! (or the temp directory outside a repository) to measure the filesystem.
-//! It works on a damaged repository and reports what it cannot check.
 
 use std::{
     path::{Path, PathBuf},
@@ -95,7 +89,6 @@ pub fn run(repo_arg: Option<&Path>) -> Result<ExitCode> {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
-    // Never a `bwrap` or `systemd-run` from inside the project.
     check_confinement(&mut r, find_root(&start).and_then(|r| r.canonicalize().ok()).as_deref());
     match find_root(&start) {
         None => {
@@ -134,8 +127,6 @@ pub fn run(repo_arg: Option<&Path>) -> Result<ExitCode> {
     Ok(if r.failures > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
-// ---- setup ----------------------------------------------------------------------
-
 fn check_veil_home(r: &mut Report) {
     let home = veil_home();
     let source = if std::env::var_os("VEIL_HOME").is_some() {
@@ -160,7 +151,6 @@ fn check_veil_home(r: &mut Report) {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                // Group-writable is the norm with per-user groups (umask 002).
                 if m.permissions().mode() & 0o002 != 0 {
                     problems.push(format!(
                         "it is writable by every user (mode {:o}), who could replace your identity: chmod o-w {}",
@@ -235,8 +225,6 @@ fn short_key(hex: &str) -> String {
     }
 }
 
-/// Why a file holding a secret key is not private (mode 0600, ours), if it
-/// is not.
 fn private_file_problem(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
@@ -263,7 +251,6 @@ fn private_file_problem(path: &Path) -> Option<String> {
     None
 }
 
-/// Whether `vl ws exec` can confine its command here, and how limits apply.
 fn check_confinement(r: &mut Report, root: Option<&Path>) {
     for (works, line, detail) in crate::confine::doctor(root) {
         match works {
@@ -305,7 +292,6 @@ fn check_sandboxes(r: &mut Report) {
     r.warn(format!("{} leftover `ws exec` sandbox(es)", stale.len()), &detail);
 }
 
-/// The repository's persistent `ws exec` sandboxes.
 fn check_ws_sandboxes(r: &mut Report, root: &Path, repo: Option<&Repo>) {
     let kept = sandbox::ephemeral_kept(root);
     if !kept.is_empty() {
@@ -331,7 +317,6 @@ fn check_ws_sandboxes(r: &mut Report, root: &Path, repo: Option<&Repo>) {
     }
 }
 
-/// The repository's `vl ws mount`s.
 fn check_mounts(r: &mut Report, root: &Path, repo: Option<&Repo>) {
     for (problem, line) in crate::mount::doctor_status(root, repo) {
         match problem {
@@ -340,8 +325,6 @@ fn check_mounts(r: &mut Report, root: &Path, repo: Option<&Repo>) {
         }
     }
 }
-
-// ---- repository -------------------------------------------------------------------
 
 fn check_repo(r: &mut Report, fs: &std::sync::Arc<DiskBackend>, identity: Option<Identity>) -> Option<Repo> {
     let raw = match fs.read(&VPath::new(".veil/repo.json").expect("valid path")) {
@@ -413,7 +396,6 @@ fn check_repo(r: &mut Report, fs: &std::sync::Arc<DiskBackend>, identity: Option
 fn check_lock(r: &mut Report, fs: &dyn StorageBackend) {
     match RepoLock::holder(fs) {
         Ok(None) => r.ok("not locked"),
-        // The raw file also tells a reused pid from its holder (pid_start).
         Ok(Some(info)) => match fs
             .read_opt(&VPath::new(LOCK_PATH).expect("valid path"))
             .ok()
@@ -439,10 +421,6 @@ fn check_lock(r: &mut Report, fs: &dyn StorageBackend) {
     check_takeover_guards(r, fs);
 }
 
-/// Takeover guards (`.veil/lock.steal`, sub-guards `.veil/lock.steal.<hash>`)
-/// are held for milliseconds; one that stays was left by a `vl` that
-/// crashed mid-takeover. Provably stale ones are removed (by the takeover
-/// protocol, so a live contender's guard is never touched).
 fn check_takeover_guards(r: &mut Report, fs: &dyn StorageBackend) {
     let guards = match veil_core::lock::takeover_guards(fs) {
         Ok(g) => g,
@@ -505,7 +483,6 @@ fn check_stat_cache(r: &mut Report, fs: &dyn StorageBackend, repo: Option<&Repo>
         }
         Err(e) => r.warn(format!("stat cache {path} cannot be read: {e}"), &[]),
     }
-    // Caches of workspaces that are gone only take space.
     if let (Some(repo), Ok(entries)) = (repo, fs.list_dir(&VPath::new(".veil/local/statcache").expect("valid path"))) {
         let orphans: Vec<String> = entries
             .iter()
@@ -540,9 +517,6 @@ fn check_vault(r: &mut Report, repo: &Repo) {
     }
 }
 
-// ---- filesystem and clock ---------------------------------------------------------
-
-/// A scratch directory removed on drop.
 struct Probe(PathBuf);
 
 impl Drop for Probe {
@@ -573,7 +547,6 @@ fn check_filesystem(r: &mut Report, base: &Path, repo_fs: Option<&DiskBackend>) 
     let probe = Probe(dir);
     let disk = DiskBackend::new(&probe.0);
 
-    // Durable write: temp file, fsync, rename, directory fsync.
     let started = Instant::now();
     let wrote = disk.write(&VPath::new("durable").expect("valid path"), &[0u8; 4096]);
     let took = started.elapsed();
@@ -590,7 +563,6 @@ fn check_filesystem(r: &mut Report, base: &Path, repo_fs: Option<&DiskBackend>) 
         Ok(()) => r.ok(format!("durable write (fsync) in {}", fmt_duration(took))),
     }
 
-    // Name folding, measured with real files.
     let measured = measure_folding(&probe.0);
     let probed = DiskBackend::new(probe.0.clone()).name_folding();
     let used = repo_fs.map(|f| f.name_folding()).unwrap_or(probed);
@@ -649,7 +621,6 @@ fn measure_folding(dir: &Path) -> Option<NameFolding> {
     std::fs::write(&upper, b"").ok()?;
     let case_insensitive = same(&upper, &dir.join("caseprobe"))?;
     let composed = dir.join("probe-\u{e9}");
-    // Some filesystems refuse non-UTF-8-normalised names outright.
     let unicode_insensitive = match std::fs::write(&composed, b"") {
         Ok(()) => same(&composed, &dir.join("probe-e\u{301}"))?,
         Err(_) => false,
@@ -662,7 +633,6 @@ fn measure_folding(dir: &Path) -> Option<NameFolding> {
 
 fn check_clock(r: &mut Report, repo: Option<&Repo>) {
     let now = now_millis();
-    // 2020-01-01: anything earlier is a clock that was never set.
     if now < 1_577_836_800_000 {
         r.fail(
             format!("the system clock reads {}", crate::render::fmt_time(now)),
@@ -684,8 +654,6 @@ fn check_clock(r: &mut Report, repo: Option<&Repo>) {
             }
         }
     }
-    // File stamps come from the filesystem's clock (a server's, on a
-    // network share); the stat cache compares them against this machine's.
     if let Ok(file) = tempfile_stamp() {
         let skew = (file - now).abs();
         if skew > 2_000 {

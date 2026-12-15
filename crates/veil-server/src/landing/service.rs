@@ -65,61 +65,24 @@ use crate::{
     Hub,
 };
 
-/// How long a service with nothing to land keeps its lease.
 const IDLE: Duration = Duration::from_secs(5);
-/// Renew the lease this often while idle (a batch's transaction renews it).
 const RENEW: Duration = Duration::from_millis(500);
-/// View keys whose projections a service keeps up to date, at most.
 const MAX_KEYS: usize = 64;
-/// The recent first-parent line a view key is attached from.
 const RECENT: usize = 1024;
-/// Most bytes of new objects a batch holds, with the batch being committed
-/// (BUG-1107): an entry is left for the next batch past it (the first
-/// entry of a batch always goes). Decoded, a folder listing takes about
-/// three times its bytes, and each change in a big folder decodes several:
-/// 8 MiB keeps 400 changes in a 30,000-file folder near 200 MiB in all,
-/// while ordinary changes (a few KiB of listings each) still fill batches
-/// of hundreds.
+/// Most bytes of new objects a batch holds, with the batch being committed (BUG-1107): an entry is left for the next batch past it (the first entry of a batch always goes). Decoded, a folder listing takes about three times its bytes, and each change in a big folder decodes several: 8 MiB keeps 400 changes in a 30,000-file folder near 200 MiB in all, while ordinary changes (a few KiB of listings each) still fill batches of hundreds.
 pub const BATCH_BYTES: usize = 8 << 20;
-/// Most projections one batch makes to attach view keys (each over what
-/// came after its memo on the recent line); a key past it is the
-/// background fill's.
+/// Most projections one batch makes to attach view keys (each over what came after its memo on the recent line); a key past it is the background fill's.
 pub const ATTACH_BUDGET: usize = 256;
-/// Most bytes a batch's content merges read (the three versions of each
-/// file merged; BUG-1956): the batch ends before an entry that needs more,
-/// which a later batch merges whatever its size once it comes first in it
-/// (`docs/HUB.md` §13.30; each file is at most
-/// `merge::MAX_MERGE_FILE_BYTES`). A line merge's cost is linear in what it
-/// reads (`veil_core::textmerge`).
 const MERGE_BYTES: usize = 4 << 20;
-/// A view key with no memo on the recent line is handed to the background
-/// fill at most this often.
 const PREFILL_EVERY: Duration = Duration::from_secs(5);
-/// Finished queue rows (a ticket's outcome) and `landings` rows are kept
-/// this long, then deleted (BUG-1303): every [`CLEAN_EVERY`], also while the
-/// branch is busy, at most [`CLEAN_CHUNK`] of each table a pass (4,000 rows
-/// a second: four times what 1,000 landings a second add). At 1,000
-/// landings a second, an hour is about 3.6 million rows in each.
 const KEEP_DONE_MS: i64 = 3600 * 1000;
 const CLEAN_EVERY: Duration = Duration::from_secs(5);
 const CLEAN_CHUNK: i64 = 20_000;
 
-/// The database's clock, in milliseconds.
 const DB_NOW: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT";
 
-/// Take the lease of `branch`: its fencing epoch, or `None` while another
-/// server holds it. It is taken when it expired, is this server's, or its
-/// holder's lock is free (`lease_lock`: the holder is gone, BUG-1970), at
-/// the next epoch by a compare-and-swap on the one read; this server's
-/// lock of that epoch is taken first, and the row's `lock_epoch` says
-/// whether it was.
-/// The lease's epoch, and whether this server holds that epoch's lock
-/// (only then may it unlock it: a key of another branch can be the same).
 async fn take_lease(hub: &Hub, project: i64, branch: &str) -> Result<Option<(i64, bool)>> {
     let me = &hub.landing.holder;
-    // The probe takes the holder's lock and lets it go in one statement
-    // (on any connection: nothing is kept), only for an unexpired lease of
-    // another holder that holds its lock.
     let row: Option<(i64, bool, bool)> = sqlx::query_as(&format!(
         "SELECT epoch, expires_at < {DB_NOW} OR holder = $3, \
          CASE WHEN lock_epoch = epoch AND expires_at >= {DB_NOW} AND holder <> $3 THEN \
@@ -170,7 +133,6 @@ async fn take_lease(hub: &Hub, project: i64, branch: &str) -> Result<Option<(i64
     Ok(took?.map(|epoch| (epoch, locked)))
 }
 
-/// Renew the lease; `false` if it was lost.
 async fn renew(hub: &Hub, project: i64, branch: &str, epoch: i64) -> Result<bool> {
     let n = sqlx::query(&format!(
         "UPDATE landing_leases SET expires_at = {DB_NOW} + $5 WHERE project_id = $1 AND branch = $2 AND holder = $3 AND epoch = $4"
@@ -204,7 +166,6 @@ pub(super) async fn has_ready(hub: &Hub, project: i64, branch: &str) -> Result<b
     Ok(n.is_some())
 }
 
-/// A queue row.
 #[derive(Clone)]
 struct Row {
     seq: i64,
@@ -219,8 +180,6 @@ struct Row {
     agent_session: Option<String>,
 }
 
-/// Per-entry review check state (`BUG-1880`): what `prs::verify_landing_review`
-/// is asked again inside the batch's transaction.
 #[derive(Clone)]
 struct EntryReviewCheck {
     project: Arc<Project>,
@@ -229,24 +188,17 @@ struct EntryReviewCheck {
     claim: Option<super::ReviewClaim>,
 }
 
-/// Batch-level review rules state verified inside `Service::commit`'s single
-/// transaction (`BUG-1880`).
 #[derive(Clone)]
 struct BatchReviewGuard {
     ctx: crate::prs::BranchReviewContext,
     project_epoch: i64,
     protected: bool,
-    /// The server has reverted some change of the project twice: such a
-    /// change needs a person's approval on any branch (BUG-1884).
+    /// The server has reverted some change of the project twice: such a change needs a person's approval on any branch (BUG-1884).
     reverted_twice: bool,
-    /// The batch's asks of the review rules when it was read: counted in
-    /// `Stats::review_asks` once it commits (BUG-2465).
+    /// The batch's asks of the review rules when it was read: counted in `Stats::review_asks` once it commits (BUG-2465).
     asks: u64,
 }
 
-/// Metadata of a row in a built batch.
-/// How long a batch's tickets wait for its landed PRs' source branches to
-/// be deleted (BUG-1924) before they are resolved; the deletion goes on.
 const PR_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -260,12 +212,10 @@ struct RowMeta {
     epochs: (i64, i64),
     user_entry: bool,
     review_check: Option<EntryReviewCheck>,
-    /// The PR this entry lands, at its revision (`ReviewClaim::Pr`): the
-    /// batch that lands it marks it landed (BUG-1924).
+    /// The PR this entry lands, at its revision (`ReviewClaim::Pr`): the batch that lands it marks it landed (BUG-1924).
     pr: Option<(String, i32)>,
 }
 
-/// Someone a projection is made for, now.
 #[derive(Clone)]
 struct As {
     project: Arc<Project>,
@@ -274,33 +224,25 @@ struct As {
     key: Option<String>,
 }
 
-/// A view key the service keeps: one of its viewers (any gives the same
-/// view), and the projection of the tip for it.
 #[derive(Clone)]
 struct Kept {
     who: As,
     at: ObjectId,
 }
 
-/// The branch as the service last left it (or predicts it, after the batch
-/// being committed).
 #[derive(Clone, Default)]
 struct State {
     tip: Option<ObjectId>,
     /// The branch's lineage (BUG-1300): moved only within it.
     lineage: i64,
-    /// The first-parent line ending at `tip`, oldest first, at most
-    /// [`RECENT`] long.
+    /// The first-parent line ending at `tip`, oldest first, at most [`RECENT`] long.
     recent: VecDeque<ObjectId>,
     keys: BTreeMap<String, Kept>,
-    /// The objects of the batch that made `tip`, which may not be stored
-    /// yet while it commits: the next batch is built on them.
+    /// The objects of the batch that made `tip`, which may not be stored yet while it commits: the next batch is built on them.
     made: Arc<HashMap<ObjectId, Bytes>>,
     made_bytes: usize,
 }
 
-/// The project's view keys, as of its access epoch (re-read when it
-/// changes), and when each unkept one was last handed to the fill.
 #[derive(Default)]
 struct Known {
     epoch: Option<i64>,
@@ -308,20 +250,17 @@ struct Known {
     prefilled: HashMap<String, Instant>,
 }
 
-/// An entry ready to build.
 #[derive(Clone)]
 struct Prepared {
     row: Row,
     who: Result<As, String>,
-    /// Access changed since it was submitted: write access is decided first,
-    /// and the push's checks run again.
+    /// Access changed since it was submitted: write access is decided first, and the push's checks run again.
     recheck: bool,
     epochs: (i64, i64),
     review_refusal: Option<String>,
     review_check: Option<EntryReviewCheck>,
 }
 
-/// A batch's inputs, read before it is built.
 #[derive(Clone)]
 struct Inputs {
     entries: Vec<Prepared>,
@@ -331,32 +270,30 @@ struct Inputs {
     memo: HashMap<(String, ObjectId), ObjectId>,
     /// Origins (`sync::push`) of the stack snapshots that have one.
     origins: HashMap<ObjectId, ObjectId>,
-    /// Stack changes that landed already, in the branch's lineage
-    /// (`landings`).
+    /// Stack changes that landed already, in the branch's lineage (`landings`).
     landed: HashMap<ObjectId, Record>,
+    /// Predecessors that exist in `snapshots` (committed).
+    committed_preds: HashSet<ObjectId>,
+    /// Predecessors belonging to an unreleased embargo (real or projected).
+    withheld_preds: HashSet<ObjectId>,
     review_guard: Option<BatchReviewGuard>,
 }
 
-/// Where a stack change landed already (its edits are on the branch).
 #[derive(Clone)]
 struct Record {
     landed: ObjectId,
-    /// The change (its id) it landed, for `landed_changes` (BUG-1522);
-    /// `None` for a record read back or a tip moved from.
+    /// The change (its id) it landed, for `landed_changes` (BUG-1522); `None` for a record read back or a tip moved from.
     change: Option<String>,
 }
 
-/// What one entry came to.
 enum Outcome {
-    /// Where each change of the stack landed (real snapshots), and whether
-    /// any of them was merged by content onto the tip (S18, BUG-1956).
+    /// Where each change of the stack landed (real snapshots), and whether any of them was merged by content onto the tip (S18, BUG-1956).
     Landed { reals: Vec<ObjectId>, merged: bool },
     /// Could not be content-merged: conflict report (S18).
     Conflict(super::merge::ConflictReport),
     Rejected(String),
 }
 
-/// A batch built in memory.
 struct Built {
     rows: Vec<RowMeta>,
     outcomes: Vec<Outcome>,
@@ -364,17 +301,17 @@ struct Built {
     bytes: usize,
     /// How many times the objects held were stored mid-build (`flush`).
     flushes: usize,
-    /// Bytes of every new object of the batch, stored mid-build or not:
-    /// what decides whether another entry joins it.
+    /// Bytes of every new object of the batch, stored mid-build or not: what decides whether another entry joins it.
     made: usize,
     snapshots: Vec<ObjectId>,
-    /// The other parents of the merges landed: the lines they bring onto
-    /// the branch, of snapshots the server already held (BUG-1524).
+    /// The other parents of the merges landed: the lines they bring onto the branch, of snapshots the server already held (BUG-1524).
     merged: Vec<ObjectId>,
     /// Stack changes landed: `(submitted, landed, record)`.
     landings: Vec<(ObjectId, Record)>,
     /// New memo rows `(view key, real, projected)`.
     memos: Vec<(String, ObjectId, ObjectId, bool)>,
+    /// Real snapshots already verified to have no embargo in their ancestry or attempts during this batch.
+    clean_snaps: HashSet<ObjectId>,
     old_tip: Option<ObjectId>,
     after: State,
     /// It changed `.veilpolicy` or `.veilrules`: landed alone.
@@ -383,19 +320,15 @@ struct Built {
     merge_read: usize,
     /// The default branch's new access lines, for its one entry.
     accept: Option<String>,
+    /// The default branch's updated `.veilpolicy` text when non-access directives changed (cloak, isolate, ...).
+    policy_text_update: Option<String>,
     /// The default branch's `.veilrules` at the new tip (S21).
     rules_file: Option<crate::prs::state::RulesFile>,
     review_guard: Option<BatchReviewGuard>,
-    /// The entries answered `conflict`, by their place in `outcomes`: each
-    /// one's report is built once the batch is ([`build`]).
+    /// The entries answered `conflict`, by their place in `outcomes`: each one's report is built once the batch is ([`build`]).
     conflicts: Vec<(usize, ConflictAsk)>,
 }
 
-/// What an entry answered `conflict` was judged on: its report is built
-/// from it once the batch is, on the batch's threads, with the batch's
-/// objects (BUG-2220: built in its turn, on the one thread, each report
-/// walked up to 256 snapshots of the branch). The same report as built in
-/// its turn: every input is here, and objects are content-addressed.
 struct ConflictAsk {
     who: As,
     against: ObjectId,
@@ -425,8 +358,6 @@ impl ConflictAsk {
 }
 
 impl Built {
-    /// The entry being built (the next of `outcomes`) is answered
-    /// `conflict`: its report is built with the batch's others.
     fn conflict(&mut self, ask: ConflictAsk) -> Outcome {
         let report = super::merge::ConflictReport {
             paths: Vec::new(),
@@ -450,21 +381,16 @@ impl Built {
         self.objects.push((id, raw));
     }
 
-    /// Once the objects held (with the batch being committed's, `before`)
-    /// pass [`BATCH_BYTES`], store them now and hold them no longer: no
-    /// entry and no batch, its first included, holds more (BUG-1107,
-    /// BUG-1272). Objects stored for an entry that then does not land are
-    /// unreferenced, as a discarded batch's are.
     fn flush(&mut self, hub: &Arc<Hub>, src: &mut Source, before: usize) -> Result<()> {
         if before + self.bytes < BATCH_BYTES || self.objects.is_empty() {
             return Ok(());
         }
         let t = Instant::now();
-        let objects = std::mem::take(&mut self.objects);
-        for (id, _) in &objects {
-            src.pending.remove(id);
-        }
+        let objects = self.objects.clone();
         src.rt.block_on(sync::put_all(hub, src.project, objects))?;
+        for (id, _) in self.objects.drain(..) {
+            src.pending.remove(&id);
+        }
         hub.landing.stats.store_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         self.bytes = 0;
         self.flushes += 1;
@@ -472,18 +398,19 @@ impl Built {
     }
 }
 
-/// A batch's objects being stored ([`store`]): its transaction runs
-/// meanwhile and waits for them only before it commits (BUG-1955: the
-/// store and then the transaction, one after the other, were the service's
-/// longest step). Waited once; a transaction run again finds the outcome.
 enum Storing {
     Running(tokio::task::JoinHandle<Result<()>>),
     Stored,
     Failed(String),
 }
 
+enum Finished {
+    Committed,
+    Reloaded,
+    LeaseLost,
+}
+
 impl Storing {
-    /// Wait for the batch's objects to be written to storage.
     async fn wait(this: &tokio::sync::Mutex<Storing>) -> Result<()> {
         let mut s = this.lock().await;
         if let Storing::Running(task) = &mut *s {
@@ -501,7 +428,6 @@ impl Storing {
     }
 }
 
-/// Store a batch's new objects under their own object keys.
 async fn store(hub: &Arc<Hub>, project: i64, objects: Vec<(ObjectId, Bytes)>) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
@@ -516,8 +442,6 @@ async fn store(hub: &Arc<Hub>, project: i64, objects: Vec<(ObjectId, Bytes)>) ->
     }
 }
 
-/// `f` as [`crate::db::transaction`] takes it, so that it can be passed by
-/// reference and run again.
 fn tx_fn<T, F>(f: F) -> F
 where
     F: for<'t> FnMut(&'t mut sqlx::PgConnection) -> crate::db::TxFuture<'t, T>,
@@ -525,19 +449,15 @@ where
     f
 }
 
-/// How a batch's commit ended.
 enum Committed {
     Ok,
-    /// The branch moved under it (an admin's forced push), or a memo was
-    /// stored meanwhile with another value: nothing landed; built again
-    /// from the database.
+    /// The branch moved under it (an admin's forced push), or a memo was stored meanwhile with another value: nothing landed; built again from the database.
     Moved,
     /// Another server took the lease: stop.
     LeaseLost,
 }
 
-/// Run the service of `branch` while it has work, then release the lease.
-/// `Ok(true)`: another server holds the lease.
+/// Run the service of `branch` while it has work, then release the lease. `Ok(true)`: another server holds the lease.
 pub(super) async fn run(hub: &Arc<Hub>, project: i64, branch: &str, wake: Arc<Notify>) -> Result<bool> {
     if hub.landing.stopping() {
         return Ok(false);
@@ -545,8 +465,6 @@ pub(super) async fn run(hub: &Arc<Hub>, project: i64, branch: &str, wake: Arc<No
     let Some((epoch, locked)) = take_lease(hub, project, branch).await? else { return Ok(true) };
     hub.landing.taken.fetch_add(1, Ordering::SeqCst);
     let name: Result<Option<String>> = sqlx::query_scalar("SELECT name FROM projects WHERE id = $1").bind(project).fetch_optional(&hub.db).await.map_err(Into::into);
-    // Every way out below gives the lease (and the lock, if this server took
-    // it) up, so a lease of a project gone or unreadable is not left held.
     let r = match name {
         Ok(Some(name)) => {
             let s = Service {
@@ -556,6 +474,7 @@ pub(super) async fn run(hub: &Arc<Hub>, project: i64, branch: &str, wake: Arc<No
                 branch: branch.to_string(),
                 epoch,
                 won: Default::default(),
+                cleaning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             s.run(wake).await
         }
@@ -572,8 +491,6 @@ pub(super) async fn run(hub: &Arc<Hub>, project: i64, branch: &str, wake: Arc<No
     if released.is_ok_and(|r| r.rows_affected() == 1) {
         hub.commits.count(crate::db::Commit::LandService);
     }
-    // Given up (or lost): its lock goes too, so it is never taken over by it
-    // later; only a lock this server took is unlocked (rv-failover2 nit 1).
     if locked {
         hub.landing.locks.unlock(&hub.db, project, branch, epoch).await;
     }
@@ -586,14 +503,11 @@ struct Service {
     name: String,
     branch: String,
     epoch: i64,
-    /// Stored memos that won over a batch's own (`MEMO_RACE`): the batch
-    /// built again uses them, so it lands with what is stored instead of
-    /// racing it again (a snapshot made again exactly as one landed before,
-    /// whose projections were stored then).
+    /// Stored memos that won over a batch's own (`MEMO_RACE`): the batch built again uses them, so it lands with what is stored instead of racing it again (a snapshot made again exactly as one landed before, whose projections were stored then).
     won: Arc<std::sync::Mutex<HashMap<(String, ObjectId), ObjectId>>>,
+    cleaning: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// A batch being committed.
 struct InFlight {
     task: tokio::task::JoinHandle<Result<Committed>>,
     seqs: HashSet<i64>,
@@ -610,29 +524,32 @@ impl Service {
         let mut renewed = Instant::now();
         let mut cleaned: Option<Instant> = None;
         loop {
-            // A clean stop (BUG-1970): the batch being committed ends, and
-            // nothing more is built; `run` then gives the lease up.
             if self.hub.landing.stopping() {
                 if let Some(f) = inflight.take() {
-                    self.finish(f, &mut state).await?;
+                    let _ = self.finish(f, &mut state).await?;
                 }
                 return Ok(());
             }
-            // A change of access or rules is committed before anything is
-            // built after it: later entries are checked against it.
             if inflight.as_ref().is_some_and(|f| f.alone) {
-                if !self.finish(inflight.take().expect("checked"), &mut state).await? {
+                if matches!(self.finish(inflight.take().expect("checked"), &mut state).await?, Finished::LeaseLost) {
                     return Ok(());
                 }
                 continue;
             }
-            // Retention runs asynchronously off the hot batch loop so large
-            // deletes never stall batch production (BUG-1303).
             let t = Instant::now();
-            if cleaned.is_none_or(|t| t.elapsed() > CLEAN_EVERY) {
+            if cleaned.is_none_or(|t| t.elapsed() > CLEAN_EVERY)
+                && self.cleaning.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
                 cleaned = Some(Instant::now());
                 let bg = self.clone_handle();
                 tokio::spawn(async move {
+                    struct Reset(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = Reset(bg.cleaning.clone());
                     if let Err(e) = bg.clean().await {
                         eprintln!("veil-server: landing retention clean failed: {e:?}");
                     }
@@ -644,7 +561,7 @@ impl Service {
             spent(&self.hub.landing.stats.ready_us, t);
             if rows.is_empty() {
                 if let Some(f) = inflight.take() {
-                    if !self.finish(f, &mut state).await? {
+                    if matches!(self.finish(f, &mut state).await?, Finished::LeaseLost) {
                         return Ok(());
                     }
                     continue;
@@ -664,16 +581,11 @@ impl Service {
                 continue;
             }
             idle = Instant::now();
-            // The batch being committed holds its objects; a committed one's
-            // are stored (BUG-1107).
             let on = inflight.as_ref().map(|f| f.after.clone()).unwrap_or_else(|| State { made_bytes: 0, ..state.clone() });
             let t = Instant::now();
             let inputs = self.prepare(rows, &on, state.tip, &mut known).await?;
             self.hub.landing.stats.prepare_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
             let t = Instant::now();
-            // The lease is renewed while the batch builds (its merges may take
-            // a while, BUG-1956): a build never outlives it, to be fenced and
-            // built again by the next holder, and again.
             let built = {
                 let build = self.build(inputs, on, build_threads());
                 tokio::pin!(build);
@@ -686,13 +598,10 @@ impl Service {
                     }
                 }
             };
-            // Stopping: built for nothing (the batch being committed ends at
-            // the top of the loop).
             if self.hub.landing.stopping() {
                 continue;
             }
             self.hub.landing.stats.build_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            // Its objects are stored while the batch before it commits.
             let stored = {
                 let (hub, project, objects) = (self.hub.clone(), self.project, built.objects.clone());
                 Arc::new(tokio::sync::Mutex::new(Storing::Running(tokio::spawn(async move {
@@ -704,13 +613,13 @@ impl Service {
             };
             if let Some(f) = inflight.take() {
                 let t = Instant::now();
-                let held = self.finish(f, &mut state).await?;
+                let done = self.finish(f, &mut state).await?;
                 spent(&self.hub.landing.stats.wait_us, t);
-                if !held {
-                    return Ok(());
+                match done {
+                    Finished::LeaseLost => return Ok(()),
+                    Finished::Reloaded => continue,
+                    Finished::Committed => {}
                 }
-                // Built on a tip that did not come to be (the batch before
-                // it lost): built again from the database's.
                 if state.tip != built.old_tip {
                     continue;
                 }
@@ -735,12 +644,10 @@ impl Service {
             branch: self.branch.clone(),
             epoch: self.epoch,
             won: self.won.clone(),
+            cleaning: self.cleaning.clone(),
         }
     }
 
-    /// Finished rows, and `landings` rows, of the whole project (so a
-    /// deleted branch's go too) older than [`KEEP_DONE_MS`] go, at most
-    /// [`CLEAN_CHUNK`] of each.
     async fn clean(&self) -> Result<()> {
         let before = veil_core::now_millis() - KEEP_DONE_MS;
         let q = sqlx::query(
@@ -770,38 +677,32 @@ impl Service {
         Ok(())
     }
 
-    /// Wait for the batch being committed: `state` becomes what it left,
-    /// or what the database holds if it lost. `false`: the lease is lost.
-    async fn finish(&self, f: InFlight, state: &mut State) -> Result<bool> {
+    async fn finish(&self, f: InFlight, state: &mut State) -> Result<Finished> {
         match f.task.await.map_err(|e| Error::Other(e.into()))? {
             Ok(Committed::Ok) => {
                 *state = f.after;
-                Ok(true)
+                state.made = Arc::default();
+                state.made_bytes = 0;
+                Ok(Finished::Committed)
             }
             Ok(Committed::Moved) => {
                 *state = self.load().await?;
-                Ok(true)
+                Ok(Finished::Reloaded)
             }
-            Ok(Committed::LeaseLost) => Ok(false),
+            Ok(Committed::LeaseLost) => Ok(Finished::LeaseLost),
             Err(e) => {
-                // Nothing of it committed (the transaction rolled back): the
-                // entries are still queued, built again from the database.
                 eprintln!("veil-server: a landing batch of project {} failed: {e:?}", self.project);
                 *state = self.load().await?;
-                // A store that fails is tried again less often: each try
-                // records a pack before it writes it (a row an hour's sweep
-                // removes), and the store is the same for the next one.
                 let pause = match &e {
                     Error::Other(a) if a.to_string().starts_with(STORE_FAILED) => STORE_RETRY,
                     _ => Duration::from_millis(50),
                 };
                 tokio::time::sleep(pause).await;
-                Ok(true)
+                Ok(Finished::Reloaded)
             }
         }
     }
 
-    /// The branch's tip, from the database (no view key kept yet).
     async fn load(&self) -> Result<State> {
         let t: Option<(String, i64)> =
             sqlx::query_as("SELECT target, lineage FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL")
@@ -819,9 +720,6 @@ impl Service {
         })
     }
 
-    /// Reclaim `merging` rows on this branch whose worker claim expired (or had
-    /// none), fenced on this service's live branch lease (`BUG-1883`). Returns
-    /// whether any live `merging` rows remain on the branch.
     async fn reclaim_expired_merges(&self) -> Result<bool> {
         let (total, expired): (i64, i64) = sqlx::query_as(&format!(
             "SELECT COUNT(*), COUNT(*) FILTER (WHERE result IS NULL OR (result::jsonb->>'expires_at')::BIGINT < {DB_NOW}) \
@@ -849,10 +747,6 @@ impl Service {
         Ok(total > expired)
     }
 
-    /// The ready rows, leaving out those being committed: reverts first
-    /// (S20, `priority > 0`, in their order), then the rest in fair-share
-    /// order (`limits::landing::fair_batch`, S24 part B), from a bounded
-    /// read of the queue (`limits::landing::pick_batch`, BUG-1941).
     async fn ready(&self, exclude: &HashSet<i64>) -> Result<Vec<Row>> {
         let picked = {
             let mut c = self.hub.db.acquire().await?;
@@ -879,8 +773,6 @@ impl Service {
             .collect()
     }
 
-    /// The project's view keys (what `derive::memo_tips` keeps warm): each
-    /// non-admin participant's and anyone on Earth's, at most [`MAX_KEYS`].
     async fn enumerate(&self, known: &mut Known) -> Result<()> {
         let hub = &self.hub;
         let mut c = hub.db.acquire().await?;
@@ -908,10 +800,6 @@ impl Service {
         }
         let project = Arc::new(project);
         let mut viewers = vec![Viewer::default()];
-        // The service never acts for a session: a session's view key is its
-        // person's (`View::key`), and `recheck` re-evaluates only whether the
-        // person's access or `.veilpolicy` changed since submit (session
-        // narrowing and agent rules were already enforced before queueing).
         viewers.extend(people.into_iter().filter(|(p, _)| !admins.contains(p)).map(|(p, groups)| Viewer {
             person: Some(p),
             admin: false,
@@ -933,15 +821,8 @@ impl Service {
         Ok(())
     }
 
-    /// Who each entry lands as now and whether its checks must run again;
-    /// which view keys to attach from the recent line `on.recent`; and the
-    /// stored memos and origins the batch will read. Never a walk of
-    /// history: a view key with no memo on the recent line is handed to
-    /// the background fill, at `committed` (the tip in the database).
     async fn prepare(&self, rows: Vec<Row>, on: &State, committed: Option<ObjectId>, known: &mut Known) -> Result<Inputs> {
         let hub = &self.hub;
-        // The access epochs now, of every submitter and of the project, in
-        // one statement.
         let people: Vec<i64> = {
             let mut p: Vec<i64> = rows.iter().map(|r| r.person.id).collect();
             p.sort_unstable();
@@ -1023,10 +904,6 @@ impl Service {
                 review_check: None,
             });
         }
-        // Every entry meets the review rules again here, as its submit did
-        // (BUG-1880), an embargo's release among them (BUG-1861: its claim
-        // names the embargo whose PRs may carry the approvals). Only the
-        // server's own reverts are exempt.
         let is_user_entry = |ticket: &str| !ticket.starts_with("revert-");
         let asks = AtomicU64::new(0);
         let review_guard = if let Some(first_proj) = entries
@@ -1036,9 +913,6 @@ impl Service {
         {
             let ctx = crate::prs::branch_review_context(hub, &first_proj, &self.branch, on.tip, on.made.clone()).await?;
             let is_protected = ctx.protected.contains(&self.branch);
-            // On any branch, a change the server reverted twice needs a
-            // person's approval (BUG-1884): the reverts' outcomes first, then
-            // whether the project has such a change at all.
             crate::bisect::settle_queued_reverts(hub, self.project).await?;
             let reverted_twice = {
                 let mut c = hub.db.acquire().await?;
@@ -1054,17 +928,12 @@ impl Service {
                 let diffs: Vec<(usize, crate::prs::StackReviewDiff)> = if pending_stacks.is_empty() {
                     Vec::new()
                 } else {
-                    // Each stack's diff on its own, on several threads (a
-                    // third of a millisecond each, one after another: 22 ms
-                    // of a protected branch's batch, BUG-1955); the first
-                    // that fails is the batch's error, as before.
                     sync::blocking(hub, self.project, move |src| {
                         on_threads(&pending_stacks, build_threads(), 8, |(i, st)| Ok((*i, crate::prs::stack_review_diff(src, st)?))).into_iter().collect()
                     })
                     .await?
                 };
                 if !diffs.is_empty() {
-                    // All of them in a few statements (BUG-1942).
                     let items: Vec<crate::prs::LandingReview<'_>> = diffs
                         .iter()
                         .filter_map(|(idx, diff)| {
@@ -1122,10 +991,7 @@ impl Service {
         } else {
             None
         };
-        // View keys known and not kept: attached from their newest memo on
-        // the recent line, or handed to the background fill.
         let recent: Vec<ObjectId> = on.recent.iter().copied().collect();
-        // (A key handed to the fill is looked for again only after a while.)
         let unkept: Vec<(String, As)> = known
             .views
             .iter()
@@ -1140,8 +1006,6 @@ impl Service {
             let mut budget = ATTACH_BUDGET;
             for (k, a) in unkept {
                 let newest = recent.iter().enumerate().rev().find_map(|(i, x)| found.get(&(k.clone(), *x)).map(|m| (i, *m)));
-                // Each attach projects what came after its memo: within the
-                // batch's budget, else the background fill's work.
                 let newest = newest.filter(|(i, _)| recent.len() - (i + 1) <= budget);
                 match newest {
                     Some((i, m)) => {
@@ -1160,33 +1024,24 @@ impl Service {
                 }
             }
         }
-        // The memos the batch may read: of the stack snapshots (landed as
-        // they are), their other parents and predecessors, and of the other
-        // parents and predecessors of the recent snapshots an attached key
-        // is projected over; and the stack snapshots' origins.
         let stacks: Vec<ObjectId> = entries.iter().flat_map(|e| e.row.stack.iter().map(|x| x.id)).collect();
         let first_gap = attach.iter().map(|a| a.2 + 1).min().unwrap_or(recent.len());
         let gap: Vec<ObjectId> = recent[first_gap.min(recent.len())..].to_vec();
         let (s2, g2) = (stacks.clone(), gap.clone());
-        let (mut ids, mut preds): (Vec<ObjectId>, Vec<ObjectId>) = sync::blocking(hub, self.project, move |src| {
-            let (mut ids, mut preds) = (s2.clone(), s2.clone());
-            // Read at once, not one after another: each read the server's
-            // memory misses waits on the object store (`READ_THREADS`).
-            let read: Vec<ObjectId> = s2.iter().chain(&g2).copied().collect();
-            for (i, s) in on_threads(&read, READ_THREADS, READ_LEAST, |x| src.snapshot(x).ok()).into_iter().enumerate() {
-                // A recent snapshot may be the batch's being committed, not
-                // stored yet: its parents are then on the line itself.
-                let Some(s) = s else { continue };
-                ids.extend(s.parents.iter().skip(1).copied());
-                ids.extend(s.predecessors.iter().copied());
-                ids.extend(s.attempts.iter().copied());
-                if i < s2.len() {
+        let (mut ids, mut preds): (Vec<ObjectId>, Vec<ObjectId>) =
+            sync::blocking_with(hub, self.project, (*on.made).clone(), move |src| {
+                let (mut ids, mut preds) = (s2.clone(), s2.clone());
+                let read: Vec<ObjectId> = s2.iter().chain(&g2).copied().collect();
+                for s in on_threads(&read, READ_THREADS, READ_LEAST, |x| src.snapshot(x).ok()) {
+                    let Some(s) = s else { continue };
+                    ids.extend(s.parents.iter().skip(1).copied());
+                    ids.extend(s.predecessors.iter().copied());
+                    ids.extend(s.attempts.iter().copied());
                     preds.extend(s.predecessors.iter().copied());
                 }
-            }
-            Ok((ids, preds))
-        })
-        .await?;
+                Ok((ids, preds))
+            })
+            .await?;
         ids.sort_unstable();
         ids.dedup();
         let keys: Vec<String> = on.keys.keys().cloned().chain(attach.iter().map(|a| a.0.clone())).collect();
@@ -1195,12 +1050,6 @@ impl Service {
             false => memos(hub, self.project, &keys, &ids).await?,
         };
         memo.extend(self.won.lock().unwrap().drain());
-        // What the build reads of each new snapshot's predecessors (a stack
-        // snapshot, and its own when merged: `project_onto`), each kept
-        // view key's projection of it, read at once now: in the build they
-        // were read one after another, each the server's memory missed a
-        // round trip to the object store (`READ_THREADS`). Only read: what
-        // is missing or unreadable is the build's to find, as before.
         preds.sort_unstable();
         preds.dedup();
         let projected: Vec<ObjectId> =
@@ -1212,11 +1061,37 @@ impl Service {
             })
             .await?;
         }
-        // (No origins: a projection equal to a pusher's own snapshot is
-        // that pusher's view key's, whose memo the push stored.)
+        let (committed_preds, withheld_preds): (HashSet<ObjectId>, HashSet<ObjectId>) = if preds.is_empty() {
+            (HashSet::new(), HashSet::new())
+        } else {
+            let hex: Vec<String> = preds.iter().map(ObjectId::hex).collect();
+            let comm: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM snapshots WHERE project_id = $1 AND id = ANY($2)",
+            )
+            .bind(self.project)
+            .bind(&hex)
+            .fetch_all(&hub.db)
+            .await?;
+            let withh: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT s.snapshot FROM embargo_snapshots s \
+                 JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                 WHERE s.project_id = $1 AND s.snapshot = ANY($2) AND l.released_at IS NULL \
+                 UNION \
+                 SELECT DISTINCT pr.projected_id FROM projections pr \
+                 JOIN embargo_snapshots s ON s.project_id = pr.project_id AND s.snapshot = pr.real_id \
+                 JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                 WHERE pr.project_id = $1 AND pr.projected_id = ANY($2) AND NOT pr.collapsed AND l.released_at IS NULL",
+            )
+            .bind(self.project)
+            .bind(&hex)
+            .fetch_all(&hub.db)
+            .await?;
+            (
+                comm.into_iter().filter_map(|h| ObjectId::from_hex(&h).ok()).collect(),
+                withh.into_iter().filter_map(|h| ObjectId::from_hex(&h).ok()).collect(),
+            )
+        };
         let origins = HashMap::new();
-        // Stack changes (or their pre-merge predecessors) another stack
-        // landed already, in the branch's lineage (BUG-1270, BUG-1300).
         let landed: HashMap<ObjectId, Record> = if ids.is_empty() {
             HashMap::new()
         } else {
@@ -1234,18 +1109,12 @@ impl Service {
             .await?;
             rows.into_iter().filter_map(|(s, l)| Some((ObjectId::from_hex(&s).ok()?, Record { landed: ObjectId::from_hex(&l).ok()?, change: None }))).collect()
         };
-        Ok(Inputs { entries, attach, memo, origins, landed, review_guard })
+        Ok(Inputs { entries, attach, memo, origins, landed, committed_preds, withheld_preds, review_guard })
     }
 
-    /// Build the batch on `on` (on a blocking thread: trees, hashes,
-    /// signatures), its entries read ahead on `threads` threads.
     async fn build(&self, inputs: Inputs, on: State, threads: usize) -> Result<Built> {
         let (hub, project, branch) = (self.hub.clone(), self.project, self.branch.clone());
         let rt = tokio::runtime::Handle::current();
-        // The default branch's tip, for a landing on another branch: the
-        // landed work a change may take there (`sync::Landed`, BUG-1920).
-        // Skip the DB round trip when the cached project shows we are already
-        // on the default branch.
         let on_default = hub
             .caches
             .project(&self.name)
@@ -1270,8 +1139,6 @@ impl Service {
         tokio::task::spawn_blocking(move || build(hub, rt, project, &branch, default_tip, inputs, on, threads)).await.map_err(|e| Error::Other(e.into()))?
     }
 
-    /// Commit the batch (its objects stored already) in one transaction;
-    /// then tell the waiters here, spawn merge workers, and emit events.
     async fn commit(&self, b: Built, stored: Arc<tokio::sync::Mutex<Storing>>) -> Result<Committed> {
         let t = Instant::now();
         let hub = &self.hub;
@@ -1303,21 +1170,10 @@ impl Service {
         let new = b.after.tip.map(|t| t.hex());
         let seqs: Vec<i64> = b.rows.iter().map(|r| r.seq).collect();
         let snapshots: Vec<String> = b.snapshots.iter().map(ObjectId::hex).collect();
-        // The tip this batch moves from is on the branch too: recorded as
-        // landed as itself, so a submit on any tip an agent read since the
-        // service began finds its base in one lookup (`landing::stack`),
-        // never walking the branch nor waiting for the deriver.
         let from = b.old_tip.filter(|_| moved).map(|t| (t, Record { landed: t, change: None }));
-        // One row per submitted snapshot.
         let rows: BTreeMap<ObjectId, ObjectId> = b.landings.iter().chain(from.iter()).map(|(s, r)| (*s, r.landed)).collect();
         let ls: Vec<String> = rows.keys().map(ObjectId::hex).collect();
         let ll: Vec<String> = rows.values().map(ObjectId::hex).collect();
-        // Each change landed, by its id and author, for the branch's lineage:
-        // "already landed" asks it whatever its submitted snapshot (BUG-1522,
-        // BUG-1527).
-        // The authors the server recorded, of all of them in one statement
-        // (they were asked one landing after another, a round trip each:
-        // BUG-1955); one it did not record is found as before.
         let recorded: HashMap<ObjectId, (Vec<ObjectId>, i64)> = {
             let hex: Vec<String> = b.landings.iter().filter(|(_, r)| r.change.is_some()).map(|(sid, _)| sid.hex()).collect();
             let rows: Vec<(String, i64)> = match hex.is_empty() {
@@ -1346,10 +1202,6 @@ impl Service {
         }
         let snapshot_authors: Vec<i64> = b.snapshots.iter().map(|s| snap_authors.get(s).copied().unwrap_or(0)).collect();
         let lineage = b.after.lineage;
-        // What the merges of the batch bring from other lines: changes of
-        // snapshots the server already held, recorded with the batch's own
-        // (`landing::reached`, bounded); past the bound the branch's changes
-        // are no longer all recorded (BUG-1524).
         let mut recorded = true;
         if moved && !b.merged.is_empty() {
             match super::reached(hub, self.project, &self.branch, b.merged.clone(), b.old_tip).await? {
@@ -1366,6 +1218,7 @@ impl Service {
         let mp: Vec<String> = b.memos.iter().map(|m| m.2.hex()).collect();
         let mc: Vec<bool> = b.memos.iter().map(|m| m.3).collect();
         let accept = b.accept.clone();
+        let policy_text_update = b.policy_text_update.clone();
         let rules_landing = match (moved, b.after.tip, b.rules_file.clone()) {
             (true, Some(new), Some(file)) => Some(crate::prs::state::Landing {
                 old: b.old_tip,
@@ -1376,9 +1229,6 @@ impl Service {
             _ => None,
         };
         let landed = b.outcomes.iter().filter(|o| matches!(o, Outcome::Landed { .. })).count();
-        // The PRs the batch lands (BUG-1924): marked landed in its
-        // transaction, whether or not the request that queued them still
-        // waits; their source branches are cleaned after it (`prs::pr_landed`).
         let landed_prs: Vec<(String, i32, i64)> = b
             .rows
             .iter()
@@ -1415,14 +1265,9 @@ impl Service {
         let review_guard = b.review_guard.clone();
         let old_tip_id = b.old_tip;
         let tx_results = results.clone();
-        // The review rules' asks of the transaction's run that commits: a
-        // run rolled back and run again asks again (BUG-2465).
         let tx_asks = Arc::new(AtomicU64::new(0));
         let run_asks = tx_asks.clone();
         let stored_outside = stored.clone();
-        // The review gate's writers found announced, and whether they were
-        // waited for (then those announced since are not looked at: they
-        // wait for this batch).
         let writers_seen: Arc<std::sync::Mutex<(Vec<i64>, bool)>> = Arc::default();
         let tx_writers = writers_seen.clone();
         let tx_hub = hub.clone();
@@ -1440,7 +1285,7 @@ impl Service {
                 active_review_checks.clone(),
                 review_guard.clone(),
             );
-            let (branch, holder, old, new, seqs, snapshots, mk, mr, mp, accept, name, mut results) = (
+            let (branch, holder, old, new, seqs, snapshots, mk, mr, mp, accept, policy_text_update, name, mut results) = (
                 branch.clone(),
                 holder.clone(),
                 old.clone(),
@@ -1451,6 +1296,7 @@ impl Service {
                 mr.clone(),
                 mp.clone(),
                 accept.clone(),
+                policy_text_update.clone(),
                 name.clone(),
                 tx_results.clone(),
             );
@@ -1462,9 +1308,6 @@ impl Service {
             Box::pin(async move {
                 let store_wait = &store_wait.landing.stats.store_wait_us;
                 run_asks.store(0, Ordering::Relaxed);
-                // Fencing: only the lease's current holder moves the branch.
-                // (And the entries it has served: what a submit reads the
-                // service's rate from, `limits::pressure`.)
                 let held = sqlx::query(&format!(
                     "UPDATE landing_leases SET expires_at = {DB_NOW} + $5, served = served + $6 \
                      WHERE project_id = $1 AND branch = $2 AND holder = $3 AND epoch = $4"
@@ -1481,10 +1324,6 @@ impl Service {
                 if held != 1 {
                     return Err(Error::conflict(LEASE_LOST));
                 }
-                // Any submitting agent session whose entry lands or merges in
-                // this batch must still be active and at the epochs it was
-                // prepared under: if it expired or was revoked meanwhile, rebuild.
-                // Verified in 2 batched queries instead of 2*N sequential queries.
                 if !active_agents.is_empty() {
                     let pairs: Vec<(i64, String)> = active_agents
                         .iter()
@@ -1520,9 +1359,6 @@ impl Service {
                         }
                     }
                 }
-                // The branch is where the batch was judged, in the same
-                // lineage, also when nothing of it moves the branch
-                // (BUG-1304, BUG-1300): else it is built again on the tip.
                 let n = match &old {
                     Some(_) => sqlx::query(
                         "UPDATE branches SET target = $1, changes_recorded = changes_recorded AND $6 \
@@ -1550,20 +1386,11 @@ impl Service {
                 if n != 1 {
                     return Err(Error::conflict(MOVED));
                 }
-                // The review gate, before anything the review rules come
-                // from is read again (BUG-1886, BUG-2061): exclusively by a
-                // batch that changes them (the default branch's
-                // `.veilrules`, or the access an approval needs: BUG-2111),
-                // shared by every other batch with a person's entry.
-                // Whatever changes the rules, the holds or that access
-                // commits before this reads, or waits for this commit. A
-                // writer announced first (`prs::review_gate`, BUG-2110): the batch
-                // waits for it outside the transaction and runs again.
                 let rules_change = match &rules_landing {
                     Some(l) => crate::prs::state::changes_rules(&mut *c, pid, l).await?,
                     None => false,
                 };
-                if rules_change || accept.is_some() {
+                if rules_change || accept.is_some() || policy_text_update.is_some() {
                     crate::prs::close_review_gate(&mut *c, pid).await?;
                 } else if has_active_user_entries && review_guard.is_some() {
                     let look = !writers_seen.lock().unwrap().1;
@@ -1573,10 +1400,6 @@ impl Service {
                         return Err(Error::conflict(REVIEW_WRITERS));
                     }
                 }
-                // Re-verify the review rules and PR gates inside the batch's
-                // commit transaction before recording new rules or updating
-                // queue rows (`BUG-1880`): a protected branch's, an embargo
-                // PR's approvals for a release, a change reverted twice.
                 if has_active_user_entries {
                     if let Some(guard) = &review_guard {
                         let cur_proj_epoch: i64 = sqlx::query_scalar(
@@ -1591,18 +1414,10 @@ impl Service {
                         if !crate::prs::rules_unchanged_in_tx(&mut *c, pid, &branch, old_tip_id, &guard.ctx).await? {
                             return Err(Error::conflict(MOVED));
                         }
-                        // A change reverted twice since the entries were
-                        // read: they are read again under that rule.
                         if !guard.reverted_twice && crate::bisect::has_reverted_twice(&mut *c, pid).await? {
                             return Err(Error::conflict(MOVED));
                         }
                         if guard.protected || guard.reverted_twice {
-                            // Read under the review gate (taken above): a
-                            // verdict, hold or new revision written meanwhile
-                            // is read here or waits for this commit (BUG-1886).
-                            // In a few statements for the whole batch
-                            // (BUG-1942): this transaction holds the
-                            // branch's row.
                             let items: Vec<crate::prs::LandingReview<'_>> = active_review_checks
                                 .iter()
                                 .map(|rc| crate::prs::LandingReview {
@@ -1633,14 +1448,18 @@ impl Service {
                     crate::prs::state::record_landing(&mut *c, pid, l).await?;
                 }
                 if let Some(text) = &accept {
-                    // Bumps the project's access epoch (a trigger): later
-                    // entries are checked against it.
                     crate::perm::accept_policy(&mut *c, pid, text).await?;
                     if let Some(p) = crate::perm::load_project(&mut *c, &name).await? {
                         for r in results.iter_mut().filter(|r| r.state == LandState::Landed) {
                             r.warnings = crate::perm::accepted_listing(&p);
                         }
                     }
+                } else if let Some(text) = &policy_text_update {
+                    sqlx::query("UPDATE projects SET policy_text = $1 WHERE id = $2")
+                        .bind(text)
+                        .bind(pid)
+                        .execute(&mut *c)
+                        .await?;
                 }
                 let now_ms = veil_core::now_millis();
                 let states: Vec<String> = results
@@ -1667,8 +1486,6 @@ impl Service {
                 if n != seqs.len() as u64 {
                     return Err(Error::conflict(MOVED));
                 }
-                // Which of the batch's PRs this commit marked landed (one
-                // an embargo holds is its release's to mark).
                 let mut marked: Vec<bool> = Vec::with_capacity(landed_prs.len());
                 for (id, revision, _) in &landed_prs {
                     let n = crate::prs::mark_landed(&mut *c, pid, id, *revision, now_ms).await?;
@@ -1699,9 +1516,6 @@ impl Service {
                     .bind(lineage)
                     .execute(&mut *c)
                     .await?;
-                    // What each landing was made from, for good (one row a
-                    // landed snapshot, as `snapshots`): "already landed" is
-                    // read from it, never from rows that expire (BUG-1465).
                     sqlx::query(
                         "INSERT INTO landed_from (project_id, source, landed) SELECT $1, s, l FROM unnest($2::TEXT[], $3::TEXT[]) AS v(s, l) \
                          WHERE s <> l ON CONFLICT DO NOTHING",
@@ -1729,8 +1543,6 @@ impl Service {
                     .bind(&mc)
                     .fetch_all(&mut *c)
                     .await?;
-                    // A memo stored meanwhile (a background fill) wins: if it
-                    // is another value, this batch built on one nobody has.
                     if stored.len() < mk.len() {
                         let have: Vec<(String, String, String)> = sqlx::query_as(
                             "SELECT p.view_key, p.real_id, p.projected_id FROM projections p \
@@ -1754,11 +1566,6 @@ impl Service {
                     .bind(format!("{landed} of {} landed on {branch}", seqs.len()))
                     .execute(&mut *c)
                     .await?;
-                // What the batch made is stored before the branch names it:
-                // waited for here a little only, so that a slow store never
-                // holds the lease's row (and the branch's other servers)
-                // for long; past that, outside the transaction, which then
-                // runs again (BUG-1982).
                 let waited = Instant::now();
                 let r = tokio::time::timeout(STORE_IN_TRANSACTION, Storing::wait(&stored)).await;
                 spent(store_wait, waited);
@@ -1801,7 +1608,6 @@ impl Service {
             Err(Error::Api { code: "conflict", message, .. }) if message == MOVED => return Ok(Committed::Moved),
             Err(Error::Api { code: "conflict", message, .. }) if message == MEMO_RACE => {
                 hub.landing.stats.memo_races.fetch_add(1, Ordering::Relaxed);
-                // What is stored wins: the batch built again projects onto it.
                 let keys: Vec<String> = b.memos.iter().map(|m| m.0.clone()).collect::<BTreeSet<_>>().into_iter().collect();
                 let reals: Vec<ObjectId> = b.memos.iter().map(|m| m.1).collect::<BTreeSet<_>>().into_iter().collect();
                 let stored = memos(hub, self.project, &keys, &reals).await?;
@@ -1816,7 +1622,6 @@ impl Service {
         for (k, real, proj, collapsed) in &b.memos {
             hub.caches.put_memo_row(self.project, k, real, proj, *collapsed);
         }
-        // Every server's copy too, by a notice after the commit (BUG-2459).
         if moved {
             hub.caches.tips_moved(self.project);
             crate::derive::landed(hub, self.project, vec![self.branch.clone()]);
@@ -1875,10 +1680,6 @@ impl Service {
             .map(|(m, r)| (m.ticket.clone(), r.clone()))
             .collect();
         let has_revert = terminal.iter().any(|(t, _)| t.starts_with("revert-"));
-        // Each landed PR's event and its source branch's deletion: tasks of
-        // their own, so they finish whoever waits; the tickets are resolved
-        // after them as a rule (the request that waited answers with the
-        // branch gone), and never held up by them for long.
         let cleanups: Vec<_> = landed_prs
             .into_iter()
             .zip(marked_prs)
@@ -1903,8 +1704,6 @@ impl Service {
     }
 }
 
-/// Stored memos of `project` for `keys` × `reals`, in one statement (the
-/// server's memory first when it holds them all).
 async fn memos(hub: &Hub, project: i64, keys: &[String], reals: &[ObjectId]) -> Result<HashMap<(String, ObjectId), ObjectId>> {
     let mut out = HashMap::new();
     let mut missing = false;
@@ -1941,20 +1740,10 @@ async fn memos(hub: &Hub, project: i64, keys: &[String], reals: &[ObjectId]) -> 
 
 const LEASE_LOST: &str = "the landing lease was lost";
 const MOVED: &str = "the branch moved under the landing service";
-/// A batch's objects were not stored within [`STORE_IN_TRANSACTION`] of its
-/// transaction's last statement: it is rolled back, waits for them without
-/// holding anything, and runs again (BUG-1982).
 const STORE_SLOW: &str = "the batch's objects are still being stored";
-/// The review gate's writers are announced (BUG-2110): waited for outside
-/// the transaction, which then runs again.
 const REVIEW_WRITERS: &str = "the review gate's writers come first";
-/// How long a batch's transaction waits for its objects before it lets go
-/// of the lease's row: half the lease.
 const STORE_IN_TRANSACTION: Duration = Duration::from_millis(LEASE_MS as u64 / 2);
-/// An entry whose stack was judged under another lineage of the branch.
 const RESET: &str = "the branch was reset since this change was submitted (a forced push, or deleted and made again): submit it again";
-/// The batch's objects could not be stored (the start of the error), and
-/// how long the service waits before it builds the batch again.
 const STORE_FAILED: &str = "storing the batch's objects";
 const STORE_RETRY: Duration = Duration::from_millis(250);
 const MEMO_RACE: &str = "a projection memo was stored meanwhile with another value";
@@ -1968,11 +1757,6 @@ fn state_name(s: LandState) -> &'static str {
     }
 }
 
-/// The projection of real snapshot `x` (whose first parent's projection is
-/// `pp`) for kept key `k`: a stored memo, else made here from stored memos
-/// only (never a walk). `None` when it needs a projection nobody stored
-/// (another parent's): the key is then not kept. The bool: made here (to
-/// store).
 #[allow(clippy::too_many_arguments)]
 fn project_onto(
     src: &Source,
@@ -1982,6 +1766,8 @@ fn project_onto(
     pp: ObjectId,
     memo: &HashMap<(String, ObjectId), ObjectId>,
     origins: &HashMap<ObjectId, ObjectId>,
+    committed_preds: &HashSet<ObjectId>,
+    withheld_preds: &HashSet<ObjectId>,
     identity: &veil_core::Identity,
 ) -> Result<Option<(ObjectId, Option<Bytes>, bool)>> {
     if let Some(px) = memo.get(&(k.to_string(), x)) {
@@ -1995,14 +1781,18 @@ fn project_onto(
             pparents.push(*q);
         }
     }
-    // A predecessor without a stored projection is left out (as one the
-    // viewer's history has no version of).
+    let root = sync::root_snapshot_id();
     let mut ppreds = Vec::new();
     for pred in &s.predecessors {
-        if let Some(q) = memo.get(&(k.to_string(), *pred)) {
-            if src.snapshot(q)?.change_id == src.snapshot(pred)?.change_id && !ppreds.contains(q) {
-                ppreds.push(*q);
+        if *pred == root || !committed_preds.contains(pred) || withheld_preds.contains(pred) {
+            if !ppreds.contains(pred) {
+                ppreds.push(*pred);
             }
+            continue;
+        }
+        let Some(q) = memo.get(&(k.to_string(), *pred)) else { return Ok(None) };
+        if src.snapshot(q)?.change_id == src.snapshot(pred)?.change_id && !ppreds.contains(q) {
+            ppreds.push(*q);
         }
     }
     let mut pattempts = Vec::with_capacity(s.attempts.len());
@@ -2015,15 +1805,6 @@ fn project_onto(
     Ok(Some((px, raw, true)))
 }
 
-/// The batch, built on `on`: the attached view keys, then each entry in
-/// order, until one that must land alone, or the batch holds
-/// [`BATCH_BYTES`].
-/// What the build of an entry reads that no other entry of its batch
-/// changes: its stack's snapshots, and each change's edit set and base
-/// tree. They are objects read by their ids, so they are the same read
-/// before the batch is built or in the entry's turn: the entries of a
-/// batch are read on several threads ([`read_ahead`]), and then built on
-/// the tip, one after another, as before.
 struct Read {
     snaps: Vec<Arc<Snapshot>>,
     sets: Vec<Vec<Change>>,
@@ -2032,9 +1813,6 @@ struct Read {
 
 fn read_entry(src: &Source, stack: &[Entry]) -> veil_core::Result<Read> {
     let snaps: Vec<Arc<Snapshot>> = stack.iter().map(|e| src.snapshot(&e.id)).collect::<veil_core::Result<_>>()?;
-    // Each change's edits: its own, against its first parent (a merge
-    // based on another parent: against that one, BUG-1271). Every change of
-    // a stack is one its submitter sees whole (`landing::stack`).
     let mut sets: Vec<Vec<Change>> = Vec::new();
     let mut base_trees: Vec<ObjectId> = Vec::new();
     for (e, s) in stack.iter().zip(&snaps) {
@@ -2046,28 +1824,17 @@ fn read_entry(src: &Source, stack: &[Entry]) -> veil_core::Result<Read> {
     Ok(Read { snaps, sets, base_trees })
 }
 
-/// Adds the microseconds since `t` to a build counter (BUG-2220).
 fn spent(counter: &std::sync::atomic::AtomicU64, t: Instant) {
     counter.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
-/// The threads a batch's entries are read on: the machine's, at most 8
-/// (the build itself, on the tip, is one thread's).
 fn build_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
 }
 
-/// The threads reads that wait on the object store, not on a core, are
-/// spread on (a batch's snapshots in `prepare`, its entries' reads ahead),
-/// at least [`READ_LEAST`] items a thread. A read the server's memory misses
-/// is a round trip to the store: one after another, a batch of 64 entries
-/// read about 35 snapshots in 71 ms and its entries in 41 ms with 0.5 ms
-/// between the server and the store (`docs/design/server/landing-network.md`).
 const READ_THREADS: usize = 32;
 const READ_LEAST: usize = 2;
 
-/// `f` of each of `items`, in their order, on up to `threads` threads (at
-/// least `least` items a thread; with one thread, or few items, here).
 fn on_threads<T: Sync, R: Send>(items: &[T], threads: usize, least: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let per = items.len().div_ceil(threads.max(1)).max(least);
     if threads < 2 || items.len() <= per {
@@ -2080,11 +1847,6 @@ fn on_threads<T: Sync, R: Send>(items: &[T], threads: usize, least: usize, f: im
     })
 }
 
-/// [`read_entry`] of each entry, on [`READ_THREADS`] threads when `threads`
-/// is more than one (BUG-1955: a batch was built on one core of the
-/// machine's). `None` for an entry whose read
-/// failed, and for all with one thread: [`entry`] reads it in its turn, and
-/// answers what it always did.
 fn read_ahead(src: &Source, entries: &[Prepared], threads: usize) -> Vec<Option<Read>> {
     match threads {
         0 | 1 => entries.iter().map(|_| None).collect(),
@@ -2110,7 +1872,7 @@ fn build(
         pending: (*on.made).clone(),
         staged: None,
     };
-    let Inputs { entries, attach, mut memo, origins, landed, review_guard } = inputs;
+    let Inputs { entries, attach, mut memo, origins, landed, committed_preds, withheld_preds, review_guard } = inputs;
     let mut b = Built {
         rows: Vec::new(),
         outcomes: Vec::new(),
@@ -2122,30 +1884,28 @@ fn build(
         merged: Vec::new(),
         landings: Vec::new(),
         memos: Vec::new(),
+        clean_snaps: HashSet::new(),
         old_tip: on.tip,
         after: on.clone(),
         alone: false,
         merge_read: 0,
         accept: None,
+        policy_text_update: None,
         rules_file: None,
         review_guard,
         conflicts: Vec::new(),
     };
-    // Attached keys: projected from their memo over what came after it.
     for (k, who, at, m) in attach {
         let mut p = m;
         let mut made = Vec::new();
         let mut ok = true;
         for x in on.recent.iter().skip(at + 1) {
-            match project_onto(&src, &who, &k, *x, p, &memo, &origins, &hub.identity)? {
+            match project_onto(&src, &who, &k, *x, p, &memo, &origins, &committed_preds, &withheld_preds, &hub.identity)? {
                 Some((px, raw, new)) => {
-                    // Held at once: the next projection reads it (BUG-1110).
                     if let Some(raw) = &raw {
                         src.pending.insert(px, raw.clone());
                     }
                     if new {
-                        // Collapsed into its parent's projection: hidden from
-                        // that view (BUG-1468).
                         made.push((*x, px, raw, px == p));
                     }
                     p = px;
@@ -2178,9 +1938,6 @@ fn build(
         if b.alone {
             break;
         }
-        // Bounded in bytes, with the batch being committed (BUG-1107): no
-        // entry joins a batch that made this much (one alone may: it is
-        // stored as it goes, `Built::flush`).
         if !b.rows.is_empty() && on.made_bytes + b.made >= BATCH_BYTES {
             break;
         }
@@ -2206,19 +1963,42 @@ fn build(
                 _ => None,
             },
         };
-        let outcome = match entry(&hub, &mut src, branch, default_tip, &p, read, &mut b, &mut memo, &origins, &landed, on.made_bytes) {
-            Ok(Some(o)) => o,
-            // It changes access or rules, or needs more merging than the
-            // batch has left, and others come before it: it comes first in
-            // the next batch (nothing of it stays).
-            Ok(None) => {
-                if b.flushes == mark.5 {
-                    b.objects.truncate(mark.0);
-                    b.bytes = mark.1;
-                } else {
-                    b.objects.clear();
-                    b.bytes = 0;
+        let rollback_objects = |b: &mut Built, src: &mut Source, mark: (usize, usize, usize, usize, usize, usize)| {
+            if b.flushes == mark.5 {
+                let rolled = b.objects.split_off(mark.0);
+                for (id, _) in rolled {
+                    if !on.made.contains_key(&id) && !b.after.made.contains_key(&id) && !b.objects.iter().any(|(k, _)| *k == id) {
+                        src.pending.remove(&id);
+                    }
                 }
+                b.bytes = mark.1;
+            } else {
+                for (id, _) in b.objects.drain(..) {
+                    if !on.made.contains_key(&id) && !b.after.made.contains_key(&id) {
+                        src.pending.remove(&id);
+                    }
+                }
+                b.bytes = 0;
+            }
+        };
+        let outcome = match entry(
+            &hub,
+            &mut src,
+            branch,
+            default_tip,
+            &p,
+            read,
+            &mut b,
+            &mut memo,
+            &origins,
+            &landed,
+            &committed_preds,
+            &withheld_preds,
+            on.made_bytes,
+        ) {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                rollback_objects(&mut b, &mut src, mark);
                 b.snapshots.truncate(mark.2);
                 b.merged.truncate(merged);
                 b.memos.truncate(mark.3);
@@ -2231,14 +2011,7 @@ fn build(
             }
         };
         if !matches!(outcome, Outcome::Landed { .. }) {
-            // Nothing of it stays (what was stored for it is unreferenced).
-            if b.flushes == mark.5 {
-                b.objects.truncate(mark.0);
-                b.bytes = mark.1;
-            } else {
-                b.objects.clear();
-                b.bytes = 0;
-            }
+            rollback_objects(&mut b, &mut src, mark);
             b.snapshots.truncate(mark.2);
             b.merged.truncate(merged);
             b.memos.truncate(mark.3);
@@ -2246,12 +2019,13 @@ fn build(
             if b.alone && b.rows.is_empty() {
                 b.alone = false;
                 b.accept = None;
+                b.policy_text_update = None;
+                b.rules_file = None;
             }
         }
         b.rows.push(row);
         b.outcomes.push(outcome);
     }
-    // The conflicts' reports, each from what its entry was judged on.
     let asks = std::mem::take(&mut b.conflicts);
     let t = Instant::now();
     let reports = on_threads(&asks, threads, 1, |(_, ask)| ask.report(&src));
@@ -2265,17 +2039,16 @@ fn build(
             }
         };
     }
-    // Nothing landed: the tip is still the one `on.made` made.
-    if !b.objects.is_empty() {
+    if b.objects.is_empty() {
+        b.after.made = Arc::default();
+        b.after.made_bytes = 0;
+    } else {
         b.after.made = Arc::new(b.objects.iter().cloned().collect());
         b.after.made_bytes = b.bytes;
     }
     Ok(b)
 }
 
-/// Land one entry's stack on `b.after`'s tip: its outcome (and, when it
-/// landed, `b.after` moved on), or `None` when it must land alone and does
-/// not come first.
 #[allow(clippy::too_many_arguments)]
 fn entry(
     hub: &Arc<Hub>,
@@ -2288,6 +2061,8 @@ fn entry(
     memo: &mut HashMap<(String, ObjectId), ObjectId>,
     origins: &HashMap<ObjectId, ObjectId>,
     landed_before: &HashMap<ObjectId, Record>,
+    committed_preds: &HashSet<ObjectId>,
+    withheld_preds: &HashSet<ObjectId>,
     before: usize,
 ) -> Result<Option<Outcome>> {
     let Some(tip) = b.after.tip else { return Ok(Some(Outcome::Rejected(format!("there is no branch '{branch}'")))) };
@@ -2298,25 +2073,19 @@ fn entry(
     if p.row.stack.is_empty() {
         return Ok(Some(Outcome::Rejected("nothing to land".into())));
     }
-    // Judged under another lineage: what it took as on the branch may no
-    // longer be (BUG-1300).
     if p.row.lineage != b.after.lineage {
         return Ok(Some(Outcome::Rejected(RESET.into())));
     }
-    // The stack's snapshots, and each change's edits and base tree: read
-    // ahead with the batch's other entries, or now.
     let Read { snaps, sets, base_trees } = match read {
         Some(r) => r,
         None => read_entry(src, &p.row.stack)?,
     };
-    // A merge whose base is its first parent (as the submitter saw it):
-    // lands as a merge, on the tip it was made on (except an embargoed
-    // merge landing at release, whose edits land on the current tip).
-    let as_merge = |s: &Snapshot, base: ObjectId| s.embargo.is_none() && s.parents.len() > 1 && !s.parents[1..].contains(&base);
-    // Access changed since the submit (or after a re-queued merge): it
-    // decides first, whatever happened on the tip since, so the answer to
-    // someone who may no longer see or write a path never says whether it
-    // changed or leaks a hidden path name (BUG-1104, S18 Guarantee 1).
+    let as_merge = |s: &Snapshot, base: ObjectId| {
+        s.embargo.is_none()
+            && !p.row.ticket.starts_with("embargo-")
+            && s.parents.len() > 1
+            && !s.parents[1..].contains(&base)
+    };
     let view = who.project.view(&who.viewer);
     let default = branch == who.project.default_branch;
     let t = Instant::now();
@@ -2352,14 +2121,6 @@ fn entry(
             }
         }
     }
-    // The one write rule of a branch's move (`sync::branch_move_write_refusal`,
-    // BUG-1920), where the service moves it: every path a change's edits
-    // differ at needs its submitter's write access, whoever made the change
-    // and whatever its shape (a held change of someone else's seen whole, a
-    // merge and what it takes from its other parents), unless the default
-    // branch holds that version where the change joins it (landed work
-    // taken onto another branch). Asked of every entry, every time, after
-    // the answers above to someone whose access changed.
     for (e, set) in p.row.stack.iter().zip(&sets) {
         let mut landed = sync::Landed::new(default_tip, e.id);
         for c in set.iter().filter(|c| !view.write(&c.path)) {
@@ -2385,15 +2146,11 @@ fn entry(
         }
         b.alone = true;
     }
-    // The stack, change by change, on the tip: each as a new snapshot, never
-    // the submitted one, so nothing hidden below it shows in the answer
-    // (S17 cycle 3).
     let mut chain = tip;
     let tip_tree = src.snapshot(&tip)?.tree;
     let mut chain_tree = tip_tree;
+    let mut stack_base: Option<(ObjectId, ObjectId)> = None;
     let mut landed: Vec<(ObjectId, Arc<Snapshot>)> = Vec::new();
-    // Where each change of the stack is on the branch (a change another
-    // stack landed already counts there, BUG-1270).
     let mut reals: Vec<ObjectId> = Vec::new();
     let last_cid = snaps.last().map(|s| s.change_id);
     let mut merged = false;
@@ -2414,8 +2171,6 @@ fn entry(
                     .or_else(|| (p.row.merges > 0).then(|| s.predecessors.iter().find_map(|pr| landed_before.get(pr).cloned())).flatten())
             });
         if let Some(r) = earlier {
-            // Its edits are on the branch already (another stack's, or a
-            // prior landing of the same re-queued change).
             reals.push(r.landed);
             continue;
         }
@@ -2427,10 +2182,7 @@ fn entry(
                 "a merge lands only on the tip it was made on: merge the branch's new tip and land again".into(),
             )));
         }
-        // Its paths changed on the tip since its base: merged by content onto
-        // the tip as it is here, after everything before it in the queue's
-        // order, or answered `conflict` (BUG-1956: a merge made off the
-        // batch was overtaken, at most three times, by the next).
+        stack_base.get_or_insert((against, parent_tree));
         let mut merged_set = None;
         if edits::fast_path(src, parent_tree, chain_tree, set)?.is_some() {
             let t = Instant::now();
@@ -2438,8 +2190,6 @@ fn entry(
             spent(&hub.landing.stats.merge_us, t);
             match m {
                 Some(m) => {
-                    // A batch's merges are bounded in what they read: past
-                    // it, the entry comes first in the next batch.
                     if !b.rows.is_empty() && b.merge_read + m.read > MERGE_BYTES {
                         return Ok(None);
                     }
@@ -2451,12 +2201,17 @@ fn entry(
                     merged = true;
                 }
                 None => {
+                    let (conflict_against, conflict_parent_tree) = if chain == tip {
+                        (against, parent_tree)
+                    } else {
+                        stack_base.unwrap_or((against, parent_tree))
+                    };
                     return Ok(Some(b.conflict(ConflictAsk {
                         who,
-                        against,
-                        parent_tree,
-                        chain,
-                        chain_tree,
+                        against: conflict_against,
+                        parent_tree: conflict_parent_tree,
+                        chain: tip,
+                        chain_tree: tip_tree,
                         set: set.clone(),
                         merges: p.row.merges,
                         change_id: last_cid,
@@ -2471,12 +2226,17 @@ fn entry(
         let tree = match edits::apply(src, chain_tree, set, &mut made)? {
             Ok(t) => t,
             Err(edits::Blocked(_)) => {
+                let (conflict_against, conflict_parent_tree) = if chain == tip {
+                    (against, parent_tree)
+                } else {
+                    stack_base.unwrap_or((against, parent_tree))
+                };
                 return Ok(Some(b.conflict(ConflictAsk {
                     who,
-                    against,
-                    parent_tree,
-                    chain,
-                    chain_tree,
+                    against: conflict_against,
+                    parent_tree: conflict_parent_tree,
+                    chain: tip,
+                    chain_tree: tip_tree,
                     set: sets[i].clone(),
                     merges: p.row.merges,
                     change_id: last_cid,
@@ -2487,8 +2247,6 @@ fn entry(
             b.object(src, id, Bytes::from(raw));
         }
         b.flush(hub, src, before)?;
-        // The landing check: the new snapshot's diff is exactly the
-        // change's edits.
         if !edits::same_edits(&edits::edit_set(src, tree, chain_tree)?, set) {
             eprintln!(
                 "veil-server: BUG: the landing check failed for ticket {} (snapshot {} onto {}): not landed",
@@ -2501,19 +2259,104 @@ fn entry(
             )));
         }
         spent(&hub.landing.stats.apply_us, t);
+        let need_embargo_check = (s.embargo.is_none() && !p.row.ticket.starts_with("embargo-"))
+            && ((merge && s.parents.len() > 1) || !s.attempts.is_empty());
+        let check_embargo_line = |start: ObjectId, clean: &mut HashSet<ObjectId>| -> Result<bool> {
+            let root = sync::root_snapshot_id();
+            let mut seen: HashSet<ObjectId> = HashSet::new();
+            let mut frontier: std::collections::VecDeque<ObjectId> = std::collections::VecDeque::from([start]);
+            let mut has_embargo = false;
+            while !frontier.is_empty() && !has_embargo {
+                let mut batch = Vec::with_capacity(128);
+                while batch.len() < 128 {
+                    let Some(cur) = frontier.pop_front() else { break };
+                    if cur == root || clean.contains(&cur) || !seen.insert(cur) {
+                        continue;
+                    }
+                    if seen.len() > 8_192 {
+                        has_embargo = true;
+                        break;
+                    }
+                    batch.push(cur);
+                }
+                if has_embargo || batch.is_empty() {
+                    break;
+                }
+                let batch_hex: Vec<String> = batch.iter().map(ObjectId::hex).collect();
+                let db_rows: Vec<(String, i32)> = src
+                    .rt
+                    .block_on(
+                        sqlx::query_as("SELECT snapshot, flags FROM graph WHERE project_id = $1 AND snapshot = ANY($2)")
+                            .bind(src.project)
+                            .bind(&batch_hex)
+                            .fetch_all(&hub.db),
+                    )
+                    .map_err(Error::from)?;
+                let mut in_graph: HashMap<ObjectId, i32> = HashMap::with_capacity(db_rows.len());
+                for (h, f) in db_rows {
+                    if let Ok(oid) = ObjectId::from_hex(&h) {
+                        in_graph.insert(oid, f);
+                    }
+                }
+                for cur in batch {
+                    if let Some(&f) = in_graph.get(&cur) {
+                        if f & i32::from(veil_core::graph_index::FLAG_EMBARGO_LINE) != 0 {
+                            has_embargo = true;
+                            break;
+                        }
+                        clean.insert(cur);
+                        continue;
+                    }
+                    let asnap = src.snapshot(&cur)?;
+                    if asnap.embargo.is_some() {
+                        has_embargo = true;
+                        break;
+                    }
+                    frontier.extend(asnap.parents.iter().chain(&asnap.attempts).copied());
+                }
+            }
+            if !has_embargo {
+                clean.extend(seen);
+            }
+            Ok(has_embargo)
+        };
         let mut parents = vec![chain];
         if merge {
+            if need_embargo_check {
+                for &mp in &s.parents[1..] {
+                    if check_embargo_line(mp, &mut b.clean_snaps)? {
+                        return Ok(Some(Outcome::Rejected(
+                            "cannot merge an embargo line onto a public branch".into(),
+                        )));
+                    }
+                }
+            }
             parents.extend(s.parents[1..].iter().copied());
             b.merged.extend(s.parents[1..].iter().copied());
         }
-        let mut preds = vec![sid];
-        if p.row.merges > 0 {
+        let mut preds = if s.embargo.is_some() || p.row.ticket.starts_with("embargo-") {
+            Vec::new()
+        } else {
+            vec![sid]
+        };
+        if p.row.merges > 0 && s.embargo.is_none() && !p.row.ticket.starts_with("embargo-") {
             for pr in &s.predecessors {
                 if !preds.contains(pr) {
                     preds.push(*pr);
                 }
             }
         }
+        let attempts = if s.embargo.is_some() || p.row.ticket.starts_with("embargo-") || s.attempts.is_empty() {
+            Vec::new()
+        } else {
+            let mut kept = Vec::with_capacity(s.attempts.len());
+            for &a in &s.attempts {
+                if !check_embargo_line(a, &mut b.clean_snaps)? {
+                    kept.push(a);
+                }
+            }
+            kept
+        };
         let mut n = Snapshot {
             parents: parents.clone(),
             change_id: s.change_id,
@@ -2524,11 +2367,9 @@ fn entry(
             predecessors: preds,
             conflicts: vec![],
             embargo: None,
-            // A landed snapshot keeps the submitted snapshot's own agent
-            // attribution and attempts; an abandoned attempt never lands.
             agent: s.agent.clone(),
             abandoned: None,
-            attempts: s.attempts.clone(),
+            attempts,
             signature: None,
         };
         n.sign(&hub.identity);
@@ -2536,6 +2377,7 @@ fn entry(
         let id = ObjectId::hash(&raw);
         b.object(src, id, raw);
         b.snapshots.push(id);
+        b.clean_snaps.insert(id);
         b.landings.push((sid, Record { landed: id, change: Some(s.change_id.to_string()) }));
         if p.row.merges > 0 {
             for pr in &s.predecessors {
@@ -2551,9 +2393,6 @@ fn entry(
                 None => {}
             }
         }
-        // The push's checks again, on the new parents, when what they read
-        // may have changed: access (epochs), or the policy file the
-        // classification reads; and always for a merge (every parent).
         let t = Instant::now();
         let policy_moved = sync::entry_at(src, &parent_tree, POLICY_FILE)? != sync::entry_at(src, &chain_tree, POLICY_FILE)?;
         if p.recheck || p.row.merges > 0 || policy_moved || merge || merged_here {
@@ -2585,32 +2424,33 @@ fn entry(
         chain = id;
         chain_tree = tree;
     }
+    let mut next_accept = None;
+    let mut next_policy_text = None;
+    let mut next_rules_file = None;
     if branch == who.project.default_branch {
-        // A change of who has access: an admin's only (the accepted policy).
         if b.alone {
             let text = sync::policy_text(src, &chain_tree)?;
             if !AccessPolicy::parse(&text).same_rules(&who.project.policy) {
                 if !who.viewer.admin {
                     return Ok(Some(Outcome::Rejected("only admins may change who has access (the default branch's .veilpolicy)".into())));
                 }
-                b.accept = Some(text);
+                next_accept = Some(text);
+            } else if text != who.project.policy_text {
+                next_policy_text = Some(text);
             }
         }
-        // The branch rules: an admin's only, judged against the default
-        // branch's tip, never against a parent's (BUG-1102).
         let chain_rules = sync::entry_at(src, &chain_tree, RULES_FILE)?;
         let tip_rules = sync::entry_at(src, &tip_tree, RULES_FILE)?;
         if !who.viewer.admin && chain_rules != tip_rules {
             return Ok(Some(Outcome::Rejected("only admins may change the branch rules (.veilrules)".into())));
         }
         if b.rules_file.is_none() || chain_rules != tip_rules {
-            b.rules_file = Some(crate::prs::state::file_at(src, chain_tree)?);
+            next_rules_file = Some(crate::prs::state::file_at(src, chain_tree)?);
         }
     }
-    // Projections of every new snapshot for every kept view key, onto its
-    // last memo.
     let t = Instant::now();
     let mut new_memos = Vec::new();
+    let mut memo_updates = Vec::new();
     let mut dropped = Vec::new();
     let mut keys = b.after.keys.clone();
     for (x, _) in &landed {
@@ -2618,17 +2458,15 @@ fn entry(
             if dropped.contains(k) {
                 continue;
             }
-            match project_onto(src, &kept.who, k, *x, kept.at, memo, origins, &hub.identity)? {
+            match project_onto(src, &kept.who, k, *x, kept.at, memo, origins, committed_preds, withheld_preds, &hub.identity)? {
                 Some((px, raw, new)) => {
-                    // Held at once: the next change's projection reads it
-                    // (BUG-1110).
                     if let Some(raw) = &raw {
                         src.pending.insert(px, raw.clone());
                     }
                     if new {
                         new_memos.push((k.clone(), *x, px, raw, px == kept.at));
                     }
-                    memo.insert((k.clone(), *x), px);
+                    memo_updates.push((k.clone(), *x, px));
                     kept.at = px;
                 }
                 None => dropped.push(k.clone()),
@@ -2649,6 +2487,20 @@ fn entry(
         }
     }
     b.flush(hub, src, before)?;
+    for (k, x, px) in memo_updates {
+        if keys.contains_key(&k) {
+            memo.insert((k, x), px);
+        }
+    }
+    if let Some(text) = next_accept {
+        b.accept = Some(text);
+    }
+    if let Some(text) = next_policy_text {
+        b.policy_text_update = Some(text);
+    }
+    if let Some(rf) = next_rules_file {
+        b.rules_file = Some(rf);
+    }
     b.after.keys = keys;
     spent(&hub.landing.stats.project_us, t);
     for (x, _) in &landed {
@@ -2661,15 +2513,11 @@ fn entry(
     Ok(Some(Outcome::Landed { reals, merged }))
 }
 
-/// For tests (`landing_hold`): the batch `branch`'s service would build
-/// now, built with its entries read on one thread and on `threads`, each
-/// build told line by line: every object made (by id; its id is its bytes'), the
-/// snapshots, memos and landing records, the tip, and each entry's outcome
-/// as its submitter is answered. Nothing is stored, queued or committed.
+/// For tests (`landing_hold`): the batch `branch`'s service would build now, built with its entries read on one thread and on `threads`, each build told line by line: every object made (by id; its id is its bytes'), the snapshots, memos and landing records, the tip, and each entry's outcome as its submitter is answered. Nothing is stored, queued or committed.
 #[doc(hidden)]
 pub async fn build_both_ways(hub: &Arc<Hub>, project: i64, branch: &str, threads: usize) -> Result<[Vec<String>; 2]> {
     let name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = $1").bind(project).fetch_one(&hub.db).await?;
-    let s = Service { hub: hub.clone(), project, name, branch: branch.to_string(), epoch: 0, won: Default::default() };
+    let s = Service { hub: hub.clone(), project, name, branch: branch.to_string(), epoch: 0, won: Default::default(), cleaning: Arc::new(std::sync::atomic::AtomicBool::new(false)) };
     let state = s.load().await?;
     let rows = s.ready(&HashSet::new()).await?;
     let inputs = s.prepare(rows, &state, state.tip, &mut Known::default()).await?;
@@ -2677,7 +2525,6 @@ pub async fn build_both_ways(hub: &Arc<Hub>, project: i64, branch: &str, threads
     for threads in [1, threads] {
         let b = s.build(inputs.clone(), State { made_bytes: 0, ..state.clone() }, threads).await?;
         let mut lines = vec![format!("tip {:?} -> {:?}, alone {}, accept {:?}", b.old_tip, b.after.tip, b.alone, b.accept)];
-        // (By id: the trees an entry makes are held in a map, in no order.)
         let mut objects: Vec<String> = b.objects.iter().map(|(id, raw)| format!("object {} is {} ({} bytes)", id.hex(), ObjectId::hash(raw).hex(), raw.len())).collect();
         objects.sort();
         lines.extend(objects);
@@ -2703,12 +2550,6 @@ pub async fn build_both_ways(hub: &Arc<Hub>, project: i64, branch: &str, threads
     Ok([told.remove(0), told.remove(0)])
 }
 
-/// The push's checks (`sync::complete`) for candidate `real` (a real
-/// snapshot) on its real `parents` (every one: a merge takes changes from
-/// the others, BUG-1105), as `who` sees it now: the tree they would push is
-/// their projection of it, grafted back onto the first parent; the graft
-/// must give back exactly the candidate's tree. `Ok(Err(why))` when it is
-/// refused.
 fn recheck(
     src: &mut Source,
     who: &As,
@@ -2742,10 +2583,6 @@ fn recheck(
         signature: None,
         ..real.clone()
     };
-    // What the checks make is held, never stored as they run (BUG-2220: a
-    // store write and a database read for each merged change, on the
-    // batch's one thread): the trees of a re-check that passes are the
-    // batch's own, and its new snapshot's graph row is not kept.
     let staged = src.staged.replace(sync::Staged::held());
     let c = sync::complete(src, &who.project, &who.viewer, &known, &n, parents, &real.attempts, identity, &mut sync::PushRows::unkept());
     src.staged = staged;

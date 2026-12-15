@@ -56,8 +56,6 @@ pub fn search(ctx: &mut Ctx, a: &SearchArgs) -> Result<ExitCode> {
     if let Some(u) = &a.under {
         params.push(("path", u.trim_start_matches("./").to_string()));
     }
-    // A branch just pushed, or under a new policy, is indexed in the
-    // background: wait for it a little.
     let mut tries = 0;
     let v: Value = loop {
         match client.query("search", &params)? {
@@ -71,7 +69,7 @@ pub fn search(ctx: &mut Ctx, a: &SearchArgs) -> Result<ExitCode> {
     };
     let results = v["results"].as_array().cloned().unwrap_or_default();
     if a.out.json {
-        println!("{v}");
+        crate::api::emit_json(&v)?;
     } else {
         for r in &results {
             let path = safe(r["path"].as_str().unwrap_or(""));

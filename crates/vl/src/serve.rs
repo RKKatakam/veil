@@ -1,55 +1,4 @@
-//! `vl serve --local`: the repository over a Unix socket, for editors and
-//! agents that would otherwise spawn one `vl` per question.
-//!
-//! **Protocol.** Newline-delimited JSON-RPC 2.0 on `.veil/local/sock`: one
-//! request (or batch) per line, one response per line. Documented in
-//! `docs/reference/json-rpc.md`.
-//!
-//! * The read methods answer with exactly the document the command prints
-//!   with `--json`: the same `api` function builds it, and it is serialised
-//!   by the same writer (`api::to_json`), so the bytes are the CLI's.
-//! * The write methods (`snapshot`, `describe`, `new`, `commit`) call the
-//!   same `api` functions as the commands, which call the same `Repo`
-//!   methods: each takes the repository lock for its transaction, exactly
-//!   as the CLI does, and records the same operation, so `vl undo` works.
-//!
-//! **Freshness and locking.** Every request opens the repository afresh
-//! (`Ctx::open`), exactly as a `vl` process would, so nothing is cached
-//! between requests and nothing a CLI command did in between is missed.
-//!
-//! **Bound to one repository, not to a path** (BUG-485). The server
-//! records, at start, the `(dev, ino)` of the repository's root and of its
-//! `.veil` directory, and the repository id of `repo.json`. Every request
-//! checks the first two before it opens the repository by path, and all
-//! three once it is open (before any snapshot); the accept loop checks them,
-//! and that the socket at `<root>/.veil/local/sock` is still the one it
-//! bound, every second. When the path no longer names the repository the
-//! server started in (`mv proj proj-old`, another repository put at
-//! `proj`, `.veil` replaced, the socket or `.veil/local` moved), the request
-//! is refused and the server stops. A directory handle would not do: the
-//! engine works on paths, and a moved server would still serve a socket
-//! nobody finds. What remains is the race every `vl` process has: a move
-//! *during* a request.
-//! The repository lock is only ever held inside a request's transactions.
-//! Requests that touch the working copy (a snapshot, a write) are also
-//! serialised inside this server; pure reads (`"snapshot": false`) run in
-//! parallel.
-//!
-//! **Access.** Only the user running the server can connect: the socket is
-//! created `0600` in `.veil/local` (`0700`, owned by the user, never a
-//! symlink), and every connection's peer credentials (`SO_PEERCRED`,
-//! `getpeereid`) must name the same user. The client checks the server's
-//! credentials the same way. A request is at most [`MAX_REQUEST`] bytes,
-//! and at most [`MAX_CONNECTIONS`] clients are served at once. No string
-//! parameter may hold a NUL, as no command-line argument can (BUG-486). No parameter
-//! names a path outside the repository: methods take revisions, messages
-//! and limits, and `scan`'s `policy_from` must lie inside the repository.
-//!
-//! **One server per repository.** The server holds an exclusive `flock` on
-//! `.veil/local/serve.lock` while it runs; a second one refuses to start. A
-//! socket left by a server that died is therefore stale and replaced. On
-//! SIGINT, SIGTERM or SIGHUP the server stops accepting, removes its socket
-//! (only if it is still its own), and waits for requests in flight.
+//! `vl serve --local`: the repository over a Unix socket, for editors and agents that would otherwise spawn one `vl` per question.
 
 use std::{
     collections::HashMap,
@@ -85,7 +34,6 @@ use crate::{
 
 /// The socket's name in `.veil/local`.
 pub const SOCKET: &str = "sock";
-/// Held (`flock`) by the running server.
 const LOCK_FILE: &str = "serve.lock";
 /// The largest request line, in bytes (without its newline).
 pub const MAX_REQUEST: usize = 1 << 20;
@@ -93,19 +41,10 @@ pub const MAX_REQUEST: usize = 1 << 20;
 pub const MAX_CONNECTIONS: usize = 32;
 /// Requests in one batch.
 pub const MAX_BATCH: usize = 64;
-/// How long an answer may wait for its client to read it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a stopping server waits for requests in flight.
 const DRAIN: Duration = Duration::from_secs(30);
-/// How long a new connection may wait before its first complete request
-/// (`VEIL_SERVE_IDLE_MS`).
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a request may take to arrive once its first byte has
-/// (`VEIL_SERVE_REQUEST_MS`).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// When every slot is taken, a connection silent for this long (between
-/// requests, not subscribed to `watch`) gives its slot to a new client
-/// (`VEIL_SERVE_EVICT_MS`).
 const EVICT_AFTER: Duration = Duration::from_secs(10);
 
 pub const SERVER_INFO_SCHEMA: &str = "veil.server.info/1";
@@ -125,7 +64,6 @@ pub const METHODS: &[&str] = &[
     "secret.list",
     "blame",
     "grep",
-    // `bisect run` executes code and is never served (design 1, point 17).
     "snapshot",
     "describe",
     "new",
@@ -136,8 +74,6 @@ pub const METHODS: &[&str] = &[
     "unwatch",
     "server.info",
 ];
-
-// ---- JSON-RPC error codes ------------------------------------------------------------
 
 pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
@@ -161,11 +97,6 @@ fn last_os_error<T>(what: &str) -> Result<T> {
     Err(io::Error::last_os_error()).with_context(|| what.to_string())
 }
 
-// ---- the socket's directory ------------------------------------------------------------
-
-/// `.veil/local`, opened (never through a symlink) and checked: a directory
-/// owned by this user. The server creates it if missing and makes it `0700`;
-/// the client only checks the owner (the peer check is what it relies on).
 fn local_dir(root: &Path, server: bool) -> Result<File> {
     let veil = veil_core::repo::state_dir(root);
     let m = std::fs::symlink_metadata(&veil).with_context(|| format!("reading {}", veil.display()))?;
@@ -200,11 +131,6 @@ fn local_dir(root: &Path, server: bool) -> Result<File> {
     Ok(dir)
 }
 
-/// Run `f` with `dir` as the current directory, so a socket is named by its
-/// short relative name (a socket path is limited to about 100 bytes, and
-/// the directory, already checked, cannot be swapped under us). Only called
-/// while the process has a single thread: at server start, and in the
-/// client.
 fn in_dir<T>(dir: &File, f: impl FnOnce() -> io::Result<T>) -> Result<T> {
     let back = std::env::current_dir().ok();
     if unsafe { libc::fchdir(dir.as_raw_fd()) } != 0 {
@@ -222,8 +148,6 @@ fn in_dir<T>(dir: &File, f: impl FnOnce() -> io::Result<T>) -> Result<T> {
     Ok(r?)
 }
 
-/// `(dev, ino, is a socket)` of `name` in `dir`, without following a
-/// symlink; `None` if absent.
 fn stat_at(dir: &File, name: &str) -> Result<Option<(u64, u64, bool)>> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let c = cstr(name);
@@ -245,8 +169,6 @@ fn unlink_at(dir: &File, name: &str) -> io::Result<()> {
     }
     Ok(())
 }
-
-// ---- peer credentials ----------------------------------------------------------------
 
 /// The user id of the process at the other end of `s`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -275,26 +197,19 @@ pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
     Ok(uid)
 }
 
-/// Is the peer of `s` the user `owner`? Any failure to tell is a no.
 fn peer_is(s: &UnixStream, owner: u32) -> bool {
     matches!(peer_uid(s), Ok(uid) if uid == owner)
 }
 
-// ---- signals ---------------------------------------------------------------------------
-
-/// The write end of the self-pipe the signal handler writes to.
 static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_signal(_: libc::c_int) {
     let fd = SIGNAL_FD.load(Ordering::Relaxed);
     if fd >= 0 {
-        // Async-signal-safe; a full pipe already holds a wake-up.
         unsafe { libc::write(fd, b"x".as_ptr().cast(), 1) };
     }
 }
 
-/// SIGINT, SIGTERM and SIGHUP wake the accept loop through the returned
-/// socket instead of killing the process.
 fn install_signals() -> Result<UnixStream> {
     let (r, w) = UnixStream::pair()?;
     r.set_nonblocking(true)?;
@@ -312,8 +227,6 @@ fn install_signals() -> Result<UnixStream> {
     Ok(r)
 }
 
-// ---- the server ----------------------------------------------------------------------
-
 fn repo_root(repo_arg: Option<&Path>) -> Result<PathBuf> {
     let start = match repo_arg {
         Some(p) => p.to_path_buf(),
@@ -328,14 +241,11 @@ pub fn socket_path(root: &Path) -> PathBuf {
     veil_core::repo::state_dir(root).join("local").join(SOCKET)
 }
 
-/// `(dev, ino)` of `p` itself (never through a symlink).
 fn dev_ino(p: &Path) -> io::Result<(u64, u64)> {
     let m = std::fs::symlink_metadata(p)?;
     Ok((m.dev(), m.ino()))
 }
 
-/// The repository a server serves, by identity (BUG-485): what its path
-/// must still name for a request to be carried out.
 struct Identity {
     /// `(dev, ino)` of the root directory.
     root: (u64, u64),
@@ -356,8 +266,6 @@ impl Identity {
     }
 }
 
-/// The connection timeouts (each overridable, in milliseconds, through the
-/// environment, for tests).
 #[derive(Clone, Copy, Debug)]
 struct Limits {
     first_request: Duration,
@@ -382,14 +290,10 @@ impl Limits {
     }
 }
 
-/// A slot's state: waiting for (or reading) a request.
 const IDLE: u8 = 0;
-/// Carrying out a request.
 const BUSY: u8 = 1;
-/// Given away to another client: the connection is being closed.
 const EVICTED: u8 = 2;
 
-/// One connected client, as the accept loop sees it.
 struct Slot {
     /// A handle on the connection, to close it when the slot is given away.
     stream: UnixStream,
@@ -414,8 +318,7 @@ struct Server {
     root: PathBuf,
     /// What `root` must still name (BUG-485).
     identity: Identity,
-    /// Requests snapshot the working copy first unless they say otherwise
-    /// (`vl --no-snapshot serve --local` flips the default).
+    /// Requests snapshot the working copy first unless they say otherwise (`vl --no-snapshot serve --local` flips the default).
     snapshot_default: bool,
     /// Serialises the requests that touch the working copy.
     writes: Mutex<()>,
@@ -430,7 +333,6 @@ struct Server {
     gone: Mutex<Option<String>>,
 }
 
-/// Decrements a counter when dropped.
 struct Count<'a>(&'a AtomicUsize);
 
 impl<'a> Count<'a> {
@@ -447,9 +349,6 @@ impl Drop for Count<'_> {
 }
 
 impl Server {
-    /// Does `root` still name the repository this server started in? On
-    /// the first no, the server stops: no client can be served correctly
-    /// any more (and its socket is not where the repository's is).
     fn check_identity(&self) -> Result<()> {
         let here = dev_ino(&self.root).ok() == Some(self.identity.root)
             && dev_ino(&veil_core::repo::state_dir(&self.root)).ok() == Some(self.identity.veil);
@@ -459,7 +358,6 @@ impl Server {
         Err(self.moved(format!("{} is no longer the repository this server started in (it was moved or replaced)", self.root.display())))
     }
 
-    /// Stop the server because its repository is gone from its path.
     fn moved(&self, why: String) -> anyhow::Error {
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
         if gone.is_none() {
@@ -469,8 +367,6 @@ impl Server {
         anyhow!("{why}: the server has stopped; start `vl serve --local` again in the repository")
     }
 
-    /// The accept loop's once-a-second look: the repository, and the socket
-    /// clients find at its path, are still this server's.
     fn still_reachable(&self, ours: Option<(u64, u64)>) -> Option<String> {
         if let Err(e) = self.check_identity() {
             return Some(format!("{e:#}"));
@@ -481,9 +377,6 @@ impl Server {
         None
     }
 
-    /// Take a slot for a new connection. When all are taken, the one
-    /// silent longest (at least `evict_after`, not in a request, not
-    /// watching) is closed to make room; with none, `false`.
     fn admit(&self, id: u64, slot: Arc<Slot>) -> bool {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if slots.len() >= MAX_CONNECTIONS {
@@ -496,7 +389,6 @@ impl Server {
                 .map(|(k, _)| k);
             let Some(k) = victim else { return false };
             let s = &slots[&k];
-            // A request that arrived just now keeps its slot.
             if s.state.compare_exchange(IDLE, EVICTED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 return false;
             }
@@ -518,10 +410,8 @@ pub fn run(repo_arg: Option<&Path>, snapshot_default: bool) -> Result<ExitCode> 
     let sock = socket_path(&root);
     let identity = Identity::of(&root)?;
     let dir = local_dir(&root, true)?;
-    // A first use creates the identity now, not in two racing requests.
     crate::ctx::load_identity()?;
 
-    // One server per repository: the lock lives as long as this process.
     let c = cstr(LOCK_FILE);
     let fd = unsafe {
         libc::openat(dir.as_raw_fd(), c.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600)
@@ -547,10 +437,6 @@ pub fn run(repo_arg: Option<&Path>, snapshot_default: bool) -> Result<ExitCode> 
     lock.set_len(0)?;
     writeln!(lock, "{}", std::process::id())?;
 
-    // Under the lock, a socket left behind is a dead server's. Something
-    // that is not a socket is not ours to remove.
-    // From here a signal stops the server cleanly (the accept loop sees it
-    // at once).
     let signals = install_signals()?;
     if let Some((_, _, is_socket)) = stat_at(&dir, SOCKET)? {
         if !is_socket {
@@ -563,7 +449,6 @@ pub fn run(repo_arg: Option<&Path>, snapshot_default: bool) -> Result<ExitCode> 
         eprintln!("{} the stale socket {}", green("Replaced"), sock.display());
     }
     let listener = in_dir(&dir, || {
-        // Created `0600` from the start: no moment where it is wider.
         let old = unsafe { libc::umask(0o177) };
         let l = UnixListener::bind(SOCKET);
         unsafe { libc::umask(old) };
@@ -603,7 +488,6 @@ pub fn run(repo_arg: Option<&Path>, snapshot_default: bool) -> Result<ExitCode> 
     let why = accept_loop(&server, &listener, &signals, &dir, ours);
     server.stopping.store(true, Ordering::SeqCst);
     drop(listener);
-    // Remove the socket only if it is still the one we bound.
     let still_ours = stat_at(&dir, SOCKET).ok().flatten().map(|(d, i, _)| (d, i)) == ours;
     if still_ours {
         let _ = unlink_at(&dir, SOCKET);
@@ -617,8 +501,6 @@ pub fn run(repo_arg: Option<&Path>, snapshot_default: bool) -> Result<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
-/// Accept clients until a signal arrives, the socket is taken away or the
-/// repository is no longer at its path. Returns why it stopped.
 fn accept_loop(server: &Arc<Server>, listener: &UnixListener, signals: &UnixStream, dir: &File, ours: Option<(u64, u64)>) -> String {
     let owner = euid();
     let mut last_check = Instant::now();
@@ -635,20 +517,14 @@ fn accept_loop(server: &Arc<Server>, listener: &UnixListener, signals: &UnixStre
         if fds[1].revents != 0 {
             return "signal".into();
         }
-        // A request found the repository gone (BUG-485).
         if let Some(why) = server.gone.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return why;
         }
         if last_check.elapsed() >= Duration::from_secs(1) {
             last_check = Instant::now();
-            // Removed or replaced (the repository deleted, `rm sock`): no
-            // client can reach this server any more.
             if stat_at(dir, SOCKET).ok().flatten().map(|(d, i, _)| (d, i)) != ours {
                 return "the socket was removed or replaced".into();
             }
-            // Moved with the repository, or the repository's path names
-            // another one now: clients there would reach the wrong server,
-            // and this one would act on the wrong repository.
             if let Some(why) = server.still_reachable(ours) {
                 return why;
             }
@@ -663,14 +539,10 @@ fn accept_loop(server: &Arc<Server>, listener: &UnixListener, signals: &UnixStre
                     break;
                 }
             };
-            // Accepted sockets inherit non-blocking mode on BSD and macOS.
             if stream.set_nonblocking(false).is_err() {
                 continue;
             }
-            // A client that stops reading its answers loses its connection
-            // instead of holding a thread (and a slot) forever.
             let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-            // Another user: told nothing, disconnected.
             if !peer_is(&stream, owner) {
                 continue;
             }
@@ -701,9 +573,6 @@ fn accept_loop(server: &Arc<Server>, listener: &UnixListener, signals: &UnixStre
     }
 }
 
-/// Tell a client the server is full and hang up, off the accept loop (a
-/// client that reads nothing must not hold it up). Past [`MAX_CONNECTIONS`]
-/// such goodbyes at once, a client is just disconnected.
 fn refuse_busy(server: &Arc<Server>, stream: UnixStream) {
     if server.hanging_up.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
         return;
@@ -726,9 +595,6 @@ fn refuse_busy(server: &Arc<Server>, stream: UnixStream) {
     }
 }
 
-// ---- one client ------------------------------------------------------------------------
-
-/// What reading one request line gave.
 enum Line {
     Request(Vec<u8>),
     TooLong,
@@ -737,10 +603,6 @@ enum Line {
     TimedOut { partial: bool },
 }
 
-/// Read up to the next `\n`, refusing (without buffering it) a line over
-/// `max` bytes. `wait(r, partial)` runs before each read (to set its
-/// timeout; an error is a timeout), `partial` saying whether part of the
-/// line has arrived.
 fn read_line<R: BufRead>(r: &mut R, max: usize, mut wait: impl FnMut(&mut R, bool) -> io::Result<()>) -> io::Result<Line> {
     let mut line = Vec::new();
     loop {
@@ -756,7 +618,6 @@ fn read_line<R: BufRead>(r: &mut R, max: usize, mut wait: impl FnMut(&mut R, boo
             Err(e) => return Err(e),
         };
         if buf.is_empty() {
-            // A last request without its newline still counts.
             return Ok(if line.is_empty() { Line::Closed } else { Line::Request(line) });
         }
         let (chunk, done) = match buf.iter().position(|&b| b == b'\n') {
@@ -775,7 +636,6 @@ fn read_line<R: BufRead>(r: &mut R, max: usize, mut wait: impl FnMut(&mut R, boo
     }
 }
 
-/// The connection's writer, shared with its watch thread.
 type Writer = Arc<Mutex<UnixStream>>;
 
 fn send(w: &Writer, line: &str) -> io::Result<()> {
@@ -784,7 +644,6 @@ fn send(w: &Writer, line: &str) -> io::Result<()> {
     s.write_all(b"\n")
 }
 
-/// A running `watch` subscription.
 struct Watch {
     stop: Arc<AtomicBool>,
     thread: std::thread::JoinHandle<()>,
@@ -803,11 +662,6 @@ struct Client {
     watch: Option<Watch>,
 }
 
-/// The deadline of the next read: the first request must arrive within
-/// `first_request` of the connection, and each request within `request`
-/// of its first byte. Between requests a connection may stay silent (an
-/// editor keeps one open); when the server is full, the one silent longest
-/// gives its slot away ([`Server::admit`]).
 fn read_deadline(limits: &Limits, connected: Instant, served_one: bool, line_started: Option<Instant>) -> Option<Instant> {
     let first = (!served_one).then(|| connected + limits.first_request);
     let partial = line_started.map(|t| t + limits.request);
@@ -842,7 +696,6 @@ fn serve_client(server: &Arc<Server>, stream: UnixStream, slot: &Slot) {
         let line = match read {
             Ok(Line::Request(l)) => l,
             Ok(Line::TooLong) => {
-                // Where the next request starts is unknown: hang up.
                 let msg = format!("request too large (more than {MAX_REQUEST} bytes)");
                 let _ = send(&client.writer, &error_line("null", INVALID_REQUEST, &msg, None));
                 hang_up(reader.into_inner());
@@ -854,7 +707,6 @@ fn serve_client(server: &Arc<Server>, stream: UnixStream, slot: &Slot) {
                 hang_up(reader.into_inner());
                 return end(client);
             }
-            // Connected, and never asked anything.
             Ok(Line::TimedOut { partial: false }) | Ok(Line::Closed) | Err(_) => break,
         };
         if server.stopping.load(Ordering::SeqCst) {
@@ -863,7 +715,6 @@ fn serve_client(server: &Arc<Server>, stream: UnixStream, slot: &Slot) {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        // The slot was given to another client while this line arrived.
         if slot.state.compare_exchange(IDLE, BUSY, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             break;
         }
@@ -889,10 +740,6 @@ fn end(mut client: Client) {
     }
 }
 
-/// Close a connection whose client may still be sending: stop writing,
-/// then read and drop what it sends for a moment, so that the close does
-/// not reset the connection (and lose the error just sent) because unread
-/// data was left behind.
 fn hang_up(mut s: UnixStream) {
     let _ = s.shutdown(std::net::Shutdown::Write);
     let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
@@ -906,8 +753,6 @@ fn hang_up(mut s: UnixStream) {
         }
     }
 }
-
-// ---- JSON-RPC framing ------------------------------------------------------------------
 
 /// An error to answer with.
 #[derive(Debug)]
@@ -923,7 +768,6 @@ impl RpcError {
         RpcError { code, message: message.into(), data: None }
     }
 
-    /// A failed command: its message, and its `veil.error/1` document.
     fn failed(e: anyhow::Error) -> RpcError {
         let message = format!("{e:#}");
         let doc = api::ErrorDoc::new(message.clone(), crate::error_hint(&e).map(String::from));
@@ -946,14 +790,11 @@ fn error_line(id: &str, code: i64, message: &str, data: Option<&str>) -> String 
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":{}{data}}}}}", json(&message))
 }
 
-/// The request's `id`: a string, a number or null.
 fn valid_id(id: &Value) -> bool {
     matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
 }
 
 impl Server {
-    /// Answer one line: a request, or a batch of them. `None`: nothing to
-    /// send (only notifications).
     fn handle_line(&self, line: &[u8], client: &mut Client) -> Option<String> {
         let v: Value = match std::str::from_utf8(line).ok().and_then(|s| serde_json::from_str(s).ok()) {
             Some(v) => v,
@@ -1010,17 +851,12 @@ impl Server {
         if let Err(e) = check_strings(&params, "") {
             return reply(Err(e));
         }
-        // A bug here must not take the server down with it.
         let r = std::panic::catch_unwind(AssertUnwindSafe(|| self.call(&method, params, client)))
             .unwrap_or_else(|_| Err(RpcError::new(INTERNAL_ERROR, "internal error (see the server's standard error)")));
         reply(r)
     }
 }
 
-/// Every string in the params (and every member name) must be one a
-/// command-line argument could hold (BUG-486): a request does nothing the
-/// CLI could not. JSON already guarantees UTF-8; what remains is NUL, which
-/// no argument can carry.
 fn check_strings(v: &Value, at: &str) -> Result<(), RpcError> {
     let bad = |what: &str| {
         let what = if what.is_empty() { "params".to_string() } else { format!("`{what}`") };
@@ -1040,21 +876,16 @@ fn check_strings(v: &Value, at: &str) -> Result<(), RpcError> {
     }
 }
 
-// ---- methods ---------------------------------------------------------------------------
-
 fn params<T: DeserializeOwned>(p: Value) -> Result<T, RpcError> {
     serde_json::from_value(p).map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid params: {e}")))
 }
 
-/// Parameters of a method that takes nothing but `snapshot`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plain {
     snapshot: Option<bool>,
 }
 
-/// `secret.list`: the local vault, or with `scope` a team vault (names
-/// only, never values).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretListParams {
@@ -1070,7 +901,6 @@ struct LogParams {
     snapshot: Option<bool>,
 }
 
-/// `blame`: the flags of `vl blame`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlameParams {
@@ -1086,8 +916,6 @@ struct BlameParams {
     snapshot: Option<bool>,
 }
 
-/// `grep`: the flags of `vl grep` that change what is found (the
-/// document always lists every match).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GrepParams {
@@ -1171,7 +999,6 @@ struct CommitParams {
     no_verify: bool,
 }
 
-/// `split`: what goes in the first change, as a `--plan` lists it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SplitParams {
@@ -1181,7 +1008,6 @@ struct SplitParams {
     snapshot: Option<bool>,
 }
 
-/// `squash`: without `files`, the whole change.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SquashParams {
@@ -1199,7 +1025,6 @@ struct WatchParams {
     working_copy: bool,
 }
 
-/// A write method: what it does to the repository.
 enum WriteOp {
     Snapshot,
     Describe { rev: String, message: String, no_verify: bool },
@@ -1211,7 +1036,6 @@ enum WriteOp {
 
 const JSON: JsonOut = JsonOut { json: true };
 
-/// `veil.server.info/1`.
 #[derive(Serialize)]
 struct ServerInfo {
     schema: &'static str,
@@ -1225,7 +1049,6 @@ struct ServerInfo {
     max_batch: usize,
 }
 
-/// `veil.watch/1`.
 #[derive(Serialize)]
 struct WatchDoc {
     schema: &'static str,
@@ -1236,7 +1059,6 @@ struct WatchDoc {
     working_copy: bool,
 }
 
-/// `veil.changed/1`, the params of a `changed` notification.
 #[derive(Serialize)]
 struct Changed {
     schema: &'static str,
@@ -1315,7 +1137,6 @@ impl Server {
                 match p.policy_from {
                     Some(f) => {
                         if p.snapshot.is_some() {
-                            // As on the command line, the gate never snapshots.
                             return Err(RpcError::new(INVALID_PARAMS, "invalid params: a `policy_from` scan never snapshots"));
                         }
                         self.scan_gate(&f)
@@ -1396,10 +1217,6 @@ impl Server {
         self.writes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Open the repository as a `vl` process would, refusing what a bare
-    /// repository cannot do, and anything once the path names another
-    /// repository than the one this server started in (BUG-485): checked
-    /// before it is opened, and again once it is, before the snapshot.
     fn open(&self, snapshot: bool, runs_bare: bool) -> Result<Ctx> {
         self.check_identity()?;
         let mut ctx = Ctx::open(Some(&self.root), false)?;
@@ -1408,30 +1225,23 @@ impl Server {
         }
         self.check_identity()?;
         crate::refuse_bare(&ctx, runs_bare)?;
-        // As `Ctx::open(…, true)` does: a bare repository has nothing to
-        // snapshot.
         if snapshot && !ctx.bare {
             ctx.snapshot()?;
         }
         Ok(ctx)
     }
 
-    /// A read method: `cmd --json`, through the same `api` function.
     fn read(&self, cmd: Cmd, snapshot: Option<bool>) -> Result<String, RpcError> {
         let snapshot = self.snap(snapshot);
         let _serial = snapshot.then(|| self.serialise());
         let mut ctx = self.open(snapshot, crate::runs_in_a_bare_repository(&cmd))?;
         let doc = read_document(&ctx, &cmd)?;
-        // Like the command: the directory follows the repository. A pure
-        // read (no snapshot) never writes to the working copy.
         if snapshot {
             ctx.finish()?;
         }
         Ok(doc)
     }
 
-    /// `scan` with `policy_from`: the CI gate, with a policy file that must
-    /// lie inside the repository (and outside `.veil`).
     fn scan_gate(&self, file: &str) -> Result<String, RpcError> {
         self.check_identity()?;
         let given = Path::new(file);
@@ -1449,12 +1259,9 @@ impl Server {
 
     fn write(&self, w: WriteOp, snapshot: bool) -> Result<String, RpcError> {
         let _serial = self.serialise();
-        // A commit records the directory in its own operation (`Ctx::commit`).
         let mut ctx = self.open(snapshot && !matches!(w, WriteOp::Commit { .. }), false)?;
         let doc = match w {
             WriteOp::Snapshot => json(&api::recorded(&ctx)?),
-            // The same hooks as the commands; their output goes to this
-            // server's stderr, never into the reply.
             WriteOp::Describe { rev, message, no_verify } => {
                 let verify = crate::hooks::NoVerifyArgs { no_verify };
                 let message = match ctx.rev(&rev)? == ctx.wc()? {
@@ -1469,7 +1276,6 @@ impl Server {
                 let message = crate::hooks::before_commit(&mut ctx, &verify, &message, snapshot, "commit")?;
                 json(&api::commit(&mut ctx, &message, advance, snapshot)?)
             }
-            // No picker: what to take is always given.
             WriteOp::Split { rev, message, files } => {
                 let choice = plan_choice(files)?;
                 json(&api::shape::split(&mut ctx, &rev, &choice, message.as_deref(), None)?)
@@ -1489,10 +1295,6 @@ impl Server {
         Ok(doc)
     }
 
-    /// Subscribe this connection to `changed` notifications: one whenever
-    /// the head of the operation log moves (any command, from any process).
-    /// With `working_copy`, the server also snapshots the directory every
-    /// interval, as `vl watch` does, so edits on disk become operations.
     fn watch(&self, p: WatchParams, client: &mut Client) -> Result<String, RpcError> {
         let interval = p.interval_ms.unwrap_or(500);
         if !(50..=60_000).contains(&interval) {
@@ -1502,14 +1304,11 @@ impl Server {
             w.end();
         }
         if p.working_copy {
-            // A bare repository has no working copy to watch: say so now,
-            // not on every tick.
             drop(self.open(false, false)?);
         }
         self.check_identity()?;
         let backend: Arc<dyn veil_core::StorageBackend> = Arc::new(DiskBackend::new(&self.root));
         let ops = OpStore::new(backend.clone());
-        // The layout of the heads depends on the format (`op_heads/` from 6).
         ops.set_format(veil_core::repo::read_config(&*backend).map_err(|e| RpcError::failed(e.into()))?.format);
         let head = ops.head().map_err(|e| RpcError::failed(e.into()))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1534,7 +1333,6 @@ impl Server {
     }
 }
 
-/// `files` of `split` and `squash`, as a `--plan` would give them.
 fn plan_choice(files: Vec<api::shape::PlanFile>) -> Result<api::shape::Choice, RpcError> {
     let specs = api::shape::Plan { schema: None, files }.specs().map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid params: {e:#}")))?;
     Ok(api::shape::Choice { paths: vec![], specs })
@@ -1571,7 +1369,6 @@ fn watch_loop(
                 Ok(())
             })();
             match step {
-                // Said once, not on every tick.
                 Err(e) if format!("{e:#}") != last_error => {
                     last_error = format!("{e:#}");
                     warn(&format!("watch: {}", safe(&last_error)));
@@ -1581,8 +1378,6 @@ fn watch_loop(
                 Ok(()) => last_error.clear(),
             }
         }
-        // The operation log read by path is another repository's once this
-        // one moved (BUG-485): stop rather than report its operations.
         if server.check_identity().is_err() {
             return;
         }
@@ -1603,8 +1398,6 @@ fn watch_loop(
     }
 }
 
-/// The `--json` document of a read command: the same `api` call `vl`
-/// makes for `cmd --json` (`dispatch` in `main.rs`).
 fn read_document(ctx: &Ctx, cmd: &Cmd) -> Result<String> {
     match cmd {
         Cmd::Status { .. } => api::to_json(&api::status(ctx)?),
@@ -1630,9 +1423,6 @@ fn read_document(ctx: &Ctx, cmd: &Cmd) -> Result<String> {
     }
 }
 
-// ---- the client ------------------------------------------------------------------------
-
-/// A response, its result kept as the server's exact bytes.
 #[derive(Deserialize)]
 struct Response<'a> {
     #[serde(borrow)]
@@ -1640,7 +1430,6 @@ struct Response<'a> {
     error: Option<ResponseError<'a>>,
 }
 
-/// A notification, its params kept as sent.
 #[derive(Deserialize)]
 struct Notification<'a> {
     method: Option<String>,
@@ -1655,8 +1444,7 @@ struct ResponseError<'a> {
     data: Option<&'a RawValue>,
 }
 
-/// Connect to the server of the repository at (or above) `repo_arg`,
-/// checking that it runs as this user.
+/// Connect to the server of the repository at (or above) `repo_arg`, checking that it runs as this user.
 pub fn connect(repo_arg: Option<&Path>) -> Result<UnixStream> {
     let root = repo_root(repo_arg)?;
     let sock = socket_path(&root);
@@ -1669,9 +1457,7 @@ pub fn connect(repo_arg: Option<&Path>) -> Result<UnixStream> {
     Ok(s)
 }
 
-/// `vl serve --call METHOD [PARAMS]`: one request; the result on stdout,
-/// exactly as the server sent it. For `watch`, then every notification's
-/// params, one per line, until the server goes away.
+/// `vl serve --call METHOD [PARAMS]`: one request; the result on stdout, exactly as the server sent it. For `watch`, then every notification's params, one per line, until the server goes away.
 pub fn call(repo_arg: Option<&Path>, method: &str, params: Option<&str>) -> Result<ExitCode> {
     let params: Value = match params {
         None => Value::Object(Default::default()),
@@ -1700,7 +1486,6 @@ pub fn call(repo_arg: Option<&Path>, method: &str, params: Option<&str>) -> Resu
     }
     let result = resp.result.ok_or_else(|| anyhow!("the server's answer has neither a result nor an error"))?;
     println!("{}", result.get());
-    // `vl scan --json` exits 1 when something would be exposed; so does this.
     let failed_scan = serde_json::from_str::<Value>(result.get())
         .is_ok_and(|v| v["schema"] == api::SCAN_SCHEMA && v["clean"] == Value::Bool(false));
     if method == "watch" {
@@ -1729,7 +1514,6 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap();
         assert_eq!(peer_uid(&a).unwrap(), euid());
         assert!(peer_is(&b, euid()));
-        // Anyone else is refused.
         assert!(!peer_is(&b, euid().wrapping_add(1)));
         assert!(!peer_is(&b, 0) || euid() == 0);
     }
@@ -1771,7 +1555,6 @@ mod tests {
         assert_eq!(read_deadline(&limits, t, false, None), Some(t + Duration::from_secs(30)));
         assert_eq!(read_deadline(&limits, t, false, Some(t)), Some(t + Duration::from_secs(5)));
         assert_eq!(read_deadline(&limits, t, true, Some(t)), Some(t + Duration::from_secs(5)));
-        // Between requests, a connection may stay quiet.
         assert_eq!(read_deadline(&limits, t, true, None), None);
     }
 

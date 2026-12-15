@@ -1,27 +1,4 @@
 //! First-class conflicts (repository format 4).
-//!
-//! A merge that cannot combine two versions of a file records the conflict
-//! as data: a tree entry of kind [`EntryKind::Conflict`] naming a
-//! [`Conflict`] object, which lists the versions involved (jj's adds and
-//! removes), each with the visibility it had. Nothing is written into the
-//! file's content. This module holds:
-//!
-//! * the **algebra** ([`Merge`]): flattening a merge of conflicts into one
-//!   conflict, cancelling equal adds and removes, and jj's trivial
-//!   resolution (one add left, or every side made the same change). Rebasing
-//!   a conflicted change onto a parent that resolves it therefore resolves
-//!   it;
-//! * **materialisation** ([`materialize`]): the file checkout writes for a
-//!   conflict entry, with markers, rendered for one audience under the rules
-//!   of ARCHITECTURE §4 rule 5 (BUG-123/126/127): a side or base is shown
-//!   only to its own audience; anything else is replaced by a redaction line;
-//! * **parsing back** ([`parse_markers`]): a working-copy file whose markers
-//!   were partly edited is turned back into the sides of a conflict, as jj
-//!   does.
-//!
-//! Format-1 to 3 repositories cannot store conflict objects: their merges
-//! still write markers into the file and list the path on the snapshot
-//! (`Snapshot::conflicts`), as before.
 
 use std::collections::BTreeSet;
 
@@ -46,8 +23,7 @@ fn same_term(a: &Term, b: &Term) -> bool {
     }
 }
 
-/// A possibly resolved merge of file versions: `adds[0] - removes[0] +
-/// adds[1] - … + adds[n]`. Resolved when it has a single add.
+/// A possibly resolved merge of file versions: `adds[0] - removes[0] + adds[1] - … + adds[n]`. Resolved when it has a single add.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Merge {
     pub adds: Vec<Term>,
@@ -71,22 +47,16 @@ impl Merge {
         }
     }
 
-    /// The merge an entry stands for: a file is resolved, a conflict entry
-    /// is its conflict, and no entry (or a directory, which counts as no
-    /// file in a file merge) is resolved to nothing.
+    /// The merge an entry stands for: a file is resolved, a conflict entry is its conflict, and no entry (or a directory, which counts as no file in a file merge) is resolved to nothing.
     pub fn of_entry(store: &ObjectStore, e: Option<&TreeEntry>) -> Result<Merge> {
         Ok(match e {
-            // A symlink (format 5) is a version like a file.
             Some(e) if e.kind.holds_blob() => Merge::resolved(Some(ConflictTerm::of(e))),
             Some(e) if e.kind == EntryKind::Conflict => Merge::of_conflict(store.conflict(&e.id)?),
             _ => Merge::resolved(None),
         })
     }
 
-    /// The three-way merge of `base`, `ours` and `theirs`, each itself
-    /// possibly a conflict, flattened into one merge: `ours - base +
-    /// theirs`. With resolved inputs this is `adds = [ours, theirs]`,
-    /// `removes = [base]`.
+    /// The three-way merge of `base`, `ours` and `theirs`, each itself possibly a conflict, flattened into one merge: `ours - base + theirs`. With resolved inputs this is `adds = [ours, theirs]`, `removes = [base]`.
     pub fn three_way(base: Merge, ours: Merge, theirs: Merge) -> Merge {
         let mut adds = ours.adds;
         adds.extend(base.removes);
@@ -97,14 +67,12 @@ impl Merge {
         Merge { adds, removes }
     }
 
-    /// Cancel every add that equals a remove (jj's `simplify`), keeping the
-    /// order of what is left so that `adds[0]` stays "ours".
+    /// Cancel every add that equals a remove (jj's `simplify`), keeping the order of what is left so that `adds[0]` stays "ours".
     pub fn simplify(mut self) -> Merge {
         let mut i = 0;
         while i < self.adds.len() {
             match self.removes.iter().position(|r| same_term(r, &self.adds[i])) {
                 Some(j) => {
-                    // Move the surviving add of the pair into position `i`.
                     self.adds.swap(j + 1, i);
                     self.removes.remove(j);
                     self.adds.remove(j + 1);
@@ -115,13 +83,11 @@ impl Merge {
         self
     }
 
-    /// jj's trivial merge: the value when one add is left after cancelling
-    /// equal terms, or when every side made the same change.
+    /// jj's trivial merge: the value when one add is left after cancelling equal terms, or when every side made the same change.
     pub fn trivial(&self) -> Option<Term> {
         if self.adds.len() == 1 {
             return Some(self.adds[0].clone());
         }
-        // Count each distinct term: +1 per add, -1 per remove.
         let mut counts: Vec<(Term, i64)> = Vec::new();
         for (t, n) in self.adds.iter().map(|t| (t, 1)).chain(self.removes.iter().map(|t| (t, -1))) {
             match counts.iter_mut().find(|(c, _)| same_term(c, t)) {
@@ -132,7 +98,6 @@ impl Merge {
         counts.retain(|(_, c)| *c != 0);
         match counts.as_slice() {
             [(t, 1)] => Some(t.clone()),
-            // Every side made the same change (Git and Mercurial agree).
             [(a, ca), (b, cb)] if ca + cb == 1 => Some(if *ca > 0 { a.clone() } else { b.clone() }),
             _ => None,
         }
@@ -143,8 +108,7 @@ impl Merge {
         (self.adds.len() == 1).then(|| &self.adds[0])
     }
 
-    /// The conflict this merge is, if unresolved (and within the size a
-    /// conflict object may have).
+    /// The conflict this merge is, if unresolved (and within the size a conflict object may have).
     pub fn into_conflict(self) -> Result<Option<Conflict>> {
         if self.adds.len() < 2 {
             return Ok(None);
@@ -158,8 +122,7 @@ impl Merge {
     }
 }
 
-/// Merge the executable bits of `m`'s terms on their own: the trivial
-/// merge of the bits of the present terms, else the first add's.
+/// Merge the executable bits of `m`'s terms on their own: the trivial merge of the bits of the present terms, else the first add's.
 pub fn merged_executable(m: &Merge) -> bool {
     let bit = |t: &Term| t.as_ref().map(|t| t.executable);
     let mut counts: Vec<(Option<bool>, i64)> = Vec::new();
@@ -178,8 +141,6 @@ pub fn merged_executable(m: &Merge) -> bool {
     }
 }
 
-// ---- materialisation --------------------------------------------------------
-
 /// Who a materialised conflict is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Audience {
@@ -189,20 +150,14 @@ pub enum Audience {
     Public,
 }
 
-/// How a materialised conflict was written, so that a partly edited copy
-/// can be parsed back ([`parse_markers`]).
+/// How a materialised conflict was written, so that a partly edited copy can be parsed back ([`parse_markers`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Style {
-    /// One side's content, no markers (modify/delete, binary content, two
-    /// sides sealed for different audiences, or a stored conflict that
-    /// merges cleanly). Any edit resolves the conflict.
+    /// One side's content, no markers (modify/delete, binary content, two sides sealed for different audiences, or a stored conflict that merges cleanly). Any edit resolves the conflict.
     Whole,
-    /// diffy's diff3 markers of a two-sided conflict (`<<<<<<< ours`,
-    /// `||||||| original` when the base is shown, `=======`, `>>>>>>>
-    /// theirs`), each `marker_len` characters long.
+    /// diffy's diff3 markers of a two-sided conflict (`<<<<<<< ours`, `||||||| original` when the base is shown, `=======`, `>>>>>>> theirs`), each `marker_len` characters long.
     Diff3 { marker_len: usize, base_shown: bool },
-    /// Every side as a whole, one block (more than two sides, or a side
-    /// this audience cannot read). Any edit resolves the conflict.
+    /// Every side as a whole, one block (more than two sides, or a side this audience cannot read). Any edit resolves the conflict.
     Blocks { marker_len: usize },
 }
 
@@ -211,25 +166,19 @@ pub enum Style {
 pub struct Materialized {
     pub content: Vec<u8>,
     pub executable: bool,
-    /// The audience of the rendered file: never wider than any side it
-    /// shows (as for a file merged from those sides). What a resolution is
-    /// sealed for, unless the policy or the line narrows it.
+    /// The audience of the rendered file: never wider than any side it shows (as for a file merged from those sides). What a resolution is sealed for, unless the policy or the line narrows it.
     pub visibility: Visibility,
     /// The add whose (verified) sealing decided `visibility`, if sealed.
     pub winner: Option<usize>,
-    /// Some side or base is not shown (unreadable here, or sealed for
-    /// another audience than the result's).
+    /// Some side or base is not shown (unreadable here, or sealed for another audience than the result's).
     pub redacted: bool,
-    /// Some side cannot be read by this audience at all: it cannot resolve
-    /// the conflict (its edits are held back, a deletion is not one).
+    /// Some side cannot be read by this audience at all: it cannot resolve the conflict (its edits are held back, a deletion is not one).
     pub unreadable_side: bool,
     pub style: Style,
 }
 
-/// A term as an audience sees it.
 struct Seen {
-    /// The visibility its object really has (`None`: unverifiable, the
-    /// claimed label is kept in `claimed`).
+    /// The visibility its object really has (`None`: unverifiable, the claimed label is kept in `claimed`).
     verified: Option<Visibility>,
     claimed: Visibility,
     content: Option<Vec<u8>>,
@@ -249,8 +198,6 @@ fn see(store: &ObjectStore, t: &ConflictTerm, audience: Audience) -> Result<Seen
         Sealing::Relabelled(actual) => Some(actual),
         Sealing::Unverifiable => None,
     };
-    // Plaintext only: a sealed (secret) term is never shown to the public
-    // audience.
     let shown_to_public = matches!(verified, Some(Visibility::Public));
     let content = match audience {
         Audience::Public if !shown_to_public => None,
@@ -268,9 +215,6 @@ fn see(store: &ObjectStore, t: &ConflictTerm, audience: Audience) -> Result<Seen
     })
 }
 
-/// Is a term with (verified) visibility `v` shown in a file sealed as
-/// `result`? Public content is shown anywhere; sealed content only in a
-/// file sealed exactly as it is (BUG-126).
 fn shown_in(v: Option<&Visibility>, result: &Visibility) -> bool {
     match v {
         Some(Visibility::Public) => true,
@@ -292,7 +236,6 @@ fn redaction_line(store: &ObjectStore, s: &Seen, audience: Audience, other_audie
     format!("(not shown: {why})\n").into_bytes()
 }
 
-/// Longest run of one marker character at the start of a line of `data`.
 fn marker_run(data: &[u8]) -> usize {
     data.split(|b| *b == b'\n')
         .filter_map(|l| {
@@ -303,34 +246,16 @@ fn marker_run(data: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// Marker length for content `parts`: Git's 7, longer when a line of the
-/// content starts with as many marker characters (so markers stay
-/// unambiguous when the copy is parsed back).
 fn marker_len<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> usize {
     parts.into_iter().map(marker_run).max().unwrap_or(0).max(6) + 1
 }
 
 /// Render conflict `c` for `audience`.
-///
-/// * Two sides sealed for different scopes (BUG-123): only the side kept by
-///   the merge rule (the base's scope, else ours) is written, as it is.
-/// * One side absent (modify/delete): the present side, no markers.
-/// * Binary content: the first readable side, no markers.
-/// * Two readable text sides: diffy's diff3 markers, with the base's
-///   section only where its audience is the result's (BUG-126).
-/// * More sides, or a side this audience cannot read: every side as a
-///   whole in one block, unreadable ones as a redaction line.
-///
-/// Only what writes or shows the file calls this (checkout, `vl cat`,
-/// `vl diff`, `vl show`, a snapshot comparing an edited
-/// copy); what only describes the conflict uses [`inspect`], which never
-/// compares the sides' text (BUG-484).
 pub fn materialize(store: &ObjectStore, c: &Conflict, audience: Audience) -> Result<Materialized> {
     render(store, c, audience, true)
 }
 
-/// What a reader is told about a materialised conflict, without its text:
-/// everything in [`Materialized`] but the content and its layout.
+/// What a reader is told about a materialised conflict, without its text: everything in [`Materialized`] but the content and its layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub executable: bool,
@@ -340,10 +265,7 @@ pub struct View {
     pub unreadable_side: bool,
 }
 
-/// [`materialize`]'s description of conflict `c` for `audience`, without
-/// merging the sides' text: what `vl status`, `vl ls`, `vl log` and the
-/// JSON output need. Each version is still read (whether this reader can
-/// read it decides the answers), which is linear in their size.
+/// [`materialize`]'s description of conflict `c` for `audience`, without merging the sides' text: what `vl status`, `vl ls`, `vl log` and the JSON output need. Each version is still read (whether this reader can read it decides the answers), which is linear in their size.
 pub fn inspect(store: &ObjectStore, c: &Conflict, audience: Audience) -> Result<View> {
     let m = render(store, c, audience, false)?;
     Ok(View {
@@ -360,13 +282,7 @@ pub fn inspect_entry(store: &ObjectStore, e: &TreeEntry, audience: Audience) -> 
     inspect(store, &store.conflict(&e.id)?, audience)
 }
 
-/// [`materialize`], or (`text` false) everything but the merge of two
-/// text sides, whose content is then left empty.
 fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> Result<Materialized> {
-    // A link target is never turned into file content (a file of markers a
-    // later edit could publish): a conflict with a symlink term
-    // is materialised as its shown side, as it is ([`shown_side`]; symlinks
-    // design, threat 12). It can be described, never rendered as a file.
     if c.has_special_terms() {
         if text {
             return Err(VeilError::Unsupported(
@@ -385,7 +301,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
     });
     let unreadable_side = adds.iter().flatten().any(|s| s.content.is_none());
     if adds.iter().all(Option::is_none) {
-        // Only a hostile object says "no file" on every side.
         return Ok(Materialized {
             content: Vec::new(),
             executable,
@@ -397,7 +312,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         });
     }
 
-    // Two scopes: keep one side as it is (`merge::audience_clash`).
     let mut scopes: Vec<&Visibility> = Vec::new();
     for v in adds.iter().flatten().filter_map(|s| s.verified.as_ref()) {
         if matches!(v, Visibility::Cloaked { .. }) && !scopes.contains(&v) {
@@ -427,8 +341,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         });
     }
 
-    // The result's audience: the first sealed side's (ours first), as
-    // `merge::merged_visibility` decides for a merged file.
     let winner = adds.iter().position(|s| s.as_ref().is_some_and(|s| matches!(s.vis(), Visibility::Cloaked { .. })));
     let visibility = match winner {
         None => Visibility::Public,
@@ -445,7 +357,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         style: Style::Whole,
     };
 
-    // Modify/delete: the present side, as the merge kept it.
     if c.adds.len() == 2 && adds.iter().any(Option::is_none) {
         let s = adds.iter().flatten().next().expect("one side is present");
         out.content = match &s.content {
@@ -459,7 +370,12 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
     }
 
     let all_shown = adds.iter().flatten().all(shown);
-    let binary = adds.iter().chain(removes.iter()).flatten().any(|s| s.content.as_deref().is_some_and(looks_binary));
+    let binary = adds
+        .iter()
+        .chain(removes.iter())
+        .flatten()
+        .filter(|s| shown(s))
+        .any(|s| s.content.as_deref().is_some_and(looks_binary));
     if binary {
         let first = adds.iter().flatten().find(|s| shown(s));
         out.redacted = !all_shown;
@@ -480,9 +396,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         let empty = Vec::new();
         let base_text: &[u8] = match base {
             Some(b) if base_shown => b.content.as_deref().expect("shown"),
-            // A hidden base keeps nothing in the comparison (as a virtual
-            // base does, BUG-127): every difference conflicts, and the
-            // base's text is never written.
             _ => &empty,
         };
         let (o, t) = (ours.content.as_deref().expect("shown"), theirs.content.as_deref().expect("shown"));
@@ -497,8 +410,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
             out.style = Style::Diff3 { marker_len: n, base_shown };
             return Ok(out);
         }
-        // Bounded (BUG-484): past the work limit, one conflict holds both
-        // sides whole, in the same layout.
         match crate::textmerge::merge(base_text, o, t, n, style) {
             Ok(clean) => out.content = clean,
             Err(marked) => {
@@ -512,7 +423,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         return Ok(out);
     }
 
-    // Blocks: every side whole.
     let shown_parts: Vec<&[u8]> = adds.iter().chain(removes.iter()).flatten().filter(|s| shown(s)).map(|s| s.content.as_deref().expect("shown")).collect();
     let n = marker_len(shown_parts);
     let two = c.adds.len() == 2;
@@ -553,7 +463,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         if let Some(r) = removes.get(i) {
             match r {
                 Some(b) if !shown(b) && b.content.is_some() => {
-                    // A base for another audience is left out entirely.
                     redacted = true;
                 }
                 r => section(&mut body, b'|', &label(false, i), r.as_ref(), &mut redacted),
@@ -568,16 +477,11 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
     Ok(out)
 }
 
-/// The side of a conflict with a symlink term (format 5) that
-/// the working copy holds, as it is: the first side present (ours, unless
-/// our side deleted it), with its index in `adds`. `None` only for a
-/// hostile conflict whose every side is "no file".
+/// The side of a conflict with a symlink term (format 5) that the working copy holds, as it is: the first side present (ours, unless our side deleted it), with its index in `adds`. `None` only for a hostile conflict whose every side is "no file".
 pub fn shown_side(c: &Conflict) -> Option<(usize, &crate::object::ConflictTerm)> {
     c.adds.iter().enumerate().find_map(|(i, t)| t.as_ref().map(|t| (i, t)))
 }
 
-/// [`inspect`] of a conflict with a symlink term: the shown side
-/// decides the mode and audience; every other version is not shown.
 fn describe_special(store: &ObjectStore, c: &Conflict, audience: Audience) -> Result<Materialized> {
     let mut unreadable_side = false;
     for t in c.adds.iter().flatten() {
@@ -611,9 +515,7 @@ pub fn materialize_entry(store: &ObjectStore, e: &TreeEntry, audience: Audience)
     materialize(store, &store.conflict(&e.id)?, audience)
 }
 
-/// Is file entry `file` exactly what a public reader is shown for conflict
-/// entry `c`, with every version shown? Then an edit of that file is an
-/// edit of the conflict.
+/// Is file entry `file` exactly what a public reader is shown for conflict entry `c`, with every version shown? Then an edit of that file is an edit of the conflict.
 pub fn publicly_renders_as(store: &ObjectStore, c: &TreeEntry, file: &TreeEntry) -> Result<bool> {
     if !file.visibility.is_public() {
         return Ok(false);
@@ -626,13 +528,8 @@ pub fn publicly_renders_as(store: &ObjectStore, c: &TreeEntry, file: &TreeEntry)
     Ok(!m.redacted && !m.unreadable_side && Object::blob_id(&m.content) == file.id && m.executable == file.executable)
 }
 
-/// Conflict entry `c` (at `path`) as the file of markers this reader is
-/// shown, sealed as the materialised file is: for trees that cannot hold a
-/// conflict entry (older formats). Refused when a version
-/// cannot be read here, which writing markers would lose.
+/// Conflict entry `c` (at `path`) as the file of markers this reader is shown, sealed as the materialised file is: for trees that cannot hold a conflict entry (older formats). Refused when a version cannot be read here, which writing markers would lose.
 pub fn as_marker_file(store: &ObjectStore, c: &TreeEntry, path: &VPath) -> Result<TreeEntry> {
-    // A conflict with a symlink side: its shown side, as it is
-    // (a link target never becomes a file of markers).
     let conflict = store.conflict(&c.id)?;
     if conflict.has_special_terms() {
         return match shown_side(&conflict) {
@@ -656,11 +553,7 @@ pub fn as_marker_file(store: &ObjectStore, c: &TreeEntry, path: &VPath) -> Resul
     })
 }
 
-/// The bytes a reader sees for a file-like entry: a file's content (as
-/// [`ObjectStore::read_entry`]) or a conflict's materialisation for this reader.
-///
-/// A symlink's bytes are its target; a
-/// conflict with such a side reads as its shown side ([`shown_side`]).
+/// The bytes a reader sees for a file-like entry: a file's content (as [`ObjectStore::read_entry`]) or a conflict's materialisation for this reader.
 pub fn read_file_like(store: &ObjectStore, e: &TreeEntry) -> Result<Vec<u8>> {
     match e.kind {
         EntryKind::Conflict => {
@@ -677,17 +570,7 @@ pub fn read_file_like(store: &ObjectStore, e: &TreeEntry) -> Result<Vec<u8>> {
     }
 }
 
-// ---- parsing a materialised copy back --------------------------------------------
-
-/// The sides of a partly edited diff3 copy: `(ours, base, theirs)`, each
-/// the copy's text outside the conflicts plus that side's section of every
-/// conflict. `None` when no conflict is left (the copy is a resolution) or
-/// the markers no longer parse (the copy is then taken as it is).
-///
-/// As in jj, text outside the markers belongs to every side, so an edit
-/// there is kept whichever side is later chosen. Where the base was not
-/// shown (BUG-126), its section is empty: the base's text is never
-/// reconstructed for another audience.
+/// The sides of a partly edited diff3 copy: `(ours, base, theirs)`, each the copy's text outside the conflicts plus that side's section of every conflict. `None` when no conflict is left (the copy is a resolution) or the markers no longer parse (the copy is then taken as it is).
 pub fn parse_markers(data: &[u8], style: &Style) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let Style::Diff3 { marker_len, base_shown } = style else {
         return None;
@@ -729,7 +612,6 @@ pub fn parse_markers(data: &[u8], style: &Style) -> Option<(Vec<u8>, Vec<u8>, Ve
             at = n;
             continue;
         }
-        // A marker line out of place: the copy no longer parses.
         if [&start, &orig, &mid, &end].iter().any(|m| bare == m.as_slice()) {
             return None;
         }
@@ -747,8 +629,7 @@ pub fn parse_markers(data: &[u8], style: &Style) -> Option<(Vec<u8>, Vec<u8>, Ve
     (at == At::Out && hunks > 0).then_some((ours, base, theirs))
 }
 
-/// Does `data` still hold a conflict marker line of `style`? (A copy with
-/// none left is a resolution.)
+/// Does `data` still hold a conflict marker line of `style`? (A copy with none left is a resolution.)
 pub fn has_markers(data: &[u8], style: &Style) -> bool {
     let n = match style {
         Style::Whole => return false,
@@ -759,12 +640,8 @@ pub fn has_markers(data: &[u8], style: &Style) -> bool {
     })
 }
 
-// ---- the conflict index on snapshots ----------------------------------------------
-
 /// Paths of the conflict entries below `tree`, in order (a full walk).
 pub fn conflict_paths(store: &ObjectStore, tree: &ObjectId) -> Result<Vec<VPath>> {
-    // A folder the server refuses is not walked (BUG-1508): its conflicts
-    // are not this reader's to list.
     Ok(crate::tree::walk_files_hiding(store, tree)?
         .0
         .into_iter()
@@ -773,18 +650,7 @@ pub fn conflict_paths(store: &ObjectStore, tree: &ObjectId) -> Result<Vec<VPath>
         .collect())
 }
 
-/// The conflicted paths to record on a snapshot with tree `tree`
-/// (repository format 4), given what the operation computed (`listed`: the
-/// paths a merge reported, and conflicts carried over from before), and
-/// the snapshot it was derived from (`base`: the rewritten snapshot or the
-/// first parent, `None` for none).
-///
-/// `Snapshot::conflicts` is an index: every conflict entry of the tree,
-/// plus paths that hold an older kind of conflict (markers written by a
-/// format-1 to 3 merge, or a file moved aside by a file/directory conflict)
-/// carried by the operation. A listed path that was a conflict entry in
-/// `base` and is not one now was resolved and is dropped. Computed from
-/// `base` by a tree diff, so unchanged directories cost nothing.
+/// The conflicted paths to record on a snapshot with tree `tree` (repository format 4), given what the operation computed (`listed`: the paths a merge reported, and conflicts carried over from before), and the snapshot it was derived from (`base`: the rewritten snapshot or the first parent, `None` for none).
 pub fn index_conflicts(store: &ObjectStore, tree: &ObjectId, listed: &[String], base: Option<(&ObjectId, &[String])>) -> Result<Vec<String>> {
     let is_conflict = |t: &ObjectId, p: &str| -> bool {
         VPath::new(p)
@@ -823,20 +689,14 @@ pub fn index_conflicts(store: &ObjectStore, tree: &ObjectId, listed: &[String], 
         if now.contains(p) {
             continue;
         }
-        if is_conflict(tree, p) {
-            // A conflict entry the base's index missed is still one.
-            now.insert(p.clone());
-        } else if !was.contains(p) {
-            // An older kind of conflict, carried by the operation.
+        if is_conflict(tree, p) || !was.contains(p) {
             now.insert(p.clone());
         }
-        // Otherwise it was a conflict entry and is resolved now.
     }
     Ok(now.into_iter().collect())
 }
 
-/// Store `m` as a conflict entry named `name` when unresolved, or the file
-/// it resolves to (`None`: no file).
+/// Store `m` as a conflict entry named `name` when unresolved, or the file it resolves to (`None`: no file).
 pub fn entry_for(store: &ObjectStore, name: &str, m: Merge) -> Result<Option<TreeEntry>> {
     if let Some(t) = m.as_resolved() {
         return Ok(t.as_ref().map(|t| t.entry(name)));
@@ -853,13 +713,10 @@ pub fn referenced_ids(raw_obj: &Object) -> Vec<ObjectId> {
     }
 }
 
-// ---- `vl resolve` --------------------------------------------------------------
-
 /// The version of a conflict `vl resolve` keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
-    /// The first side: the version of the change merged into (`@-` for a
-    /// `vl merge`, the new parent for a rebase).
+    /// The first side: the version of the change merged into (`@-` for a `vl merge`, the new parent for a rebase).
     Ours,
     /// The other side of a two-sided conflict.
     Theirs,
@@ -887,21 +744,16 @@ impl Pick {
     }
 }
 
-/// `tree` with the entry at `path` replaced by `entry` (removed for
-/// `None`; directories left empty disappear, missing ones are created).
+/// `tree` with the entry at `path` replaced by `entry` (removed for `None`; directories left empty disappear, missing ones are created).
 pub fn set_entry(store: &ObjectStore, tree: &ObjectId, path: &VPath, entry: Option<TreeEntry>) -> Result<ObjectId> {
     let comps: Vec<&str> = path.components().collect();
     let Some((last, dirs)) = comps.split_last() else {
         return Err(VeilError::InvalidPath("the root is not a file".into()));
     };
-    // Walk down, keeping each directory, then rebuild upwards.
     let mut chain: Vec<crate::object::Tree> = vec![(*store.tree_object(tree)?).clone()];
     for d in dirs {
         let next = match chain.last().expect("non-empty").get(d) {
             Some(e) if e.kind == EntryKind::Dir => (*store.tree_object(&e.id)?).clone(),
-            // A directory the tree no longer has (deleted with everything
-            // in it, BUG-757): created for an entry put back, and nothing
-            // to remove.
             None if entry.is_some() => crate::object::Tree::default(),
             None => return Ok(*tree),
             Some(_) => return Err(VeilError::NotFound(path.to_string())),
@@ -935,13 +787,7 @@ pub fn set_entry(store: &ObjectStore, tree: &ObjectId, path: &VPath, entry: Opti
 }
 
 impl crate::repo::Repo {
-    /// `vl resolve PATHS --ours|--theirs|--base|--side N`: replace each
-    /// conflict entry at or below `paths` in the working copy of `ws` by
-    /// the version `pick` names, exactly as that version is recorded (its
-    /// sealing, its executable bit; "no file" removes the path). No content
-    /// is read or sealed, so a version keeps its audience: choosing a side
-    /// sealed for a scope keeps it sealed for that scope. Returns the
-    /// resolved paths. The caller checks the result out.
+    /// `vl resolve PATHS --ours|--theirs|--base|--side N`: replace each conflict entry at or below `paths` in the working copy of `ws` by the version `pick` names, exactly as that version is recorded (its sealing, its executable bit; "no file" removes the path). No content is read or sealed, so a version keeps its audience: choosing a side sealed for a scope keeps it sealed for that scope. Returns the resolved paths. The caller checks the result out.
     pub fn resolve_conflicts(&mut self, ws: &str, paths: &[VPath], pick: Pick) -> Result<Vec<VPath>> {
         let mut tx = self.transaction("resolve conflicts")?;
         let wc_id = tx.view.workspace(ws)?.wc;
@@ -965,6 +811,12 @@ impl crate::repo::Repo {
             let e = crate::tree::lookup(&store, &tree, p)?.expect("found above");
             let c = store.conflict(&e.id)?;
             let chosen = pick.term(&c).map_err(|err| VeilError::repo(format!("{p}: {err}")))?;
+            if let Some(t) = &chosen {
+                if store.is_partial() && !store.has_main(&t.id) {
+                    let raw = store.get_raw(&t.id)?;
+                    store.put_raw(&t.id, &raw)?;
+                }
+            }
             tree = set_entry(&store, &tree, p, chosen.map(|t| t.entry(&e.name)))?;
         }
         let mut new = (*wc).clone();
@@ -1027,8 +879,6 @@ mod tests {
 
     #[test]
     fn simplify_keeps_ours_first() {
-        // (2 - 1 + 3) - 2 + 4 → 3 - 1 + 4? No: cancelling the 2s leaves
-        // adds [3, 4] and removes [1], with ours' replacement first.
         let m = Merge {
             adds: vec![t(2), t(3), t(4)],
             removes: vec![t(1), t(2)],
@@ -1041,18 +891,13 @@ mod tests {
 
     #[test]
     fn rebasing_a_conflict_onto_its_resolution_resolves_it() {
-        // A change C conflicted: ours 2, theirs 3 over base 1, on parent P
-        // holding 2. Rebased onto Q holding 3 (theirs' change already in):
-        // base P(2), ours Q(3), theirs C.
         let c = m3(t(1), t(2), t(3));
         let m = Merge::three_way(Merge::resolved(t(2)), Merge::resolved(t(3)), c).simplify();
         assert_eq!(m.trivial(), Some(t(3)));
-        // Rebased onto R holding 4: still conflicted, with R's version as ours.
         let c = m3(t(1), t(2), t(3));
         let m = Merge::three_way(Merge::resolved(t(2)), Merge::resolved(t(4)), c).simplify();
         assert_eq!(m.trivial(), None);
         assert_eq!(m, m3(t(1), t(4), t(3)));
-        // And back onto P: the original conflict.
         let m2 = Merge::three_way(Merge::resolved(t(4)), Merge::resolved(t(2)), Merge::of_conflict(m.into_conflict().unwrap().unwrap())).simplify();
         assert_eq!(m2, m3(t(1), t(2), t(3)));
     }
@@ -1061,13 +906,11 @@ mod tests {
     fn merging_two_conflicts_flattens() {
         let a = m3(t(1), t(2), t(3));
         let b = m3(t(1), t(2), t(4));
-        // Merge a and b against their common version 2.
         let m = Merge::three_way(Merge::resolved(t(2)), a, b).simplify();
         assert_eq!(m.adds.len(), 3, "{m:?}");
         assert_eq!(m.trivial(), None);
         let c = m.clone().into_conflict().unwrap().unwrap();
         assert_eq!(c.removes.len(), 2);
-        // Merging a conflict with itself is itself.
         let a = m3(t(1), t(2), t(3));
         let m = Merge::three_way(Merge::resolved(t(2)), a.clone(), a.clone()).simplify();
         assert_eq!(m.trivial(), None);
@@ -1104,15 +947,12 @@ mod tests {
         assert_eq!(o, b"a\nB1\nc\nD\n");
         assert_eq!(b, b"a\nb\nc\nD\n");
         assert_eq!(t, b"a\nB2\nc\nD\n");
-        // An edit outside the markers belongs to every side.
         let edited = [b"top\n".as_slice(), &marked].concat();
         let (o, _, t) = parse_markers(&edited, &style).unwrap();
         assert!(o.starts_with(b"top\n") && t.starts_with(b"top\n"));
-        // Markers gone: a resolution.
         assert!(parse_markers(b"a\nB\nc\nD\n", &style).is_none());
         assert!(!has_markers(b"a\nB\nc\nD\n", &style));
         assert!(has_markers(&marked, &style));
-        // A marker out of place: not parseable.
         let broken = [marked.as_slice(), b">>>>>>> theirs\n"].concat();
         assert!(parse_markers(&broken, &style).is_none());
     }

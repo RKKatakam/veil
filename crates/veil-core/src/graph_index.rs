@@ -63,7 +63,7 @@
 //! Layer encoding (integers little-endian):
 //!
 //! ```text
-//! "VEILCG02" | count u32 | missing u32
+//! "VEILCG03" | count u32 | missing u32
 //! | ids [count × 32], ascending
 //! | records [count × (generation u64 | change id [16] | flags u8)]
 //! | missing parents [missing × 32]
@@ -84,12 +84,7 @@ use crate::{
     vpath::VPath,
 };
 
-/// `VEILCG02`: generations of [`generation`] (BUG-1316). A `VEILCG01`
-/// layer, of the older arithmetic (no clamp, values up to `u64::MAX - 1`),
-/// voids the index, which is computed again: its values above `i64::MAX`
-/// would give the next entry, capped there, a generation below its
-/// parent's (BUG-1381).
-const MAGIC: &[u8; 8] = b"VEILCG02";
+const MAGIC: &[u8; 8] = b"VEILCG03";
 const DIR: &str = ".veil/index/graph";
 const HEADER: usize = 8 + 4 + 4;
 const REC: usize = 8 + 16 + 1;
@@ -97,6 +92,8 @@ const REC: usize = 8 + 16 + 1;
 pub const FLAG_EMBARGO: u8 = 1;
 /// Flag: the snapshot or one of its ancestors in the store has [`FLAG_EMBARGO`].
 pub const FLAG_EMBARGO_LINE: u8 = 2;
+/// Flag: the snapshot or one of its ancestors has an unheld parent across a thin-clone boundary.
+pub const FLAG_UNHELD: u8 = 4;
 
 /// The most missing parents [`GraphIndex::missing_below`] lists.
 pub const MAX_MISSING: usize = 4096;
@@ -104,29 +101,16 @@ pub const MAX_MISSING: usize = 4096;
 /// A generation (see the module docs).
 pub type Gen = u64;
 
-/// The largest timestamp a generation counts: later ones count as this.
-/// A timestamp is the author's choice (BUG-866), so it is clamped, and
-/// adding one per edge never overflows.
+/// The largest timestamp a generation counts: later ones count as this. A timestamp is the author's choice (BUG-866), so it is clamped, and adding one per edge never overflows.
 pub const MAX_STAMP: i64 = i64::MAX / 4;
 
-/// The generation of a snapshot dated `timestamp` whose parents have
-/// generations `parents`: the larger of its clamped timestamp and one more
-/// than its highest parent's (0 for a snapshot with no parents and a
-/// timestamp of 0 or less). Strictly greater than every parent's.
-///
-/// **The one arithmetic** (BUG-1316): the client's history index, the
-/// server's real graph and each viewer's graph all compute it here, so a
-/// thin clone that takes some generations from its server and computes
-/// the rest itself never ranks a parent above its child.
+/// The generation of a snapshot dated `timestamp` whose parents have generations `parents`: the larger of its clamped timestamp and one more than its highest parent's (0 for a snapshot with no parents and a timestamp of 0 or less). Strictly greater than every parent's.
 pub fn generation(timestamp: i64, parents: impl IntoIterator<Item = Gen>) -> Gen {
-    // Never above what the server stores (a signed 64-bit column).
     const MAX_GEN: Gen = i64::MAX as Gen;
     let stamp = timestamp.clamp(0, MAX_STAMP) as Gen;
     parents.into_iter().map(|g| g.saturating_add(1).min(MAX_GEN)).max().unwrap_or(0).max(stamp)
 }
-/// Fresh entries a read-only command persists without waiting for a commit.
 const PERSIST_BATCH: usize = 256;
-/// Layers above this count on the chain are merged even when not geometric.
 const MAX_LAYERS: usize = 24;
 
 /// One index entry.
@@ -137,7 +121,6 @@ pub struct Entry {
     pub flags: u8,
 }
 
-/// A loaded layer: its slots and its encoded bytes.
 struct Layer {
     lo: u64,
     hi: u64,
@@ -163,7 +146,6 @@ impl Layer {
             return None;
         }
         let layer = Layer { lo, hi, name, data, count, missing };
-        // Ids strictly ascending: binary search relies on it.
         if (1..count).any(|i| layer.id(i - 1) >= layer.id(i)) {
             return None;
         }
@@ -203,8 +185,9 @@ impl Layer {
         None
     }
 
-    fn encode(entries: &mut [(ObjectId, Entry)], missing: &[ObjectId]) -> Vec<u8> {
+    fn encode(entries: &mut Vec<(ObjectId, Entry)>, missing: &[ObjectId]) -> Vec<u8> {
         entries.sort_by_key(|e| e.0);
+        entries.dedup_by_key(|e| e.0);
         let mut out = Vec::with_capacity(HEADER + entries.len() * (32 + REC) + missing.len() * 32 + 32);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
@@ -242,12 +225,9 @@ struct State {
     fresh_missing: HashSet<ObjectId>,
     /// Missing parents listed by the loaded layers, and by `fresh`.
     missing: HashSet<ObjectId>,
-    /// A thin clone: entries computed with ancestors it does not hold and
-    /// no generation from its server (it could not be reached): lower
-    /// bounds. Never persisted, and invisible to `Exact` walks (BUG-1291).
+    /// A thin clone: entries computed with ancestors it does not hold and no generation from its server (it could not be reached): lower bounds. Never persisted, and invisible to `Exact` walks (BUG-1291).
     partial: HashSet<ObjectId>,
-    /// How many times this process dropped the index: what was known
-    /// missing before is forgotten then (`GraphIndex::missing_below`).
+    /// How many times this process dropped the index: what was known missing before is forgotten then (`GraphIndex::missing_below`).
     voids: u64,
 }
 
@@ -259,7 +239,6 @@ impl State {
         self.layers.iter().rev().find_map(|l| l.find(id))
     }
 
-    /// [`State::get`] for an `Exact` walk: a partial entry is none.
     fn get_for(&self, id: &ObjectId, exact: bool) -> Option<Entry> {
         if exact && self.partial.contains(id) {
             return None;
@@ -277,12 +256,10 @@ impl State {
     }
 }
 
-/// The history index of one repository (see the module docs). Shared by
-/// every query of a [`Repo`]; entries computed by one query serve the next.
+/// The history index of one repository (see the module docs). Shared by every query of a [`Repo`]; entries computed by one query serve the next.
 pub struct GraphIndex {
     backend: Arc<dyn StorageBackend>,
-    /// Whether layers are read and written (local repositories with a
-    /// working copy). Otherwise entries live in memory only.
+    /// Whether layers are read and written (local repositories with a working copy). Otherwise entries live in memory only.
     persist: bool,
     state: Mutex<State>,
 }
@@ -305,7 +282,6 @@ fn marker_name(epoch: u64) -> String {
     format!("E-{epoch}")
 }
 
-/// A file of the index directory.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum File {
     Layer { epoch: u64, lo: u64, hi: u64, name: String },
@@ -314,8 +290,6 @@ enum File {
 
 impl File {
     fn parse(name: &str) -> Option<File> {
-        // Canonical spellings only (no leading zeros or signs), so one
-        // layer has one name.
         if let Some(rest) = name.strip_prefix("E-") {
             let epoch: u64 = rest.parse().ok()?;
             return (marker_name(epoch) == name).then(|| File::Marker { epoch, name: name.to_string() });
@@ -344,7 +318,6 @@ impl File {
     }
 }
 
-/// Has the store any of `ids` as a snapshot (a missing parent arrived)?
 fn any_arrived(repo: &Repo, ids: &HashSet<ObjectId>) -> bool {
     ids.iter().any(|id| repo.store().has(id))
 }
@@ -362,8 +335,6 @@ impl GraphIndex {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The files of `.veil/index/graph/`, and the current epoch (the
-    /// newest named by any of them).
     fn list(&self) -> (Vec<File>, u64) {
         let Ok(entries) = self.backend.list_dir(&dir()) else { return (Vec::new(), 0) };
         let mut out: Vec<File> = entries.into_iter().filter_map(|e| File::parse(&e.name)).collect();
@@ -372,8 +343,6 @@ impl GraphIndex {
         (out, epoch)
     }
 
-    /// The chain of `epoch`: from slot `from`, the longest layer starting at
-    /// each next slot. `None` if a layer could not be read or parsed.
     fn read_chain(&self, files: &[File], epoch: u64, from: u64) -> Option<Vec<Layer>> {
         let mut out = Vec::new();
         let mut next = from;
@@ -393,8 +362,6 @@ impl GraphIndex {
         Some(out)
     }
 
-    /// Void the index: create the next epoch's marker, then remove every
-    /// older file. Returns the new epoch.
     fn discard_files(&self) -> u64 {
         let (files, epoch) = self.list();
         let next = epoch + 1;
@@ -406,7 +373,6 @@ impl GraphIndex {
         next
     }
 
-    /// Remove the files of epochs before `epoch` (best effort).
     fn remove_older(&self, files: &[File], epoch: u64) {
         for f in files.iter().filter(|f| f.epoch() < epoch) {
             let _ = self.backend.remove_file(&dir().join(f.name()));
@@ -421,8 +387,6 @@ impl GraphIndex {
         if !self.persist {
             return;
         }
-        // A merge may remove files between the listing and the reads: one
-        // retry, then void the index (entries are computed again).
         for attempt in 0..2 {
             let (files, epoch) = self.list();
             match self.read_chain(&files, epoch, 0) {
@@ -449,7 +413,6 @@ impl GraphIndex {
         }
     }
 
-    /// Drop every entry, in memory and on disk.
     fn void(&self, st: &mut State) {
         let epoch = match self.persist {
             true => self.discard_files(),
@@ -459,9 +422,7 @@ impl GraphIndex {
         st.voids += 1;
     }
 
-    /// Re-check, after the store may have gained snapshots (a commit, a
-    /// pull, another process), that no parent the index took as missing
-    /// has arrived. If one has, the index is dropped and rebuilt.
+    /// Re-check, after the store may have gained snapshots (a commit, a pull, another process), that no parent the index took as missing has arrived. If one has, the index is dropped and rebuilt.
     pub fn revalidate(&self, repo: &Repo) {
         let mut st = self.lock();
         if st.loaded && any_arrived(repo, &st.missing) {
@@ -469,7 +430,6 @@ impl GraphIndex {
         }
     }
 
-    /// Run `f` with the index loaded.
     fn with<R>(&self, repo: &Repo, f: impl FnOnce(&mut Walker<'_>) -> Result<R>) -> Result<R> {
         let mut st = self.lock();
         self.ensure_loaded(repo, &mut st);
@@ -481,9 +441,7 @@ impl GraphIndex {
         Ok(out)
     }
 
-    /// Write the entries computed in this process as a new layer. Best
-    /// effort: on any failure they stay in memory, and another process
-    /// computes them again.
+    /// Write the entries computed in this process as a new layer. Best effort: on any failure they stay in memory, and another process computes them again.
     pub fn persist(&self, repo: &Repo) {
         let mut st = self.lock();
         if !st.loaded {
@@ -504,11 +462,10 @@ impl GraphIndex {
             return;
         }
         for _ in 0..4 {
-            // Entries another appender has persisted meanwhile are dropped,
-            // and partial ones are never written (a thin clone's lower
-            // bounds, BUG-1291).
-            let fresh: Vec<ObjectId> =
+            let mut fresh: Vec<ObjectId> =
                 st.fresh.iter().copied().filter(|id| !st.partial.contains(id) && !st.layers.iter().any(|l| l.find(id).is_some())).collect();
+            fresh.sort();
+            fresh.dedup();
             if fresh.is_empty() {
                 st.fresh.clear();
                 st.fresh_missing.clear();
@@ -532,8 +489,6 @@ impl GraphIndex {
                     return;
                 }
                 Ok(false) => {
-                    // Lost the slot: read the layers others appended, then
-                    // try the slot after them.
                     let (files, epoch) = self.list();
                     if epoch != st.epoch {
                         return;
@@ -556,15 +511,8 @@ impl GraphIndex {
         }
     }
 
-    /// Merge the newest layers while the one below is less than twice as
-    /// large as the one above (or the chain is too long), so the chain stays
-    /// logarithmic. The rule is followed on the counts first, so that what
-    /// it merges is written as one layer, not once per step. The merged
-    /// layer is created first, then the parts are removed; readers prefer
-    /// the merged one either way.
     fn compact(&self, st: &mut State) {
         let n = st.layers.len();
-        // How many of the newest layers end up merged into one.
         let (mut k, mut top) = (1, st.layers.last().map_or(0, |l| l.count));
         while k < n {
             let below = st.layers[n - 1 - k].count;
@@ -601,7 +549,6 @@ impl GraphIndex {
             }
         }
         if st.layers.len() < 2 {
-            // Leftovers of voided epochs.
             let (files, _) = self.list();
             self.remove_older(&files, st.epoch);
         }
@@ -618,22 +565,12 @@ impl GraphIndex {
         self.void(&mut st);
     }
 
-    /// How many times this process dropped the index so far: pass it to
-    /// [`GraphIndex::missing_below`] before a walk whose missing parents
-    /// it is to list.
+    /// How many times this process dropped the index so far: pass it to [`GraphIndex::missing_below`] before a walk whose missing parents it is to list.
     pub fn voids(&self) -> u64 {
         self.lock().voids
     }
 
-    /// Every parent this index took as missing, after computing the entries
-    /// of `heads` and all below them, when none of them is in the store:
-    /// what could later join two of `heads` (a snapshot's parents never
-    /// change, so a head's held history grows only when one of these
-    /// arrives; `crate::settled`). `None` when one has arrived (the index
-    /// is then dropped), when the index was dropped since `voids` was read
-    /// (what the walk then took as missing is no longer listed: BUG-2010),
-    /// when a head is not held, when an entry is a thin clone's lower
-    /// bound, or when there are more than [`MAX_MISSING`].
+    /// Every parent this index took as missing, after computing the entries of `heads` and all below them, when none of them is in the store: what could later join two of `heads` (a snapshot's parents never change, so a head's held history grows only when one of these arrives; `crate::settled`). `None` when one has arrived (the index is then dropped), when the index was dropped since `voids` was read (what the walk then took as missing is no longer listed: BUG-2010), when a head is not held, when an entry is a thin clone's lower bound, or when there are more than [`MAX_MISSING`].
     pub fn missing_below(&self, repo: &Repo, heads: &[ObjectId], voids: u64) -> Result<Option<Vec<ObjectId>>> {
         let mut st = self.lock();
         self.ensure_loaded(repo, &mut st);
@@ -650,7 +587,6 @@ impl GraphIndex {
                 return Ok(None);
             }
         }
-        // Those just computed were found missing just now.
         if !st.partial.is_empty() || st.missing.len() > MAX_MISSING {
             return Ok(None);
         }
@@ -658,8 +594,6 @@ impl GraphIndex {
         out.sort();
         Ok(Some(out))
     }
-
-    // ---- queries --------------------------------------------------------
 
     /// The generation of snapshot `id`; `None` if the store does not hold it.
     pub fn generation(&self, repo: &Repo, id: &ObjectId) -> Result<Option<Gen>> {
@@ -680,8 +614,7 @@ impl GraphIndex {
         Ok(!self.reachable_among(repo, [*b], &set)?.is_empty())
     }
 
-    /// Which of `candidates` are reachable from `roots` (themselves
-    /// included)? One walk, which stops below the lowest candidate.
+    /// Which of `candidates` are reachable from `roots` (themselves included)? One walk, which stops below the lowest candidate.
     pub fn reachable_among(
         &self,
         repo: &Repo,
@@ -691,13 +624,7 @@ impl GraphIndex {
         self.reachable_among_tips(repo, roots, candidates, &HashSet::new(), &HashSet::new())
     }
 
-    /// [`GraphIndex::reachable_among`], told `tips`: snapshots none of
-    /// which descends from another, with the parents of each (`under`).
-    /// The answer is the same and the walk shorter: whatever is one of
-    /// them, one of their parents or below one cannot be above a tip, so
-    /// the walk stops there once it is below every candidate that is not
-    /// a tip. Without it, a candidate that is an old tip (the head of a
-    /// branch left long ago) makes the walk read all the history since.
+    /// [`GraphIndex::reachable_among`], told `tips`: snapshots none of which descends from another, with the parents of each (`under`). The answer is the same and the walk shorter: whatever is one of them, one of their parents or below one cannot be above a tip, so the walk stops there once it is below every candidate that is not a tip. Without it, a candidate that is an old tip (the head of a branch left long ago) makes the walk read all the history since.
     pub fn reachable_among_tips(
         &self,
         repo: &Repo,
@@ -707,7 +634,6 @@ impl GraphIndex {
         under: &HashSet<ObjectId>,
     ) -> Result<HashSet<ObjectId>> {
         self.with(repo, |w| {
-            // The lowest candidate, and the lowest that is not a tip.
             let mut floor = Gen::MAX;
             let mut floor_other = Gen::MAX;
             let mut wanted = HashSet::new();
@@ -725,9 +651,6 @@ impl GraphIndex {
                 return Ok(found);
             }
             let mut seen = HashSet::new();
-            // Each with whether it was reached through a tip or a tip's
-            // parent (a fact about the snapshot, whichever way the walk
-            // comes to it first).
             let mut stack: Vec<(ObjectId, bool)> = roots.into_iter().map(|r| (r, false)).collect();
             while let Some((id, below)) = stack.pop() {
                 if !seen.insert(id) {
@@ -754,10 +677,21 @@ impl GraphIndex {
         })
     }
 
-    /// The snapshots with [`FLAG_EMBARGO`] reachable from `roots`. The walk
-    /// reads only lines that build on one ([`FLAG_EMBARGO_LINE`]): with no
-    /// embargo in the history, nothing past the roots.
+    /// The snapshots with [`FLAG_EMBARGO`] reachable from `roots`. The walk reads only lines that build on one ([`FLAG_EMBARGO_LINE`]): with no embargo in the history, nothing past the roots.
     pub fn embargoed_among(&self, repo: &Repo, roots: impl IntoIterator<Item = ObjectId>) -> Result<HashSet<ObjectId>> {
+        let check_unheld = repo.keys().embargoes().is_ok_and(|es| !es.is_empty())
+            || repo
+                .view()
+                .tags
+                .keys()
+                .any(|t| crate::embargo::embargo_id_of_branch(t).is_some())
+            || repo
+                .view()
+                .remote_tags
+                .keys()
+                .filter_map(|k| k.split_once('/').map(|(_, name)| name))
+                .any(|t| crate::embargo::embargo_id_of_branch(t).is_some());
+        let mask = if check_unheld { FLAG_EMBARGO_LINE | FLAG_UNHELD } else { FLAG_EMBARGO_LINE };
         self.with(repo, |w| {
             let mut found = HashSet::new();
             let mut seen = HashSet::new();
@@ -767,7 +701,7 @@ impl GraphIndex {
                     continue;
                 }
                 let Some(e) = w.entry(&id)? else { continue };
-                if e.flags & FLAG_EMBARGO_LINE == 0 {
+                if e.flags & mask == 0 {
                     continue;
                 }
                 if e.flags & FLAG_EMBARGO != 0 {
@@ -780,8 +714,7 @@ impl GraphIndex {
         })
     }
 
-    /// Every snapshot reachable from `roots` whose generation is at least
-    /// `floor`, with its snapshot. The walk stops below `floor`.
+    /// Every snapshot reachable from `roots` whose generation is at least `floor`, with its snapshot. The walk stops below `floor`.
     pub fn down_to(
         &self,
         repo: &Repo,
@@ -808,16 +741,13 @@ impl GraphIndex {
         })
     }
 
-    /// The snapshots reachable from `include` and not from `exclude`
-    /// (Git's `exclude..include`). Walks by generation, highest first, and
-    /// stops once everything left is reachable from `exclude`.
+    /// The snapshots reachable from `include` and not from `exclude` (Git's `exclude..include`). Walks by generation, highest first, and stops once everything left is reachable from `exclude`.
     pub fn range(&self, repo: &Repo, include: &[ObjectId], exclude: &[ObjectId]) -> Result<HashSet<ObjectId>> {
         const INC: u8 = 1;
         const EXC: u8 = 2;
         self.with(repo, |w| {
             let mut flags: HashMap<ObjectId, u8> = HashMap::new();
             let mut heap: BinaryHeap<(Gen, ObjectId)> = BinaryHeap::new();
-            // Queued nodes not (yet) known to be reachable from `exclude`.
             let mut live = 0usize;
             let mut queued: HashSet<ObjectId> = HashSet::new();
             let mark = |w: &mut Walker<'_>, flags: &mut HashMap<ObjectId, u8>, heap: &mut BinaryHeap<(Gen, ObjectId)>, queued: &mut HashSet<ObjectId>, live: &mut usize, id: ObjectId, f: u8| -> Result<()> {
@@ -867,8 +797,7 @@ impl GraphIndex {
         })
     }
 
-    /// The merge bases of `a` and `b`: their common ancestors that are not
-    /// an ancestor of another common ancestor. Unordered.
+    /// The merge bases of `a` and `b`: their common ancestors that are not an ancestor of another common ancestor. Unordered.
     pub fn merge_bases(&self, repo: &Repo, a: &[ObjectId], b: &[ObjectId]) -> Result<Vec<ObjectId>> {
         const A: u8 = 1;
         const B: u8 = 2;
@@ -895,7 +824,6 @@ impl GraphIndex {
             }
             let mut bases = Vec::new();
             loop {
-                // Stop once every queued node is below a common ancestor.
                 if heap.iter().all(|(_, id)| flags[id] & STALE != 0 || done.contains(id)) {
                     break;
                 }
@@ -915,16 +843,11 @@ impl GraphIndex {
                     }
                 }
             }
-            // Nodes are taken highest generation first, so every common
-            // ancestor above a node has passed its stale mark down before
-            // the node is taken: no base found is below another.
             Ok(bases)
         })
     }
 
-    /// Indexed snapshots reachable from `roots`, after indexing everything
-    /// reachable from them: each with its entry. For change-id lookups and
-    /// embargo flags; the caller confirms what it uses against the store.
+    /// Indexed snapshots reachable from `roots`, after indexing everything reachable from them: each with its entry. For change-id lookups and embargo flags; the caller confirms what it uses against the store.
     pub fn entries_matching(
         &self,
         repo: &Repo,
@@ -955,11 +878,7 @@ impl GraphIndex {
         })
     }
 
-    /// Snapshots reachable from `roots`, newest first by generation (the
-    /// corrected commit date: strictly greater than every parent's, so
-    /// children always come before their parents), ties by id: the same
-    /// order as the server's `q/log` (`docs/design/server/phase-3-server-history.md`
-    /// §11), produced lazily.
+    /// Snapshots reachable from `roots`, newest first by generation (the corrected commit date: strictly greater than every parent's, so children always come before their parents), ties by id: the same order as the server's `q/log` (`docs/design/server/phase-3-server-history.md` §11), produced lazily.
     pub fn topo_iter<'r>(&'r self, repo: &'r Repo, roots: impl IntoIterator<Item = ObjectId>) -> TopoIter<'r> {
         let mut pending: Vec<ObjectId> = roots.into_iter().collect();
         pending.reverse();
@@ -975,7 +894,6 @@ impl GraphIndex {
     }
 }
 
-/// Computes missing entries on demand while a query runs.
 struct Walker<'a> {
     repo: &'a Repo,
     st: &'a mut State,
@@ -988,18 +906,18 @@ impl Walker<'_> {
         self.repo.held().snapshot(id)
     }
 
-    /// The entry of `id`, computing it (and every unindexed ancestor) from
-    /// the store if needed; `None` if the store does not hold `id`.
     fn entry(&mut self, id: &ObjectId) -> Result<Option<Entry>> {
         let exact = self.exact;
         if let Some(e) = self.st.get_for(id, exact) {
             return Ok(Some(e));
         }
-        // Post-order over the unindexed ancestors, iterative.
         let mut pending: HashMap<ObjectId, Arc<Snapshot>> = HashMap::new();
+        let mut boundary_gens: HashMap<ObjectId, Gen> = HashMap::new();
+        let mut partial_now: HashSet<ObjectId> = HashSet::new();
+        let mut visited_here: HashSet<ObjectId> = HashSet::new();
         let mut stack = vec![(*id, false)];
         while let Some((x, expanded)) = stack.pop() {
-            if self.st.get_for(&x, exact).is_some() {
+            if self.st.get_for(&x, exact).is_some() || visited_here.contains(&x) {
                 continue;
             }
             if !expanded {
@@ -1007,30 +925,35 @@ impl Walker<'_> {
                     continue;
                 }
                 let Some(s) = self.repo.held().snapshot(&x)? else { continue };
-                // A thin clone, at its boundary (a parent it does not
-                // hold): the generation is the server's (exact), so the
-                // ancestry below is never needed (BUG-1291).
-                if s.parents.iter().any(|p| !self.repo.store().has_main(p)) {
+                let has_unheld = s.parents.iter().any(|p| !self.repo.store().has_main(p));
+                let mut got_boundary_gen = false;
+                if has_unheld && self.repo.store().is_partial() {
                     match self.repo.boundary_generation(&x) {
                         Ok(Some(g)) => {
-                            let flags = if s.embargo.is_some() { FLAG_EMBARGO | FLAG_EMBARGO_LINE } else { 0 };
-                            self.st.mem.insert(x, Entry { generation: g, change_id: s.change_id, flags });
-                            self.st.partial.remove(&x);
-                            self.st.fresh.push(x);
-                            continue;
+                            boundary_gens.insert(x, g);
+                            got_boundary_gen = true;
                         }
-                        Ok(None) => {}
-                        // The server cannot be reached: an `Exact` walk
-                        // fails; a held one goes on with a lower bound.
+                        Ok(None) => {
+                            partial_now.insert(x);
+                        }
                         Err(e) if exact => return Err(e),
                         Err(_) => {
-                            self.st.partial.insert(x);
+                            partial_now.insert(x);
                         }
                     }
                 }
                 stack.push((x, true));
+                let push_unheld = exact && self.repo.store().is_partial() && !got_boundary_gen;
                 for p in &s.parents {
-                    if self.st.get_for(p, exact).is_none() && !pending.contains_key(p) {
+                    // Only recurse into already-held parents once `boundary_generation` gave the exact
+                    // generation so indexing a boundary snapshot never records spurious boundary hits in `Exact::run`.
+                    // When `boundary_generation` returned `Ok(None)` in `Exact` mode (e.g. server < rev 6 or active
+                    // embargo), still probe unheld parents so `Exact::run` deepens them before generation pruning.
+                    if (self.repo.store().has_main(p) || push_unheld)
+                        && self.st.get_for(p, exact).is_none()
+                        && !visited_here.contains(p)
+                        && !pending.contains_key(p)
+                    {
                         stack.push((*p, false));
                     }
                 }
@@ -1040,43 +963,55 @@ impl Walker<'_> {
             let s = pending.remove(&x).expect("expanded snapshots are pending");
             let mut gens: Vec<Gen> = Vec::with_capacity(s.parents.len());
             let mut flags = if s.embargo.is_some() { FLAG_EMBARGO | FLAG_EMBARGO_LINE } else { 0 };
-            let mut partial = self.st.partial.contains(&x);
+            let mut partial = partial_now.contains(&x);
             for p in &s.parents {
-                match self.st.get_for(p, exact) {
+                let pe = self.st.get_for(p, exact).or_else(|| visited_here.contains(p).then(|| self.st.get(p)).flatten());
+                match pe {
                     Some(e) => {
                         gens.push(e.generation);
-                        flags |= e.flags & FLAG_EMBARGO_LINE;
+                        flags |= e.flags & (FLAG_EMBARGO_LINE | FLAG_UNHELD);
                         partial |= self.st.partial.contains(p);
                     }
                     None => {
                         self.st.missing.insert(*p);
                         self.st.fresh_missing.insert(*p);
+                        flags |= FLAG_UNHELD;
                     }
                 }
             }
+            let local_gen = generation(s.timestamp, gens);
+            let gen = match boundary_gens.remove(&x) {
+                Some(g) => local_gen.max(g),
+                None => local_gen,
+            };
             let e = Entry {
-                generation: generation(s.timestamp, gens),
+                generation: gen,
                 change_id: s.change_id,
                 flags,
             };
             self.st.mem.insert(x, e);
-            match partial {
-                true => self.st.partial.insert(x),
-                false => self.st.partial.remove(&x),
-            };
-            self.st.fresh.push(x);
+            if partial {
+                self.st.partial.insert(x);
+            } else {
+                if self.st.partial.remove(&x) {
+                    self.st.partial.retain(|p| {
+                        if visited_here.contains(p) {
+                            true
+                        } else {
+                            self.st.mem.remove(p);
+                            false
+                        }
+                    });
+                }
+                self.st.fresh.push(x);
+            }
+            visited_here.insert(x);
         }
-        Ok(self.st.get_for(id, exact))
+        Ok(self.st.get_for(id, exact).or_else(|| visited_here.contains(id).then(|| self.st.get(id)).flatten()))
     }
 }
 
 /// See [`GraphIndex::topo_iter`].
-///
-/// Newest first by generation, ties by id (as the server's `LogWalk`):
-/// every child of a snapshot has a strictly larger generation than the
-/// snapshot itself, so every reachable child of `id` is popped (and queues
-/// `id`) before `id` is popped. Each step reads only the parents of the
-/// emitted snapshot.
 pub struct TopoIter<'r> {
     index: &'r GraphIndex,
     repo: &'r Repo,

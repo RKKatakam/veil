@@ -6,10 +6,6 @@ use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 use crate::error::{Result, VeilError};
 
 /// A normalised, relative, `/`-separated path inside a storage backend.
-///
-/// Invariants: no leading/trailing `/`, no empty, `.` or `..` components.
-/// The empty string is the root. Because the ordering is plain string
-/// ordering, all descendants of `a/` are contiguous in a `BTreeMap`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct VPath(String);
@@ -20,8 +16,6 @@ impl VPath {
     }
 
     pub fn new(s: &str) -> Result<Self> {
-        // Already normal (the common case: every path of a scan, of a
-        // stat cache): one copy, no split and join.
         if !s.is_empty() && s.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.contains('\0')) {
             return Ok(VPath(s.to_string()));
         }
@@ -39,8 +33,7 @@ impl VPath {
         Ok(VPath(parts.join("/")))
     }
 
-    /// Construct from a raw string without normalisation. Used for range-scan
-    /// bounds such as `"a/"`; never exposed as a real path.
+    /// Construct from a raw string without normalisation. Used for range-scan bounds such as `"a/"`; never exposed as a real path.
     pub(crate) fn from_raw(s: String) -> Self {
         VPath(s)
     }
@@ -54,14 +47,6 @@ impl VPath {
     }
 
     /// Append a single component.
-    ///
-    /// # Panics
-    ///
-    /// If `name` is not a single normal component (empty, `.`, `..`, or
-    /// containing `/` or NUL). This is checked in release builds too: a
-    /// malformed component would let a path escape its root. Names from
-    /// trees are validated when the tree is decoded, so this is defence in
-    /// depth, not input validation.
     pub fn join(&self, name: &str) -> VPath {
         assert!(
             !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0']),
@@ -126,31 +111,12 @@ impl VPath {
     }
 }
 
-// ---- name normalisation and folding ----------------------------------------
-//
-// Veil records names byte-exactly as the working copy reports them, with
-// two exceptions on filesystems that *fold* names (macOS APFS and HFS+ are
-// case-insensitive and Unicode-normalisation-insensitive by default):
-//
-// * a name that folds to the same key as the parent snapshot's entry keeps
-//   the parent's spelling, so HFS+ handing back `café` in NFD for a file
-//   checked out in NFC (or a case drift) is never recorded as a rename;
-// * a new name on a normalisation-insensitive filesystem is recorded in NFC,
-//   as Git does with `core.precomposeUnicode` (the macOS default).
-//
-// Trees already in the store are never re-normalised: that would change
-// their ids. Two entries of one directory whose fold keys collide cannot
-// both exist on such a filesystem, so checkout refuses them there.
-
-/// How a backend compares names. `Default` is exact (byte-wise), the
-/// behaviour of Linux filesystems and of the in-memory backends.
+/// How a backend compares names. `Default` is exact (byte-wise), the behaviour of Linux filesystems and of the in-memory backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct NameFolding {
     /// `README` and `readme` name the same entry (APFS, HFS+, FAT, SMB…).
     pub case_insensitive: bool,
-    /// Canonically equivalent Unicode spellings (NFC `é` vs NFD `e` + U+0301)
-    /// name the same entry, and HFS+-ignorable code points (zero-width
-    /// joiners and similar) are ignored (APFS and HFS+).
+    /// Canonically equivalent Unicode spellings (NFC `é` vs NFD `e` + U+0301) name the same entry, and HFS+-ignorable code points (zero-width joiners and similar) are ignored (APFS and HFS+).
     pub unicode_insensitive: bool,
 }
 
@@ -172,8 +138,7 @@ impl NameFolding {
         self.case_insensitive || self.unicode_insensitive
     }
 
-    /// The key two names share exactly when this backend treats them as
-    /// the same entry. Exact backends return the name itself.
+    /// The key two names share exactly when this backend treats them as the same entry. Exact backends return the name itself.
     pub fn key<'a>(&self, name: &'a str) -> Cow<'a, str> {
         if !self.folds() || (name.is_ascii() && !(self.case_insensitive && name.bytes().any(|b| b.is_ascii_uppercase()))) {
             return Cow::Borrowed(name);
@@ -192,9 +157,7 @@ impl NameFolding {
         Cow::Owned(s)
     }
 
-    /// The spelling to record for a *new* name read from this backend: NFC
-    /// on normalisation-insensitive backends (so a repository made on macOS
-    /// holds the form Linux tools expect), unchanged otherwise.
+    /// The spelling to record for a *new* name read from this backend: NFC on normalisation-insensitive backends (so a repository made on macOS holds the form Linux tools expect), unchanged otherwise.
     pub fn record<'a>(&self, name: &'a str) -> Cow<'a, str> {
         if self.unicode_insensitive {
             nfc(name)
@@ -223,10 +186,7 @@ pub fn nfc(name: &str) -> Cow<'_, str> {
     }
 }
 
-/// Code points HFS+ ignores when comparing names (as Git's `is_hfs_dotgit`
-/// does): zero-width (non-)joiners, directional marks and embeddings, the
-/// deprecated format characters U+206A–U+206F, and the byte-order mark.
-/// `.v\u{200C}eil` is the metadata directory on HFS+.
+/// Code points HFS+ ignores when comparing names (as Git's `is_hfs_dotgit` does): zero-width (non-)joiners, directional marks and embeddings, the deprecated format characters U+206A–U+206F, and the byte-order mark. `.v\u{200C}eil` is the metadata directory on HFS+.
 pub fn is_hfs_ignorable(c: char) -> bool {
     matches!(c,
         '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}')
@@ -252,8 +212,6 @@ impl fmt::Debug for VPath {
 mod tests {
     use super::*;
 
-    /// The fast path for a path that is already normal gives what the
-    /// general one does, and leaves everything else to it.
     #[test]
     fn already_normal_paths_are_taken_as_they_are() {
         for s in ["a", "a/b", "d001/f001.txt", ".env", "..a/b..", "a.b/.c", "x/y/z/w"] {

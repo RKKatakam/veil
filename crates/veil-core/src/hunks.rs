@@ -1,25 +1,4 @@
-//! Diff hunks of one text file, and the file with a chosen subset of them
-//! applied: the pure logic under `vl split -i` and `vl squash -i`
-//! (`crate::selection` does the trees, sealing and audiences).
-//!
-//! **Hunks** are exactly the hunks `vl diff` shows (and `vl diff --json`
-//! lists, in the same order): `diffy`'s unified diff with three lines of
-//! context. A script can therefore read the numbers it selects from
-//! `vl diff -r REV --json`.
-//!
-//! **Blocks.** A hunk holds one or more runs of changed lines separated by
-//! unchanged ones (two edits closer than seven lines share a hunk). Each run
-//! is a [`Block`], the smallest unit that can be chosen: `s` in the picker
-//! splits a hunk into its blocks, as `git add -p` does, and a spec names
-//! block `M` of hunk `N` as `N.M`.
-//!
-//! **Applying** a set of blocks replaces, in the old text, the lines each
-//! chosen block removes by the lines it adds, and keeps every other line as
-//! it is, byte for byte (line breaks, `\r`, a last line without a break).
-//! Choosing every block gives the new text exactly, choosing none the old
-//! text, and the blocks a selection leaves out, applied on their own, are
-//! the rest of the change: [`apply`] of a set and of its complement are the
-//! two halves of a split.
+//! Diff hunks of one text file, and the file with a chosen subset of them applied: the pure logic under `vl split -i` and `vl squash -i` (`crate::selection` does the trees, sealing and audiences).
 
 use std::collections::BTreeSet;
 
@@ -42,20 +21,17 @@ impl LineKind {
     }
 }
 
-/// One line of a hunk, with its line break (none for a last line without
-/// one).
+/// One line of a hunk, with its line break (none for a last line without one).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub kind: LineKind,
     pub text: String,
 }
 
-/// A run of changed lines inside a hunk: the smallest unit a selection can
-/// take.
+/// A run of changed lines inside a hunk: the smallest unit a selection can take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    /// 0-based index, in the old text, of the first line it replaces (where
-    /// it inserts, if it removes nothing).
+    /// 0-based index, in the old text, of the first line it replaces (where it inserts, if it removes nothing).
     pub old_at: usize,
     /// How many old lines it removes.
     pub old_len: usize,
@@ -71,8 +47,7 @@ pub struct Block {
 /// One hunk, as `vl diff` shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk {
-    /// The `@@ -old_start,old_lines +new_start,new_lines @@` header
-    /// (1-based, as in a unified diff and in `vl diff --json`).
+    /// The `@@ -old_start,old_lines +new_start,new_lines @@` header (1-based, as in a unified diff and in `vl diff --json`).
     pub old_start: usize,
     pub old_lines: usize,
     pub new_start: usize,
@@ -107,17 +82,13 @@ impl TextDiff {
     }
 }
 
-/// The lines of `text`, each with its line break (`\n`, so `\r\n` keeps
-/// its `\r`); a last line without one is a line too. This is how `diffy`
-/// splits lines, so block positions index into it.
+/// The lines of `text`, each with its line break (`\n`, so `\r\n` keeps its `\r`); a last line without one is a line too. This is how `diffy` splits lines, so block positions index into it.
 pub fn lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
 
 /// The hunks from `old` to `new` (see the module documentation).
 pub fn diff_text(old: &str, new: &str) -> TextDiff {
-    // Bounded (BUG-484): past the work limit, one hunk replaces the
-    // differing middle.
     let mut scratch = String::new();
     let patch = crate::textmerge::create_patch(old, new, &mut scratch);
     let hunks = patch
@@ -125,8 +96,6 @@ pub fn diff_text(old: &str, new: &str) -> TextDiff {
         .iter()
         .map(|h| {
             let (or, nr) = (h.old_range(), h.new_range());
-            // diffy's ranges are 1-based, except that an empty range names
-            // the 0-based position it sits at.
             let mut old_idx = if !or.is_empty() { or.start() - 1 } else { or.start() };
             let mut new_idx = if !nr.is_empty() { nr.start() - 1 } else { nr.start() };
             let mut lines = Vec::with_capacity(h.lines().len());
@@ -181,9 +150,7 @@ pub fn diff_text(old: &str, new: &str) -> TextDiff {
     TextDiff { hunks }
 }
 
-/// The blocks of [`diff_text`] as positions only, `(old_at, old_len,
-/// new_at, new_len)`, 0-based, in order, without copying a line: what
-/// mapping lines from `old` to `new` needs (the server's PR anchors).
+/// The blocks of [`diff_text`] as positions only, `(old_at, old_len, new_at, new_len)`, 0-based, in order, without copying a line: what mapping lines from `old` to `new` needs (the server's PR anchors).
 pub fn blocks(old: &str, new: &str) -> Vec<(usize, usize, usize, usize)> {
     let mut scratch = String::new();
     let patch = crate::textmerge::create_patch(old, new, &mut scratch);
@@ -215,8 +182,7 @@ pub fn blocks(old: &str, new: &str) -> Vec<(usize, usize, usize, usize)> {
     out
 }
 
-/// `old` with the blocks `take` chooses applied (see the module
-/// documentation). `diff` must be [`diff_text`] of `old` and some new text.
+/// `old` with the blocks `take` chooses applied (see the module documentation). `diff` must be [`diff_text`] of `old` and some new text.
 pub fn apply(old: &str, diff: &TextDiff, take: impl Fn(BlockId) -> bool) -> String {
     let old_lines = lines(old);
     let mut out = String::with_capacity(old.len());
@@ -246,9 +212,7 @@ pub fn apply(old: &str, diff: &TextDiff, take: impl Fn(BlockId) -> bool) -> Stri
     out
 }
 
-/// The lines to show for block `b` of `hunk` on its own (`s` in the
-/// picker): the block with up to three lines of context on each side, and
-/// its `@@` header.
+/// The lines to show for block `b` of `hunk` on its own (`s` in the picker): the block with up to three lines of context on each side, and its `@@` header.
 pub fn block_view(hunk: &Hunk, b: usize) -> (String, &[Line]) {
     let block = &hunk.blocks[b];
     let ctx = |i: usize| hunk.lines.get(i).is_some_and(|l| l.kind == LineKind::Context);

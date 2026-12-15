@@ -11,7 +11,6 @@ pub const VERSION: &str = concat!(
     " (commit ",
     env!("VL_GIT_COMMIT"),
     ", repository format ",
-    // Kept in step with `veil_core::repo::REPO_FORMAT_VERSION` by a test.
     "10",
     ")"
 );
@@ -49,7 +48,6 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    // ---- setup ------------------------------------------------------------
     /// Create a repository in PATH (default: current directory).
     Init {
         /// Directory to create the repository in (created if missing).
@@ -181,7 +179,6 @@ pub enum Cmd {
     #[command(subcommand)]
     Pr(PrCmd),
 
-    // ---- inspecting -------------------------------------------------------
     /// Show working-copy changes, local-only files and conflicts.
     #[command(visible_alias = "st")]
     Status {
@@ -358,7 +355,6 @@ pub enum Cmd {
     #[command(subcommand)]
     Bisect(history::BisectCmd),
 
-    // ---- shaping history --------------------------------------------------
     /// Set the description of a change.
     Describe {
         /// Change to describe.
@@ -563,7 +559,6 @@ pub enum Cmd {
     #[command(subcommand)]
     Tag(TagCmd),
 
-    // ---- visibility ---------------------------------------------------------
     /// Encrypt matching secret files (.env, keys, ...) for a scope (default:
     /// team). Only secret files are ever encrypted; `vl access` decides who
     /// sees everything else.
@@ -622,7 +617,6 @@ pub enum Cmd {
     /// reverts it.
     Renormalize(attr_cmd::RenormalizeArgs),
 
-    // ---- secrets & identities ---------------------------------------------
     /// Encrypted secrets: the device-local vault, or a scope's team vault
     /// (`--scope`), sealed for the scope's members (it does not sync
     /// through the Veil server yet); and secret files shared from one
@@ -662,12 +656,10 @@ pub enum Cmd {
     #[command(subcommand)]
     Scope(ScopeCmd),
 
-    // ---- workspaces -------------------------------------------------------
     /// Virtual workspaces (replacing worktrees).
     #[command(subcommand, visible_alias = "ws")]
     Workspace(WsCmd),
 
-    // ---- operation log ----------------------------------------------------
     /// Inspect or restore the operation log.
     #[command(subcommand)]
     Op(OpCmd),
@@ -723,7 +715,6 @@ pub enum Cmd {
         params: Option<String>,
     },
 
-    // ---- sync -------------------------------------------------------------
     /// Manage remotes: the Veil server projects this repository syncs with.
     #[command(subcommand)]
     Remote(RemoteCmd),
@@ -842,7 +833,6 @@ pub enum Cmd {
     #[command(subcommand)]
     Hooks(hooks::HooksCmd),
 
-    // ---- maintenance ------------------------------------------------------
     /// Pack objects and delete those no retained operation can reach.
     ///
     /// Unreachable objects are deleted only once they have stayed unreachable

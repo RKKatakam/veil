@@ -1,7 +1,3 @@
-//! Privilege escalation is refused (brief S1 §5): `.veilpolicy` access
-//! edits by non-admins, group self-adds and managers' overreach, writes
-//! into folders without access, forced or deleting branch moves, and
-//! labels inside pushed snapshots used as authority.
 
 use serde_json::json;
 use veil_core::object::{Object, Visibility};
@@ -16,7 +12,6 @@ fn tip(hub: &TestHub, p: &Project) -> veil_core::ObjectId {
 fn only_admins_change_access_lines() {
     let hub = TestHub::start();
     let p = setup_project(&hub);
-    // devs may read and write .veilpolicy itself, but not change access.
     p.admin.ok(&p.dir, &["access", ".veilpolicy", "devs"]);
     p.admin.commit_main(&p.dir, "devs edit the policy file");
     p.admin.ok(&p.dir, &["push"]);
@@ -35,7 +30,6 @@ fn only_admins_change_access_lines() {
         p.dev.commit_main(&d, what);
         let out = p.dev.fails(&d, &["push"]);
         assert!(out.contains("only admins"), "{what}: {out}");
-        // Not on a side branch either.
         p.dev.ok(&d, &["tag", "set", "side", "-r", "main", "--force"]);
         let out = p.dev.fails(&d, &["push", "-t", "side"]);
         assert!(out.contains("only admins"), "{what} on a side branch: {out}");
@@ -45,11 +39,9 @@ fn only_admins_change_access_lines() {
         std::fs::write(d.join(".veilpolicy"), &policy).unwrap();
     }
     assert_eq!(tip(&hub, &p), before, "nothing landed");
-    // A line that is not an access line is theirs to edit.
     std::fs::write(d.join(".veilpolicy"), format!("{policy}*.log ignore\n")).unwrap();
     p.dev.commit_main(&d, "ignore logs");
     p.dev.ok(&d, &["push"]);
-    // And the access they tried to take is still not theirs.
     let api = hub.api();
     let got = api.post_json(Some(&p.dev.token()), &format!("/v1/projects/{}/history", p.name), &json!({"tips": [tip(&hub, &p).hex()]}));
     assert_no_marker(&[("history".into(), got.body)], &restricted_markers(), &p.dev.name);
@@ -72,8 +64,6 @@ fn group_self_adds_and_manager_overreach_are_refused() {
         let out = p.dev.fails(&d, &args);
         assert!(out.contains("only an admin"), "{args:?}: {out}");
     }
-    // A manager adds and removes other people, never themselves, and
-    // cannot choose managers or create groups.
     p.admin.ok(&p.dir, &["group", "manager", "finance", &p.carol.name]);
     let c = p.carol.dir("c");
     p.carol.ok(p.carol.home.path(), &["clone", &hub.url(&p.name), c.to_str().unwrap()]);
@@ -84,11 +74,8 @@ fn group_self_adds_and_manager_overreach_are_refused() {
     p.carol.fails(&c, &["group", "add", "security", &p.dev.name]);
     p.carol.ok(&c, &["group", "add", "finance", &p.dev.name]);
     p.carol.ok(&c, &["group", "remove", "finance", &p.dev.name]);
-    // Groups are listed only to their members, managers and admins.
     let list = p.dev.ok(&d, &["group", "list"]);
     assert!(list.contains("devs") && !list.contains("finance") && !list.contains("security"), "{list}");
-    // A name binds to the project's group before any person: someone who
-    // signs up under a group's name before the group exists gains nothing.
     let api = hub.api();
     let gname = unique("grp");
     let squat = veil_core::Identity::generate("squat");
@@ -125,7 +112,6 @@ fn writes_into_folders_without_access_are_refused() {
         who.ok(&d, &["new", "main"]);
         let _ = std::fs::remove_file(d.join(&path));
     }
-    // Read-only: finance reads the public src/ but may not write it.
     let f = p.fin.dir("c");
     p.fin.ok(p.fin.home.path(), &["clone", &hub.url(&p.name), f.to_str().unwrap()]);
     write_files(&f, &[("src/lib.rs", "changed")]);
@@ -133,7 +119,6 @@ fn writes_into_folders_without_access_are_refused() {
     let out = p.fin.fails(&f, &["push"]);
     assert!(out.contains("may not write 'src/lib.rs'"), "{out}");
     assert_eq!(tip(&hub, &p), before, "nothing landed");
-    // What they may write lands, and keeps what they cannot see.
     p.dev.ok(&d, &["new", "main"]);
     write_files(&d, &[("src/ok.rs", "fn ok() {}")]);
     p.dev.commit_main(&d, "dev writes src");
@@ -152,7 +137,6 @@ fn forced_and_deleting_branch_moves_need_an_admin() {
     let p = setup_project(&hub);
     let d = p.dev.dir("c");
     p.dev.ok(p.dev.home.path(), &["clone", &hub.url(&p.name), d.to_str().unwrap()]);
-    // Back to the first snapshot (before any access line existed).
     p.dev.ok(&d, &["tag", "set", "main", "-r", "main-", "--force"]);
     let out = p.dev.fails(&d, &["push", "--force"]);
     assert!(out.contains("only admins may force"), "{out}");
@@ -173,8 +157,6 @@ fn forced_and_deleting_branch_moves_need_an_admin() {
 fn labels_in_pushed_snapshots_are_never_authority() {
     let hub = TestHub::start();
     let p = setup_project(&hub);
-    // An admin's side branch with a permissive policy grants nothing: only
-    // the accepted policy (the default branch's) decides.
     p.admin.ok(&p.dir, &["new", "main"]);
     p.admin.ok(&p.dir, &["access", &format!("{BILL_DIR}/"), "devs"]);
     p.admin.ok(&p.dir, &["commit", "-m", "experiment"]);
@@ -192,9 +174,6 @@ fn labels_in_pushed_snapshots_are_never_authority() {
     p.dev.ok(p.dev.home.path(), &["clone", &hub.url(&p.name), d.to_str().unwrap()]);
     got.extend(everything_in(&d));
     assert_no_marker(&got, &[BILL_DIR, BILL_MARK], &p.dev.name);
-    // A crafted snapshot labelling a hidden folder's file as public, or as
-    // sealed for a scope the crafter holds, is still a write to a folder
-    // they cannot see.
     for vis in [Visibility::Public, Visibility::Cloaked { scope: "team".into() }] {
         let mut c = Craft::new(&api, &p.dev, &p.name, "main");
         c.set(&format!("{BILL_DIR}/acme/invoice.txt"), Object::Blob(b"overwritten".to_vec()), vis);
@@ -218,7 +197,6 @@ fn secrets_arrive_sealed_and_personal_keys_never() {
         c.set(&path, obj, vis);
         let r = c.push("main", "secret");
         if why.is_empty() {
-            // Not a secret name: an ordinary file of finance's folder.
             assert_eq!(r.status, 200, "{path}: {}", String::from_utf8_lossy(&r.body));
             continue;
         }

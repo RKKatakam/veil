@@ -1,4 +1,3 @@
-//! `vl fsck` against real on-disk repositories.
 
 use std::{
     path::{Path, PathBuf},
@@ -31,7 +30,6 @@ fn ok(home: &Path, cwd: &Path, args: &[&str]) -> String {
     text(&o)
 }
 
-/// Every loose object file of the repository.
 fn objects(repo: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for d in std::fs::read_dir(repo.join(".veil/objects")).unwrap() {
@@ -97,7 +95,6 @@ fn fsck_fails_on_a_missing_object_and_a_broken_op_head() {
     let f = objects(&repo).into_iter().next().unwrap();
     std::fs::remove_file(f).unwrap();
     std::fs::write(repo.join(".veil/op_head"), "garbage").unwrap();
-    // Ordinary commands cannot open the repository any more; fsck can.
     assert!(!vl(&home, &repo, &["status"]).status.success());
     let o = vl(&home, &repo, &["fsck", "--verbose"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));

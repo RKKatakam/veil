@@ -1,5 +1,3 @@
-//! Sign-in and sessions (`docs/HUB.md` §4.3): replays, forged signatures,
-//! signatures for another server, expired and unknown tokens.
 
 use std::time::Duration;
 
@@ -35,30 +33,22 @@ fn a_login_cannot_be_replayed_forged_or_relayed() {
     let ch = challenge(&api, &alice);
     let body = login_body(&api, &alice, &alice, &ch, &api.authority, Some(&name));
     assert_eq!(api.post_json(None, "/v1/auth/login", &body).status, 200);
-    // Replay: the challenge is gone.
     let r = api.post_json(None, "/v1/auth/login", &body);
     assert_eq!(r.status, 401, "{}", String::from_utf8_lossy(&r.body));
-    // Forged: signed by another key, claiming alice's.
     let mallory = Identity::generate("mallory");
     let ch = challenge(&api, &alice);
     let r = api.post_json(None, "/v1/auth/login", &login_body(&api, &alice, &mallory, &ch, &api.authority, None));
     assert_eq!(r.status, 401);
-    // Relayed: alice signed a challenge for another server's name.
     let ch = challenge(&api, &alice);
     let r = api.post_json(None, "/v1/auth/login", &login_body(&api, &alice, &alice, &ch, "evil.example:443", None));
     assert_eq!(r.status, 401);
-    // A challenge issued for one key is useless for another.
     let ch = challenge(&api, &alice);
     let r = api.post_json(None, "/v1/auth/login", &login_body(&api, &mallory, &mallory, &ch, &api.authority, Some("m")));
     assert_eq!(r.status, 401);
-    // Mallory's own identity, claiming alice's public identity, is refused.
     let ch = challenge(&api, &mallory);
     let mut b = login_body(&api, &mallory, &mallory, &ch, &api.authority, Some(&unique("m")));
     b["identity"] = json!(alice.public_id());
     assert_eq!(api.post_json(None, "/v1/auth/login", &b).status, 400);
-    // A taken name cannot be registered again by another key: the key
-    // becomes a pending device of that person, with no session, now or
-    // later, until one of their devices vouches for it (HUB.md §13.11).
     for _ in 0..2 {
         let ch = challenge(&api, &mallory);
         let r = api.post_json(None, "/v1/auth/login", &login_body(&api, &mallory, &mallory, &ch, &api.authority, Some(&name)));
@@ -69,7 +59,6 @@ fn a_login_cannot_be_replayed_forged_or_relayed() {
     let ch = challenge(&api, &mallory);
     let r = api.post_json(None, "/v1/auth/login", &login_body(&api, &mallory, &mallory, &ch, &api.authority, None));
     assert_eq!(r.status, 409);
-    // An unknown device without a name is not signed in.
     let stranger = Identity::generate("stranger");
     let ch = challenge(&api, &stranger);
     let r = api.post_json(None, "/v1/auth/login", &login_body(&api, &stranger, &stranger, &ch, &api.authority, None));
@@ -96,7 +85,6 @@ fn expired_and_unknown_tokens_are_refused_never_downgraded() {
     assert_eq!(r.status, 401, "an expired token is refused");
     let r = api.get(Some("not-a-token"), &format!("/v1/projects/{name}/tips"));
     assert_eq!(r.status, 401, "an unknown token is refused, not served as anyone");
-    // vl signs in again with the device key, without asking.
     write_files(&d, &[("b.txt", "b")]);
     p.commit_main(&d, "b");
     p.ok(&d, &["push"]);

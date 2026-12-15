@@ -1,5 +1,4 @@
-//! `vl secret … --scope S`, the team vault side of `vl run`, and the
-//! revocation report of `vl scope revoke` (see `veil_core::team_vault`).
+//! `vl secret … --scope S`, the team vault side of `vl run`, and the revocation report of `vl scope revoke` (see `veil_core::team_vault`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -155,10 +154,6 @@ pub fn rm(ctx: &mut Ctx, scope: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-// ---- vl run ------------------------------------------------------------------
-
-/// Where `vl run --remember` keeps this device's default scopes (never
-/// synced).
 const RUN_SCOPES: &str = ".veil/local/run-scopes.json";
 
 #[derive(Serialize, Deserialize)]
@@ -170,8 +165,6 @@ fn run_scopes_path() -> VPath {
     VPath::new(RUN_SCOPES).expect("valid path")
 }
 
-/// The scopes `vl run` loads by default on this device; `None` if none were
-/// chosen yet.
 fn remembered(ctx: &Ctx) -> Result<Option<Vec<String>>> {
     let Some(raw) = ctx.repo.backend().read_opt(&run_scopes_path())? else {
         return Ok(None);
@@ -180,8 +173,7 @@ fn remembered(ctx: &Ctx) -> Result<Option<Vec<String>>> {
     Ok(Some(r.scopes))
 }
 
-/// `vl run --remember`: make `scopes` (none: only the local vault) this
-/// device's default.
+/// `vl run --remember`: make `scopes` (none: only the local vault) this device's default.
 pub fn remember(ctx: &Ctx, scopes: &[String]) -> Result<()> {
     for s in scopes {
         check_scope(ctx.repo.keys(), s)?;
@@ -217,14 +209,7 @@ pub struct RunEnv {
     pub sizes: Vec<ScopeSize>,
 }
 
-/// The team-vault variables `vl run` sets: those of `scopes`, or by
-/// default of the scopes `vl run --remember` chose on this device (none
-/// until then, BUG-520: a member of any loaded scope chooses variables that
-/// a command sees next to every other loaded scope's secrets). A name two
-/// scopes set to different values is an error, unless `overridden` (the
-/// local vault) has it. Names that are not shell identifiers, or that
-/// decide what a command runs or loads ([`is_execution_variable`]), are
-/// never set from a team vault; they are skipped with a warning.
+/// The team-vault variables `vl run` sets: those of `scopes`, or by default of the scopes `vl run --remember` chose on this device (none until then, BUG-520: a member of any loaded scope chooses variables that a command sees next to every other loaded scope's secrets). A name two scopes set to different values is an error, unless `overridden` (the local vault) has it. Names that are not shell identifiers, or that decide what a command runs or loads ([`is_execution_variable`]), are never set from a team vault; they are skipped with a warning.
 pub fn run_env(
     ctx: &Ctx,
     scopes: &[String],
@@ -348,8 +333,7 @@ pub fn run_env(
     })
 }
 
-/// What `execve` will be handed: arguments and environment, as it counts
-/// them against `ARG_MAX` (each string, its NUL and its pointer).
+/// What `execve` will be handed: arguments and environment, as it counts them against `ARG_MAX` (each string, its NUL and its pointer).
 pub fn exec_size(command: &[String], env: &BTreeMap<OsString, OsString>) -> usize {
     let ptr = std::mem::size_of::<usize>();
     let args: usize = command.iter().map(|a| a.len() + 1 + ptr).sum();
@@ -364,13 +348,11 @@ pub fn arg_max() -> usize {
     if n > 0 {
         n as usize
     } else {
-        // POSIX's minimum `_POSIX_ARG_MAX`.
         4096
     }
 }
 
-/// BUG-523: the error when the command's arguments and environment are
-/// more than the system takes, naming what the team vaults add.
+/// BUG-523: the error when the command's arguments and environment are more than the system takes, naming what the team vaults add.
 pub fn too_big(total: usize, limit: usize, team: &RunEnv) -> anyhow::Error {
     let mut sizes: Vec<&ScopeSize> = team.sizes.iter().filter(|s| s.bytes > 0).collect();
     sizes.sort_by_key(|s| std::cmp::Reverse(s.bytes));

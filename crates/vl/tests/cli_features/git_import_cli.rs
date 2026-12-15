@@ -1,6 +1,3 @@
-//! End-to-end CLI tests for `vl import git` (one-shot migration, repeatable
-//! one-way pulls, `.gitignore` translation, `--branch`, `--no-tags`, `--push`,
-//! URL/bundle sources, and security refusals).
 
 use std::{path::Path, process::{Command, Output}};
 
@@ -55,15 +52,12 @@ fn cli_import_fresh_checks_out_translates_gitignore_and_passes_fsck() {
     )
     .unwrap();
     std::fs::write(src.join("README.md"), "hello from git\n").unwrap();
-    // Force-add a file matched by `.gitignore` (`tracked.log`) to confirm
-    // `.veilpolicy` translation never hides an already-tracked file.
     std::fs::write(src.join("tracked.log"), "kept\n").unwrap();
     std::fs::write(src.join(".env"), "API_KEY=from-git\n").unwrap();
     git(&src, &["add", "-f", ".gitignore", "README.md", "tracked.log", ".env"]);
     git(&src, &["commit", "-m", "initial import test"]);
     git(&src, &["tag", "-a", "v1.0", "-m", "first release"]);
 
-    // Import without explicit DEST: derives `my-project` in `out_parent`.
     let out_parent = env.dir("out");
     let out = env.vl("alice", &out_parent, &["import", "git", src.to_str().unwrap()]);
     assert!(
@@ -83,18 +77,14 @@ fn cli_import_fresh_checks_out_translates_gitignore_and_passes_fsck() {
     assert!(dst.join(".veil").is_dir());
     assert_eq!(std::fs::read_to_string(dst.join("README.md")).unwrap(), "hello from git\n");
     assert_eq!(std::fs::read_to_string(dst.join("tracked.log")).unwrap(), "kept\n");
-    // Shared secret `.env` was decrypted on checkout for the team admin.
     assert_eq!(std::fs::read_to_string(dst.join(".env")).unwrap(), "API_KEY=from-git\n");
 
-    // Verify generated `.veilpolicy` ignores `build/` and `*.log`? Wait: `*.log`
-    // matches `tracked.log` so `*.log` is safely skipped, while `build/` is added!
     let policy = std::fs::read_to_string(dst.join(".veilpolicy")).unwrap();
     assert!(policy.contains("build/ ignore"), "policy was:\n{policy}");
     assert!(!policy.contains("*.log ignore"), "must not ignore tracked.log:\n{policy}");
     assert!(!policy.contains("tracked.log ignore"), "must not ignore tracked.log:\n{policy}");
     assert!(policy.contains(".env                     cloak rule"), "policy was:\n{policy}");
 
-    // Untracked file under `build/` is ignored by `vl status`.
     std::fs::create_dir_all(dst.join("build")).unwrap();
     std::fs::write(dst.join("build/out.bin"), "ignored").unwrap();
     let st = env.vl("alice", &dst, &["status"]);
@@ -103,7 +93,6 @@ fn cli_import_fresh_checks_out_translates_gitignore_and_passes_fsck() {
     assert!(!st_out.contains("build/out.bin"), "build/out.bin should be ignored:\n{st_out}");
     assert!(!st_out.contains("D tracked.log"), "tracked.log must not look deleted:\n{st_out}");
 
-    // `vl log`, `vl tag list`, `vl fsck`, and `vl gc` all succeed cleanly.
     let log = env.vl("alice", &dst, &["log"]);
     assert!(log.status.success(), "log failed: {}", stderr_of(&log));
     assert!(stdout_of(&log).contains("initial import test"));
@@ -136,15 +125,12 @@ fn cli_repeatable_pull_undo_and_no_args_rerun() {
     let out1 = env.vl("alice", &env.root, &["import", "git", src.to_str().unwrap(), dst.to_str().unwrap()]);
     assert!(out1.status.success(), "first import failed: {}", stderr_of(&out1));
 
-    // Re-run with NO arguments inside the Veil repo: up to date.
     let noop = env.vl("alice", &dst, &["import", "git"]);
     assert!(noop.status.success(), "noop import failed: {}", stderr_of(&noop));
     assert!(stdout_of(&noop).contains("Already up to date"), "{}", stdout_of(&noop));
 
-    // Add a local edit in Veil working copy to prove repeatable import leaves it alone.
     std::fs::write(dst.join("local-work.txt"), "wip\n").unwrap();
 
-    // Add new commit and branch in Git.
     std::fs::write(src.join("f.txt"), "two\n").unwrap();
     git(&src, &["add", "."]);
     git(&src, &["commit", "-m", "commit two"]);
@@ -154,7 +140,6 @@ fn cli_repeatable_pull_undo_and_no_args_rerun() {
     git(&src, &["commit", "-m", "release commit"]);
     git(&src, &["checkout", "main"]);
 
-    // Re-run with NO arguments inside `dst`: pulls only the 2 new commits!
     let out2 = env.vl("alice", &dst, &["import", "git"]);
     assert!(out2.status.success(), "incremental import failed: {}", stderr_of(&out2));
     let s2 = stdout_of(&out2);
@@ -162,15 +147,12 @@ fn cli_repeatable_pull_undo_and_no_args_rerun() {
     assert!(s2.contains("main"), "{s2}");
     assert!(s2.contains("release-a"), "{s2}");
 
-    // Local Veil working copy file was untouched.
     assert_eq!(std::fs::read_to_string(dst.join("local-work.txt")).unwrap(), "wip\n");
 
-    // `vl cat -r main f.txt` shows the updated Git tip content.
     let cat = env.vl("alice", &dst, &["cat", "-r", "main", "f.txt"]);
     assert!(cat.status.success(), "cat failed: {}", stderr_of(&cat));
     assert_eq!(stdout_of(&cat), "two\n");
 
-    // `vl undo` reverts the incremental import atomically; re-running `vl import git` restores it!
     let undo = env.vl("alice", &dst, &["undo"]);
     assert!(undo.status.success(), "undo failed: {}", stderr_of(&undo));
     let tags_after_undo = env.vl("alice", &dst, &["tag", "list"]);
@@ -204,11 +186,9 @@ fn cli_branch_filter_no_tags_bundle_and_push_flag() {
     git(&src, &["commit", "-m", "other commit"]);
     git(&src, &["checkout", "main"]);
 
-    // Create a Git bundle and import from the bundle with `--branch main --no-tags`.
     let bundle = env.root.join("export.bundle");
     git(&src, &["bundle", "create", bundle.to_str().unwrap(), "--all"]);
 
-    // Prepare a test path remote (active via VEIL_TEST_PATH_REMOTES=1 in Env) to test `--push`.
     let remote_dir = env.root.join("remote-veil");
     veil_core::Repo::init_bare(std::sync::Arc::new(veil_core::DiskBackend::new(&remote_dir))).unwrap();
 
@@ -242,7 +222,6 @@ fn cli_branch_filter_no_tags_bundle_and_push_flag() {
     assert!(!tags_out.contains("other-branch"), "{tags_out}");
     assert!(!tags_out.contains("v0.1"), "{tags_out}");
 
-    // Clone the pushed remote into a fresh Veil repo to verify end-to-end transfer!
     let cloned = env.root.join("cloned-veil");
     let cl = env.vl(
         "alice",
@@ -257,16 +236,13 @@ fn cli_branch_filter_no_tags_bundle_and_push_flag() {
 fn cli_refuses_unsafe_sources_non_empty_dest_and_bad_push_url() {
     let env = Env::new();
 
-    // Refuse `ext::` remote helper injection.
     let ext = env.vl("alice", &env.root, &["import", "git", "ext::sh -c evil", "out-ext"]);
     assert!(!ext.status.success());
     assert!(stderr_of(&ext).contains("unsafe Git remote helper"), "{}", stderr_of(&ext));
 
-    // Refuse leading `-` source that could be mistaken for a git option.
     let dash = env.vl("alice", &env.root, &["import", "git", "--upload-pack=evil", "out-dash"]);
     assert!(!dash.status.success());
 
-    // Refuse non-empty destination directory that is not a Veil repository.
     let src = env.root.join("ok-git");
     init_git(&src);
     std::fs::write(src.join("x.txt"), "x\n").unwrap();
@@ -280,7 +256,6 @@ fn cli_refuses_unsafe_sources_non_empty_dest_and_bad_push_url() {
     assert!(stderr_of(&ne).contains("not an empty directory"), "{}", stderr_of(&ne));
     assert_eq!(std::fs::read_to_string(nonempty.join("keep.txt")).unwrap(), "do not clobber");
 
-    // Refuse invalid `--push` URL (without VEIL_TEST_PATH_REMOTES).
     let mut cmd = env.cmd(
         "alice",
         &env.root,
@@ -290,6 +265,5 @@ fn cli_refuses_unsafe_sources_non_empty_dest_and_bad_push_url() {
     let badpush = cmd.output().unwrap();
     assert!(!badpush.status.success());
     assert!(stderr_of(&badpush).contains("not a Veil server project"), "{}", stderr_of(&badpush));
-    // Destination directory must not be created when `--push` validation fails.
     assert!(!env.root.join("out-badpush").exists());
 }

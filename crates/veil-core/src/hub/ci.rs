@@ -1,20 +1,4 @@
-//! CI through the API and `main@tested` (`docs/HUB.md` §13.35;
-//! `docs/design/server/phase-4-agent-scale.md` §4.6, §4.7, §5.2):
-//!
-//! * CI runners authenticate with narrow CI runner sessions (`POST
-//!   /v1/sessions/ci`, or `POST /v1/sessions/agent` with `"runner": true`):
-//!   they read only what their grant allows (`only`) and write only check
-//!   results (`POST /v1/projects/{p}/checks`). They cannot push, create
-//!   changes, move branches or land anything.
-//! * Check results carry a state (`pending`, `pass`, `fail`, `error`), a
-//!   short summary, an optional URL and an optional bounded log. Because
-//!   summaries, URLs and logs may quote code from the paths the runner read,
-//!   a check result is shown only to viewers who can read every path the
-//!   runner's session could read.
-//! * `main@tested` (`GET /v1/projects/{p}/tested/{branch}`, and `<branch>@tested`
-//!   in revisions) points at the newest snapshot on the branch whose required
-//!   checks (`.veilrules`: `[branches.<name>] required_checks = [...]`) all
-//!   passed. It moves only forward along the branch's lineage.
+//! CI through the API and `main@tested` (`docs/HUB.md` §13.35; `docs/design/server/phase-4-agent-scale.md` §4.6, §4.7, §5.2):
 
 use serde::{Deserialize, Serialize};
 
@@ -85,8 +69,7 @@ pub struct CheckRequest {
     pub log: Option<String>,
 }
 
-/// One check result, as shown to a viewer who may see the snapshot and every
-/// path the runner's session could read.
+/// One check result, as shown to a viewer who may see the snapshot and every path the runner's session could read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     /// The snapshot in the reader's view.
@@ -117,15 +100,13 @@ pub struct TestedTip {
     pub snapshot: ObjectId,
 }
 
-/// `POST /v1/sessions/ci`: mint a narrow CI runner session from a person's
-/// session. It reads only what its grant allows and writes only check results.
+/// `POST /v1/sessions/ci`: mint a narrow CI runner session from a person's session. It reads only what its grant allows and writes only check results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CiSessionRequest {
     /// The project the runner tests.
     pub project: String,
-    /// Optional check name from `.veilrules` (`[checks.<name>]`): when given
-    /// and `only` is empty, the session is narrowed to that check's `paths`.
+    /// Optional check name from `.veilrules` (`[checks.<name>]`): when given and `only` is empty, the session is narrowed to that check's `paths`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
     /// Narrow the runner to these folders or files (from the project root).
@@ -139,8 +120,7 @@ pub struct CiSessionRequest {
     pub attribution: Option<Attribution>,
 }
 
-/// Validate a check name (`ci/test`, `build`, ...): 1..=128 ASCII letters,
-/// digits, `-`, `_`, `.`, `/`, no leading or trailing `/`, no `//` or `..`.
+/// Validate a check name (`ci/test`, `build`, ...): 1..=128 ASCII letters, digits, `-`, `_`, `.`, `/`, no leading or trailing `/`, no `//` or `..`.
 pub fn validate_check_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_CHECK_NAME {
         return Err(format!("a check name is 1 to {MAX_CHECK_NAME} characters"));
@@ -157,8 +137,7 @@ pub fn validate_check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate a check summary: at most [`MAX_SUMMARY_BYTES`] bytes and no
-/// control characters (so terminal escapes never reach `vl checks`).
+/// Validate a check summary: at most [`MAX_SUMMARY_BYTES`] bytes and no control characters (so terminal escapes never reach `vl checks`).
 pub fn validate_summary(summary: &str) -> Result<(), String> {
     if summary.len() > MAX_SUMMARY_BYTES {
         return Err(format!("a check summary is at most {MAX_SUMMARY_BYTES} bytes"));
@@ -169,8 +148,7 @@ pub fn validate_summary(summary: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate an optional check URL: `http://` or `https://`, at most
-/// [`MAX_URL_BYTES`] bytes, no control characters or spaces.
+/// Validate an optional check URL: `http://` or `https://`, at most [`MAX_URL_BYTES`] bytes, no control characters or spaces.
 pub fn validate_url(url: &str) -> Result<(), String> {
     if url.is_empty() || url.len() > MAX_URL_BYTES {
         return Err(format!("a check URL is 1 to {MAX_URL_BYTES} bytes"));

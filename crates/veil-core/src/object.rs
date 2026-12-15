@@ -1,39 +1,4 @@
 //! The object model stored in the CAS.
-//!
-//! Four object kinds, each encoded as `tag || payload` and addressed by the
-//! BLAKE3 hash of the whole encoding:
-//!
-//! * `Blob`     — raw file bytes.
-//! * `Tree`     — sorted directory listing ([`TreeEntry`]s). Only the
-//!   canonical encoding is accepted on decode (see [`Tree::validate`]):
-//!   entry names are valid path components, strictly sorted (hence
-//!   unique), and never the reserved `.veil`.
-//! * `Snapshot` — immutable node of the history DAG.
-//! * `Conflict` — an unresolved file conflict ([`Conflict`]): the versions
-//!   of a file that a merge could not combine, as jj records them (adds and
-//!   removes), each with its own visibility. Referenced by tree entries of
-//!   kind [`EntryKind::Conflict`] (repository format 4).
-//! * `Atag`     — an annotated (optionally signed) tag ([`crate::tag_object::Atag`],
-//!   `veil:atag`, repository format 5), named by `oplog::Tag::annotation`.
-//! * `Sealed`   — a [`crate::crypto::Envelope`] wrapping the encoding of any
-//!   other object. Sealed objects are self-describing: the envelope names the
-//!   scope whose key opens it. Two tags: `veil:seal` (XChaCha20-Poly1305,
-//!   formats 1–2) and `veil:sea2` (AES-SIV, format 3; see `docs/CRYPTO.md`).
-//!
-//! # Encodings and their evolution
-//!
-//! The first payload byte after the tag of a structured object (tree,
-//! snapshot) is its **encoding version**: `{` is the format-1 JSON
-//! encoding, `0x02` the binary tree encoding ([`TreeEncoding::Binary`]),
-//! and `0x03..=0x1F` are reserved for later versions. A reader that meets a
-//! reserved version, a reserved flag bit or an unknown `veil:xxxx` tag
-//! fails with [`VeilError::Unsupported`] ("needs a newer vl"), never with a
-//! silent misreading. There are no ignorable fields: anything a reader
-//! cannot represent exactly would be lost when it rewrites the object, so
-//! every addition is a new version. Every version is canonical (one logical
-//! object, one byte string), and the empty tree always uses the format-1
-//! encoding, so the universal root snapshot keeps its id forever. See
-//! `docs/FORMAT.md`.
 
 use serde::{Deserialize, Serialize};
 
@@ -51,31 +16,23 @@ pub const SNAPSHOT_SIG_CONTEXT: &str = "snapshot";
 const BLOB_TAG: &[u8] = b"veil:blob\n";
 const TREE_TAG: &[u8] = b"veil:tree\n";
 const SNAP_TAG: &[u8] = b"veil:snap\n";
-/// Conflict object (repository format 4).
 const CONF_TAG: &[u8] = b"veil:conf\n";
 /// Annotated tag object (repository format 5).
 pub(crate) const ATAG_TAG: &[u8] = b"veil:atag\n";
 const SEAL_TAG: &[u8] = b"veil:seal\n";
-/// Sealed object, AES-SIV envelope (repository format 3).
 const SEAL_AES_SIV_TAG: &[u8] = b"veil:sea2\n";
 
 /// Lowest repository format that may store `veil:sea2` (AES-SIV) objects.
 pub const AES_SIV_REPO_FORMAT: u32 = 3;
-/// Lowest repository format that may store conflict objects (`veil:conf`)
-/// and trees with conflict entries.
+/// Lowest repository format that may store conflict objects (`veil:conf`) and trees with conflict entries.
 pub const CONFLICT_REPO_FORMAT: u32 = 4;
-/// Lowest repository format that may store the format-5 additions:
-/// symlink tree entries (and conflict terms), annotated tag objects
-/// (`veil:atag`), `Tag::annotation` and `View::remote_release_tags`.
+/// Lowest repository format that may store the format-5 additions: symlink tree entries (and conflict terms), annotated tag objects (`veil:atag`), `Tag::annotation` and `View::remote_release_tags`.
 pub const GIT_PARITY_REPO_FORMAT: u32 = 5;
-/// Lowest repository format that may store snapshots with agent
-/// attribution (`Snapshot::agent`) or attempts (`Snapshot::abandoned`,
-/// `Snapshot::attempts`): `docs/FORMAT.md`, "Format 10".
+/// Lowest repository format that may store snapshots with agent attribution (`Snapshot::agent`) or attempts (`Snapshot::abandoned`, `Snapshot::attempts`): `docs/FORMAT.md`, "Format 10".
 pub const ATTRIBUTION_REPO_FORMAT: u32 = 10;
 /// First payload byte of the conflict object encoding.
 pub const ENCODING_CONFLICT: u8 = 0x04;
-/// Most removes (bases) a conflict object may hold: a conflict of more than
-/// this many sides is refused as hostile. Real conflicts have one or two.
+/// Most removes (bases) a conflict object may hold: a conflict of more than this many sides is refused as hostile. Real conflicts have one or two.
 pub const MAX_CONFLICT_REMOVES: usize = 64;
 
 /// First payload byte of the format-1 JSON encodings (trees and snapshots).
@@ -85,13 +42,10 @@ pub const ENCODING_BINARY_TREE: u8 = 0x02;
 /// Encoding version bytes reserved for later formats.
 pub const ENCODING_RESERVED: std::ops::RangeInclusive<u8> = 0x03..=0x1F;
 
-/// How tree objects are written. Reading accepts every encoding this build
-/// knows; which one is *written* is chosen by the repository format (see
-/// [`crate::repo::RepoConfig::format`] and [`crate::store::ObjectStore::set_format`]).
+/// How tree objects are written. Reading accepts every encoding this build knows; which one is *written* is chosen by the repository format (see [`crate::repo::RepoConfig::format`] and [`crate::store::ObjectStore::set_format`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TreeEncoding {
-    /// Format 1: `veil:tree\n{"entries":[…]}` exactly as `serde_json` writes
-    /// it. Always used for the empty tree.
+    /// Format 1: `veil:tree\n{"entries":[…]}` exactly as `serde_json` writes it. Always used for the empty tree.
     Json,
     /// Format 2: compact binary, see [`Tree::encode_binary`].
     Binary,
@@ -123,8 +77,6 @@ fn unsupported_encoding(kind: &str, v: u8) -> VeilError {
     ))
 }
 
-/// Does `tag` look like an object tag (`veil:` + 4 lowercase alphanumerics +
-/// newline)? Unknown ones are kinds introduced by a later format.
 fn tag_shaped(raw: &[u8]) -> Option<&str> {
     let t = raw.get(..10)?;
     (t.starts_with(b"veil:") && t[9] == b'\n' && t[5..9].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
@@ -136,13 +88,9 @@ fn tag_shaped(raw: &[u8]) -> Option<&str> {
 pub enum EntryKind {
     File,
     Dir,
-    /// An unresolved file conflict: `id` names a [`Conflict`] object. The
-    /// entry itself is always public, not executable, with no size;
-    /// repository format 4.
+    /// An unresolved file conflict: `id` names a [`Conflict`] object. The entry itself is always public, not executable, with no size; repository format 4.
     Conflict,
-    /// A symbolic link: `id` names the (plaintext or sealed) blob of the
-    /// link's target bytes, sealed like file content under the policy of
-    /// the link's own path. Never executable; repository format 5.
+    /// A symbolic link: `id` names the (plaintext or sealed) blob of the link's target bytes, sealed like file content under the policy of the link's own path. Never executable; repository format 5.
     Symlink,
 }
 
@@ -152,14 +100,12 @@ impl EntryKind {
         matches!(self, EntryKind::File | EntryKind::Conflict)
     }
 
-    /// A symlink (repository format 5): its object holds content (a
-    /// target) that is not a file's bytes.
+    /// A symlink (repository format 5): its object holds content (a target) that is not a file's bytes.
     pub fn is_special(self) -> bool {
         matches!(self, EntryKind::Symlink)
     }
 
-    /// A file or symlink: an entry whose `id` names a blob (or its sealed
-    /// form), sealed, withheld and published by the same rules.
+    /// A file or symlink: an entry whose `id` names a blob (or its sealed form), sealed, withheld and published by the same rules.
     pub fn holds_blob(self) -> bool {
         matches!(self, EntryKind::File | EntryKind::Symlink)
     }
@@ -174,9 +120,7 @@ impl EntryKind {
         }
     }
 
-    /// The error for reading a format-5 entry where this build does not
-    /// support it yet (checkout, the builder, …). The
-    /// entry itself is kept: merges, diffs, gc, fsck and sync carry it.
+    /// The error for reading a format-5 entry where this build does not support it yet (checkout, the builder, …). The entry itself is kept: merges, diffs, gc, fsck and sync carry it.
     pub fn not_supported_yet(self, path: &str) -> VeilError {
         VeilError::Unsupported(format!(
             "{path:?} is a {} entry, which vl {} cannot check out or record yet",
@@ -186,8 +130,7 @@ impl EntryKind {
     }
 }
 
-/// The kind of one version of a file in a [`Conflict`] (repository format 5
-/// adds links: a link/file or link/link conflict).
+/// The kind of one version of a file in a [`Conflict`] (repository format 5 adds links: a link/file or link/link conflict).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TermKind {
@@ -201,8 +144,7 @@ impl TermKind {
         *self == TermKind::File
     }
 
-    /// The term kind of an entry kind (`None` for directories and
-    /// conflicts, which are never terms).
+    /// The term kind of an entry kind (`None` for directories and conflicts, which are never terms).
     pub fn of(kind: EntryKind) -> Option<TermKind> {
         match kind {
             EntryKind::File => Some(TermKind::File),
@@ -227,9 +169,7 @@ pub enum Visibility {
     /// Plaintext, synchronised everywhere.
     #[default]
     Public,
-    /// A secret file (`.env`, keys and similar), encrypted under a scope
-    /// key; plaintext only for scope members. Only secret files are ever
-    /// encrypted (`docs/VISIBILITY.md`), and never a directory.
+    /// A secret file (`.env`, keys and similar), encrypted under a scope key; plaintext only for scope members. Only secret files are ever encrypted (`docs/VISIBILITY.md`), and never a directory.
     Cloaked { scope: String },
 }
 
@@ -302,20 +242,17 @@ impl TreeEntry {
         }
     }
 
-    /// A conflict entry carries nothing but its name and object id.
     fn conflict_fields_valid(&self) -> bool {
         self.kind != EntryKind::Conflict
             || (self.size == 0 && !self.executable && self.visibility.is_public())
     }
 
-    /// A symlink is never executable.
     fn special_fields_valid(&self) -> bool {
         !self.kind.is_special() || !self.executable
     }
 }
 
-/// One version of a file in a [`Conflict`]: what a tree entry of kind
-/// [`EntryKind::File`] holds, without the name.
+/// One version of a file in a [`Conflict`]: what a tree entry of kind [`EntryKind::File`] holds, without the name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConflictTerm {
     /// File (the default, omitted) or symlink (format 5).
@@ -331,8 +268,7 @@ pub struct ConflictTerm {
 }
 
 impl ConflictTerm {
-    /// The term of a file or symlink entry (a directory or
-    /// conflict entry is never a term; callers check, and get a file term).
+    /// The term of a file or symlink entry (a directory or conflict entry is never a term; callers check, and get a file term).
     pub fn of(e: &TreeEntry) -> ConflictTerm {
         debug_assert!(TermKind::of(e.kind).is_some(), "{:?} is not a conflict term", e.kind);
         ConflictTerm {
@@ -344,8 +280,7 @@ impl ConflictTerm {
         }
     }
 
-    /// The entry `name` holding this term (a file, or in format 5 a
-    /// symlink).
+    /// The entry `name` holding this term (a file, or in format 5 a symlink).
     pub fn entry(&self, name: &str) -> TreeEntry {
         TreeEntry {
             name: name.to_string(),
@@ -363,19 +298,7 @@ impl ConflictTerm {
     }
 }
 
-/// An unresolved conflict between versions of one file, recorded as data
-/// rather than as markers in the file (repository format 4).
-///
-/// As in Jujutsu, a conflict is an alternating sum: `adds[0] - removes[0] +
-/// adds[1] - removes[1] + … + adds[n]`. A three-way merge of `base`, `ours`
-/// and `theirs` that did not resolve is `adds = [ours, theirs]`, `removes =
-/// [base]`. `None` is an absent file (added on one side only, or deleted).
-/// Each term keeps the visibility it had: a conflict never moves content to
-/// another audience, and a public conflict may name a sealed term that
-/// readers without its key cannot open (they see it redacted).
-///
-/// Invariant: `adds.len() == removes.len() + 1`, at least two adds and at
-/// most [`MAX_CONFLICT_REMOVES`] removes.
+/// An unresolved conflict between versions of one file, recorded as data rather than as markers in the file (repository format 4).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Conflict {
     pub adds: Vec<Option<ConflictTerm>>,
@@ -409,8 +332,7 @@ impl Conflict {
         self.interleaved().flatten().any(|t| t.kind != TermKind::File)
     }
 
-    /// Every term, adds and removes interleaved as stored: `add0, remove0,
-    /// add1, …, addN`.
+    /// Every term, adds and removes interleaved as stored: `add0, remove0, add1, …, addN`.
     pub fn interleaved(&self) -> impl Iterator<Item = &Option<ConflictTerm>> {
         let n = self.removes.len();
         (0..=2 * n).map(move |i| if i % 2 == 0 { &self.adds[i / 2] } else { &self.removes[i / 2] })
@@ -463,8 +385,7 @@ impl Conflict {
         out
     }
 
-    /// Decode a payload written by [`Conflict::encode_payload`]; accepts
-    /// exactly those bytes (canonical without re-encoding).
+    /// Decode a payload written by [`Conflict::encode_payload`]; accepts exactly those bytes (canonical without re-encoding).
     pub fn decode_payload(payload: &[u8]) -> Result<Conflict> {
         let mut r = BinReader { b: payload, at: 0 };
         let corrupt = |e: VeilError| match e {
@@ -551,17 +472,10 @@ impl Conflict {
     }
 }
 
-/// Directory name reserved for repository metadata. Like Git's `.git`, it
-/// is refused as a tree entry name at every depth, in every spelling that
-/// names the same directory on a macOS filesystem: any ASCII case (`.VEIL`)
-/// and with HFS+-ignorable code points inserted anywhere (`.v\u{200C}eil`),
-/// as Git's `is_hfs_dotgit` does.
+/// Directory name reserved for repository metadata. Like Git's `.git`, it is refused as a tree entry name at every depth, in every spelling that names the same directory on a macOS filesystem: any ASCII case (`.VEIL`) and with HFS+-ignorable code points inserted anywhere (`.v\u{200C}eil`), as Git's `is_hfs_dotgit` does.
 pub const RESERVED_NAME: &str = ".veil";
 
 /// Is `name` an alias of the reserved metadata directory name?
-///
-/// No other spellings need catching: no non-ASCII character case-folds or
-/// canonically decomposes to `.`, `v`, `e`, `i` or `l`.
 pub fn is_reserved_name(name: &str) -> bool {
     if name.is_ascii() {
         return name.eq_ignore_ascii_case(RESERVED_NAME);
@@ -573,8 +487,7 @@ pub fn is_reserved_name(name: &str) -> bool {
         && folded.next().is_none()
 }
 
-/// Check that `name` is a single, safe path component for a tree entry: not
-/// empty, not `.` or `..`, no `/` or NUL, and not [`RESERVED_NAME`].
+/// Check that `name` is a single, safe path component for a tree entry: not empty, not `.` or `..`, no `/` or NUL, and not [`RESERVED_NAME`].
 pub fn validate_entry_name(name: &str) -> Result<()> {
     let why = if name.is_empty() {
         "empty name"
@@ -643,10 +556,7 @@ impl Tree {
         self.entries.iter().any(|e| e.kind.is_special())
     }
 
-    /// Structural validity: every name passes [`validate_entry_name`] and
-    /// the entries are strictly sorted by name (so no duplicates). Lookups
-    /// use binary search, so an unsorted tree would show different files to
-    /// `walk_files` and to `lookup`/`diff_trees`/checkout.
+    /// Structural validity: every name passes [`validate_entry_name`] and the entries are strictly sorted by name (so no duplicates). Lookups use binary search, so an unsorted tree would show different files to `walk_files` and to `lookup`/`diff_trees`/checkout.
     pub fn validate(&self) -> Result<()> {
         let mut prev: Option<&str> = None;
         for e in &self.entries {
@@ -663,8 +573,6 @@ impl Tree {
                     format!("{} entry {:?} is executable", e.kind.name(), truncate_for_error(&e.name)),
                 ));
             }
-            // Only secret files are sealed: a sealed directory (a cloaked
-            // folder of an older vl) is refused.
             if e.kind == EntryKind::Dir && !e.visibility.is_public() {
                 return Err(removed_encryption(&format!("directory {:?} is encrypted", truncate_for_error(&e.name))));
             }
@@ -686,27 +594,6 @@ impl Tree {
     }
 }
 
-// ---- binary tree encoding (format 2) --------------------------------------
-//
-//   tree    = 0x02 | count uvarint (>= 1) | entry{count}
-//   entry   = name_len uvarint | name (UTF-8) | flags u8 | id [32]
-//             | size uvarint            if flags & SIZE  (and then size != 0)
-//             | label_len uvarint | label (UTF-8)  if tier != public
-//   flags   = bit 0 DIR, bit 1 EXECUTABLE, bit 2 SIZE, bit 3 reserved (a
-//             fallback version before format 8, refused since),
-//             bits 4-5 tier (0 public, 1 cloaked: a secret file, 2 reserved:
-//             embargoed before format 8, refused since, 3 reserved),
-//             bit 6 CONFLICT (format 4: `id` names a conflict object; every
-//             other bit clear), bit 7 KIND (format 5: a `kind` byte follows
-//             the flags, 1 symlink; 2 is reserved, never reused; DIR,
-//             EXECUTABLE and CONFLICT clear)
-//   entry  += kind u8 (right after flags)  if flags & KIND
-//
-// `uvarint` is unsigned LEB128 in its shortest form. Canonical by
-// construction: every field has exactly one representation, defaults are
-// omitted (flag clear) and never written explicitly, entries are strictly
-// sorted, and nothing may follow the last entry.
-
 const F_DIR: u8 = 1 << 0;
 const F_EXEC: u8 = 1 << 1;
 const F_SIZE: u8 = 1 << 2;
@@ -714,17 +601,12 @@ const F_FALLBACK: u8 = 1 << 3;
 const TIER_SHIFT: u8 = 4;
 const TIER_MASK: u8 = 0b11 << TIER_SHIFT;
 const F_CONFLICT: u8 = 1 << 6;
-/// Format 5: a kind byte follows the flags.
 const F_KIND: u8 = 1 << 7;
-/// Kind bytes after `F_KIND` (every other value is `Unsupported`; 2 is
-/// reserved and never reused, see `docs/FORMAT.md`).
 const KIND_SYMLINK: u8 = 1;
-// Conflict term flags (see `Conflict::encode_payload`).
 const C_PRESENT: u8 = 1 << 0;
 const C_EXEC: u8 = 1 << 1;
 const C_SIZE: u8 = 1 << 2;
 const C_FALLBACK: u8 = 1 << 3;
-/// Bits 6–7 of a conflict term's flags: its kind (format 5).
 const C_KIND_SHIFT: u8 = 6;
 const C_KIND_MASK: u8 = 0b11 << C_KIND_SHIFT;
 
@@ -737,7 +619,6 @@ fn term_kind_bits(k: TermKind) -> u8 {
 const TIER_PUBLIC: u8 = 0;
 const TIER_CLOAKED: u8 = 1;
 const TIER_EMBARGOED: u8 = 2;
-/// Smallest possible encoded entry: 1-byte name length, 1-byte name, flags, id.
 const MIN_ENTRY_LEN: usize = 1 + 1 + 1 + 32;
 
 fn tier_of(v: &Visibility) -> (u8, Option<&String>) {
@@ -747,9 +628,7 @@ fn tier_of(v: &Visibility) -> (u8, Option<&String>) {
     }
 }
 
-/// Content that only a removed feature wrote: an embargoed entry or a
-/// fallback version (encrypted embargoes), or a sealed directory (cloaked
-/// folders). Only secret files are encrypted since format 8.
+/// Content that only a removed feature wrote: an embargoed entry or a fallback version (encrypted embargoes), or a sealed directory (cloaked folders). Only secret files are encrypted since format 8.
 pub fn removed_encryption(what: &str) -> VeilError {
     VeilError::Unsupported(format!(
         "{what}: encryption of anything but secret files was removed from vl (format 8); `vl upgrade` lists what still holds it"
@@ -785,7 +664,6 @@ impl<'a> BinReader<'a> {
         Ok(self.take(1)?[0])
     }
 
-    /// Unsigned LEB128, shortest form only.
     fn uvarint(&mut self) -> Result<u64> {
         let mut v: u64 = 0;
         for i in 0..10 {
@@ -821,9 +699,7 @@ impl<'a> BinReader<'a> {
 }
 
 impl Tree {
-    /// The binary (format-2) payload, without the object tag: version byte
-    /// `0x02`, then the entries as stored. Callers encode only valid,
-    /// non-empty trees; the empty tree is always JSON (see [`Object::encode_with`]).
+    /// The binary (format-2) payload, without the object tag: version byte `0x02`, then the entries as stored. Callers encode only valid, non-empty trees; the empty tree is always JSON (see [`Object::encode_with`]).
     pub fn encode_binary(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + self.entries.len() * 48);
         out.push(ENCODING_BINARY_TREE);
@@ -870,9 +746,7 @@ impl Tree {
         out
     }
 
-    /// Decode a binary (format-2) payload (starting at the version byte).
-    /// Accepts exactly the bytes [`Tree::encode_binary`] writes for a valid
-    /// tree, so decoding is canonical without re-encoding.
+    /// Decode a binary (format-2) payload (starting at the version byte). Accepts exactly the bytes [`Tree::encode_binary`] writes for a valid tree, so decoding is canonical without re-encoding.
     pub fn decode_binary(payload: &[u8]) -> Result<Tree> {
         let mut r = BinReader { b: payload, at: 0 };
         if r.byte()? != ENCODING_BINARY_TREE {
@@ -972,10 +846,7 @@ impl Tree {
     }
 }
 
-/// A description or message: always plain text (only secret files are
-/// ever encrypted, `docs/VISIBILITY.md`). One variant, encoded as
-/// `{"plain": …}` as before, so existing snapshot ids are unchanged; the
-/// sealed variant of formats 7 and earlier is refused on decoding.
+/// A description or message: always plain text (only secret files are ever encrypted, `docs/VISIBILITY.md`). One variant, encoded as `{"plain": …}` as before, so existing snapshot ids are unchanged; the sealed variant of formats 7 and earlier is refused on decoding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Text {
@@ -1007,29 +878,23 @@ pub const MAX_TASK: usize = 4096;
 /// Longest run id, in bytes.
 pub const MAX_RUN: usize = 64;
 
-/// Who produced a snapshot's content (`Snapshot::agent`, format 10;
-/// `docs/design/scale/7-agent-attribution.md`). Plain text, never
-/// encrypted: it is seen by exactly the people who see the change.
+/// Who produced a snapshot's content (`Snapshot::agent`, format 10; `docs/design/scale/7-agent-attribution.md`). Plain text, never encrypted: it is seen by exactly the people who see the change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attribution {
-    /// The agent, e.g. `claude-code/2.3 opus-5.5`: 1 to [`MAX_AGENT`]
-    /// printable characters.
+    /// The agent, e.g. `claude-code/2.3 opus-5.5`: 1 to [`MAX_AGENT`] printable characters.
     pub agent: String,
     /// A task id or title, at most [`MAX_TASK`] bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
-    /// A reference to the prompt (a URL, a transcript id, a digest), at
-    /// most [`MAX_TASK`] bytes.
+    /// A reference to the prompt (a URL, a transcript id, a digest), at most [`MAX_TASK`] bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    /// The harness's run or session id: `[A-Za-z0-9._:-]`, at most
-    /// [`MAX_RUN`] bytes.
+    /// The harness's run or session id: `[A-Za-z0-9._:-]`, at most [`MAX_RUN`] bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
 }
 
-/// Text that is safe to print: no control character but newline and tab.
 fn printable_text(s: &str, what: &str, max: usize) -> std::result::Result<(), String> {
     if s.len() > max {
         return Err(format!("{what} is longer than {max} bytes"));
@@ -1040,8 +905,7 @@ fn printable_text(s: &str, what: &str, max: usize) -> std::result::Result<(), St
     Ok(())
 }
 
-/// The checks of an attempt's reason: 1 to [`MAX_REASON`] bytes of
-/// printable text.
+/// The checks of an attempt's reason: 1 to [`MAX_REASON`] bytes of printable text.
 pub fn validate_reason(reason: &str) -> std::result::Result<(), String> {
     if reason.trim().is_empty() {
         return Err("an attempt's reason is empty".into());
@@ -1105,39 +969,22 @@ pub struct Snapshot {
     /// Embargo introduced by this (merge) snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embargo: Option<String>,
-    /// Who produced this change's content: an agent, its task, a reference
-    /// to its prompt and its run (format 10). Plain text, seen by exactly
-    /// the people who see the change, and covered by `signature`: the
-    /// signer's claim. Set only by the `vl` that records the snapshot, from
-    /// its own arguments and environment, or by the server from an agent
-    /// session's record for a commit through the API.
+    /// Who produced this change's content: an agent, its task, a reference to its prompt and its run (format 10). Plain text, seen by exactly the people who see the change, and covered by `signature`: the signer's claim. Set only by the `vl` that records the snapshot, from its own arguments and environment, or by the server from an agent session's record for a commit through the API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Attribution>,
-    /// Set on a recorded dead end (format 10): this version of the change
-    /// was abandoned, for this reason (`vl attempt drop`). An abandoned
-    /// snapshot is never a parent, never a branch's tip and never lands;
-    /// it lives only in a later version's `attempts`.
+    /// Set on a recorded dead end (format 10): this version of the change was abandoned, for this reason (`vl attempt drop`). An abandoned snapshot is never a parent, never a branch's tip and never lands; it lives only in a later version's `attempts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abandoned: Option<String>,
-    /// The change's recorded dead ends (format 10): abandoned snapshots of
-    /// this change, oldest first, at most [`MAX_ATTEMPTS`]. Strong
-    /// references (kept, pushed and projected with the snapshot), never
-    /// ancestry.
+    /// The change's recorded dead ends (format 10): abandoned snapshots of this change, oldest first, at most [`MAX_ATTEMPTS`]. Strong references (kept, pushed and projected with the snapshot), never ancestry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<ObjectId>,
-    /// Ed25519 signature of whoever *produced this exact snapshot* (the
-    /// signer), over [`Snapshot::unsigned_id`]. The signer may differ from
-    /// `author`: an automatic rebase of Alice's change by Bob yields a
-    /// snapshot signed by Bob whose `predecessors` names Alice's original.
-    /// Because the signature is part of the encoding, the snapshot id
-    /// commits to it: stripping or swapping a signature changes the id.
+    /// Ed25519 signature of whoever *produced this exact snapshot* (the signer), over [`Snapshot::unsigned_id`]. The signer may differ from `author`: an automatic rebase of Alice's change by Bob yields a snapshot signed by Bob whose `predecessors` names Alice's original. Because the signature is part of the encoding, the snapshot id commits to it: stripping or swapping a signature changes the id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<Signature>,
 }
 
 impl Snapshot {
-    /// The universal root: every repository shares the same root id, so
-    /// unrelated repositories can still exchange history.
+    /// The universal root: every repository shares the same root id, so unrelated repositories can still exchange history.
     pub fn root(empty_tree: ObjectId) -> Snapshot {
         Snapshot {
             parents: vec![],
@@ -1161,11 +1008,7 @@ impl Snapshot {
         self.agent.is_some() || self.abandoned.is_some() || !self.attempts.is_empty()
     }
 
-    /// Refuse what no honest writer makes: hostile or overlong
-    /// attribution, an overlong or empty reason, too many attempts, an
-    /// abandoned snapshot that has attempts of its own, an attempt named
-    /// twice. Run on every decode: the snapshot is then `Corrupt`, as a
-    /// hostile tree name makes a tree.
+    /// Refuse what no honest writer makes: hostile or overlong attribution, an overlong or empty reason, too many attempts, an abandoned snapshot that has attempts of its own, an attempt named twice. Run on every decode: the snapshot is then `Corrupt`, as a hostile tree name makes a tree.
     pub fn validate_format_10(&self) -> Result<()> {
         let corrupt = |m: String| VeilError::Corrupt("snapshot".into(), m);
         if let Some(a) = &self.agent {
@@ -1187,9 +1030,7 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Id this snapshot would have without its signature. This is the value
-    /// that is signed, so a signature commits to every other field (parents,
-    /// tree, change id, author, description, ...).
+    /// Id this snapshot would have without its signature. This is the value that is signed, so a signature commits to every other field (parents, tree, change id, author, description, ...).
     pub fn unsigned_id(&self) -> ObjectId {
         if self.signature.is_none() {
             return ObjectId::hash(&Object::Snapshot(self.clone()).encode());
@@ -1206,15 +1047,13 @@ impl Snapshot {
         self.signature = Some(Signature::create(identity, SNAPSHOT_SIG_CONTEXT, &id.0));
     }
 
-    /// `None` if unsigned, otherwise whether the signature is
-    /// cryptographically valid (says nothing about who the key belongs to).
+    /// `None` if unsigned, otherwise whether the signature is cryptographically valid (says nothing about who the key belongs to).
     pub fn signature_valid(&self) -> Option<bool> {
         let sig = self.signature.as_ref()?;
         Some(sig.verify(SNAPSHOT_SIG_CONTEXT, &self.unsigned_id().0))
     }
 }
 
-// Snapshots are decoded transiently; boxing them is not worth the churn.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Object {
@@ -1228,18 +1067,12 @@ pub enum Object {
 }
 
 impl Object {
-    /// The format-1 encoding (JSON trees). Kept for compatibility: objects
-    /// are *stored* in the repository's format, so use
-    /// [`crate::store::ObjectStore::encode`] (or [`Object::encode_with`]) to
-    /// compute the id a tree will have in a given repository. Blobs,
-    /// snapshots and sealed objects encode the same way in every format.
+    /// The format-1 encoding (JSON trees). Kept for compatibility: objects are *stored* in the repository's format, so use [`crate::store::ObjectStore::encode`] (or [`Object::encode_with`]) to compute the id a tree will have in a given repository. Blobs, snapshots and sealed objects encode the same way in every format.
     pub fn encode(&self) -> Vec<u8> {
         self.encode_with(TreeEncoding::Json)
     }
 
-    /// Encode with trees in `trees` encoding. The empty tree is always
-    /// format 1 (it is part of the universal root snapshot, whose id must
-    /// never change).
+    /// Encode with trees in `trees` encoding. The empty tree is always format 1 (it is part of the universal root snapshot, whose id must never change).
     pub fn encode_with(&self, trees: TreeEncoding) -> Vec<u8> {
         let (tag, body): (&[u8], Vec<u8>) = match self {
             Object::Blob(b) => (BLOB_TAG, b.clone()),
@@ -1262,10 +1095,6 @@ impl Object {
         if let Some(b) = raw.strip_prefix(BLOB_TAG) {
             Ok(Object::Blob(b.to_vec()))
         } else if let Some(b) = raw.strip_prefix(TREE_TAG) {
-            // Trees come from remotes and from `.veil/`: both are hostile.
-            // Only the canonical form is accepted, so that every reader
-            // (listing, lookup, diff, checkout) sees the same entries and
-            // one logical tree has exactly one id per encoding.
             match b.first() {
                 Some(&ENCODING_JSON) => {
                     let t: Tree = serde_json::from_slice(b)?;
@@ -1282,8 +1111,6 @@ impl Object {
         } else if let Some(b) = raw.strip_prefix(SNAP_TAG) {
             match b.first() {
                 Some(&ENCODING_JSON) => {
-                    // Canonical too: otherwise one signed snapshot could be
-                    // re-encoded under many ids, all with a valid signature.
                     let s: Snapshot = serde_json::from_slice(b)?;
                     if serde_json::to_vec(&s)? != b {
                         return Err(corrupt("snapshot is not in canonical encoding"));
@@ -1322,8 +1149,7 @@ impl Object {
         }
     }
 
-    /// Decode a snapshot from `raw` when `raw` has already been verified on
-    /// write (skipping the redundant `serde_json::to_vec` canonical re-encode).
+    /// Decode a snapshot from `raw` when `raw` has already been verified on write (skipping the redundant `serde_json::to_vec` canonical re-encode).
     pub fn decode_snapshot_trusted(raw: &[u8]) -> Result<Snapshot> {
         let Some(b) = raw.strip_prefix(SNAP_TAG) else {
             return match Object::decode(raw)? {
@@ -1336,8 +1162,7 @@ impl Object {
         Ok(s)
     }
 
-    /// Encoding of a raw tree object, `None` if `raw` is not a tree in an
-    /// encoding this build knows.
+    /// Encoding of a raw tree object, `None` if `raw` is not a tree in an encoding this build knows.
     pub fn tree_encoding(raw: &[u8]) -> Option<TreeEncoding> {
         match *raw.strip_prefix(TREE_TAG)?.first()? {
             ENCODING_JSON => Some(TreeEncoding::Json),
@@ -1346,15 +1171,9 @@ impl Object {
         }
     }
 
-    /// Lowest repository format whose readers can read the raw object
-    /// (binary trees: 2; AES-SIV sealed objects: 3; conflict objects and
-    /// trees holding a conflict entry: 4; trees holding a symlink,
-    /// conflicts with such a term, and annotated tags: 5;
-    /// everything else: 1).
+    /// Lowest repository format whose readers can read the raw object (binary trees: 2; AES-SIV sealed objects: 3; conflict objects and trees holding a conflict entry: 4; trees holding a symlink, conflicts with such a term, and annotated tags: 5; everything else: 1).
     pub fn min_repo_format(raw: &[u8]) -> u32 {
         if let Some(enc) = Object::tree_encoding(raw) {
-            // Only a tree that decodes can hold a conflict or special
-            // entry; anything else is refused when it is read.
             match Object::decode(raw) {
                 Ok(Object::Tree(t)) if t.has_special_entries() => GIT_PARITY_REPO_FORMAT,
                 Ok(Object::Tree(t)) if t.has_conflicts() => CONFLICT_REPO_FORMAT,
@@ -1394,15 +1213,12 @@ impl Object {
             .and_then(Envelope::peek_scope)
     }
 
-    /// [`Object::sealed_scope`] of the object whose encoding starts with
-    /// `head` (`whole`: `head` is all of it): `Some(None)` for a plaintext
-    /// object, `None` when `head` is too short to tell.
+    /// [`Object::sealed_scope`] of the object whose encoding starts with `head` (`whole`: `head` is all of it): `Some(None)` for a plaintext object, `None` when `head` is too short to tell.
     pub fn sealed_scope_of_head(head: &[u8], whole: bool) -> Option<Option<String>> {
         if whole {
             return Some(Self::sealed_scope(head));
         }
         match head.strip_prefix(SEAL_TAG).or_else(|| head.strip_prefix(SEAL_AES_SIV_TAG)) {
-            // An envelope starts with its scope: two bytes of length, then the name.
             Some(env) => (env.len() >= 2 && env.len() - 2 >= u16::from_be_bytes([env[0], env[1]]) as usize).then(|| Envelope::peek_scope(env)),
             None => (head.len() >= SEAL_TAG.len()).then_some(None),
         }

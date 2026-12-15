@@ -45,26 +45,19 @@ use crate::{
     workspace::{SnapshotOptions, WcSnapshot},
 };
 
-/// The policy a recording of files a command wrote applies (see
-/// [`Repo::command_policy`]).
+/// The policy a recording of files a command wrote applies (see [`Repo::command_policy`]).
 #[derive(Debug)]
 pub(crate) struct CommandPolicy {
     pub policy: Policy,
-    /// `.veilpolicy` was edited in a way that may weaken the recorded one:
-    /// how, and why (for
-    /// [`BuildReport::policy_edit_held`](crate::builder::BuildReport::policy_edit_held)). Held back
-    /// (`hold_command_edit`) unless it is [`CommandEdit::Adds`] and no
-    /// path of the snapshot is held back.
+    /// `.veilpolicy` was edited in a way that may weaken the recorded one: how, and why (for [`BuildReport::policy_edit_held`](crate::builder::BuildReport::policy_edit_held)). Held back (`hold_command_edit`) unless it is [`CommandEdit::Adds`] and no path of the snapshot is held back.
     pub edit: Option<(CommandEdit, String)>,
 }
 
-/// Every path of `fs` that `policy` keeps under its accepted classification,
-/// and directories the accepted policy ignores that it would not (as a
-/// whole, as snapshots report them).
 fn held_back_in(fs: &dyn StorageBackend, policy: &Policy) -> Result<Vec<HeldBack>> {
     if policy.accepted().is_none() {
         return Ok(Vec::new());
     }
+    let folding = fs.name_folding();
     let mut out = Vec::new();
     let mut stack = vec![VPath::root()];
     while let Some(dir) = stack.pop() {
@@ -74,9 +67,8 @@ fn held_back_in(fs: &dyn StorageBackend, policy: &Policy) -> Result<Vec<HeldBack
             }
             let path = dir.join(&child.name);
             let is_dir = child.kind == NodeKind::Dir;
-            let c = policy.classify(&path, is_dir);
+            let c = policy.classify_with_folding(&path, is_dir, folding);
             if is_dir && c.tier != Tier::Ignored {
-                // Never recorded here, so nothing to hold back (BUG-200).
                 if !crate::vfs::is_nested_repository(fs, &path)? {
                     stack.push(path);
                 }
@@ -95,17 +87,12 @@ fn held_back_in(fs: &dyn StorageBackend, policy: &Policy) -> Result<Vec<HeldBack
 }
 
 impl Repo {
-    /// Is `fs` the repository's own directory (the backend it was opened
-    /// on), whose local-only files the accepted policy protects?
+    /// Is `fs` the repository's own directory (the backend it was opened on), whose local-only files the accepted policy protects?
     pub fn is_own_working_copy(&self, fs: &dyn StorageBackend) -> bool {
         std::ptr::addr_eq(Arc::as_ptr(&self.backend), fs as *const dyn StorageBackend)
     }
 
-    /// The policy a snapshot of `fs` applies. `checked_out_from`: the tree
-    /// `fs` was checked out from, when `fs` can only differ from it by the
-    /// member's own edits (then an edit of `.veilpolicy` is theirs, and is
-    /// accepted). `None` when anything else may have written `.veilpolicy`
-    /// since: a difference is then guarded like any incoming change.
+    /// The policy a snapshot of `fs` applies. `checked_out_from`: the tree `fs` was checked out from, when `fs` can only differ from it by the member's own edits (then an edit of `.veilpolicy` is theirs, and is accepted). `None` when anything else may have written `.veilpolicy` since: a difference is then guarded like any incoming change.
     pub(crate) fn snapshot_policy(&self, fs: &dyn StorageBackend, checked_out_from: Option<&ObjectId>) -> Result<WorkingCopyPolicy> {
         if !self.is_own_working_copy(fs) {
             return Ok(WorkingCopyPolicy {
@@ -114,7 +101,7 @@ impl Repo {
             });
         }
         let parent = match checked_out_from {
-            Some(tree) => self.policy_text_in(tree)?,
+            Some(tree) => self.policy_text_in(tree, fs.name_folding())?,
             None => None,
         };
         policy::working_copy_policy(&*self.backend, fs, parent.as_ref().map(|t| t.as_deref()))
@@ -128,21 +115,22 @@ impl Repo {
         }
     }
 
-    /// `.veilpolicy` of `tree`: `Some(None)` if it has none, `None` if it
-    /// cannot be read.
-    fn policy_text_in(&self, tree: &ObjectId) -> Result<Option<Option<Vec<u8>>>> {
-        let Some(e) = self.store.tree(tree)?.get(POLICY_FILE).cloned() else {
-            return Ok(Some(None));
+    fn policy_text_in(&self, tree: &ObjectId, folding: crate::vpath::NameFolding) -> Result<Option<Option<Vec<u8>>>> {
+        let t = match self.store.tree(tree) {
+            Ok(t) => t,
+            Err(err) if err.is_unreadable() || err.is_not_found() || matches!(err, VeilError::Corrupt(..) | VeilError::Unsupported(_)) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
         };
-        // A directory (only a hostile tree records one, BUG-121): no text.
-        // A conflict: the text checkout wrote for it (with its markers).
-        if !e.kind.is_file_like() {
-            return Ok(None);
-        }
-        match crate::conflict::read_file_like(&self.store, &e) {
-            Ok(b) => Ok(Some(Some(b))),
-            Err(err) if err.is_unreadable() => Ok(None),
-            Err(err) => Err(err),
+        let e = match crate::policy::find_policy_entry(&t, folding) {
+            crate::policy::PolicyEntry::Absent => return Ok(Some(None)),
+            crate::policy::PolicyEntry::Ambiguous => return Ok(None),
+            crate::policy::PolicyEntry::Single(e) => e,
+        };
+        match crate::policy::read_policy_entry(&self.store, e)? {
+            crate::policy::PolicyTreeRead::Bytes(b) => Ok(Some(Some(b))),
+            crate::policy::PolicyTreeRead::Unavailable(_) => Ok(None),
         }
     }
 
@@ -151,45 +139,34 @@ impl Repo {
         Ok(self.snapshot_policy(fs, None)?.policy)
     }
 
-    /// [`Repo::effective_policy`] when `fs` was checked out from
-    /// `checked_out_from` (so an edit made on disk since `checked_out_from` is
-    /// folded as the member's own edit, while any unaccepted incoming change in
-    /// `checked_out_from` stays held back).
+    /// [`Repo::effective_policy`] when `fs` was checked out from `checked_out_from` (so an edit made on disk since `checked_out_from` is folded as the member's own edit, while any unaccepted incoming change in `checked_out_from` stays held back).
     pub fn effective_policy_from(&self, fs: &dyn StorageBackend, checked_out_from: Option<&ObjectId>) -> Result<Policy> {
         Ok(self.snapshot_policy(fs, checked_out_from)?.policy)
     }
 
-    /// Files of working copy `fs` kept under the accepted policy because its
-    /// `.veilpolicy` would weaken their protection, and directories the
-    /// accepted policy ignores that it would not (as a whole, as snapshots
-    /// report them).
+    /// Files of working copy `fs` kept under the accepted policy because its `.veilpolicy` would weaken their protection, and directories the accepted policy ignores that it would not (as a whole, as snapshots report them).
     pub fn policy_held_back(&self, fs: &dyn StorageBackend) -> Result<Vec<HeldBack>> {
         held_back_in(fs, &self.effective_policy(fs)?)
     }
 
-    /// The policy a recording applies to files a command wrote (a `vl ws
-    /// exec` sandbox, a mount), not the member: `parent_tree` is the tree
-    /// they were synced from, whose `.veilpolicy` is the pin (BUG-560).
-    ///
-    /// * The same rules, or an edit that only protects more
-    ///   ([`CommandEdit::Strengthens`]): the edit applies and is recorded.
-    /// * Any other regular `.veilpolicy`: it applies where it is stronger,
-    ///   the recorded policy where it would be weaker; whether the edit is
-    ///   held back is decided once the snapshot's paths are known
-    ///   (`hold_command_edit`).
-    /// * Deleted, a symlink, unreadable: the recorded policy applies, and
-    ///   the tree keeps it (a deleted policy file never lifts protection,
-    ///   BUG-553; an unreadable one never fails the recording, BUG-554).
+    /// The policy a recording applies to files a command wrote (a `vl ws exec` sandbox, a mount), not the member: `parent_tree` is the tree they were synced from, whose `.veilpolicy` is the pin (BUG-560).
     pub(crate) fn command_policy(&self, fs: &dyn StorageBackend, parent_tree: &ObjectId) -> Result<CommandPolicy> {
-        let Some(recorded) = self.policy_text_in(parent_tree)? else {
-            // The recorded policy cannot be read (only a hostile tree):
-            // nothing to pin, as before.
-            return Ok(CommandPolicy {
-                policy: Policy::load_or_accepted(fs, None)?.0,
-                edit: None,
-            });
+        let (recorded, pinned) = match self.policy_text_in(parent_tree, fs.name_folding())? {
+            Some(rec) => {
+                let p = Policy::parse(&String::from_utf8_lossy(rec.as_deref().unwrap_or_default()));
+                (Some(rec), p)
+            }
+            None => {
+                // Fail closed when the parent tree's policy is unreadable, non-file, or ambiguous under name folding:
+                // pin against the device's accepted policy (or built-in defaults) rather than trusting the command's file.
+                let acc = policy::load_accepted(&*self.backend)?;
+                let p = acc
+                    .as_deref()
+                    .map(|b| Policy::parse(&String::from_utf8_lossy(b)))
+                    .unwrap_or_else(Policy::builtin);
+                (None, p)
+            }
         };
-        let pinned = Policy::parse(&String::from_utf8_lossy(recorded.as_deref().unwrap_or_default()));
         let held = |why: String| {
             Ok(CommandPolicy {
                 policy: pinned.clone(),
@@ -199,7 +176,15 @@ impl Repo {
         match policy::read_policy_file(fs)? {
             PolicyFile::File(text) => {
                 let edited = Policy::parse(&String::from_utf8_lossy(&text));
-                if recorded.as_deref() == Some(text.as_slice()) {
+                let Some(rec) = recorded.as_ref() else {
+                    // The recorded policy in `parent_tree` could not be verified (unreadable, non-file, or ambiguous):
+                    // keep applying the guarded policy during build and always preserve `parent_tree`'s entries.
+                    return Ok(CommandPolicy {
+                        policy: edited.guarded_by(pinned),
+                        edit: Some((CommandEdit::Weakens, "the recorded policy cannot be verified".to_string())),
+                    });
+                };
+                if rec.as_deref() == Some(text.as_slice()) {
                     return Ok(CommandPolicy { policy: edited, edit: None });
                 }
                 match policy::command_edit(&pinned, &edited) {
@@ -210,7 +195,7 @@ impl Repo {
                     }),
                 }
             }
-            PolicyFile::Absent if recorded.is_none() => Ok(CommandPolicy {
+            PolicyFile::Absent if recorded.as_ref().is_some_and(Option::is_none) => Ok(CommandPolicy {
                 policy: Policy::builtin(),
                 edit: None,
             }),
@@ -220,12 +205,7 @@ impl Repo {
         }
     }
 
-    /// Record `text` as the `.veilpolicy` of virtual workspace `ws`, as the
-    /// member's decision (`vl policy accept --workspace`): an edit a
-    /// command made in the workspace's sandbox or mount that was held back
-    /// because it weakens the recorded policy (see
-    /// `Repo::command_policy`). Returns the recording and the paths of
-    /// the workspace whose protection this weakens.
+    /// Record `text` as the `.veilpolicy` of virtual workspace `ws`, as the member's decision (`vl policy accept --workspace`): an edit a command made in the workspace's sandbox or mount that was held back because it weakens the recorded policy (see `Repo::command_policy`). Returns the recording and the paths of the workspace whose protection this weakens.
     pub fn accept_workspace_policy(&mut self, ws: &str, text: &[u8]) -> Result<(WcSnapshot, Vec<HeldBack>)> {
         let wc = self.workspace_wc(ws)?;
         let tree = self.snapshot(&wc)?.tree;
@@ -247,15 +227,11 @@ impl Repo {
         Ok((out, held))
     }
 
-    /// Accept the `.veilpolicy` of working copy `fs` (`vl policy accept`):
-    /// from the next snapshot on it applies in full. Returns the files whose
-    /// protection this weakens (until now held back).
+    /// Accept the `.veilpolicy` of working copy `fs` (`vl policy accept`): from the next snapshot on it applies in full. Returns the files whose protection this weakens (until now held back).
     pub fn accept_policy(&self, fs: &dyn StorageBackend) -> Result<Vec<HeldBack>> {
         let text = match policy::read_policy_file(fs)? {
             PolicyFile::File(t) | PolicyFile::Linked(t) => t,
             PolicyFile::Absent => Vec::new(),
-            // Accepting "no policy" for a file that is there but cannot be
-            // read would lift every rule.
             PolicyFile::Unavailable(why) => {
                 return Err(VeilError::Policy(format!("cannot accept {POLICY_FILE}: cannot read it ({why}); fix it first")))
             }

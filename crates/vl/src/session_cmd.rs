@@ -1,6 +1,4 @@
-//! `vl session agent`: an agent session for a harness (`docs/HUB.md`
-//! §13.27). The server makes it from this person's session, for the
-//! project of `origin`; `vl` prints it once and keeps nothing.
+//! `vl session agent`: an agent session for a harness (`docs/HUB.md` §13.27). The server makes it from this person's session, for the project of `origin`; `vl` prints it once and keeps nothing.
 
 use std::process::ExitCode;
 
@@ -22,7 +20,6 @@ pub fn agent(ctx: &mut Ctx, only: &[String], a: &AgentArgs) -> Result<ExitCode> 
     if let Err(why) = attribution.validate() {
         bail!("--agent: {why}");
     }
-    // Paths as typed here, from the project root (as `.veilpolicy`'s).
     let only: Vec<String> = only.iter().map(|p| p.trim_start_matches("./").to_string()).collect();
     let (client, _) = client_for(ctx, "origin")?;
     let session = client.agent_session(&AgentSessionRequest {

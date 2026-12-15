@@ -1,7 +1,4 @@
-//! The text output of the read commands, rendered from their structured
-//! results ([`super`]). Every untrusted string (names, paths, descriptions,
-//! file content) is escaped with [`safe`] here, at the last moment; the
-//! results themselves hold the raw data.
+//! The text output of the read commands, rendered from their structured results ([`super`]). Every untrusted string (names, paths, descriptions, file content) is escaped with [`safe`] here, at the last moment; the results themselves hold the raw data.
 
 use anyhow::Result;
 use veil_core::{keychain::SignatureStatus, ObjectId};
@@ -27,16 +24,11 @@ pub fn one_line(r: &SnapshotRef) -> String {
     format!("{} {} {empty}{desc}", bold(&magenta(change)), blue(&r.snapshot_short))
 }
 
-/// A description as the text output shows it.
 fn description_shown(d: &Option<String>) -> String {
     d.clone().unwrap_or_default()
 }
 
-// ---- status ----------------------------------------------------------------------
-
-/// One line per change: `A path`, and for a rename `R old -> new`
-/// (`R087 old -> new` with `scores`, as `vl diff --stat` shows it; copies
-/// are `C`).
+/// One line per change: `A path`, and for a rename `R old -> new` (`R087 old -> new` with `scores`, as `vl diff --stat` shows it; copies are `C`).
 pub fn changes_summary(changes: &[Change]) {
     changes_summary_with(changes, false)
 }
@@ -66,8 +58,7 @@ pub fn changes_summary_with(changes: &[Change], scores: bool) {
     }
 }
 
-/// A tier as `vl ls` prints it: `public`, `cloaked:<scope>`,
-/// `redacted`, `isolated`, `ignored`, `quarantined`.
+/// A tier as `vl ls` prints it: `public`, `cloaked:<scope>`, `redacted`, `isolated`, `ignored`, `quarantined`.
 pub fn tier_label(tier: &str, scope: Option<&str>) -> String {
     match (tier, scope) {
         ("cloaked", Some(s)) => format!("cloaked:{}", safe(s)),
@@ -75,7 +66,6 @@ pub fn tier_label(tier: &str, scope: Option<&str>) -> String {
     }
 }
 
-/// `tier_label`, coloured.
 fn tier_coloured(label: &str, tier: &str) -> String {
     match tier {
         "cloaked" => magenta(label),
@@ -85,8 +75,6 @@ fn tier_coloured(label: &str, tier: &str) -> String {
     }
 }
 
-/// ` [tier]` after a path in `vl status` (nothing for public files), with
-/// what a redacted file is sealed for.
 fn tier_mark(tier: &str, scope: Option<&str>) -> String {
     if tier == "public" {
         return String::new();
@@ -102,7 +90,6 @@ fn change_mark(c: &Change) -> String {
     if c.tier != "redacted" {
         return mark;
     }
-    // Sealed for someone else: say for whom (labels are public metadata).
     format!("{mark} {}", dim(&format!("({})", safe(&c.visibility.visibility().label()))))
 }
 
@@ -197,8 +184,6 @@ pub fn status(s: &Status) {
     }
 }
 
-// ---- log -------------------------------------------------------------------------
-
 fn status_of(sig: &Sig) -> SignatureStatus {
     match sig.status {
         "good" => SignatureStatus::Good { member: String::new(), name: sig.signer.clone().unwrap_or_default() },
@@ -212,8 +197,6 @@ fn status_of(sig: &Sig) -> SignatureStatus {
 pub fn log(entries: LogEntries<'_>) -> Result<()> {
     let mut entries = entries;
     let mut lanes: Vec<Option<ObjectId>> = Vec::new();
-    // A filtered log leaves snapshots out, so the graph's lines would not
-    // join: it is drawn as a flat list.
     let flat = entries.search().is_some();
     for e in entries.by_ref() {
         if stdout_closed() {
@@ -291,6 +274,7 @@ fn log_entry(e: &LogEntry, lanes: &mut Vec<Option<ObjectId>>) {
         if let Some(s) = &e.signature {
             header.push(match s.status {
                 "server" => crate::render::server_marker(),
+                "unverified" => dim("unverified"),
                 _ => signature_marker(&status_of(s), &author),
             });
         }
@@ -375,14 +359,9 @@ fn log_entry(e: &LogEntry, lanes: &mut Vec<Option<ObjectId>>) {
     }
 }
 
-// ---- diff ------------------------------------------------------------------------
-
-/// `vl diff` of the changes between two trees, rendered one file at a time;
-/// stops when stdout goes away.
+/// `vl diff` of the changes between two trees, rendered one file at a time; stops when stdout goes away.
 pub fn diff(repo: &Repo, from: &ObjectId, to: &ObjectId, stat: bool, r: &Renames) -> Result<()> {
     let (changes, hidden) = diff_changes(repo, from, to)?;
-    // A folder the server refuses: its path only, never what is in it
-    // (BUG-1508), as a checkout reports what it leaves out.
     for h in &hidden {
         println!("{} {} {}", yellow("redacted"), safe(&crate::api::hidden_dir(h)), dim("(you no longer have access to this folder; not compared)"));
     }
@@ -441,7 +420,6 @@ pub fn file_diff_text(f: &FileDiff) {
         ),
         _ => {}
     }
-    // A symlink's target, never followed (escaped: targets are raw data).
     let shown_target = |e: &crate::api::EntryInfo| match &e.target {
         Some(t) => safe(t).into_owned(),
         None => "(target not shown: you cannot read it)".to_string(),
@@ -453,7 +431,6 @@ pub fn file_diff_text(f: &FileDiff) {
     if let Some(n) = f.new.as_ref().filter(|n| n.kind == "symlink") {
         println!("{}", green(&format!("symlink {} -> {}", safe(&f.path), shown_target(n))));
     }
-    // The executable bit, as Git prints it (BUG-241), and a change of kind.
     match (&f.old, &f.new) {
         (Some(o), Some(n)) if o.mode != n.mode => {
             println!("{}", yellow(&format!("old mode {}", o.mode)));
@@ -465,7 +442,6 @@ pub fn file_diff_text(f: &FileDiff) {
         (Some(o), None) if o.mode != "100644" => println!("{}", red(&format!("deleted file mode {}", o.mode))),
         _ => {}
     }
-    // A link's content is its target, shown above.
     if links {
         return;
     }
@@ -479,7 +455,6 @@ pub fn file_diff_text(f: &FileDiff) {
         return;
     }
     for line in patch_lines(&content.hunks) {
-        // File content comes from the repository (possibly a remote).
         let line = safe_content_line(&line);
         let line = line.as_ref();
         let colored = if line.starts_with('+') {
@@ -495,11 +470,7 @@ pub fn file_diff_text(f: &FileDiff) {
     }
 }
 
-/// The lines of the unified diff of `hunks`, exactly as
-/// `diffy::Patch::to_string().lines()` gives them after the `---`/`+++`
-/// header: a blank context line has no leading space, a last line without
-/// a line break is followed by `\ No newline at end of file`, and `lines()`
-/// drops one `\r` before each line break.
+/// The lines of the unified diff of `hunks`, exactly as `diffy::Patch::to_string().lines()` gives them after the `---`/`+++` header: a blank context line has no leading space, a last line without a line break is followed by `\ No newline at end of file`, and `lines()` drops one `\r` before each line break.
 pub fn patch_lines(hunks: &[Hunk]) -> Vec<String> {
     let range = |start: usize, len: usize| if len == 1 { start.to_string() } else { format!("{start},{len}") };
     let mut out = Vec::new();
@@ -512,8 +483,6 @@ pub fn patch_lines(hunks: &[Hunk]) -> Vec<String> {
                 _ => ' ',
             };
             let line = if sign == ' ' && l.newline && l.text.is_empty() { String::new() } else { format!("{sign}{}", l.text) };
-            // A `\n` inside a line cannot happen (lines split on it); a `\r`
-            // can, and `str::lines` strips one before the line break.
             out.push(line.strip_suffix('\r').map(str::to_string).unwrap_or(line));
             if !l.newline {
                 out.push("\\ No newline at end of file".to_string());
@@ -523,10 +492,7 @@ pub fn patch_lines(hunks: &[Hunk]) -> Vec<String> {
     out
 }
 
-// ---- show ------------------------------------------------------------------------
-
-/// `vl show`: the header from `s` ([`super::show_header`]), then the diff,
-/// rendered one file at a time.
+/// `vl show`: the header from `s` ([`super::show_header`]), then the diff, rendered one file at a time.
 pub fn show(repo: &Repo, s: &Show, r: &Renames) -> Result<()> {
     println!("Change ID : {}", bold(&magenta(&s.change_id)));
     println!("Snapshot  : {}", blue(&s.snapshot_id));
@@ -570,8 +536,6 @@ pub fn show(repo: &Repo, s: &Show, r: &Renames) -> Result<()> {
         };
         println!("Embargo   : {} ({state})", yellow(&safe(&e.id)));
     }
-    // As `vl log` marks it and `vl status` lists them (BUG-245). A merge's
-    // own diff is relative to the merged parents, so it shows no markers.
     if !s.conflicts.is_empty() {
         let paths: Vec<String> = s.conflicts.iter().map(|c| safe(c).into_owned()).collect();
         println!("Conflicts : {}", red(&paths.join(", ")));
@@ -613,8 +577,6 @@ pub fn attempt_line(a: &AttemptInfo) {
     }
 }
 
-// ---- lists -----------------------------------------------------------------------
-
 pub fn workspace_list(w: &WorkspaceList) {
     for ws in &w.workspaces {
         let here = if ws.current { green("* ") } else { "  ".into() };
@@ -651,8 +613,6 @@ pub fn secret_list(s: &SecretList) {
         println!("{}", k.name);
     }
 }
-
-// ---- scan ------------------------------------------------------------------------
 
 pub fn scan(s: &Scan) {
     for p in &s.nested {
@@ -694,11 +654,6 @@ pub fn scan(s: &Scan) {
     }
 }
 
-// ---- ls --------------------------------------------------------------------------
-
-/// `vl ls`: one file per line, `TIER  SIZE  PATH  (note)`; stops when
-/// stdout goes away.
-/// `conflict: 2 sides` and what of it this reader cannot see.
 fn conflict_note(c: &ConflictInfo) -> String {
     let mut n = format!("conflict: {} sides", c.sides);
     if c.unreadable_side {
@@ -774,8 +729,6 @@ pub fn ls(l: &Ls) {
             }
         }
         let note = if note.is_empty() { String::new() } else { dim(&format!("  ({})", note.join("; "))) };
-        // A symlink with its target (escaped; a redacted link's target is
-        // sealed content and never shown).
         let leaf = match (e.kind, &e.target) {
             ("symlink", Some(t)) => format!("{}{}", dim(" -> "), safe(t)),
             ("symlink", None) => dim(" -> (target not shown)"),
@@ -804,7 +757,6 @@ mod tests {
 
     use super::*;
 
-    /// What the text output printed before the hunks existed.
     fn diffy_lines(old: &str, new: &str) -> Vec<String> {
         diffy::create_patch(old, new).to_string().lines().skip(2).map(str::to_string).collect()
     }
@@ -843,11 +795,7 @@ mod tests {
     }
 }
 
-// ---- blame -----------------------------------------------------------------------
-
-/// `vl blame`: `change (author date line) text`, one line per line of the
-/// file; unattributed lines say why. Change ids, never descriptions (a
-/// sealed description cannot leak through blame).
+/// `vl blame`: `change (author date line) text`, one line per line of the file; unattributed lines say why. Change ids, never descriptions (a sealed description cannot leak through blame).
 pub fn blame(b: &BlameDoc) {
     let width = b.lines.iter().filter_map(|l| l.author.as_deref()).map(|a| a.chars().count().min(20)).max().unwrap_or(0);
     let digits = b.lines.last().map_or(1, |l| l.line.to_string().len());
@@ -858,12 +806,13 @@ pub fn blame(b: &BlameDoc) {
         let text = safe(&l.text);
         match (&l.change_short, &l.unattributed) {
             (Some(c), _) => {
+                let short: String = c.chars().take(8).collect();
                 let author: String = l.author.as_deref().unwrap_or_default().chars().take(20).collect();
                 let date = crate::render::fmt_time(l.timestamp_ms);
                 let date = date.split(' ').next().unwrap_or_default().to_string();
                 println!(
                     "{} ({} {} {:>digits$}) {text}",
-                    magenta(&c[..c.len().min(8)]),
+                    magenta(&safe(&short)),
                     yellow(&format!("{:<width$}", safe(&author))),
                     dim(&date),
                     l.line
@@ -892,8 +841,6 @@ pub fn blame(b: &BlameDoc) {
     }
 }
 
-// ---- grep ------------------------------------------------------------------------
-
 /// How `vl grep` prints its result.
 #[derive(Clone, Copy, Default)]
 pub struct GrepStyle {
@@ -902,8 +849,7 @@ pub struct GrepStyle {
     pub count: bool,
 }
 
-/// `vl grep`: `path:text` (`path:line:text` with `-n`), `path` with `-l`,
-/// `path:count` with `-c`; "binary file path matches" for binary files.
+/// `vl grep`: `path:text` (`path:line:text` with `-n`), `path` with `-l`, `path:count` with `-c`; "binary file path matches" for binary files.
 pub fn grep(g: &GrepDoc, style: GrepStyle) {
     let mut lines = g.matches.iter().peekable();
     for f in &g.files {

@@ -1,22 +1,4 @@
-//! The daemon's store (`docs/HUB.md` §13.29): objects fetched by anyone on
-//! the machine, as the server sent them (plain-text code; secret files as
-//! their ciphertext), one file each under `objects/`, named by a hash of the
-//! server, the project and the object's id, so projects never share an entry
-//! and no file name says which project it is of.
-//!
-//! * **Every read is checked** against the object's id: a damaged file is
-//!   removed and read as absent (the request goes to the server).
-//! * **Bounded:** at most `limit` bytes of objects and [`MAX_ENTRIES`]
-//!   objects; past either, the least recently used are removed first, down
-//!   to 80 %, except what is **pinned**: the trees a working copy registered
-//!   and everything below them that the store holds. When what is pinned
-//!   alone fills the bound, a new object is not kept (never an eviction
-//!   loop): the daemon still passes it on.
-//! * **The index** (in memory, about 56 bytes an object, so at most 28 MiB)
-//!   is rebuilt from the directory at start, in the background; until it is
-//!   ready nothing is served from the store or kept.
-//! * Nothing here is local work: a repository's own objects are in its own
-//!   store, never here, so eviction can only cost a second download.
+//! The daemon's store (`docs/HUB.md` §13.29): objects fetched by anyone on the machine, as the server sent them (plain-text code; secret files as their ciphertext), one file each under `objects/`, named by a hash of the server, the project and the object's id, so projects never share an entry and no file name says which project it is of.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -38,11 +20,7 @@ use super::proto::MAX_OBJECT;
 
 /// Most objects the store keeps (its index holds about 56 bytes each).
 pub const MAX_ENTRIES: usize = 500_000;
-/// Most objects one eviction marks as pinned (a 32-byte id each, about
-/// 48 MiB at the most); past it, the rest may be evicted (they cost only a
-/// second download: every working copy holds its own).
 const MAX_PINNED: usize = 1_000_000;
-/// Most working copies with pins.
 const MAX_PINS: usize = 1024;
 
 /// A store entry's key: a hash of the server, the project and the id.
@@ -108,15 +86,12 @@ pub struct Usage {
 }
 
 impl Store {
-    /// The store in `dir` (made 0700), with a bound of `limit` bytes; its
-    /// index is read in the background.
+    /// The store in `dir` (made 0700), with a bound of `limit` bytes; its index is read in the background.
     pub fn open(dir: &Path, limit: u64) -> Result<Arc<Store>> {
         Store::open_with(dir, limit, MAX_ENTRIES)
     }
 
     pub fn open_with(dir: &Path, limit: u64, max_entries: usize) -> Result<Arc<Store>> {
-        // Below the daemon's own folder, which `Paths::prepare` made: never
-        // its parents (BUG-1513).
         super::private_subdir(dir)?;
         super::private_subdir(&dir.join("objects"))?;
         let pins: BTreeMap<String, Pin> = std::fs::read(dir.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -143,8 +118,6 @@ impl Store {
         self.dir.join("objects").join(&h[..2]).join(&h[2..])
     }
 
-    /// Rebuild the index from the directory (oldest first by modification
-    /// time), dropping unfinished writes and what exceeds the entry bound.
     fn scan(&self) {
         let mut found: Vec<(std::time::SystemTime, Key, u32)> = Vec::new();
         for d in std::fs::read_dir(self.dir.join("objects")).into_iter().flatten().flatten() {
@@ -172,7 +145,6 @@ impl Store {
         for (_, k, size) in found {
             ix.tick += 1;
             let tick = ix.tick;
-            // Written meanwhile: already indexed.
             if let std::collections::hash_map::Entry::Vacant(v) = ix.map.entry(k) {
                 v.insert(Entry { size, tick });
                 ix.bytes += u64::from(size);
@@ -202,9 +174,7 @@ impl Store {
         self.lock().map.get(key).map(|e| u64::from(e.size))
     }
 
-    /// The object `id` under `key`, checked against its id; a damaged copy
-    /// is removed and read as absent. The caller holds a budget share of
-    /// [`Store::size`].
+    /// The object `id` under `key`, checked against its id; a damaged copy is removed and read as absent. The caller holds a budget share of [`Store::size`].
     pub fn read(&self, key: &Key, id: &ObjectId) -> Option<Vec<u8>> {
         self.size(key)?;
         let raw = std::fs::read(self.path(key)).ok();
@@ -242,9 +212,7 @@ impl Store {
         let _ = std::fs::remove_file(self.path(key));
     }
 
-    /// Keep `raw` (already checked against `id`) under `key`, making room
-    /// if needed; not kept when it is too large, the index is not ready, or
-    /// what is pinned leaves no room.
+    /// Keep `raw` (already checked against `id`) under `key`, making room if needed; not kept when it is too large, the index is not ready, or what is pinned leaves no room.
     pub fn put(&self, key: &Key, id: &ObjectId, raw: &[u8]) {
         debug_assert_eq!(ObjectId::hash(raw), *id);
         if raw.len() > MAX_OBJECT || !self.ready() || self.lock().map.contains_key(key) {
@@ -258,9 +226,6 @@ impl Store {
         let path = self.path(key);
         static WRITES: AtomicU64 = AtomicU64::new(0);
         let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-        // The fan-out folder alone (`objects/` exists from `open`): a store
-        // removed meanwhile (its Veil home) fails the write, and nothing is
-        // made again (BUG-1513).
         let fan_out = path.parent().map_or(Ok(()), |d| match std::fs::create_dir(d) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
             _ => Ok(()),
@@ -279,8 +244,6 @@ impl Store {
         }
     }
 
-    /// Is there room for `need` more bytes and one more object, after
-    /// evicting if needed?
     fn room_for(&self, need: u64) -> bool {
         let fits = |ix: &Index, limit: u64| ix.bytes + need <= limit && ix.map.len() < self.max_entries;
         let limit = self.limit();
@@ -290,15 +253,11 @@ impl Store {
         if need > limit {
             return false;
         }
-        // One eviction at a time; a writer that finds one running does
-        // not keep its object (it is passed on all the same).
         let Ok(_one) = self.evicting.try_lock() else { return false };
         self.evict(need);
         fits(&self.lock(), limit)
     }
 
-    /// Remove the least recently used unpinned objects until `need` more
-    /// bytes fit within 80 % of the bound (and 80 % of the entries).
     fn evict(&self, need: u64) {
         let pinned = self.pinned();
         let limit = self.limit();
@@ -325,8 +284,6 @@ impl Store {
         }
     }
 
-    /// The keys of everything the pins reach in the store: each pinned
-    /// tree, and what it names, down every folder the store holds.
     fn pinned(&self) -> HashSet<Key> {
         let pins: Vec<Pin> = self.lock().pins.values().cloned().collect();
         let mut out = HashSet::new();
@@ -364,7 +321,6 @@ impl Store {
         out
     }
 
-    /// [`Store::read`] without touching the object's use (the pins' walk).
     fn read_quiet(&self, key: &Key, id: &ObjectId) -> Option<Vec<u8>> {
         self.lock().map.get(key)?;
         std::fs::read(self.path(key)).ok().filter(|raw| ObjectId::hash(raw) == *id)
@@ -372,8 +328,6 @@ impl Store {
 
     /// Set (or, with no roots, remove) the pins of working copy `pin_key`.
     pub fn set_pin(&self, pin_key: &str, upstream: &str, project: &str, roots: Vec<ObjectId>) -> Result<()> {
-        // Written under the lock: one writer of `pins.json` at a time (pins
-        // change rarely; an unchanged one writes nothing).
         let mut ix = self.lock();
         {
             let same = match ix.pins.get(pin_key) {
@@ -434,7 +388,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open_with(&dir.path().join("store"), 64 << 10, 1000).unwrap();
         wait_ready(&s);
-        // A pinned tree with two files, kept first.
         let (fa, ra) = blob(1_000_000, 4096);
         let (fb, rb) = blob(1_000_001, 4096);
         let entry = |name: &str, id: ObjectId| veil_core::TreeEntry { name: name.into(), kind: EntryKind::File, id, size: 4096, executable: false, visibility: Default::default() };
@@ -458,9 +411,7 @@ mod tests {
         assert!(s.read(&key("h", "p", &kept[199]), &kept[199]).is_some(), "the newest is kept");
         assert!(s.read(&key("h", "p", &kept[0]), &kept[0]).is_none(), "the oldest is evicted");
         assert!(s.counters.evicted.load(Ordering::Relaxed) > 0);
-        // Another project's key never reads it.
         assert!(s.read(&key("h", "q", &kept[199]), &kept[199]).is_none());
-        // Pins that fill the bound: nothing more is kept, nothing loops.
         let small = Store::open_with(&dir.path().join("small"), 10_000, 1000).unwrap();
         wait_ready(&small);
         for (id, raw) in [(tid, &tree), (fa, &ra), (fb, &rb)] {
@@ -473,15 +424,10 @@ mod tests {
         assert!(small.counters.not_kept.load(Ordering::Relaxed) > 0);
     }
 
-    /// The daemon never makes a Veil home (§13.29): an object kept while
-    /// its home is being removed (a request in flight in the second before
-    /// the daemon sees the home gone) is not kept, and nothing is made
-    /// again.
     #[test]
     fn keeping_an_object_never_makes_a_removed_veil_home_again() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("veil-home");
-        // As `Paths::prepare` leaves it: the home and the daemon's folder.
         std::fs::create_dir_all(home.join("daemon")).unwrap();
         let s = Store::open(&home.join("daemon").join("store"), 1 << 30).unwrap();
         wait_ready(&s);
@@ -510,7 +456,6 @@ mod tests {
         assert!(s.read(&k, &id).is_none());
         assert!(!s.path(&k).exists() && s.usage().objects == 0);
         assert_eq!(s.counters.damaged.load(Ordering::Relaxed), 1);
-        // A restart rebuilds the index from the files.
         s.put(&k, &id, &raw);
         let again = Store::open(&dir.path().join("store"), 1 << 30).unwrap();
         wait_ready(&again);

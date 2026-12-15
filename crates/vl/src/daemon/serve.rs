@@ -1,55 +1,4 @@
 //! The daemon's process (`vl daemon run`, `docs/HUB.md` §13.29).
-//!
-//! **When it serves an object from its store** (in this order, nothing
-//! looked up before its turn), as the regional cache does (§13.18):
-//! 1. the grant verifies under the server's grant key, which the daemon
-//!    fetched itself (`GET /v1/grant-key`), never one a client sent;
-//! 2. the grant is for this project and not expired, and the request is
-//!    signed by the grant's device (`veil_core::hub::grant`);
-//! 3. the server confirmed the grant's access epochs (of its project and of
-//!    its device's person) at most [`STALE_MS`] ago, and has not refused
-//!    them since: a confirmation is the time a request the server answered
-//!    `200` under those epochs was *sent*, so an access change committed
-//!    at time R voids it by R + 5 s at the latest;
-//! 4. the want's chain starts at the grant's root and each step is an entry
-//!    of a tree in the store (`Chains`, the server's own check), and only
-//!    then is the object looked up.
-//!
-//! **Everything else goes to the server, as the client signed it:** the
-//! grant key not known, an invalid grant or signature (the server answers),
-//! epochs not confirmed, a chain through a tree the store lacks, an object
-//! not in the store. The forwarded request names in `skip` what the daemon
-//! sent itself. What the server sends is checked against its id, kept and
-//! passed on. A refusal is passed on as the end of the answer.
-//!
-//! **Confirmations without a session.** The daemon holds no device key and
-//! no session. It confirms epochs by the server's own answers: every request
-//! it passes on that the server answers `200` confirms as of its send time;
-//! while a grant is being read (for [`ACTIVE_MS`] after a request under it),
-//! once a second it sends again the latest small request signed under it
-//! (within the signature's 5 minutes), every object skipped, so the server
-//! checks the grant, its epochs and the device and sends nothing; and when a
-//! read arrives after idle with the confirmation stale, it sends one such
-//! skipped request first (`skip` naming every want) and, on `200`, serves the
-//! batch from its store without re-fetching the objects. When nothing has
-//! been read through a grant for [`ACTIVE_MS`], the daemon sends no renewal
-//! requests for it at all. When the server answers `429` or `503` with
-//! `retry_after_ms`, the daemon sends nothing more on its own account to that
-//! server until that time has passed (reads it cannot confirm go to the
-//! server as the client signed them). `401` voids the epochs; no answer
-//! leaves them to go stale, so without the server nothing is served from the
-//! store after 5 s (fail closed), public objects included.
-//!
-//! **Memory** ([`MEMORY`] in all, besides the store's index and each
-//! connection's buffers): requests are read under a share of their pool
-//! (three times their length, taken before reading); trees read for chain
-//! checks under a share of theirs (three times their length, never waited
-//! for: past it the rest of the request goes to the server); every object
-//! held (from the store or the server) under a share of the answers' budget,
-//! taken before it is read and given back once it is written. A request
-//! waits for a pool only while holding nothing of it, and the pools are
-//! always taken in the order requests, trees, answers, so waits never form
-//! a cycle.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -77,49 +26,30 @@ use super::{
     Paths,
 };
 
-/// How long a confirmation of a grant's epochs holds (the owner's bound,
-/// product decision 1 of the phase-2 design).
+/// How long a confirmation of a grant's epochs holds (the owner's bound, product decision 1 of the phase-2 design).
 pub const STALE_MS: i64 = 5_000;
-/// How often confirmations are renewed while a grant is being read.
 const POLL: Duration = Duration::from_secs(1);
-/// How long after a read a grant's confirmation is renewed in the background
-/// (BUG-1680: no renewal traffic while idle).
 const ACTIVE_MS: i64 = STALE_MS;
-/// How long an entry in [`Daemon::confirms`] is kept after its last use.
 const KEEP_MS: i64 = 15 * 60 * 1000;
-/// Longest a server's `retry_after_ms` holds back the daemon's own requests.
 const MAX_BACKOFF_MS: i64 = 300_000;
-/// A request kept for renewing confirmations names at most this many
-/// objects; it is sent again only while its signature's time is this far
-/// inside the server's skew.
 const REPLAY_WANTS: usize = 256;
 const REPLAY_MARGIN_MS: i64 = 30_000;
-/// Most grants' epochs tracked.
 const MAX_CONFIRMS: usize = 1024;
-/// Most projects followed (warm trees), and how long one is kept unused.
 const MAX_FOLLOWS: usize = 64;
 const FOLLOW_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
-/// The daemon exits after this long with no read or pin through it.
 const IDLE_MS: i64 = 3600 * 1000;
-/// Most connections served at once; the next ones wait in the listener's
-/// queue.
+/// Most connections served at once; the next ones wait in the listener's queue.
 pub const MAX_CONNECTIONS: usize = 64;
-/// Memory budgets: requests, trees read for chain checks, answers.
 const REQUESTS: u64 = 16 << 20;
 const TREES: u64 = 16 << 20;
 const ANSWERS: u64 = 32 << 20;
 pub const MEMORY: u64 = REQUESTS + TREES + ANSWERS;
-/// A connection's time limits: its request within 20 s, each write within
-/// 30 s.
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a connection says it is still working on its answer.
 const PROGRESS: Duration = Duration::from_millis(100);
-/// Slices an oversized object from the server is skipped in.
 const SLICE: usize = 64 << 10;
 
-/// A byte budget: shares are taken before bytes are held and given back
-/// when dropped.
+/// A byte budget: shares are taken before bytes are held and given back when dropped.
 pub struct Budget {
     left: Mutex<u64>,
     cv: Condvar,
@@ -143,8 +73,7 @@ impl Budget {
         Budget { left: Mutex::new(total), cv: Condvar::new(), total }
     }
 
-    /// Wait for `n` bytes (at most the whole budget). The caller holds no
-    /// share of this budget.
+    /// Wait for `n` bytes (at most the whole budget). The caller holds no share of this budget.
     pub fn take(&self, n: u64) -> Share<'_> {
         let n = n.min(self.total);
         let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,14 +98,12 @@ impl Budget {
     }
 }
 
-/// The server a request names.
 struct Upstream {
     authority: String,
     agent: ureq::Agent,
     /// The grant key and when it was fetched (or last failed to be).
     key: Mutex<(Option<String>, Option<Instant>)>,
-    /// Until when (unix ms) the daemon sends nothing on its own account to
-    /// this server after a `429` or `503` with `retry_after_ms` (BUG-1680).
+    /// Until when (unix ms) the daemon sends nothing on its own account to this server after a `429` or `503` with `retry_after_ms` (BUG-1680).
     backoff_until: AtomicI64,
 }
 
@@ -189,7 +116,6 @@ impl Upstream {
         now() < self.backoff_until.load(Ordering::Relaxed)
     }
 
-    /// Record a `429` or `503` answer's `retry_after_ms`, if any.
     fn note_backoff(&self, status: u16, resp: ureq::http::Response<ureq::Body>) {
         if !matches!(status, 429 | 503) {
             return;
@@ -210,8 +136,6 @@ impl Upstream {
         self.backoff_until.fetch_max(until, Ordering::Relaxed);
     }
 
-    /// The server's grant key, fetched by the daemon itself (at most every
-    /// 10 minutes; after a failure, not again for 5 s).
     fn grant_key(&self) -> Option<String> {
         let mut k = self.key.lock().unwrap_or_else(|e| e.into_inner());
         let fresh = |at: Option<Instant>, d: u64| at.is_some_and(|t| t.elapsed() < Duration::from_secs(d));
@@ -234,7 +158,6 @@ impl Upstream {
             }
             None => None,
         };
-        // A key that stops being fetchable is kept until it is replaced.
         if got.is_some() || k.0.is_none() {
             k.0 = got;
         }
@@ -243,8 +166,6 @@ impl Upstream {
     }
 }
 
-/// What a confirmation is of: the grants of one device (or anyone on
-/// Earth's) for one project of one server, under one pair of epochs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct EpochKey {
     authority: String,
@@ -256,15 +177,12 @@ struct EpochKey {
 
 #[derive(Default)]
 struct Confirm {
-    /// The send time (unix ms) of the latest request the server answered
-    /// `200` under these epochs.
+    /// The send time (unix ms) of the latest request the server answered `200` under these epochs.
     confirmed: i64,
-    /// The send time of the latest answer of either kind, and whether it
-    /// was a refusal.
+    /// The send time of the latest answer of either kind, and whether it was a refusal.
     verdict_at: i64,
     void: bool,
-    /// The latest small request signed under these epochs, sent again to
-    /// renew the confirmation.
+    /// The latest small request signed under these epochs, sent again to renew the confirmation.
     replay: Option<BatchRequest>,
     replay_expires: i64,
     used: i64,
@@ -309,7 +227,6 @@ fn now() -> i64 {
     veil_core::now_millis()
 }
 
-/// The time limits of the daemon's own requests to the server.
 fn upstream_agent(authority: &str) -> Result<ureq::Agent> {
     Ok(crate::hub::upstream_agent_config(authority)?
         .timeout_connect(Some(Duration::from_secs(5)))
@@ -320,19 +237,14 @@ fn upstream_agent(authority: &str) -> Result<ureq::Agent> {
         .new_agent())
 }
 
-/// A valid `host[:port]` of a Veil server.
 fn valid_authority(a: &str) -> bool {
     !a.is_empty() && a.len() <= 255 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
 }
 
-/// A valid project name, as the server takes them.
 fn valid_project(p: &str) -> bool {
     (1..=64).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
 }
 
-/// Reads trees for chain checks from the store, each checked against its
-/// id, under the trees' budget (never waited for: past it, an error, and
-/// the rest of the request goes to the server).
 struct StoreSource<'a> {
     d: &'a Daemon,
     authority: &'a str,
@@ -418,13 +330,10 @@ impl Daemon {
         self.confirms.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// May the store serve under these epochs now?
     fn confirmed(&self, k: &EpochKey) -> bool {
         self.confirms().get(k).is_some_and(|c| !c.void && c.confirmed > 0 && now() - c.confirmed <= STALE_MS)
     }
 
-    /// The server answered (`ok`: `200`, else a refusal of the grant) a
-    /// request under `k` sent at `sent_at`. A later-sent answer wins.
     fn verdict(&self, k: &EpochKey, sent_at: i64, ok: bool) {
         let mut cs = self.confirms();
         let c = cs.entry(k.clone()).or_default();
@@ -441,8 +350,6 @@ impl Daemon {
         }
     }
 
-    /// A request under `k` was checked (grant and signature valid): keep it
-    /// for renewing confirmations if it is small.
     fn used(&self, k: &EpochKey, req: &BatchRequest, expires: i64) {
         let mut cs = self.confirms();
         if !cs.contains_key(k) && cs.len() >= MAX_CONFIRMS {
@@ -465,8 +372,6 @@ impl Daemon {
         }
     }
 
-    /// Send one skipped request (`skip` naming every want) under `k` to
-    /// confirm its epochs with the server.
     fn poll_one(&self, up: &Upstream, k: &EpochKey, r: &BatchRequest) {
         if up.backed_off() {
             return;
@@ -508,8 +413,6 @@ impl Daemon {
         }
     }
 
-    // ---- the socket -------------------------------------------------------------------
-
     /// Serve on `listener` until stopped.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -521,8 +424,6 @@ impl Daemon {
                 break;
             }
             let Ok(conn) = conn else { continue };
-            // At most MAX_CONNECTIONS at once: the next wait here, then in
-            // the listener's queue.
             {
                 let (m, cv) = &self.active;
                 let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
@@ -546,14 +447,12 @@ impl Daemon {
 
     fn shutdown(&self) {
         use std::os::unix::fs::MetadataExt;
-        // Remove the socket only if it is still ours.
         if std::fs::metadata(&self.paths.socket).is_ok_and(|m| m.ino() == self.socket_ino.load(Ordering::SeqCst)) {
             let _ = std::fs::remove_file(&self.paths.socket);
         }
     }
 
     fn connection(&self, mut s: UnixStream) -> Result<()> {
-        // Only this user's processes (the directory is 0700 too).
         if super::peer_uid(&s) != Some(super::my_uid()) {
             self.stats.peer_refused.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -563,8 +462,6 @@ impl Daemon {
         let (kind, len) = proto::read_head(&mut s, MAX_REQUEST)?;
         match kind {
             proto::S => {
-                // Empty: any daemon stops (`vl daemon stop`); naming the
-                // sender's version: only an older daemon (BUG-1517).
                 let sender = proto::read_payload(&mut s, len.min(1))?;
                 if sender.first().is_none_or(|v| proto::PROTOCOL < *v) {
                     self.stop_now();
@@ -577,14 +474,11 @@ impl Daemon {
         let _share = self.requests.take(len as u64 * 3);
         let payload = proto::read_payload(&mut s, len)?;
         let Some((&version, json)) = payload.split_first() else { bail!("an empty request") };
-        // At once: a client that hears nothing soon asks the server instead.
         proto::write_msg(&mut s, proto::A, &[proto::PROTOCOL])?;
         let w = Arc::new(Out { w: Mutex::new(BufWriter::with_capacity(SLICE, s)) });
         if version != proto::PROTOCOL {
             return w.end(&Head { status: Some(426), body: Some(json!({ "version": proto::PROTOCOL })), ..Default::default() });
         }
-        // Progress every 0.1 s until the answer ends (BUG-1518: a client
-        // takes any longer gap for a failed daemon).
         let (working, done) = std::sync::mpsc::channel::<()>();
         let beat = w.clone();
         std::thread::Builder::new().stack_size(64 << 10).spawn(move || {
@@ -645,7 +539,6 @@ impl Daemon {
 
     fn stop_now(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the accept loop.
         let _ = UnixStream::connect(&self.paths.socket);
     }
 
@@ -682,10 +575,6 @@ impl Daemon {
         })
     }
 
-    // ---- objects ----------------------------------------------------------------------
-
-    /// Answer a batch: what the store may serve, then what the server
-    /// sends for the rest. Returns the answer's end.
     fn batch(&self, w: &Out, authority: &str, project: &str, req: BatchRequest) -> Result<Head> {
         if !valid_authority(authority) || !valid_project(project) || req.wants.len() > MAX_WANTS || req.skip.len() > MAX_WANTS {
             return Ok(Head { status: Some(400), body: None, ..Default::default() });
@@ -693,7 +582,6 @@ impl Daemon {
         let up = self.upstream(authority)?;
         let ids: Vec<ObjectId> = req.wants.iter().map(|w| w.id).collect();
         let (checked, from_store) = self.decide(&up, project, &req, &ids);
-        // From the store, each under its share of the answers' budget.
         let mut sent: HashSet<ObjectId> = HashSet::new();
         for (id, size) in from_store {
             let k = store::key(authority, project, &id);
@@ -716,9 +604,6 @@ impl Daemon {
         Ok(head)
     }
 
-    /// Steps 1–4: the epochs the request's grant is under (when its grant
-    /// and signature check), and the wants the store may serve, each once,
-    /// with its size.
     fn decide(&self, up: &Upstream, project: &str, req: &BatchRequest, ids: &[ObjectId]) -> (Option<EpochKey>, Vec<(ObjectId, u64)>) {
         let Some(key) = up.grant_key() else { return (None, Vec::new()) };
         let Some(g) = Grant::verify(&req.grant, &key) else { return (None, Vec::new()) };
@@ -738,10 +623,6 @@ impl Daemon {
             return (Some(k), Vec::new());
         }
         if !self.confirmed(&k) {
-            // Confirm before serving a warm store after idle (BUG-1680):
-            // one small skipped request, only when its epochs were confirmed
-            // before and not refused, and the store has at least one of the
-            // request's wants.
             let probe = {
                 let cs = self.confirms();
                 cs.get(&k).filter(|c| !c.void && c.confirmed > 0).and_then(|c| {
@@ -782,15 +663,12 @@ impl Daemon {
                     }
                 }
                 Ok(_) => {}
-                // The trees' budget is in use: the rest goes to the server.
                 Err(_) => break,
             }
         }
         (Some(k), out)
     }
 
-    /// Pass the request on to the server, as the client signed it, leaving
-    /// out what was sent; check, keep and pass on what it sends.
     fn forward(&self, w: &Out, up: &Upstream, project: &str, req: BatchRequest, checked: Option<&EpochKey>, sent: &HashSet<ObjectId>) -> Result<Head> {
         self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
         let wanted: HashSet<ObjectId> = req.wants.iter().map(|w| w.id).collect();
@@ -810,8 +688,6 @@ impl Daemon {
         if let Some(k) = checked {
             match status {
                 200 => self.verdict(k, sent_at, true),
-                // The grant and signature checked here: the server's
-                // refusal is of its epochs or its device.
                 401 => self.verdict(k, sent_at, false),
                 _ => {}
             }
@@ -835,8 +711,6 @@ impl Daemon {
                 bail!("the server sent an object not asked for");
             }
             if len > MAX_OBJECT {
-                // Too large to hold: left out, and its reader asks the
-                // server itself.
                 let mut buf = vec![0u8; SLICE];
                 let mut left = len;
                 while left > 0 {
@@ -859,8 +733,6 @@ impl Daemon {
         Ok(Head::default())
     }
 
-    // ---- once a second ----------------------------------------------------------------
-
     fn background(self: Arc<Self>) {
         let mut follower: Option<std::process::Child> = None;
         let mut spawned: Option<Instant> = None;
@@ -875,7 +747,6 @@ impl Daemon {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                // The socket may be gone: end the accept loop directly.
                 self.shutdown();
                 std::process::exit(0);
             }
@@ -892,10 +763,6 @@ impl Daemon {
         }
     }
 
-    /// Stopped, turned off, its socket or directory gone (another daemon
-    /// in its place), its Veil home's identity gone (a removed home), or
-    /// idle for [`IDLE_MS`] (no read or pin through it; the next `vl` that
-    /// needs it starts it again, with its store as it was).
     fn gone(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
         self.stop.load(Ordering::SeqCst)
@@ -905,8 +772,6 @@ impl Daemon {
             || !std::fs::metadata(&self.paths.socket).is_ok_and(|m| m.ino() == self.socket_ino.load(Ordering::SeqCst))
     }
 
-    /// Renew the confirmation of every grant's epochs read in the last
-    /// [`ACTIVE_MS`] (BUG-1680: no renewal traffic while idle).
     fn renew(&self) {
         let t = now();
         let mut due: Vec<(EpochKey, BatchRequest)> = Vec::new();
@@ -930,8 +795,6 @@ impl Daemon {
         }
     }
 
-    /// Keep `vl daemon follow` running while projects are followed (it
-    /// holds the device key; this process never does).
     fn tend_follows(&self, child: &mut Option<std::process::Child>, spawned: &mut Option<Instant>) {
         {
             let mut f = self.follows.lock().unwrap_or_else(|e| e.into_inner());
@@ -954,7 +817,6 @@ impl Daemon {
     }
 }
 
-/// Read until `buf` is full or the stream ends; how many bytes were read.
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -966,9 +828,6 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
     Ok(n)
 }
 
-/// A connection's answer, written a whole message at a time: by its
-/// request's thread, and a progress message every [`PROGRESS`] by a thread
-/// of its own, never inside another message.
 struct Out {
     w: Mutex<BufWriter<UnixStream>>,
 }

@@ -1,17 +1,4 @@
-//! One revision of a PR, computed on the real history (the server reads
-//! every tree; who may see the result is the class's business).
-//!
-//! * **The stack** is the head and its first parents down to (not
-//!   including) the first one that is an ancestor of the target's tip: the
-//!   base. Every change of it has exactly one parent (a merge is refused:
-//!   rebase it), and no change id twice.
-//! * **What it touches**: every change's own diff against its parent
-//!   (files, and folders that differ with nothing differing below them),
-//!   so a file a lower change adds and a higher one deletes is touched.
-//! * **The patch**: a hash of every file change of every change that
-//!   changes a file (change id, path, both entries). An approval counts for
-//!   any revision with the same patch, so a rebase over unrelated changes
-//!   keeps it, and any change to the files dismisses it.
+//! One revision of a PR, computed on the real history (the server reads every tree; who may see the result is the class's business).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -28,8 +15,7 @@ use crate::{
     query::graph::G,
 };
 
-/// How the one refusal anyone may be told the reason of starts: the
-/// revision is already part of the target (their own history shows it).
+/// How the one refusal anyone may be told the reason of starts: the revision is already part of the target (their own history shows it).
 pub const NOTHING_TO_REVIEW: &str = "nothing to review";
 
 /// The most changes one PR's stack may hold.
@@ -65,8 +51,7 @@ pub struct Computed {
     /// The file changes risk reads, kept with the revision (BUG-1424).
     pub files: Vec<FileChange>,
     pub patch: String,
-    /// `files` rated under `rules` (its `risk_key`): the first value of
-    /// the revision's cache.
+    /// `files` rated under `rules` (its `risk_key`): the first value of the revision's cache.
     pub risk: Risk,
     pub reasons: Vec<String>,
     pub rules_key: String,
@@ -76,7 +61,6 @@ fn refuse(m: impl Into<String>) -> Error {
     Error::bad_request(m)
 }
 
-/// The tree under `id`, if it is one the server can read.
 fn tree_of(src: &dyn TreeSource, id: &ObjectId) -> Result<Option<std::sync::Arc<veil_core::object::Tree>>> {
     Ok(match src.node(id)? {
         Node::Tree(t, _) => Some(t),
@@ -102,8 +86,7 @@ pub fn entry_at(src: &dyn TreeSource, root: ObjectId, path: &str) -> Result<Opti
     Ok(None)
 }
 
-/// The text of a public file entry, if it is UTF-8 text of at most
-/// [`MAX_TEXT`] bytes.
+/// The text of a public file entry, if it is UTF-8 text of at most [`MAX_TEXT`] bytes.
 pub fn text_of(cx: &Cx, e: &TreeEntry) -> Result<Option<String>> {
     if e.kind != EntryKind::File || !e.visibility.is_public() || e.size > MAX_TEXT {
         return Ok(None);
@@ -128,8 +111,7 @@ pub(super) fn entry_bytes(h: &mut blake3::Hasher, e: Option<&TreeEntry>) {
     }
 }
 
-/// The revision of a PR whose head is real snapshot `head`, onto real
-/// snapshot `onto` (the target's tip), with the default branch's `rules`.
+/// The revision of a PR whose head is real snapshot `head`, onto real snapshot `onto` (the target's tip), with the default branch's `rules`.
 pub fn compute(cx: &Cx, g: &G, head: ObjectId, onto: ObjectId, rules: &Review) -> Result<Computed> {
     let mut chain = Vec::new();
     let mut seen: HashSet<ChangeId> = HashSet::new();

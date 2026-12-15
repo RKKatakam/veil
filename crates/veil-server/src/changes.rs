@@ -1,34 +1,4 @@
-//! Commits through the API (`docs/HUB.md` §13.13; phase 2 §5.5):
-//! `POST /v1/projects/{p}/changes`.
-//!
-//! A caller sends edits on top of a snapshot it may see (`base`, a
-//! projected id). The server:
-//!
-//! 1. applies the edits to the caller's projection of `base`, as the
-//!    caller's own `vl` would have built the tree it pushes;
-//! 2. runs **the push's own checks** on it (`sync::complete`): the graft
-//!    onto the full tree (nothing the caller cannot see is touched), write
-//!    access for every edited path, access lines changed only by admins,
-//!    closure, personal keys refused, secrets only as ciphertext, and the
-//!    secret scan of every new plain-text file (check 9);
-//! 3. signs the full snapshot with its key, and works out the caller's
-//!    projection of it (`sync::project_one`);
-//! 4. stores the objects, then writes everything in **one database
-//!    commit**: the snapshot row, the caller's projection memo, the change
-//!    ref, the audit row and, with `onto`, the one-row compare-and-swap of
-//!    the branch (and an admin's policy acceptance on the default branch).
-//!
-//! **Inline text is never stored before the checks pass**: it is read from
-//! memory ([`Source::pending`]) until then, so a refused plain-text secret
-//! never reaches the object store.
-//!
-//! **`onto` with `"rebase"`**: when the branch's tip is not `base`, the
-//! edits are applied to the tip instead, if the entry at every edited path
-//! (and whether each folder above it is a folder) is the same in `base`
-//! and in the tip; the branch moves only if it is still at that tip (the
-//! compare-and-swap); a lost race tries again, up to [`MAX_REBASES`]
-//! times. The change is its edits: its diff against its parent is always
-//! exactly them.
+//! Commits through the API (`docs/HUB.md` §13.13; phase 2 §5.5): `POST /v1/projects/{p}/changes`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -55,11 +25,8 @@ use crate::{
     Hub,
 };
 
-/// Longest path one edit may name, in bytes.
 const MAX_PATH: usize = 4096;
 
-/// One edit, checked: the path's components, and the new content (`None`:
-/// delete).
 #[derive(Clone)]
 struct Edit {
     path: String,
@@ -79,7 +46,6 @@ fn bad(m: impl Into<String>) -> Error {
     Error::bad_request(m)
 }
 
-/// Check the request's shape and limits, and make the inline blobs.
 fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Result<Vec<Edit>> {
     if req.edits.is_empty() {
         return Err(bad("a change needs at least one edit"));
@@ -108,7 +74,6 @@ fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Resu
             return Err(bad(format!("'{p}' is not in Unicode normal form C")));
         }
         let parts: Vec<String> = p.split('/').map(str::to_string).collect();
-        // The tree's own limit: at most `MAX_TREE_DEPTH` folders above a file.
         if parts.len() > MAX_TREE_DEPTH + 1 {
             return Err(bad(format!("'{p}' is nested deeper than {MAX_TREE_DEPTH} folders")));
         }
@@ -134,8 +99,6 @@ fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Resu
         };
         out.push(Edit { path: p.clone(), parts, put });
     }
-    // A file and something below it cannot both be edited. By components,
-    // a path sorts right before everything below it.
     out.sort_by(|a, b| a.parts.cmp(&b.parts));
     for w in out.windows(2) {
         if w[1].parts.starts_with(&w[0].parts) {
@@ -145,7 +108,6 @@ fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Resu
     Ok(out)
 }
 
-/// A tree and its encoding: one the projector made, or a stored one.
 fn load(src: &Source, pr: &Projector, id: &ObjectId) -> Result<(Arc<Tree>, TreeEncoding)> {
     if let Some(raw) = pr.created_raw(id) {
         let enc = Object::tree_encoding(raw).unwrap_or(TreeEncoding::Binary);
@@ -158,9 +120,6 @@ fn load(src: &Source, pr: &Projector, id: &ObjectId) -> Result<(Arc<Tree>, TreeE
     }
 }
 
-/// Apply `edits` (sorted, below `dir`, `depth` components already
-/// consumed) to `tree`; the new tree, `None` when it is left empty. New
-/// trees go to `made`.
 fn apply(
     src: &Source,
     pr: &Projector,
@@ -187,7 +146,6 @@ fn apply(
         let here = t.get(name).cloned();
         let e = edits[i];
         if e.parts.len() == depth + 1 {
-            // The edit names this entry (no other edit is below it).
             if here.as_ref().is_some_and(|h| h.kind == EntryKind::Dir) {
                 return Err(bad(format!("'{}' is a folder: edit its files", e.path)));
             }
@@ -231,13 +189,6 @@ fn apply(
     Ok(Some(id))
 }
 
-/// The new entries of the puts: kind, size and label from the object
-/// itself (labels are claims, objects are authority). An object the caller
-/// did not upload, and that is not the entry at that path in **their view**
-/// of `base` (`pbase`, projected by `pr`), gets the answer a missing object
-/// gets, before anything reads it: a change never confirms a guess of a
-/// hidden object or of a hidden file's content (BUG-824's rule for pushes;
-/// BUG-1050).
 fn entries(src: &Source, pr: &Projector, edits: &[Edit], uploaded: &HashSet<ObjectId>, pbase: ObjectId) -> Result<HashMap<String, TreeEntry>> {
     let mut out = HashMap::new();
     for e in edits {
@@ -260,10 +211,6 @@ fn entries(src: &Source, pr: &Projector, edits: &[Edit], uploaded: &HashSet<Obje
                 let map_obj = |e| if is_upload { Error::client_object(e) } else { Error::from(e) };
                 let raw = src.raw(id).map_err(map_obj)?;
                 let (size, visibility) = match Object::sealed_scope(&raw) {
-                    // The scope a secret is sealed under, without its key
-                    // generation (`team#…`), as `vl` labels it.
-                    // Its stored length: the server cannot know the
-                    // plaintext's, and a recorded size bounds reads (BUG-1087).
                     Some(label) => (raw.len() as u64, Visibility::Cloaked { scope: label.split('#').next().unwrap_or_default().to_string() }),
                     None if Object::is_blob_raw(&raw) => match src.decode_bytes(id, &raw).map_err(map_obj)? {
                         Object::Blob(b) => (b.len() as u64, Visibility::Public),
@@ -286,10 +233,7 @@ fn entries(src: &Source, pr: &Projector, edits: &[Edit], uploaded: &HashSet<Obje
     Ok(out)
 }
 
-/// Walk `parts` down tree `root` (a real tree, read as it is, or one `pr`
-/// projected; `pr` projects nothing itself): the
-/// folders on the way (the root's id first, then each folder's, as far as
-/// they are folders) and the entry at the end.
+/// Walk `parts` down tree `root` (a real tree, read as it is, or one `pr` projected; `pr` projects nothing itself): the folders on the way (the root's id first, then each folder's, as far as they are folders) and the entry at the end.
 pub(crate) fn walk(pr: &Projector, root: ObjectId, parts: &[String]) -> Result<(Vec<ObjectId>, Option<TreeEntry>)> {
     let mut dirs = vec![root];
     let mut cur = root;
@@ -308,10 +252,6 @@ pub(crate) fn walk(pr: &Projector, root: ObjectId, parts: &[String]) -> Result<(
     Ok((dirs, None))
 }
 
-/// May edits made on real tree `a` be applied to real tree `b`: as the
-/// caller sees them (`pr`), the same entry at every edited path, and each
-/// folder above it a folder in both or in neither? (On the caller's view
-/// only: whether to rebase never tells them about what they cannot see.)
 fn unchanged(pr: &mut Projector, a: &ObjectId, b: &ObjectId, edits: &[Edit]) -> Result<bool> {
     let (a, b) = (pr.root(*a)?, pr.root(*b)?);
     for e in edits {
@@ -324,44 +264,32 @@ fn unchanged(pr: &mut Projector, a: &ObjectId, b: &ObjectId, edits: &[Edit]) -> 
     Ok(true)
 }
 
-/// The caller's projected tree of real snapshot `parent` with the edits
-/// applied: the tree their own `vl` would push.
 struct Shaped {
     tree: ObjectId,
     made: HashMap<ObjectId, Bytes>,
     entries: HashMap<String, TreeEntry>,
 }
 
-/// What one attempt built.
 struct Built {
     real: ObjectId,
-    /// The objects to store (blobs, the trees of the full snapshot this
-    /// change made, the snapshot, the caller's projection of it).
+    /// The objects to store (blobs, the trees of the full snapshot this change made, the snapshot, the caller's projection of it).
     store: Vec<(ObjectId, Bytes)>,
     mine: ObjectId,
-    /// The default branch's new access lines (its `.veilpolicy`), when they
-    /// are not the accepted ones: accepted only if the branch moves, and
-    /// only from an admin.
+    /// The default branch's new access lines (its `.veilpolicy`), when they are not the accepted ones: accepted only if the branch moves, and only from an admin.
     accept: Option<String>,
-    /// The default branch's new `.veilpolicy` text when only non-access lines
-    /// changed.
+    /// The default branch's new `.veilpolicy` text when only non-access lines changed.
     policy_text_update: Option<String>,
-    /// The branch rules (`.veilrules`) of the full tree, to compare with the
-    /// default branch's tip's (BUG-1102).
+    /// The branch rules (`.veilrules`) of the full tree, to compare with the default branch's tip's (BUG-1102).
     rules: Option<TreeEntry>,
-    /// The new tip's `.veilrules`, for a move of the default branch (S21:
-    /// the review rules state its landing records, `prs::state`).
+    /// The new tip's `.veilrules`, for a move of the default branch (S21: the review rules state its landing records, `prs::state`).
     rules_file: Option<crate::prs::state::RulesFile>,
 }
 
-/// Who asks, as of one attempt: the project with its accepted policy and
-/// the caller's view, read again after every lost race (BUG-1051).
 struct Who {
     project: Project,
     viewer: Viewer,
 }
 
-/// Everything the attempts share.
 struct Plan {
     edits: Vec<Edit>,
     uploaded: HashSet<ObjectId>,
@@ -371,20 +299,14 @@ struct Plan {
     author: String,
     timestamp: i64,
     predecessors: Vec<ObjectId>,
-    ppredecessors: Vec<ObjectId>,
     base_tree: ObjectId,
     /// The branch `onto` names, if it is the default branch.
     default_branch: bool,
-    /// An agent session's attribution (`docs/HUB.md` §13.27): the server
-    /// stamps it from the session's record; the request has no field for
-    /// one, so a caller can never set or forge it.
+    /// An agent session's attribution (`docs/HUB.md` §13.27): the server stamps it from the session's record; the request has no field for one, so a caller can never set or forge it.
     agent: Option<veil_core::object::Attribution>,
 }
 
-/// Build the change on real snapshot `parent` (which the caller sees as
-/// `pparent`), with every check a push gets.
-async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectId, pparent: ObjectId) -> Result<Built> {
-    // The caller's tree, as their `vl` would push it.
+async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectId, pparent: ObjectId, ppredecessors: Vec<ObjectId>) -> Result<Built> {
     let (p, w) = (plan.clone(), who.clone());
     let shaped = sync::blocking_with(hub, w.project.id, plan.pending.clone(), move |src| {
         let view = w.project.view(&w.viewer);
@@ -398,15 +320,9 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
         Ok(Shaped { tree, made, entries })
     })
     .await?;
-    // The push's checks on it, then the caller's projection.
     let mut overlay = plan.pending.clone();
     overlay.extend(shaped.made.iter().map(|(k, v)| (*k, v.clone())));
     let (p, w, hub2) = (plan.clone(), who.clone(), hub.clone());
-    // The trees the push's checks graft are held, not stored as they are
-    // made (BUG-2362: each was written alone, two waits on a local store's
-    // journal apiece, 7 to 11 ms of a landing's submit while it held its
-    // project's gate): they are stored with the change's other objects,
-    // all at once, before anything reads them from the store.
     let held = sync::Staged::held();
     sync::blocking_in(hub, who.project.id, overlay, Some(held.clone()), move |src| {
         let n = Snapshot {
@@ -428,10 +344,7 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
         known.extend(src.pending.keys().copied());
         let (real_id, real, raw) = complete_signed(src, &w, &known, n, parent, &hub2.identity)?;
         let view = w.project.view(&w.viewer);
-        let (mine, mine_raw) = sync::project_one(src, &view, real_id, &real, vec![pparent], p.ppredecessors.clone(), vec![], None, &hub2.identity)?;
-        // What the full tree holds of what this change made: the blobs, and
-        // the trees of the caller's that are the full tree's (all of them
-        // for someone who sees everything there; the graft stored its own).
+        let (mine, mine_raw) = sync::project_one(src, &view, real_id, &real, vec![pparent], ppredecessors, vec![], None, &hub2.identity)?;
         let mut store: Vec<(ObjectId, Bytes)> = Vec::new();
         let mut seen = HashSet::new();
         for e in &p.edits {
@@ -459,9 +372,6 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
         if let Some(r) = mine_raw {
             store.push((mine, r));
         }
-        // Access lines are judged against the parent by the push's checks
-        // (`complete`); a move of the default branch accepts its lines,
-        // which `create` allows only for an admin's move (BUG-1051).
         let (accept, policy_text_update) = match p.default_branch {
             true => {
                 let text = sync::policy_text(src, &real.tree)?;
@@ -485,11 +395,8 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
     .await
 }
 
-/// [`sync::complete`] for snapshot `n` (signed here by the server) on real
-/// parent `parent`: the full snapshot, its id and encoding.
 fn complete_signed(src: &Source, who: &Who, known: &HashSet<ObjectId>, mut n: Snapshot, parent: ObjectId, identity: &veil_core::Identity) -> Result<(ObjectId, Snapshot, Bytes)> {
     n.sign(identity);
-    // A change made again keeps its attempts (real ids already).
     let attempts = n.attempts.clone();
     let c = sync::complete(src, &who.project, &who.viewer, known, &n, &[parent], &attempts, identity, &mut sync::PushRows::default())?;
     Ok(match c.raw {
@@ -504,22 +411,12 @@ fn complete_signed(src: &Source, who: &Who, known: &HashSet<ObjectId>, mut n: Sn
     })
 }
 
-/// The caller's own unlanded changes `chain` (real, oldest first, made
-/// through this API: they change only paths their maker sees), made again
-/// on real tip `onto`, which the caller sees exactly as the parent of the
-/// oldest (only changes they cannot see came between). Each is the
-/// caller's view of it grafted onto the new parent, with the push's checks;
-/// the caller's projection of each is unchanged, so whether anything they
-/// cannot see landed never shows (BUG-1054). `(new, old, mine)` for each.
 async fn restack(hub: &Arc<Hub>, who: &Arc<Who>, chain: Vec<ObjectId>, onto: ObjectId) -> Result<(Vec<(ObjectId, ObjectId, ObjectId)>, Vec<(ObjectId, Bytes)>)> {
     let mut rows = Vec::new();
     let mut store = Vec::new();
     let mut parent = onto;
     for old in chain {
         let mine = sync::projected(hub, &who.project, &who.viewer, old).await?;
-        // The caller's view of it (trees the projector made, held in
-        // memory), and the objects it introduced: known, as they are
-        // already the caller's (their own change, checked when it was made).
         let w = who.clone();
         let (n, overlay, known) = sync::blocking(hub, who.project.id, move |src| {
             let s = src.snapshot(&old)?;
@@ -537,9 +434,6 @@ async fn restack(hub: &Arc<Hub>, who: &Arc<Who>, chain: Vec<ObjectId>, onto: Obj
             let view = w.project.view(&w.viewer);
             let mut pr = Projector::new(src, &view);
             let tree = pr.root(s.tree)?;
-            // The folders of the caller's view on the way to each path the
-            // change made (a new folder, or one they see whole: real trees
-            // of theirs), as known as its files (BUG-1056).
             for c in &diff.changes {
                 let parts: Vec<String> = c.path.split('/').map(str::to_string).collect();
                 known.extend(walk(&pr, tree, &parts)?.0);
@@ -558,7 +452,6 @@ async fn restack(hub: &Arc<Hub>, who: &Arc<Who>, chain: Vec<ObjectId>, onto: Obj
         let (w, hub2) = (who.clone(), hub.clone());
         let (id, raw) = sync::blocking_with(hub, who.project.id, overlay, move |src| {
             let (id, real, raw) = complete_signed(src, &w, &known, n, parent, &hub2.identity)?;
-            // The caller sees it exactly as before (the same id).
             let view = w.project.view(&w.viewer);
             let pm = src.snapshot(&mine)?;
             let (again, _) = sync::project_one(src, &view, id, &real, pm.parents.clone(), pm.predecessors.clone(), pm.attempts.clone(), None, &hub2.identity)?;
@@ -575,26 +468,30 @@ async fn restack(hub: &Arc<Hub>, who: &Arc<Who>, chain: Vec<ObjectId>, onto: Obj
     Ok((rows, store))
 }
 
-/// The branch move of one attempt: `(branch, its real tip now)`, and
-/// whether to keep the change when the tip moved meanwhile (else the
-/// transaction is rolled back, to try again on the new tip).
 struct Move {
     branch: String,
     cur: ObjectId,
-    /// The change's parent: `cur`, the caller's changes restacked on it, or
-    /// a stack of the caller's own held changes made on `cur` itself, which
-    /// the move brings onto the branch with the change (BUG-1922).
+    /// The change's parent: `cur`, the caller's changes restacked on it, or a stack of the caller's own held changes made on `cur` itself, which the move brings onto the branch with the change (BUG-1922).
     below: ObjectId,
     keep_on_loss: bool,
 }
 
-/// The one database commit of a change: its snapshot row, the caller's
-/// projection, the change ref, the audit row and, with `mv`, the branch's
-/// compare-and-swap (and an admin's policy) and the notice that drops every
-/// server's tips (`caches`, S4), with the rows of the caller's changes
-/// `restacked` under it. `Ok(Some(moved))` with a move,
-/// `Ok(None)` without; `Err(conflict)` when the tip moved and the change is
-/// not kept.
+#[derive(Debug)]
+struct BranchMovedError;
+
+impl std::fmt::Display for BranchMovedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("branch moved")
+    }
+}
+
+impl std::error::Error for BranchMovedError {}
+
+enum CommitOutcome {
+    Committed(Option<bool>),
+    BranchMoved,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit(
     hub: &Arc<Hub>,
@@ -607,12 +504,12 @@ async fn commit(
     land: Option<&(crate::landing::Submitter, crate::landing::Queued)>,
     base_embargo: Option<&str>,
     held: &Arc<sync::Staged>,
-) -> Result<Option<bool>> {
+    staged_packs: &[String],
+) -> Result<CommitOutcome> {
     let pid = who.project.id;
-    // A landing: the change (and what it stacks on: `landing::stack`) joins
-    // the queue in this same commit.
     let land = land.cloned();
     let base_embargo = base_embargo.map(str::to_string);
+    let staged_packs = staged_packs.to_vec();
     let view_key = (!who.viewer.admin).then(|| who.project.view(&who.viewer).key());
     let mut snaps: Vec<(String, String)> = restacked.iter().map(|(n, _, m)| (n.hex(), m.hex())).collect();
     snaps.push((built.real.hex(), built.mine.hex()));
@@ -620,24 +517,14 @@ async fn commit(
     let (real, cid, accept, policy_text_update) = (built.real.hex(), plan.change_id.to_string(), built.accept.clone(), built.policy_text_update.clone());
     let (agent_session, narrowed) = (who.viewer.agent || who.viewer.only.is_some(), who.viewer.only.is_some());
     let expected_prev = plan.predecessors.first().map(ObjectId::hex);
-    // A change onto the tip is a fast-forward from it.
     let rules_landing = match (&built.rules_file, &mv) {
         (Some(file), Some(m)) => Some(crate::prs::state::Landing { old: Some(m.cur), new: built.real, file: file.clone(), fast_forward: true }),
         _ => None,
     };
-    // The held snapshots the move reaches first: the change's parent, when
-    // it is neither the tip nor one of the changes restacked here.
     let below: Vec<ObjectId> = mv.iter().filter(|m| m.below != m.cur && !restacked.iter().any(|(n, _, _)| *n == m.below)).map(|m| m.below).collect();
     let moved_from = mv.as_ref().map(|m| m.cur);
     let mv = mv.map(|m| (m.branch, m.cur.hex(), m.keep_on_loss));
     let committed: Vec<ObjectId> = restacked.iter().map(|(n, _, _)| *n).chain(std::iter::once(built.real)).collect();
-    // What a move puts on the branch, by change id and author
-    // (`landed_changes`, BUG-1522, BUG-1527): the caller's restacked changes
-    // and this one, and the held changes below it that the move brings
-    // (BUG-1922: a stack made on the tip itself), read as a push's
-    // fast-forward reads them (`landing::reached`). Where they cannot all
-    // be read, the move turns the branch's `changes_recorded` off, in the
-    // lineage they were read under.
     let (mut recorded, mut read_under): (bool, Option<i64>) = (true, None);
     let on_branch: (Vec<String>, Vec<i64>, Vec<String>) = match &mv {
         None => (Vec::new(), Vec::new(), Vec::new()),
@@ -664,12 +551,9 @@ async fn commit(
             (cs, aus, ls)
         }
     };
-    // What the change made (and anything its checks made), stored under each
-    // object's own key.
     store_objects(hub, pid, held.made()).await?;
-    // An API commit is its push; one that queues a landing, the landing's submit.
     let kind = if land.is_some() { crate::db::Commit::LandSubmit } else { crate::db::Commit::Push };
-    let r = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+    let r = match crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let (real, cid, accept, policy_text_update, mv, view_key, snaps, moved_refs, land, on_branch, expected_prev, base_embargo) = (
             real.clone(),
             cid.clone(),
@@ -685,11 +569,31 @@ async fn commit(
             base_embargo.clone(),
         );
         let rules_landing = rules_landing.clone();
+        let staged_packs = staged_packs.clone();
         Box::pin(async move {
+            let now = veil_core::now_millis();
+            if !staged_packs.is_empty() {
+                let updated_packs: i64 = sqlx::query_scalar(
+                    "WITH k AS (UPDATE packs \
+                       SET state = $3, discarded_at = $5, objects = -1 \
+                     WHERE project_id = $1 AND name = ANY($2) AND state = $4 \
+                     RETURNING 1) \
+                     SELECT count(*)::bigint FROM k",
+                )
+                .bind(pid)
+                .bind(&staged_packs)
+                .bind(crate::pack::DISCARDED)
+                .bind(crate::pack::STAGED)
+                .bind(now)
+                .fetch_one(&mut *c)
+                .await?;
+                if updated_packs != staged_packs.len() as i64 {
+                    return Err(Error::conflict(sync::DISCARDED_UPLOAD));
+                }
+            }
             if let Some((w, q)) = &land {
                 crate::landing::insert(&mut *c, pid, w, q).await?;
             }
-            let now = veil_core::now_millis();
             let mut moved = None;
             if let Some((branch, cur, keep)) = &mv {
                 let lineage: Option<i64> =
@@ -707,7 +611,7 @@ async fn commit(
                         .await?;
                 let rows = u64::from(lineage.is_some());
                 if rows != 1 && !keep {
-                    return Err(Error::conflict(format!("branch '{branch}' moved")));
+                    return Err(Error::Other(anyhow::Error::new(BranchMovedError)));
                 }
                 if let Some(lineage) = lineage {
                     crate::landing::record_changes(&mut *c, pid, branch, lineage, &on_branch.0, &on_branch.1, &on_branch.2).await?;
@@ -715,10 +619,6 @@ async fn commit(
                 moved = Some(rows == 1);
                 let mut gate = false;
                 if rows == 1 && (accept.is_some() || policy_text_update.is_some()) {
-                    // A new access policy (an approval counts while its
-                    // reviewer may write the PR's paths: BUG-2111): the
-                    // review gate, exclusively, before the project's row
-                    // (lock order, BUG-2130).
                     crate::prs::close_review_gate(&mut *c, pid).await?;
                     if let Some(text) = &accept {
                         crate::perm::accept_policy(&mut *c, pid, text).await?;
@@ -734,9 +634,6 @@ async fn commit(
                     gate = crate::prs::state::record_landing(&mut *c, pid, l).await?;
                 }
                 if gate {
-                    // New review rules (BUG-2061): the review gate,
-                    // exclusively, after the branch row (again, if the
-                    // policy took it).
                     crate::prs::close_review_gate(&mut *c, pid).await?;
                 }
             }
@@ -760,7 +657,6 @@ async fn commit(
                 }
                 if let Some(key) = &view_key {
                     let n = sqlx::query(
-                        // The caller's own changes: in their history (never collapsed).
                         "INSERT INTO projections (project_id, view_key, real_id, projected_id, created_at, collapsed) VALUES ($1, $2, $3, $4, $5, false) \
                          ON CONFLICT DO NOTHING",
                     )
@@ -772,13 +668,11 @@ async fn commit(
                     .execute(&mut *c)
                     .await?
                     .rows_affected();
-                    // Cached once committed, if it is the row stored.
                     if n == 1 {
                         memos.push((key.clone(), snap.clone(), mine.clone()));
                     }
                 }
             }
-            // The caller's changes made again under this one keep their refs.
             for (new, old) in &moved_refs {
                 sqlx::query("UPDATE change_refs SET snapshot = $1 WHERE project_id = $2 AND snapshot = $3 AND created_by = $4")
                     .bind(new)
@@ -788,9 +682,6 @@ async fn commit(
                     .execute(&mut *c)
                     .await?;
             }
-            // Only its creator makes new revisions of a change; an agent or
-            // narrowed session also binds the exact snapshot `resolve_change`
-            // verified so a concurrent out-of-scope update is never clobbered.
             if agent_session {
                 if let Some(prev) = &expected_prev {
                     let cur_expected = moved_refs
@@ -868,7 +759,12 @@ async fn commit(
             Ok((moved, memos))
         })
     })
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(Error::Other(e)) if e.is::<BranchMovedError>() => return Ok(CommitOutcome::BranchMoved),
+        Err(e) => return Err(e),
+    };
     hub.commits.count(kind);
     let (r, memos) = r;
     for id in &committed {
@@ -879,15 +775,12 @@ async fn commit(
             hub.caches.put_memo(pid, &k, &real, &mine);
         }
     }
-    // Every server's copy too, by a notice after the commit (BUG-2459).
     if r == Some(true) {
         hub.caches.tips_moved(pid);
     }
-    Ok(r)
+    Ok(CommitOutcome::Committed(r))
 }
 
-/// Keep `objects` (what an API commit made, canonical encodings) through
-/// [`crate::store::Objects::keep`] under their own object keys.
 async fn store_objects(hub: &Arc<Hub>, project: i64, objects: Vec<(ObjectId, Bytes)>) -> Result<()> {
     let opts = crate::store::KeepOpts { encode_threads: 1, already_held: true };
     match crate::store::own(hub.objects.keep(project, &[], &HashSet::new(), objects, opts)).await {
@@ -899,7 +792,6 @@ async fn store_objects(hub: &Arc<Hub>, project: i64, objects: Vec<(ObjectId, Byt
     }
 }
 
-/// The real tip of `branch`, if it exists.
 async fn tip(hub: &Hub, project: i64, branch: &str) -> Result<Option<ObjectId>> {
     let t: Option<String> =
         sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL")
@@ -910,10 +802,6 @@ async fn tip(hub: &Hub, project: i64, branch: &str) -> Result<Option<ObjectId>> 
     t.map(|t| ObjectId::from_hex(&t).map_err(|e| Error::Other(e.into()))).transpose()
 }
 
-/// The real snapshot the caller means by `base`: the branch's tip if they
-/// see it as `base`, else the newest real snapshot that is `base` for
-/// them. Anything else is not found, as for every snapshot they may not
-/// see (a real id of a snapshot they see only part of included).
 async fn resolve_base(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, mut base: ObjectId, onto: Option<&str>, landing: bool) -> Result<ObjectId> {
     if base == ObjectId([0; 32]) {
         let branch = onto.unwrap_or(&project.default_branch);
@@ -928,8 +816,6 @@ async fn resolve_base(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, mut ba
             return Err(Error::not_found(format!("no branch '{branch}' that you can see")));
         }
     }
-    // As a push resolves its parents (one function: BUG-1520): the branch
-    // the change goes to first, then the default branch.
     let branches: Vec<&str> = onto.into_iter().collect();
     match sync::resolve_for(hub, project, viewer, &base, &branches, landing).await? {
         Some(r) => Ok(r),
@@ -937,11 +823,6 @@ async fn resolve_base(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, mut ba
     }
 }
 
-/// Resolve an existing `change_id` (`change_refs`) for a revision rewrite. An
-/// agent session may resolve or rewrite a change only when its existing
-/// snapshot lies within the session's narrowing (`within_narrowing`) and
-/// touches no access or review file (`decides_access`); outside its narrowing,
-/// the refusal is identical whether or not the change exists (BUG-1784).
 async fn resolve_change(
     hub: &Arc<Hub>,
     project: &Project,
@@ -1014,19 +895,8 @@ async fn resolve_change(
     Ok((cid, vec![prev]))
 }
 
-/// Most of the caller's own unlanded changes a change may be stacked on
-/// for an `expected` move.
 const MAX_STACK: usize = 64;
 
-/// For an `expected` move whose `base` is not the tip `t` (as the caller
-/// sees it): the caller's own unlanded changes from `t` up to `base`
-/// (real, oldest first), and the real snapshot the oldest is on. `Err`
-/// (a reason to reject the move) when `base` is not such a stack on `t`,
-/// or one of the changes writes a path the caller may no longer write (so
-/// that making them again through the caller's view, [`restack`], never
-/// loses an edit). Decided on what the caller sees only (their change
-/// refs, their projections, their access), never on what came between in
-/// the real history (BUG-1054).
 async fn stack_on(hub: &Arc<Hub>, who: &Arc<Who>, person: i64, base_real: ObjectId, t: ObjectId) -> Result<std::result::Result<(Vec<ObjectId>, ObjectId), String>> {
     let mut chain = Vec::new();
     let mut r = base_real;
@@ -1043,8 +913,6 @@ async fn stack_on(hub: &Arc<Hub>, who: &Arc<Who>, person: i64, base_real: Object
                     let mut diff = veil_core::hub::project::Graft::new(src, &everything);
                     diff.root(s.tree, Some(src.snapshot(&s.parents[0])?.tree))?;
                     if let Some(c) = diff.changes.iter().find(|c| !view.write(&c.path)) {
-                        // A narrowed session is told nothing of what lies
-                        // outside its paths (BUG-1378).
                         if !view.within_narrowing(&c.path) {
                             return Ok(Some(sync::NARROWED_MOVE.to_string()));
                         }
@@ -1082,8 +950,7 @@ pub async fn create(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, caller: 
     create_with(hub, project, viewer, caller, req, None).await
 }
 
-/// [`create`]; with `land`, the change (made on `base`, never moving a
-/// branch) also joins the landing queue in its one commit (`landing`).
+/// [`create`]; with `land`, the change (made on `base`, never moving a branch) also joins the landing queue in its one commit (`landing`).
 pub(crate) async fn create_with(
     hub: &Arc<Hub>,
     project: &Project,
@@ -1101,26 +968,25 @@ pub(crate) async fn create_with(
     }
     let mut pending = HashMap::new();
     let edits = validate(&req, &mut pending)?;
-    // A narrowed session edits nothing outside its paths, and learns nothing
-    // there: not even whether a path exists (BUG-1392).
     if req.edits.iter().any(|e| !viewer.within_narrowing(&e.path)) {
         return Err(sync::agent_refusal(sync::NARROWED_WRITE));
     }
-    // Uploads are staged (S28): read into memory with what the change makes,
-    // stored only once every check passed (BUG-930).
-    // Held decoded under the server-wide bound while the commit runs
-    // (BUG-1156).
-    let (uploaded, staged, _held) = sync::take_uploads(hub, project.id, person.id, &req.receipts).await?;
-    pending.extend(staged);
+    let inline_bytes: i64 = pending.values().map(|b| b.len() as i64).sum();
+    let inline_objects: i64 = pending.len() as i64;
+    let mut storage_res = Some(crate::tenants::reserve_storage(hub, project.id, inline_bytes, inline_objects).await?);
     let onto = req.onto.clone();
     let mut who = Arc::new(Who {
         project: project.clone(),
         viewer: viewer.clone(),
     });
-    let mut cur = match &onto {
-        Some(o) => Some(tip(hub, project.id, &o.branch).await?.ok_or_else(|| bad(format!("no branch '{}'", o.branch)))?),
-        None => None,
-    };
+    type CommittedChange = (Built, Option<bool>, u32, ChangeId, Option<String>);
+    let res: Result<CommittedChange> = async {
+        let (uploaded, staged, staged_packs, _held) = sync::take_uploads(hub, project.id, person.id, &req.receipts).await?;
+        pending.extend(staged);
+        let mut cur = match &onto {
+            Some(o) => Some(tip(hub, project.id, &o.branch).await?.ok_or_else(|| bad(format!("no branch '{}'", o.branch)))?),
+            None => None,
+        };
     let target = onto.as_ref().map(|o| o.branch.clone()).or_else(|| land.as_ref().map(|(_, q)| q.branch.clone()));
     let base_real = resolve_base(hub, project, viewer, req.base, target.as_deref(), land.is_some()).await?;
     let base_eids = crate::embargo::active_embargoes_of(hub, project.id, &[base_real], &HashMap::new(), None).await?;
@@ -1143,19 +1009,24 @@ pub(crate) async fn create_with(
     } else {
         req.base
     };
-    // A new revision of one of the caller's own changes, or a new change.
     let (change_id, predecessors) = match req.change_id {
         Some(cid) => resolve_change(hub, project, viewer, person.id, cid).await?,
         None => (ChangeId::random(), vec![]),
     };
-    let mut ppredecessors = Vec::new();
-    for p in &predecessors {
-        ppredecessors.push(sync::projected(hub, project, viewer, *p).await?);
+    if !predecessors.is_empty() {
+        let pred_eids = crate::embargo::active_embargoes_of(hub, project.id, &predecessors, &HashMap::new(), None).await?;
+        for eid in pred_eids {
+            if base_embargo.as_deref() != Some(eid.as_str()) {
+                return Err(bad(format!(
+                    "cannot move a change from unreleased embargo {eid} onto a different or public base"
+                )));
+            }
+        }
     }
+    let mut ppredecessors = project_predecessors(hub, project, viewer, &predecessors).await?;
     let base_tree = {
         let b = base_real;
         let base = sync::blocking(hub, project.id, move |src| Ok(src.snapshot(&b)?)).await?;
-        // Attempts never enter ancestry (`Snapshot::abandoned`).
         if base.abandoned.is_some() {
             return Err(bad("the base is an abandoned attempt: nothing is built on it"));
         }
@@ -1169,24 +1040,18 @@ pub(crate) async fn create_with(
         author: person.name.clone(),
         timestamp: veil_core::now_millis(),
         predecessors,
-        ppredecessors,
         base_tree,
         default_branch: onto.as_ref().is_some_and(|o| o.branch == project.default_branch),
         edits,
         agent: caller.agent().map(|a| a.attribution.clone()),
     });
 
-    // The branch move, when asked: refused at once if the tip is not what
-    // the caller expected, or the change is not on it (directly, or on a
-    // stack of the caller's own unlanded changes on it); the change is
-    // still made and kept on its ref. All judged on the caller's view.
     let mut rejected: Option<String> = None;
     if let (Some(eid), Some(o)) = (&base_embargo, &onto) {
         if veil_core::embargo::embargo_id_of_branch(&o.branch) != Some(eid.as_str()) {
             rejected = Some(format!("cannot put work built on unreleased embargo {eid} onto '{}'", o.branch));
         }
     }
-    // Only the landing service moves a protected branch (S17).
     if let (None, Some(o)) = (&rejected, &onto) {
         let default_tip = tip(hub, project.id, &project.default_branch).await?;
         let protected = sync::blocking(hub, project.id, move |src| crate::landing::protected(src, default_tip)).await?;
@@ -1203,13 +1068,9 @@ pub(crate) async fn create_with(
             } else if c != base_real {
                 match stack_on(hub, &who, person.id, base_real, t).await? {
                     Err(why) => rejected = Some(why),
-                    // The changes it is on were made on the tip itself.
                     Ok((_, fork)) if fork == c => {}
-                    // Only changes the caller cannot see came between: make
-                    // theirs again on the tip.
                     Ok((chain, _)) => {
                         let (rows, objects) = restack(hub, &who, chain, c).await?;
-                        // Stored now: the change is built on them.
                         sync::put_all(hub, project.id, objects).await?;
                         parent = rows.last().map(|r| r.0).unwrap_or(c);
                         restacked = rows;
@@ -1242,39 +1103,26 @@ pub(crate) async fn create_with(
                 }
             }
         }
-        let built = build(hub, &plan, &who, parent, pparent).await?;
-        // The one rule of every tip an agent session sets (`sync::agent_tip`):
-        // for a narrowed one, anything outside its paths first (a stack of
-        // its person's own changes may hold more); then the files that decide
-        // access or review, whoever changed them. Before every other answer.
+        let built = build(hub, &plan, &who, parent, pparent, ppredecessors.clone()).await?;
         let tip_refused = match (&onto, cur, &rejected) {
             (Some(o), Some(c), None) => {
-                // What the change made is stored only after: read it from here.
                 let made: HashMap<ObjectId, Bytes> = built.store.iter().cloned().collect();
                 sync::agent_tip_of(hub, &who.project, &who.viewer, &o.branch, Some(c), built.real, made).await?
             }
             _ => None,
         };
-        // What the change made is held for the checks below, which read it
-        // from there, and stored by its commit under each object's own key.
         let staged_held = sync::Staged::holding(built.store.iter().cloned());
         let held = Some(staged_held.clone());
-        // A landing of edits: the stack is the submitter's history from the
-        // branch up to this one, as for a pushed snapshot (BUG-1112).
         if let Some((_, q)) = land.as_mut() {
             let fresh = HashMap::from([(built.real, (vec![parent], person.id))]);
             let judged = match crate::landing::stack(hub, &who.project, &who.viewer, &q.branch, built.real, &fresh, held.clone()).await? {
                 Ok(j) if j.branch => j,
-                // No branch: the service answers so (unless `agent_stack`
-                // refuses creating the default branch first).
                 Ok(j) => crate::landing::Judged {
                     stack: vec![crate::landing::Entry::plain(built.real, parent)],
                     ..j
                 },
                 Err(why) => return Err(bad(why)),
             };
-            // S11's agent rule (`agent_stack`) on the stack's edits before the
-            // landing is queued (BUG-1636).
             crate::landing::agent_stack(hub, &who.project, &who.viewer, &q.branch, &judged, built.real, false, held.clone()).await?;
             *q.skipped.lock().unwrap() = judged.skipped;
             (q.stack, q.lineage) = (judged.stack, judged.lineage);
@@ -1303,8 +1151,6 @@ pub(crate) async fn create_with(
                 first.review = Some(claim);
             }
         }
-        // The branch rules: a move of the default branch changes them only
-        // for an admin, judged against its tip (BUG-1102).
         let rules_moved = match cur {
             Some(c) if plan.default_branch && !who.viewer.admin && rejected.is_none() => {
                 let tip = sync::blocking(hub, project.id, move |src| sync::entry_at(src, &src.snapshot(&c)?.tree, crate::landing::rules::RULES_FILE)).await?;
@@ -1334,9 +1180,6 @@ pub(crate) async fn create_with(
                 });
                 None
             }
-            // A change of who has access moves the default branch only for
-            // an admin (the push's rule), never for an agent session
-            // (BUG-1377); anyone else's change is kept.
             (Some(_), Some(_), None) if built.accept.is_some() && (!who.viewer.admin || who.viewer.agent) => {
                 rejected = Some(match who.viewer.agent {
                     true => "an agent session never changes who has access (the default branch's .veilpolicy)".into(),
@@ -1349,8 +1192,6 @@ pub(crate) async fn create_with(
                 None
             }
             (Some(o), Some(c), None) => match if c != parent || attempts > 1 {
-                // An API commit always adds to the branch: landed work it
-                // stands on is no write on a branch other than the default.
                 let landed = match plan.default_branch {
                     true => None,
                     false => tip(hub, project.id, &project.default_branch).await?,
@@ -1367,24 +1208,82 @@ pub(crate) async fn create_with(
                     branch: o.branch.clone(),
                     cur: c,
                     below: parent,
-                    // A tip that moves away and back must not keep it trying.
                     keep_on_loss: !rebase || rebased >= MAX_REBASES || attempts > MAX_REBASES,
                 }),
             },
             _ => None,
         };
-        match commit(hub, &plan, &who, &built, &restacked, person.id, mv, land.as_ref(), base_embargo.as_deref(), &staged_held).await {
-            Ok(m) => break (built, m),
-            // The tip moved during the request: try again on the new one,
-            // with the access as it is now (BUG-1051).
-            Err(Error::Api { code: "conflict", .. }) => {
-                cur = tip(hub, project.id, &onto.as_ref().expect("a move").branch).await?;
+        let sr = storage_res.take().expect("storage reservation held");
+        let (hub_c, plan_c, who_c, restacked_c, land_c, embargo_c, held_c, staged_packs_c) = (
+            hub.clone(),
+            plan.clone(),
+            who.clone(),
+            restacked.clone(),
+            land.clone(),
+            base_embargo.clone(),
+            staged_held.clone(),
+            staged_packs.clone(),
+        );
+        let pid_c = person.id;
+        let onto_branch_c = onto.as_ref().map(|o| o.branch.clone());
+        // Run `commit` + `StorageReservation::commit`/`release` + consumed-pack purge + post-commit wakeups
+        // inside a spawned task wrapped in `limits::in_request` so client disconnect mid-commit cannot refund
+        // quota, strand queued landings, or skip `derive::landed`, while preserving request bounds and
+        // `db::retry_requests` commit tracking.
+        let fut = crate::limits::in_request(hub, crate::store::own(async move {
+            match commit(
+                &hub_c,
+                &plan_c,
+                &who_c,
+                &built,
+                &restacked_c,
+                pid_c,
+                mv,
+                land_c.as_ref(),
+                embargo_c.as_deref(),
+                &held_c,
+                &staged_packs_c,
+            )
+            .await
+            {
+                Ok(CommitOutcome::Committed(m)) => {
+                    sr.commit(inline_bytes, inline_objects).await;
+                    if !staged_packs_c.is_empty() {
+                        if let Err(e) = hub_c.objects.purge_discarded(who_c.project.id, &staged_packs_c).await {
+                            eprintln!("veil-server: deleting what a change discarded: {e:#}");
+                        }
+                    }
+                    if let Some((_, q)) = &land_c {
+                        crate::landing::ensure(&hub_c, who_c.project.id, &q.branch);
+                    }
+                    if m == Some(true) {
+                        if let Some(b) = onto_branch_c {
+                            crate::derive::landed(&hub_c, who_c.project.id, vec![b]);
+                        }
+                    }
+                    Ok((built, None, CommitOutcome::Committed(m)))
+                }
+                Ok(CommitOutcome::BranchMoved) => Ok((built, Some(sr), CommitOutcome::BranchMoved)),
+                Err(e) => {
+                    sr.release().await;
+                    Err(e)
+                }
+            }
+        }));
+        let (built, sr_back, outcome) = tokio::spawn(fut)
+            .await
+            .map_err(|e| Error::Other(e.into()))??;
+        storage_res = sr_back;
+        match outcome {
+            CommitOutcome::Committed(m) => {
+                break (built, m);
+            }
+            CommitOutcome::BranchMoved => {
+                let branch = &onto.as_ref().expect("a move").branch;
+                cur = tip(hub, project.id, branch).await?;
                 if cur.is_none() {
                     rejected = Some("the branch was deleted".into());
                 }
-                // The access now: epochs read again, then the caches
-                // checked against them (S4), so a removal, a bar or a
-                // policy change since the request began applies here.
                 let now = crate::auth::Caller {
                     person: caller.person.clone(),
                     epochs: crate::caches::read_epochs(&hub.db, caller.person.as_ref().map_or(0, |p| p.id), Some(project.id)).await?,
@@ -1394,20 +1293,36 @@ pub(crate) async fn create_with(
                     return Err(Error::forbidden("you are not in this project"));
                 }
                 who = Arc::new(Who { project, viewer });
+                pparent = sync::projected(hub, &who.project, &who.viewer, parent).await?;
+                ppredecessors = project_predecessors(hub, &who.project, &who.viewer, &plan.predecessors).await?;
+                if rejected.is_none() {
+                    let default_tip = tip(hub, who.project.id, &who.project.default_branch).await?;
+                    let protected = sync::blocking(hub, who.project.id, move |src| crate::landing::protected(src, default_tip)).await?;
+                    if protected.contains(branch) {
+                        rejected = Some(format!("'{branch}' is protected: land the change instead (`vl land`, `POST …/land`)"));
+                    }
+                }
             }
-            Err(e) => return Err(e),
         }
     };
+        Ok((built, moved, rebased, change_id, rejected))
+    }
+    .await;
+    let (built, moved, rebased, change_id, rejected) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(sr) = storage_res {
+                sr.release().await;
+            }
+            return Err(e);
+        }
+    };
+    let mut rejected = rejected;
     let mut warnings = Vec::new();
     let branch = match onto {
         None => None,
         Some(o) => {
             let landed = moved == Some(true);
-            if landed {
-                // Derived history data for the branch, in the background,
-                // as after a push (S12).
-                crate::derive::landed(hub, project.id, vec![o.branch.clone()]);
-            }
             if moved == Some(false) {
                 rejected = Some("the branch moved during the request".into());
             }
@@ -1439,4 +1354,16 @@ pub(crate) async fn create_with(
         branch,
         warnings,
     })
+}
+
+async fn project_predecessors(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, predecessors: &[ObjectId]) -> Result<Vec<ObjectId>> {
+    let mut out = Vec::new();
+    for &p in predecessors {
+        let pp = sync::projected(hub, project, viewer, p).await?;
+        let same = sync::blocking(hub, project.id, move |src| Ok(src.snapshot(&pp)?.change_id == src.snapshot(&p)?.change_id)).await?;
+        if same && !out.contains(&pp) {
+            out.push(pp);
+        }
+    }
+    Ok(out)
 }

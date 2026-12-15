@@ -1,26 +1,4 @@
-//! Derived data as one viewer may see it: the internal reads of the
-//! per-path indexes (blame, file history and search build on them: S14,
-//! S15). The query API of S13 does not use them: it walks each viewer's own
-//! graph (`crate::query::graph`), whose order and cost depend on nothing
-//! hidden. Every answer here is in **real** snapshot ids; mapping them to
-//! the viewer's projected ids (`sync::projected`) is the caller's last
-//! step. A viewer's answer depends only on what they may
-//! read, so it equals the answer computed on a project holding only their
-//! projected history (the projection-equivalence test,
-//! `tests/server_hub/derived.rs`).
-//!
-//! * [`Reader::visible`] decides, from the lists and the graph alone,
-//!   exactly what `sync::projected` decides: whether a snapshot is in the
-//!   viewer's history or collapses into its first parent.
-//! * [`Reader::changes`] is the viewer's part of a change: sides they may
-//!   not read are left out (an entry they cannot see is "absent"), and an
-//!   added file's sources are only those they may read.
-//! * [`Reader::merge_bases`] answers on the viewer's projected graph.
-//!
-//! **Not timing-safe** (design §6, row 4): `visible` and `rep`
-//! walk hidden snapshots between visible ones, and `changes` decodes the
-//! whole changed-paths object of a mixed change. Answers never depend on
-//! hidden data; their cost does.
+//! Derived data as one viewer may see it: the internal reads of the per-path indexes (blame, file history and search build on them: S14, S15). The query API of S13 does not use them: it walks each viewer's own graph (`crate::query::graph`), whose order and cost depend on nothing hidden. Every answer here is in **real** snapshot ids; mapping them to the viewer's projected ids (`sync::projected`) is the caller's last step. A viewer's answer depends only on what they may read, so it equals the answer computed on a project holding only their projected history (the projection-equivalence test, `tests/server_hub/derived.rs`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -43,16 +21,13 @@ pub struct Reader<'a> {
     /// The lists the viewer may read.
     pub keys: Vec<String>,
     visible: RefCell<HashMap<ObjectId, bool>>,
-    /// Snapshots already walked, and where the walk went from them: a
-    /// snapshot whose representative is that one's ([`Reader::known_rep`]).
+    /// Snapshots already walked, and where the walk went from them: a snapshot whose representative is that one's ([`Reader::known_rep`]).
     reps: RefCell<HashMap<ObjectId, ObjectId>>,
     listed: RefCell<HashMap<ObjectId, bool>>,
     /// Steps taken: snapshots walked and list lookups ([`Reader::work`]).
     work: Cell<u64>,
 }
 
-/// What deciding one snapshot's visibility needs: nothing more, or another
-/// snapshot's visibility first.
 enum Step {
     Done(bool),
     Need(ObjectId),
@@ -72,14 +47,12 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The steps this reader has taken (snapshots walked, list lookups):
-    /// what its answers cost, whatever the database's speed.
+    /// The steps this reader has taken (snapshots walked, list lookups): what its answers cost, whatever the database's speed.
     pub fn work(&self) -> u64 {
         self.work.get()
     }
 
-    /// Is `id` on one of the viewer's lists (did it change something they
-    /// may read)?
+    /// Is `id` on one of the viewer's lists (did it change something they may read)?
     pub fn listed(&self, id: &ObjectId) -> Result<bool> {
         self.work.set(self.work.get() + 1);
         let row = self.g.get(id)?;
@@ -99,9 +72,7 @@ impl<'a> Reader<'a> {
         Ok(n > 0)
     }
 
-    /// Every snapshot on the viewer's lists, deduplicated (unordered: real
-    /// generations depend on hidden snapshots, so S13 orders a log by what
-    /// the viewer sees).
+    /// Every snapshot on the viewer's lists, deduplicated (unordered: real generations depend on hidden snapshots, so S13 orders a log by what the viewer sees).
     pub fn listed_all(&self) -> Result<Vec<ObjectId>> {
         let cx = self.g.cx;
         let pool = &cx.hub().db;
@@ -116,15 +87,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// Is `id` in the viewer's history, or does it collapse into its first
-    /// parent (`docs/HUB.md` §13.4)? A change with one parent is in it when
-    /// it changed something the viewer may read, or nothing at all (its
-    /// tree is its parent's); a merge also when its parents are different
-    /// snapshots for the viewer.
-    ///
-    /// Iterative (BUG-869): a merge needs its parents' representatives,
-    /// which need older merges' visibility; those wait on an explicit
-    /// stack, never on the thread's, whatever the history holds.
+    /// Is `id` in the viewer's history, or does it collapse into its first parent (`docs/HUB.md` §13.4)? A change with one parent is in it when it changed something the viewer may read, or nothing at all (its tree is its parent's); a merge also when its parents are different snapshots for the viewer.
     pub fn visible(&self, id: &ObjectId) -> Result<bool> {
         let mut stack = vec![*id];
         while let Some(&x) = stack.last() {
@@ -150,7 +113,6 @@ impl<'a> Reader<'a> {
         self.visible.borrow().get(id).copied()
     }
 
-    /// Decide `x` from what is decided already, or name what it needs.
     fn step(&self, x: &ObjectId) -> Result<Step> {
         if let Some(v) = self.simple(x)? {
             return Ok(Step::Done(v));
@@ -170,12 +132,9 @@ impl<'a> Reader<'a> {
         Ok(Step::Done(other))
     }
 
-    /// The visibility of `x` when it needs no other snapshot's: withheld,
-    /// on a list, or one parent. `None` for a merge not on a list.
     fn simple(&self, x: &ObjectId) -> Result<Option<bool>> {
         let row = self.g.get(x)?;
         if row.changed.as_deref() == Some(WITHHELD) {
-            // An embargo line is withheld until its release (S22).
             return Ok(Some(false));
         }
         let cached = self.listed.borrow().get(x).copied();
@@ -197,12 +156,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The representative of `id`, or the first merge on its first-parent
-    /// line whose visibility is not decided yet. One-parent snapshots are
-    /// decided as they are reached, and everything walked is left pointing
-    /// at where the walk ended (`reps`: "its representative is that one's"),
-    /// so no snapshot is walked twice (BUG-980): a run of `k` hidden changes
-    /// costs `k`, whatever merges sit on it.
     fn known_rep(&self, id: &ObjectId) -> Result<std::result::Result<ObjectId, ObjectId>> {
         let mut walked = Vec::new();
         let mut x = *id;
@@ -245,8 +198,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// The snapshot of the viewer's history that `id` stands for: `id`, or
-    /// the nearest first-parent ancestor in their history.
+    /// The snapshot of the viewer's history that `id` stands for: `id`, or the nearest first-parent ancestor in their history.
     pub fn rep(&self, id: &ObjectId) -> Result<ObjectId> {
         loop {
             match self.known_rep(id)? {
@@ -267,8 +219,7 @@ impl<'a> Reader<'a> {
         reduce(self.g, reps)
     }
 
-    /// The viewer's part of `id`'s changed paths; `None` when the snapshot
-    /// changed too many paths to list (or is withheld): walk the trees.
+    /// The viewer's part of `id`'s changed paths; `None` when the snapshot changed too many paths to list (or is withheld): walk the trees.
     pub fn changes(&self, id: &ObjectId) -> Result<Option<Vec<PathChange>>> {
         let row = self.g.get(id)?;
         let Some(all) = self.g.cx.changed(row.changed.as_deref().unwrap_or(NONE))? else {
@@ -290,10 +241,6 @@ impl<'a> Reader<'a> {
                 prev: pc.prev.clone(),
             });
         }
-        // Sources: the readable ones among those stored, unless the stored
-        // list may lack some (capped, or similarity skipped for the whole
-        // change): then computed on the viewer's part, as a project holding
-        // only that part would.
         let recompute = !all.similar || all.paths.iter().any(|p| p.capped);
         if recompute {
             let part: Vec<Change> = mine

@@ -1,42 +1,4 @@
-//! File history and blame, per viewer (milestone S14;
-//! `docs/design/server/phase-3-server-history.md` §3.1, §3.6).
-//!
-//! **The viewer's file history** (`view_file_history`): for each snapshot
-//! of a viewer's graph, one row per path its change against its first
-//! parent touched, as **their** projected trees show it: the old and new
-//! entries, and per parent the snapshot (with its first-parent depth) that
-//! last changed the path along that parent's first parents (`prev`, the
-//! version that parent holds). The rows are written by the fill that
-//! writes the viewer's graph rows ([`Fill`], `graph::extend`), before
-//! them, so a graph row's presence means its file history is there too.
-//! They are what S12's `file_history` and `prev` are on real history,
-//! computed on the projected snapshots alone: exactly what the viewer's own
-//! copy of the project derives. A query reads only them and the viewer's
-//! graph; no real depth, generation or hidden row is ever read, so neither
-//! an answer nor its cost depends on hidden work.
-//!
-//! **Blame** ([`Blamer`]) walks versions, not snapshots: a version is the
-//! snapshot that introduced it and the path there, and its parent versions
-//! are its row's `prev` (with `follow`, a file added by a rename from a
-//! path the viewer reads continues at the source's version). Each
-//! version's blame is computed from its parents' and one diff each
-//! ([`crate::derive::blame::step`]), so a blame costs the file's visible
-//! versions, never the history's length. A request answers from the
-//! **kept blame** of its version (`blame_memo`, per view key); a version
-//! not kept yet is blamed by a **blame job** ([`wait_for_blame`]), one per
-//! (view key, version, `follow`) across servers, in a bounded pool, in
-//! memory, which the request waits for until its deadline (then
-//! `warming`; the job goes on). A job keeps every [`CHECKPOINT`]th version
-//! and the one asked for, so later blames of the file start from the
-//! nearest; nothing else is persisted. Kept blames take at most 128 + 128
-//! bytes a line (paths stored once per project, `blame_paths`) and
-//! [`KEPT_BYTES`] a view key (BUG-1308: nothing one view key keeps drops
-//! another's).
-//!
-//! **Boundary cuts** (§3.6) need nothing of their own: a source in a
-//! folder the viewer cannot read is absent from their projected trees, so
-//! a file moved or copied out of it is added there for them, and its lines
-//! are the adding change's; a file moved into it is deleted.
+//! File history and blame, per viewer (milestone S14; `docs/design/server/phase-3-server-history.md` §3.1, §3.6).
 
 use std::{
     cell::RefCell,
@@ -65,22 +27,12 @@ use crate::{
     error::{Error, Result},
 };
 
-/// A version this far below the rows of its path read so far is read from
-/// a window of its own (not by paging down from where the rows are).
 const REANCHOR: i64 = 256;
-/// Versions between two kept blames of one file (and every version asked
-/// for is kept too).
+/// Versions between two kept blames of one file (and every version asked for is kept too).
 pub const CHECKPOINT: u64 = 32;
-/// Most lines a decoded blame object may hold (a file of at most
-/// [`MAX_TEXT_BYTES`] has at most that many lines).
 const MAX_LINES: usize = MAX_TEXT_BYTES as usize;
-/// Rows of one path read per statement: few first (the version asked for
-/// is usually near), then more.
 const PAGES: [i64; 3] = [64, 512, 10_000];
-/// Rows per insert statement.
 const ROWS_PER_STATEMENT: usize = 500;
-/// Rows a fill remembers before it forgets them (they are written by
-/// then; later lookups read them back).
 const KNOWN_ROWS: usize = 200_000;
 
 fn bad(e: impl std::fmt::Display) -> Error {
@@ -92,9 +44,7 @@ fn bad(e: impl std::fmt::Display) -> Error {
 pub struct FChange {
     pub old: Option<TreeEntry>,
     pub new: Option<TreeEntry>,
-    /// Per parent of the snapshot, in order: the depth and id of the
-    /// snapshot that last changed the path along that parent's first
-    /// parents (`None`: never).
+    /// Per parent of the snapshot, in order: the depth and id of the snapshot that last changed the path along that parent's first parents (`None`: never).
     pub prev: Vec<Option<(i64, ObjectId)>>,
 }
 
@@ -178,37 +128,26 @@ impl FChange {
     }
 }
 
-// ---- filling ----------------------------------------------------------------------
-
 /// The file-history rows of one fill of a viewer's graph (`graph::extend`).
 #[derive(Default)]
 pub struct Fill {
-    /// Rows this fill computed (since it last forgot), by path key:
-    /// `(depth, snapshot)`, kept sorted ascending so [`Fill::intro`] scans
-    /// downward in place without cloning or sorting.
+    /// Rows this fill computed (since it last forgot), by path key: `(depth, snapshot)`, kept sorted ascending so [`Fill::intro`] scans downward in place without cloning or sorting.
     known: HashMap<String, Vec<(i64, ObjectId)>>,
     known_rows: usize,
-    /// For each snapshot this fill computed (since it last forgot): the
-    /// lowest depth of the run of such snapshots down its first parents.
+    /// For each snapshot this fill computed (since it last forgot): the lowest depth of the run of such snapshots down its first parents.
     fresh: HashMap<ObjectId, i64>,
-    /// Top rows of `view_file_history` prefetched in a batch for incremental
-    /// fills: `(rows ordered depth DESC, snapshot DESC; done if fewer than
-    /// `STORED_PREFETCH` existed)`. Cleared whenever rows are written.
+    /// Top rows of `view_file_history` prefetched in a batch for incremental fills: `(rows ordered depth DESC, snapshot DESC; done if fewer than `STORED_PREFETCH` existed)`. Cleared whenever rows are written.
     stored: HashMap<String, (Vec<(i64, ObjectId)>, bool)>,
     /// Rows not written yet: `(path key, depth, snapshot, change)`.
     pub pending: Vec<(String, i64, ObjectId, String)>,
 }
 
-/// Top rows of `view_file_history` read per path in one [`Fill::prefetch_stored`]
-/// batch.
 const STORED_PREFETCH: usize = 8;
 
 impl Fill {
-    /// Compute the rows of projected snapshot `id` (row `row`, computed by
-    /// this fill; its parents' rows are present or computed before it).
+    /// Compute the rows of projected snapshot `id` (row `row`, computed by this fill; its parents' rows are present or computed before it).
     pub fn add(&mut self, g: &G, t: &Trees, id: ObjectId, row: &VRow) -> Result<()> {
         if row.withheld() {
-            // An embargo line has no file history until its release (S22).
             return Ok(());
         }
         let (now, before) = t.roots_of(row)?;
@@ -220,7 +159,6 @@ impl Fill {
     /// Record pre-computed changes `ch` for projected snapshot `id` (row `row`).
     pub(crate) fn add_changes(&mut self, g: &G, id: ObjectId, row: &VRow, ch: Vec<veil_core::hub::project::Change>) -> Result<()> {
         if row.withheld() {
-            // An embargo line has no file history until its release (S22).
             return Ok(());
         }
         for c in ch {
@@ -258,8 +196,7 @@ impl Fill {
         *parent != super::graph::root() && self.fresh.get(parent).is_none_or(|&low| low > 1)
     }
 
-    /// Batch-fetch the deepest [`STORED_PREFETCH`] rows of `view_file_history`
-    /// for each path key in `keys` not yet cached in [`Fill::stored`].
+    /// Batch-fetch the deepest [`STORED_PREFETCH`] rows of `view_file_history` for each path key in `keys` not yet cached in [`Fill::stored`].
     pub(crate) fn prefetch_stored(&mut self, g: &G, keys: &[String]) -> Result<()> {
         if self.stored.len() > 32_768 {
             self.stored.clear();
@@ -305,11 +242,6 @@ impl Fill {
         self.stored.clear();
     }
 
-    /// The snapshot that last changed `path` along `at`'s first parents.
-    /// Along the run of snapshots this fill computed down from `at`, its
-    /// own rows are all there is; below the run, the written rows. (Only
-    /// along such a run: a fill that ran at the same time, after a lease
-    /// expired, may have written rows this one skipped.)
     fn intro(&self, g: &G, at: ObjectId, path: &str, key: &str) -> Result<Option<(i64, ObjectId)>> {
         if at == super::graph::root() {
             return Ok(None);
@@ -330,8 +262,6 @@ impl Fill {
                 }
             }
         }
-        // Below the run's lowest snapshot is its first parent; the root
-        // (depth 0) changed nothing.
         if low <= 1 {
             return Ok(None);
         }
@@ -352,9 +282,7 @@ impl Fill {
         Files::new(g).intro_at(at, path, d)
     }
 
-    /// Write the pending rows (before the graph rows that mark their
-    /// snapshots present), and forget what this fill knows once it is a
-    /// lot: it is all written.
+    /// Write the pending rows (before the graph rows that mark their snapshots present), and forget what this fill knows once it is a lot: it is all written.
     pub fn flush(&mut self, g: &G) -> Result<()> {
         let cx = g.cx;
         let pool = &cx.hub().db;
@@ -410,8 +338,6 @@ impl Fill {
     }
 }
 
-// ---- reading ----------------------------------------------------------------------
-
 /// Rows of one path read so far, from below `top` down, deepest first.
 #[derive(Clone)]
 pub struct Window {
@@ -426,11 +352,9 @@ pub struct Window {
 pub struct Files<'g, 'a> {
     pub g: &'g G<'a>,
     windows: RefCell<HashMap<String, Window>>,
-    /// About the bytes of the rows its windows hold (a blame job counts
-    /// them against its bound: BUG-1219).
+    /// About the bytes of the rows its windows hold (a blame job counts them against its bound: BUG-1219).
     loaded: std::cell::Cell<usize>,
-    /// Start windows at page size `PAGES[1]` (512 rows) instead of `PAGES[0]` (64)
-    /// when a blame job has ample memory budget.
+    /// Start windows at page size `PAGES[1]` (512 rows) instead of `PAGES[0]` (64) when a blame job has ample memory budget.
     fast_pages: std::cell::Cell<bool>,
 }
 
@@ -463,7 +387,6 @@ impl<'g, 'a> Files<'g, 'a> {
         self.windows.borrow_mut().insert(key, w);
     }
 
-    /// Read the next page of `path`'s window.
     fn more(&self, w: &mut Window, key: &str) -> Result<()> {
         let p_idx = if self.fast_pages.get() { PAGES.len() - 1 } else { w.pages.min(PAGES.len() - 1) };
         let limit = PAGES[p_idx];
@@ -488,8 +411,6 @@ impl<'g, 'a> Files<'g, 'a> {
         for (d, s, c) in rows {
             self.g.tick()?;
             let s = ObjectId::from_hex(&s).map_err(bad)?;
-            // The row as held: its entries' names, its parents and the
-            // window's slot and index entry.
             self.loaded.set(self.loaded.get() + 192 + c.len());
             let c = FChange::parse(&c)?;
             w.at.insert(s, w.rows.len());
@@ -503,14 +424,11 @@ impl<'g, 'a> Files<'g, 'a> {
         self.loaded.get()
     }
 
-    /// The window of `path` holding rows at depth `depth`: the one read so
-    /// far if it does, else a new one from just above `depth`.
     fn window(&self, path: &str, depth: i64) -> std::cell::RefMut<'_, Window> {
         let key = path_key(path);
         let mut ws = self.windows.borrow_mut();
         let fresh = ws.get(&key).is_none_or(|w| w.top.0 <= depth);
         if fresh {
-            // The window itself, and its key.
             self.loaded.set(self.loaded.get() + 256 + key.len());
             ws.insert(
                 key.clone(),
@@ -526,14 +444,11 @@ impl<'g, 'a> Files<'g, 'a> {
         std::cell::RefMut::map(ws, |ws| ws.get_mut(&key).unwrap())
     }
 
-    /// The change of `path` in snapshot `id` (at first-parent depth
-    /// `depth`), if it changed it.
+    /// The change of `path` in snapshot `id` (at first-parent depth `depth`), if it changed it.
     pub fn find(&self, path: &str, depth: i64, id: ObjectId) -> Result<Option<Arc<FChange>>> {
         let key = path_key(path);
         let above = self.windows.borrow().get(&key).is_some_and(|w| w.top.0 <= depth);
         if above {
-            // Above the rows read so far (a history walks by generation,
-            // not depth): one row, by its key.
             let cx = self.g.cx;
             self.g.tick()?;
             let c: Option<String> = cx.db(|| {
@@ -550,8 +465,6 @@ impl<'g, 'a> Files<'g, 'a> {
             return c.map(|c| FChange::parse(&c).map(Arc::new)).transpose();
         }
         let mut w = self.window(path, depth);
-        // Far below the rows read so far: a window of its own, so that
-        // reaching a deep version never costs the rows above it (BUG-1215).
         let last = w.rows.last().map(|(d, _, _)| *d).unwrap_or(w.top.0);
         if !w.at.contains_key(&id) && !w.done && last > depth.saturating_add(REANCHOR) {
             *w = Window {
@@ -574,11 +487,7 @@ impl<'g, 'a> Files<'g, 'a> {
         }
     }
 
-    /// The snapshot that last changed `path` along `at`'s first parents
-    /// (`at` included): the one that introduced `at`'s version. The path's
-    /// rows at or above `at`'s depth, deepest first; the first on `at`'s
-    /// first-parent line is the answer (S12's search, on the viewer's
-    /// graph).
+    /// The snapshot that last changed `path` along `at`'s first parents (`at` included): the one that introduced `at`'s version. The path's rows at or above `at`'s depth, deepest first; the first on `at`'s first-parent line is the answer (S12's search, on the viewer's graph).
     pub fn intro(&self, at: ObjectId, path: &str) -> Result<Option<(i64, ObjectId)>> {
         let d = self.g.get(&at)?.depth;
         self.intro_at(at, path, d)
@@ -605,9 +514,6 @@ impl<'g, 'a> Files<'g, 'a> {
     }
 }
 
-/// The path `path` was renamed from in the viewer's snapshot `row` (its
-/// change against its first parent, renames paired as `diff` pairs them,
-/// from sources the viewer may read).
 fn renamed_from(t: &Trees, row: &VRow, path: &str) -> Result<Option<String>> {
     let (now, before) = t.roots_of(row)?;
     let ch = t.changes(before, now, "")?;
@@ -620,21 +526,16 @@ fn renamed_from(t: &Trees, row: &VRow, path: &str) -> Result<Option<String>> {
         .and_then(|(s, _, rename)| rename.then(|| ch[s].path.clone())))
 }
 
-// ---- versions ---------------------------------------------------------------------
-
-/// A version of a file: the snapshot that introduced it, its depth there,
-/// and the path.
+/// A version of a file: the snapshot that introduced it, its depth there, and the path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Version {
     pub id: ObjectId,
     pub depth: i64,
-    /// Shared by every copy of the version (a walk's stack, order and
-    /// edges): one path's bytes, however often it is named (BUG-1219).
+    /// Shared by every copy of the version (a walk's stack, order and edges): one path's bytes, however often it is named (BUG-1219).
     #[serde(with = "shared_str")]
     pub path: Arc<str>,
 }
 
-/// `Arc<str>` as a JSON string.
 mod shared_str {
     use std::sync::Arc;
 
@@ -648,16 +549,10 @@ mod shared_str {
     }
 }
 
-/// Does entry `e` hold a version the server may read lines of (a plain,
-/// not secret, file of at most [`MAX_TEXT_BYTES`])?
 fn texty(e: &Option<TreeEntry>) -> bool {
     e.as_ref().is_some_and(|e| e.kind == EntryKind::File && e.visibility.is_public() && e.size <= MAX_TEXT_BYTES)
 }
 
-/// The versions version `v` (whose change is `c`) came from, per parent
-/// of its snapshot: the parent's version of the path, or with `follow`,
-/// for a file the change added, the version of the path it was renamed
-/// from (first parent only, as the changed paths record sources).
 fn parents_of(f: &Files, t: &Trees, v: &Version, c: &FChange, follow: bool, renames: &mut HashMap<ObjectId, Option<String>>) -> Result<Vec<Option<Version>>> {
     let mut out: Vec<Option<Version>> = c
         .prev
@@ -682,26 +577,18 @@ fn parents_of(f: &Files, t: &Trees, v: &Version, c: &FChange, follow: bool, rena
     Ok(out)
 }
 
-// ---- blame ------------------------------------------------------------------------
-
 /// What one blame job may hold, and a page show.
 #[derive(Clone, Copy, Debug)]
 pub struct BlameLimits {
-    /// Bytes a job holds at once: the versions it walked, their texts and
-    /// blames, the paths it interned and the kept blames it has not
-    /// written yet (`too_wide` past it).
+    /// Bytes a job holds at once: the versions it walked, their texts and blames, the paths it interned and the kept blames it has not written yet (`too_wide` past it).
     pub held: usize,
     /// Lines a page shows.
     pub lines: usize,
-    /// Bytes of kept blames one view key keeps; each write drops that view
-    /// key's oldest past it (BUG-1218), and nothing else (BUG-1308).
+    /// Bytes of kept blames one view key keeps; each write drops that view key's oldest past it (BUG-1218), and nothing else (BUG-1308).
     pub kept_bytes: usize,
-    /// How long a job waits for another server's lease on its key before
-    /// it ends `warming` (BUG-1307: it never computes without the lease).
+    /// How long a job waits for another server's lease on its key before it ends `warming` (BUG-1307: it never computes without the lease).
     pub wait: Duration,
-    /// How long a job's lease lasts unless renewed: it is renewed every
-    /// quarter of this, and a holder stops computing a sixth of it before
-    /// its end without a renewal (clocks of servers may differ a little).
+    /// How long a job's lease lasts unless renewed: it is renewed every quarter of this, and a holder stops computing a sixth of it before its end without a renewal (clocks of servers may differ a little).
     pub lease: Duration,
 }
 
@@ -717,29 +604,17 @@ impl Default for BlameLimits {
     }
 }
 
-/// Bytes of kept blames one view key of a project keeps (its oldest
-/// dropped first). A project keeps at most this times the view keys in
-/// use: one per distinct access (a person's groups and grants), not per
-/// agent (a narrowed agent session has its person's view key).
+/// Bytes of kept blames one view key of a project keeps (its oldest dropped first). A project keeps at most this times the view keys in use: one per distinct access (a person's groups and grants), not per agent (a narrowed agent session has its person's view key).
 pub const KEPT_BYTES: usize = 32 << 20;
-/// About the most bytes of checkpoints one job writes: checkpoints are
-/// spaced to keep to it (S14 cycle 3), at least [`CHECKPOINT`] versions
-/// apart; a quarter of a view key's [`KEPT_BYTES`].
+/// About the most bytes of checkpoints one job writes: checkpoints are spaced to keep to it (S14 cycle 3), at least [`CHECKPOINT`] versions apart; a quarter of a view key's [`KEPT_BYTES`].
 pub const JOB_CHECKPOINT_BYTES: u64 = 8 << 20;
 
-/// The spacing of checkpoints (in version depth) for a job that computes
-/// `versions` versions whose blames take about `bytes` each: a power of
-/// two, at least [`CHECKPOINT`], so that their checkpoints take about
-/// [`JOB_CHECKPOINT_BYTES`] at most (a power of two, so that jobs of
-/// different starts mostly keep the same versions).
 fn spacing(versions: u64, bytes: usize) -> u64 {
     (versions.saturating_mul(bytes as u64) / JOB_CHECKPOINT_BYTES).max(CHECKPOINT).next_power_of_two()
 }
-/// Kept blames written at once: at most this many bytes, or [`BATCH_BLAMES`].
 const BATCH_BYTES: usize = 4 << 20;
 const BATCH_BLAMES: usize = 64;
 
-/// A blame larger than one kept blame may be (BUG-1411).
 fn too_large() -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, "too_wide", "this file's blame is larger than the server keeps for one blame")
 }
@@ -752,7 +627,6 @@ fn too_wide() -> Error {
     )
 }
 
-/// What a version's blame needs, found by the walk down.
 struct Node {
     change: Arc<FChange>,
     parents: Vec<Option<Version>>,
@@ -762,12 +636,9 @@ struct Node {
     left: usize,
 }
 
-/// A computed version: its text and blame (`None`: no plain-text version).
 type Done = Option<(Arc<Text>, Arc<Blame>)>;
 
-/// One viewer's blames: a blame job's work (S14 cycle 3), or a request's
-/// reading of a kept blame. Everything a job holds is in memory, within
-/// [`BlameLimits::held`]; nothing but kept blames outlives it.
+/// One viewer's blames: a blame job's work (S14 cycle 3), or a request's reading of a kept blame. Everything a job holds is in memory, within [`BlameLimits::held`]; nothing but kept blames outlives it.
 pub struct Blamer<'f, 'g, 'a, 'h, 'b> {
     pub f: &'f Files<'g, 'a>,
     pub t: &'f Trees<'h, 'b>,
@@ -775,8 +646,7 @@ pub struct Blamer<'f, 'g, 'a, 'h, 'b> {
     pub limits: BlameLimits,
     /// The versions kept, by path key.
     kept: HashMap<String, HashSet<ObjectId>>,
-    /// Every path the job's blames name, interned once (S14 cycle 3), and
-    /// the bytes they take.
+    /// Every path the job's blames name, interned once (S14 cycle 3), and the bytes they take.
     paths: HashMap<String, Arc<str>>,
     /// Cached `path_key` per interned path pointer.
     path_keys: HashMap<*const u8, String>,
@@ -784,20 +654,14 @@ pub struct Blamer<'f, 'g, 'a, 'h, 'b> {
     /// What an answer shows of each snapshot the job's blames name.
     metas: HashMap<ObjectId, Arc<Meta>>,
     renames: HashMap<ObjectId, Option<String>>,
-    /// A job's lease: once it is not live, the job stops at its next
-    /// version (BUG-1307).
+    /// A job's lease: once it is not live, the job stops at its next version (BUG-1307).
     pub lease: Option<Arc<Lease>>,
-    /// The path keys of the versions the walk reached: a too-wide record
-    /// names them, and is dropped when blames of any of them are kept
-    /// (BUG-1412).
+    /// The path keys of the versions the walk reached: a too-wide record names them, and is dropped when blames of any of them are kept (BUG-1412).
     pub reached: HashSet<String>,
-    /// Kept blames to write: `(path key, snapshot, bytes, the path keys
-    /// they name)`, and the paths they name; [`Blamer::pending_bytes`] of
-    /// them.
+    /// Kept blames to write: `(path key, snapshot, bytes, the path keys they name)`, and the paths they name; [`Blamer::pending_bytes`] of them.
     writes: Vec<(String, ObjectId, Vec<u8>, String)>,
     write_paths: HashMap<String, String>,
     pending_bytes: usize,
-    total_kept_bytes: Option<i64>,
 }
 
 impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
@@ -818,12 +682,10 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             writes: Vec::new(),
             write_paths: HashMap::new(),
             pending_bytes: 0,
-            total_kept_bytes: None,
         }
     }
 
-    /// Is `v`'s blame kept? (The kept versions of the path are read at
-    /// once, in one statement.)
+    /// Is `v`'s blame kept? (The kept versions of the path are read at once, in one statement.)
     pub fn is_kept(&mut self, v: &Version) -> Result<bool> {
         let key = path_key(&v.path);
         if !self.kept.contains_key(&key) {
@@ -838,25 +700,18 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     .bind(self.follow)
                     .fetch_all(&cx.hub().db)
             })?;
-            if self.total_kept_bytes.is_none() && rows.is_empty() && self.kept.is_empty() {
-                self.total_kept_bytes = Some(0);
-            }
             let set = rows.iter().map(|s| ObjectId::from_hex(s).map_err(bad)).collect::<Result<_>>()?;
             self.kept.insert(key.clone(), set);
         }
         Ok(self.kept[&key].contains(&v.id))
     }
 
-    /// What the job holds besides its walk and blames (BUG-1219): the
-    /// file-history rows read, the renames found, the kept versions read,
-    /// and the paths and snapshot details its blames name.
     fn side_bytes(&self) -> usize {
         let renames: usize = self.renames.values().map(|r| 96 + r.as_ref().map_or(0, |r| r.len())).sum();
         let kept: usize = self.kept.iter().map(|(k, s)| 96 + k.len() + s.len() * 48).sum();
         self.f.loaded_bytes() + renames + kept + self.path_bytes + self.metas.len() * 512
     }
 
-    /// Stop if the job's lease was lost (BUG-1307).
     fn stopped(&self) -> Result<()> {
         if self.lease.as_ref().is_some_and(|l| !l.live()) {
             return Err(warming());
@@ -864,7 +719,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         Ok(())
     }
 
-    /// The interned path `p`.
     fn intern(&mut self, p: &str) -> Arc<str> {
         if let Some(a) = self.paths.get(p) {
             return a.clone();
@@ -876,7 +730,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         a
     }
 
-    /// What an answer shows of the viewer's snapshot `id`.
     fn meta(&mut self, id: &ObjectId) -> Result<Arc<Meta>> {
         if let Some(m) = self.metas.get(id) {
             return Ok(m.clone());
@@ -887,9 +740,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         Ok(m)
     }
 
-    /// The kept blame of `v`, if it is (still) kept: one statement, the
-    /// blame and the paths it names (S14 cycle 3: an answer reads nothing
-    /// else of history).
+    /// The kept blame of `v`, if it is (still) kept: one statement, the blame and the paths it names (S14 cycle 3: an answer reads nothing else of history).
     pub fn kept_blame(&mut self, v: &Version) -> Result<Option<Blame>> {
         let g = self.f.g;
         let cx = g.cx;
@@ -921,9 +772,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         Ok(Some(b))
     }
 
-    /// What the walk down needs of version `v`: its change, the versions
-    /// it came from (none when its blame is kept, or it is not text), and
-    /// whether it is kept.
     #[allow(clippy::type_complexity)]
     fn expand(&mut self, v: &Version) -> Result<(Arc<FChange>, Vec<Option<Version>>, bool)> {
         let change = self.f.find(&v.path, v.depth, v.id)?.ok_or_else(|| bad(format!("no row for a version at {}", v.id.short())))?;
@@ -949,10 +797,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         Ok(Text::try_plain(e.id, bytes))
     }
 
-    /// A blame job: blame version `start` (and keep it), walking down to
-    /// kept blames or the file's first version and back up, in memory;
-    /// `None` when it is not plain text. What it kept is written, also
-    /// when it fails.
+    /// A blame job: blame version `start` (and keep it), walking down to kept blames or the file's first version and back up, in memory; `None` when it is not plain text. What it kept is written, also when it fails.
     pub fn blame(&mut self, start: &Version) -> Result<Done> {
         let r = self.run(start);
         let w = self.write();
@@ -964,18 +809,9 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
     #[allow(clippy::type_complexity)]
     fn run(&mut self, start: &Version) -> Result<Done> {
         self.f.fast_pages.set(self.limits.held >= 4 << 20);
-        // Down: the versions to compute, parents before children, each
-        // once, stopping at kept blames.
         let mut nodes: HashMap<Version, Node> = HashMap::new();
         let mut order: Vec<Version> = Vec::new();
         let mut stack: Vec<(Version, bool)> = vec![(start.clone(), false)];
-        // What the walk holds (BUG-1219): every version's node, key and
-        // slot in `order`, its parents and their stack entries (paths are
-        // shared: each counted once, where it is made), the file-history
-        // rows read, the renames found, and the projector's trees (reset
-        // after each use).
-        // Containers are counted by their capacity (a hash map or vector
-        // holds up to twice what it has in it).
         const VERSION: usize = std::mem::size_of::<Version>();
         const SLOT: usize = std::mem::size_of::<(Version, Node)>() + 1;
         let mut held = 0usize;
@@ -995,8 +831,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             self.stopped()?;
             let (change, parents, kept) = self.expand(&v)?;
             self.t.forget_now();
-            // Each node's parents (its own vector) and their copies in
-            // `edges` below.
             held += parents.capacity() * std::mem::size_of::<Option<Version>>() + parents.len() * VERSION + 32;
             for p in std::iter::once(&v.path).chain(parents.iter().flatten().map(|p| &p.path)) {
                 if paths.insert(Arc::as_ptr(p) as *const u8) {
@@ -1024,11 +858,8 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             }
         }
         held += path_bytes + walk(&nodes, &order, &stack, &paths);
-        // Up: each version from its parents', each dropped once every
-        // version above it is computed; kept as it goes.
         let mut done: HashMap<Version, Done> = HashMap::new();
         let computed = nodes.values().filter(|n| !n.kept).count() as u64;
-        // First load the kept blames at the bottom of the walk.
         for v in &order {
             let n = &nodes[v];
             if !n.kept {
@@ -1038,8 +869,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                 (Some(b), Some(t)) if t.lines.len() == b.lines.len() => Some((t, Arc::new(b))),
                 (Some(_), Some(_)) => return Err(bad("a kept blame does not match its version")),
                 (_, None) => None,
-                // Dropped since (the view key's cap): computed again,
-                // from scratch below it.
                 (None, Some(_)) => return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, "warming", "this blame is being prepared; try again in a few seconds")),
             };
             if let Some((t, b)) = &out {
@@ -1050,9 +879,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                 return Err(too_wide());
             }
         }
-        // Process unkept versions in chunks so texts, snapshot metadata, and
-        // parent-to-child line diffs are computed in parallel across a bounded
-        // pool while keeping memory strictly within `self.limits.held`.
         let unkept: Vec<Version> = order.into_iter().filter(|v| !nodes[v].kept).collect();
         const CHUNK: usize = 2500;
         const WORKERS: usize = 32;
@@ -1091,10 +917,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         let mut chain_counts: Vec<u32> = Vec::new();
         while idx < unkept.len() {
             self.stopped()?;
-            // Take up to `max_chunk` versions. For linear single-parent chains
-            // under a normal held budget (`>= 4 MiB`), the worker pool holds only a
-            // sliding window of `WORKERS` texts in memory at once and drops each
-            // version's text as soon as its child's diff is computed.
             let mut end = idx;
             let mut chunk_text_est = 0usize;
             let mut max_entry_sz = 0usize;
@@ -1132,7 +954,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             }
             let slice = &unkept[idx..end];
             idx = end;
-            // 1. Load texts and parent-to-child line diffs for all versions in `slice` in a single thread-pool scope.
             self.f.g.tick()?;
             let load_meta = |id: ObjectId, gen: i64| -> Result<(ObjectId, Meta)> {
                 if !src.pending.contains_key(&id) {
@@ -1156,11 +977,19 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             for (vi, v) in slice.iter().enumerate() {
                 slice_idx.insert(v, vi);
             }
+            let mut in_slice_children = vec![0usize; slice.len()];
+            for v in slice {
+                for p in nodes[v].parents.iter().flatten() {
+                    if let Some(&p_idx) = slice_idx.get(p) {
+                        in_slice_children[p_idx] += 1;
+                    }
+                }
+            }
             let mut diff_specs: Vec<(usize, usize, Option<usize>, Option<Arc<Text>>)> = Vec::new();
             let mut uses_left: Vec<usize> = slice
                 .iter()
                 .enumerate()
-                .map(|(vi, v)| if vi + 1 == slice.len() || nodes[v].left > 1 || *v == *start { 1 } else { 0 })
+                .map(|(vi, v)| if nodes[v].left > in_slice_children[vi] || *v == *start { 1 } else { 0 })
                 .collect();
             for (vi, v) in slice.iter().enumerate() {
                 if !texty(&entries[vi]) {
@@ -1180,7 +1009,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     }
                 }
             }
-            // Stored per version: `Some((id, line_count))` if plain text, plus `Option<Arc<Text>>` if retained past the chunk.
             let mut chunk_info: Vec<Option<(ObjectId, usize, Option<Arc<Text>>)>> = Vec::with_capacity(slice.len());
             let mut pre_maps: Vec<Vec<Option<crate::derive::blame::ParentMap>>> = slice.iter().map(|v| vec![None; nodes[v].parents.len()]).collect();
             let used_pool = !(slice.len() <= 2 && diff_specs.len() <= 1);
@@ -1367,16 +1195,11 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     }
                 }
             }
-            // 2. Propagate blames sequentially in topological order and maintain exact held accounting.
             for (vi, v) in slice.iter().enumerate() {
                 if vi & 15 == 0 {
                     self.stopped()?;
                 }
                 let parents = nodes[v].parents.clone();
-                // If `v` has a single parent `p` whose blame is ready to be
-                // consumed (`pn.left == 1 && p != start`), take `p` from `done`
-                // up front so we can mutate its `Blame` in place via
-                // `Arc::make_mut` without cloning `lines` or `origins`.
                 let mut single_taken: Option<(Version, Done)> = None;
                 if parents.len() == 1 {
                     if let Some(p) = &parents[0] {
@@ -1483,8 +1306,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                 self.stopped()?;
                 let mut needed_ids: Vec<ObjectId> = Vec::new();
                 for (_, kb) in &pending_keeps {
-                    for &(o, _) in &kb.lines {
-                        let (oid, _, m) = &kb.origins[o as usize];
+                    for (oid, _, m) in &kb.origins {
                         if Arc::ptr_eq(m, &dummy_meta) && !self.metas.contains_key(oid) {
                             needed_ids.push(*oid);
                         }
@@ -1628,22 +1450,14 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         Ok(done.remove(start).flatten())
     }
 
-    /// Most bytes of one kept blame: a quarter of a view key's cap, so a
-    /// kept blame and the batch written with it never pass the cap
-    /// (BUG-1411).
     fn one_kept(&self) -> usize {
         self.limits.kept_bytes / 4
     }
 
-    /// Bytes of kept blames held before they are written: at most a
-    /// quarter of the memory bound and of a view key's cap, so a batch
-    /// (with the one blame past it) takes at most half the cap.
     fn batch_bytes(&self) -> usize {
         BATCH_BYTES.min(self.limits.held / 4).min(self.one_kept())
     }
 
-    /// Keep blame `b` of version `v` (written with the next batch); `false`
-    /// when it is larger than [`Blamer::one_kept`] (not kept).
     fn keep(&mut self, v: &Version, b: &Blame) -> bool {
         let p_keys = &self.path_keys;
         let raw = b.encode(|p| {
@@ -1690,11 +1504,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         true
     }
 
-    /// Write the kept blames held: their paths, then the blames; then drop
-    /// the view key's too-wide records whose walks reached the paths kept
-    /// (their walks would stop at these now: BUG-1412), and the view key's
-    /// oldest kept blames past [`BlameLimits::kept_bytes`] (BUG-1218; only
-    /// the view key's own: BUG-1308), never one just written (BUG-1411).
     fn write(&mut self) -> Result<()> {
         if self.writes.is_empty() {
             return Ok(());
@@ -1720,7 +1529,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         let snaps: Vec<String> = w.iter().map(|r| r.1.hex()).collect();
         let bodies: Vec<&[u8]> = w.iter().map(|r| r.2.as_slice()).collect();
         let sizes: Vec<i64> = w.iter().map(|r| r.2.len() as i64).collect();
-        let batch_sum: i64 = sizes.iter().sum();
         let named: Vec<&str> = w.iter().map(|r| r.3.as_str()).collect();
         cx.db(|| {
             sqlx::query(
@@ -1753,19 +1561,12 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             .bind(&kept_paths)
             .execute(pool)
         })?;
-        let prev_total = match self.total_kept_bytes {
-            Some(t) => t,
-            None => cx.db(|| {
-                sqlx::query_scalar("SELECT COALESCE(SUM(bytes)::bigint, 0) FROM blame_memo WHERE project_id = $1 AND view_key = $2")
-                    .bind(project)
-                    .bind(vk)
-                    .fetch_one(pool)
-            })?,
-        };
-        let new_total = if self.total_kept_bytes.is_some() { prev_total + batch_sum } else { prev_total };
-        self.total_kept_bytes = Some(new_total.min(self.limits.kept_bytes as i64));
-        // The rows just written are counted first (newest) and never
-        // dropped: they take at most half the cap (`batch_bytes`).
+        let new_total: i64 = cx.db(|| {
+            sqlx::query_scalar("SELECT COALESCE(SUM(bytes)::bigint, 0) FROM blame_memo WHERE project_id = $1 AND view_key = $2")
+                .bind(project)
+                .bind(vk)
+                .fetch_one(pool)
+        })?;
         if new_total > self.limits.kept_bytes as i64 {
             cx.db(|| {
                 sqlx::query(
@@ -1794,8 +1595,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
     }
 }
 
-/// The page of the kept blame of `start` (path `start.path` at the
-/// viewer's snapshot `rev`), if it is kept: what a request answers.
+/// The page of the kept blame of `start` (path `start.path` at the viewer's snapshot `rev`), if it is kept: what a request answers.
 #[allow(clippy::too_many_arguments)]
 pub fn kept_answer(f: &Files, t: &Trees, rev: ObjectId, start: &Version, follow: bool, after: usize, n: usize, limits: BlameLimits) -> Result<Option<Value>> {
     let mut b = Blamer::new(f, t, follow, limits);
@@ -1808,30 +1608,14 @@ pub fn kept_answer(f: &Files, t: &Trees, rev: ObjectId, start: &Version, follow:
     blame_json(f.g, rev, &start.path, follow, &text, &bl, after, n).map(Some)
 }
 
-// ---- blame jobs -------------------------------------------------------------------
-
-/// Blame jobs computing at once in one server (each runs its statements
-/// one at a time: at most this many of the pool's connections, and only
-/// while a statement runs). A freed slot goes to the next requester in
-/// turn with a job waiting for one (BUG-1306, BUG-1410, BUG-1553).
+/// Blame jobs computing at once in one server (each runs its statements one at a time: at most this many of the pool's connections, and only while a statement runs). A freed slot goes to the next requester in turn with a job waiting for one (BUG-1306, BUG-1410, BUG-1553).
 pub const BLAME_JOBS: usize = 2;
-/// Blame jobs one requester (a signed-in person; every caller without an
-/// account together) may have waiting in one server, all its projects and
-/// view keys together; past it, its requests answer `warming` without
-/// queuing one. That is the only at-once refusal, so it is a function of
-/// the requester's own jobs alone (BUG-1553, BUG-1554).
+/// Blame jobs one requester (a signed-in person; every caller without an account together) may have waiting in one server, all its projects and view keys together; past it, its requests answer `warming` without queuing one. That is the only at-once refusal, so it is a function of the requester's own jobs alone (BUG-1553, BUG-1554).
 pub const MAX_PENDING_JOBS: usize = 256;
-/// Blame jobs waiting in one server in all: at this ceiling a new job
-/// takes the place of the newest waiting job (not computing) of the
-/// requester with the most waiting, the furthest past its fair share
-/// (this ÷ the requesters waiting), which ends `warming` (BUG-1554).
+/// Blame jobs waiting in one server in all: at this ceiling a new job takes the place of the newest waiting job (not computing) of the requester with the most waiting, the furthest past its fair share (this ÷ the requesters waiting), which ends `warming` (BUG-1554).
 pub const MAX_PENDING_ALL: usize = 4096;
-/// A job's lease on its key ([`BlameLimits::lease`]), and how long a job
-/// waits for another server's ([`BlameLimits::wait`]; then it ends
-/// `warming`, never computing: BUG-1307).
 const JOB_LEASE: Duration = Duration::from_secs(120);
 const JOB_WAIT: Duration = Duration::from_secs(600);
-/// Too-wide records a view key keeps (BUG-1309; its oldest dropped).
 const KEPT_ENDS: i64 = 4096;
 
 /// How a blame job ended, for every request waiting on it.
@@ -1865,10 +1649,7 @@ impl JobEnd {
 /// A job's key: project, view key, path key, `follow`, snapshot.
 pub type JobKey = (i64, String, String, bool, ObjectId);
 type JobRx = tokio::sync::watch::Receiver<Option<JobEnd>>;
-/// Who shares a server's queue and slots: the signed-in person who asked
-/// first for a job, or `None` for every caller without an account
-/// together (BUG-1553: a view key is shared by many people, and one person
-/// has many).
+/// Who shares a server's queue and slots: the signed-in person who asked first for a job, or `None` for every caller without an account together (BUG-1553: a view key is shared by many people, and one person has many).
 pub type Requester = Option<i64>;
 
 /// The blame jobs of one server.
@@ -1881,7 +1662,6 @@ pub struct Jobs {
     pub joined: tokio::sync::Notify,
 }
 
-/// A job waiting or computing here.
 struct Entry {
     rx: JobRx,
     requester: Requester,
@@ -1890,10 +1670,6 @@ struct Entry {
     ticket: Arc<Ticket>,
 }
 
-/// What a job and the table share: whether it was refused at the ceiling
-/// (it then ends `warming` where it waits: for a lease, or for a slot),
-/// and whether it computes (then it is never refused). Both change only
-/// under the table's lock.
 #[derive(Default)]
 struct Ticket {
     refused: std::sync::atomic::AtomicBool,
@@ -1916,11 +1692,6 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Whether a new job of `who` may queue, with `per` jobs a requester
-    /// and `all` in all: `None` when `who` has `per` waiting already (the
-    /// only refusal); else the job it takes the place of at the ceiling,
-    /// if any (removed here): the newest job not computing of the
-    /// requester with the most waiting.
     fn admit(&mut self, who: Requester, per: usize, all: usize) -> Option<Option<(JobKey, Entry)>> {
         if self.per.get(&who).copied().unwrap_or(0) >= per {
             return None;
@@ -1944,7 +1715,6 @@ impl Waiting {
                 return Some(Some((k, e)));
             }
         }
-        // Every job computes: more than `all` slots (never so).
         None
     }
 
@@ -1979,12 +1749,6 @@ impl Default for Jobs {
     }
 }
 
-/// This server's [`BLAME_JOBS`] slots, handed out fairly (BUG-1306,
-/// BUG-1410, BUG-1553): a freed slot goes to the requester after the one
-/// last served, in turn, among those with a job waiting for one; within a
-/// requester, first come first served. So no requester holds another back
-/// by more than one job a slot, whatever projects and view keys they ask
-/// in.
 struct Slots {
     state: std::sync::Mutex<SlotState>,
 }
@@ -1999,7 +1763,6 @@ struct SlotState {
     last: Option<Requester>,
 }
 
-/// A slot held; given back (to the next in turn) when dropped.
 struct Slot {
     slots: Option<Arc<Slots>>,
 }
@@ -2012,7 +1775,6 @@ impl Drop for Slot {
     }
 }
 
-/// The key of `map` after `after` in turn (wrapping), if any.
 fn next_in_turn<K: Ord + Clone, V>(map: &std::collections::BTreeMap<K, V>, after: Option<&K>) -> Option<K> {
     let past = match after {
         Some(a) => map.range((std::ops::Bound::Excluded(a.clone()), std::ops::Bound::Unbounded)).next(),
@@ -2026,13 +1788,9 @@ impl Slots {
         Slots { state: std::sync::Mutex::new(SlotState { free: n, queues: Default::default(), last: None }) }
     }
 
-    /// A slot for `who`; a waiter that leaves before its turn (a job
-    /// refused at the ceiling) gives its turn to the next.
     async fn take(self: &Arc<Self>, who: Requester) -> (Slot, bool) {
         let rx = {
             let mut st = self.state.lock().unwrap();
-            // A free slot means nobody (still) waits: a freed one goes to a
-            // waiter first.
             if st.free > 0 {
                 st.free -= 1;
                 st.last = Some(who);
@@ -2042,7 +1800,6 @@ impl Slots {
             st.queues.entry(who).or_default().push_back(tx);
             rx
         };
-        // A sender is dropped only once sent.
         (rx.await.expect("a blame slot"), true)
     }
 
@@ -2062,17 +1819,13 @@ impl Slots {
             st.last = Some(r);
             match tx.send(Slot { slots: Some(me.clone()) }) {
                 Ok(()) => return,
-                // The waiter left: the next in turn.
                 Err(mut s) => s.slots = None,
             }
         }
     }
 }
 
-/// A job's hold of its key's lease (BUG-1307): lost when a renewal finds
-/// the row taken over, or when the lease's end (less a sixth of the lease,
-/// for clocks) passes without a renewal. A job computes only while it is
-/// live, and checks at every version.
+/// A job's hold of its key's lease (BUG-1307): lost when a renewal finds the row taken over, or when the lease's end (less a sixth of the lease, for clocks) passes without a renewal. A job computes only while it is live, and checks at every version.
 pub struct Lease {
     lost: std::sync::atomic::AtomicBool,
     /// Milliseconds: past this, the job stops.
@@ -2096,10 +1849,7 @@ fn warming() -> Error {
     Error::new(StatusCode::SERVICE_UNAVAILABLE, "warming", "this blame is being prepared; try again in a few seconds")
 }
 
-/// Wait, until `deadline`, for the blame of `start` to be kept: answer
-/// from a record that it is too wide (BUG-1309), or start its job, or join
-/// the one running here (and through its lease, another server's). The
-/// job goes on when the wait ends (`warming`).
+/// Wait, until `deadline`, for the blame of `start` to be kept: answer from a record that it is too wide (BUG-1309), or start its job, or join the one running here (and through its lease, another server's). The job goes on when the wait ends (`warming`).
 #[allow(clippy::too_many_arguments)]
 pub async fn wait_for_blame(
     hub: &Arc<crate::Hub>,
@@ -2133,9 +1883,6 @@ pub async fn wait_for_blame(
                 }
                 None => {
                     let who: Requester = viewer.person;
-                    // At the ceiling the job whose place this one takes is
-                    // told so (it ends `warming` where it waits); its task
-                    // leaves the table as it is.
                     if w.admit(who, MAX_PENDING_JOBS, MAX_PENDING_ALL).is_none() {
                         return Err(warming());
                     }
@@ -2167,9 +1914,6 @@ pub async fn wait_for_blame(
     }
 }
 
-/// How the job of `key` ended already, if it did (one statement): its
-/// blame kept, or recorded too wide under limits no smaller than these
-/// (BUG-1309).
 async fn settled(hub: &crate::Hub, key: &JobKey, limits: BlameLimits) -> Result<Option<JobEnd>> {
     let (kept, wide): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM blame_memo WHERE project_id = $1 AND view_key = $2 AND path_key = $3 AND follow = $4 AND snapshot = $5), \
@@ -2194,14 +1938,6 @@ async fn settled(hub: &crate::Hub, key: &JobKey, limits: BlameLimits) -> Result<
     })
 }
 
-/// Record that the blame of `key` is too wide under `limits`, naming the
-/// paths its walk reached (`reached`: a kept blame of any of them drops
-/// the record, BUG-1412), and drop the view key's oldest records past
-/// [`KEPT_ENDS`]. Only if no blame of the view key, `follow` and a path
-/// reached was kept at or after `since` (the job's start, less a margin
-/// for clocks), in the same statement: the job's own checkpoints, or
-/// another job's of the key, cut the next walk short, which then goes
-/// further (BUG-1555).
 async fn record_too_wide(hub: &crate::Hub, key: &JobKey, limits: BlameLimits, reached: &[String], since: i64) -> Result<()> {
     let mut paths: Vec<&str> = reached.iter().map(String::as_str).collect();
     paths.push(&key.2);
@@ -2239,16 +1975,7 @@ async fn record_too_wide(hub: &crate::Hub, key: &JobKey, limits: BlameLimits, re
     Ok(())
 }
 
-/// Drop the kept blames, too-wide records and kept history cursors of
-/// `project`'s view keys that no viewer has, once its access has changed
-/// (BUG-1413): one statement compares what view keys are a function of
-/// (its policy and bindings, its admins and its groups' members, as a
-/// digest) with what `view_access` last recorded; when they differ, the
-/// one server that records the change drops the rows written before it
-/// under keys no viewer has now. A row written after the change under a
-/// key out of use (a request that loaded its viewer before the change) is
-/// dropped at the next change. Run after every write of such rows and at
-/// every landing (`derive::memo_tips`).
+/// Drop the kept blames, too-wide records and kept history cursors of `project`'s view keys that no viewer has, once its access has changed (BUG-1413): one statement compares what view keys are a function of (its policy and bindings, its admins and its groups' members, as a digest) with what `view_access` last recorded; when they differ, the one server that records the change drops the rows written before it under keys no viewer has now. A row written after the change under a key out of use (a request that loaded its viewer before the change) is dropped at the next change. Run after every write of such rows and at every landing (`derive::memo_tips`).
 pub(crate) async fn current_view_access(hub: &crate::Hub, project: i64) -> Result<Option<(String, Option<String>)>> {
     sqlx::query_as(
         "SELECT md5(p.policy_text || '|' || p.policy_bindings || '|' || \
@@ -2270,8 +1997,6 @@ pub async fn sweep_keys(hub: &crate::Hub, project: i64) -> Result<()> {
         return Ok(());
     }
     let now = veil_core::now_millis();
-    // Recorded by one server (the first look records only: nothing was
-    // written under an access before it).
     let changed: bool = match &recorded {
         None => {
             sqlx::query("INSERT INTO view_access (project_id, access, changed_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
@@ -2299,8 +2024,6 @@ pub async fn sweep_keys(hub: &crate::Hub, project: i64) -> Result<()> {
     Ok(())
 }
 
-/// Drop the kept blames, too-wide records and kept cursors of `project`'s
-/// view keys not in `in_use`, written before `before` (milliseconds).
 async fn drop_out_of_use(hub: &crate::Hub, project: i64, in_use: &HashSet<String>, before: i64) -> Result<()> {
     let keys: Vec<&str> = in_use.iter().map(String::as_str).collect();
     for table in ["blame_memo", "blame_ends", "log_cursors"] {
@@ -2314,21 +2037,11 @@ async fn drop_out_of_use(hub: &crate::Hub, project: i64, in_use: &HashSet<String
     Ok(())
 }
 
-/// How a job's computing ended: kept or not plain text, or too wide (the
-/// message, and the path keys its walk reached).
 enum Outcome {
     Done(bool),
     TooWide(String, Vec<String>),
 }
 
-/// The job, under its key's lease (`blame_jobs`: one server at a time),
-/// in one of this server's [`BLAME_JOBS`] slots: whether it ended kept
-/// (`false`: no plain text). It computes only while it holds the lease
-/// (BUG-1307): it takes the lease first, keeps renewing it while it waits
-/// for a slot and while it computes, and stops at its next version once a
-/// renewal fails; a job waiting for another server's lease stops as soon
-/// as that server's job ends, and after [`BlameLimits::wait`] ends
-/// `warming`.
 #[allow(clippy::too_many_arguments)]
 async fn leased_job(
     hub: &Arc<crate::Hub>,
@@ -2413,8 +2126,6 @@ async fn leased_job(
                 .await;
                 match r {
                     Ok(r) if r.rows_affected() == 1 => lease.until.store(now + lease.span, std::sync::atomic::Ordering::Relaxed),
-                    // Taken over: stop now. (A failed statement leaves the
-                    // job until its lease's end, less the margin.)
                     Ok(_) => {
                         lease.lost.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
@@ -2429,7 +2140,6 @@ async fn leased_job(
         let who: Requester = viewer.person;
         let (_slot, waited_slot) = tokio::select! {
             s = hub.query.jobs.slots.take(who) => s,
-            // Refused at the ceiling while it waits for a slot.
             _ = ticket.wake.notified() => return Err(warming()),
         };
         if waited_lease || waited_slot {
@@ -2441,8 +2151,6 @@ async fn leased_job(
         if !lease.live() {
             return Err(warming());
         }
-        // It computes from here, unless it was refused first (both under
-        // the table's lock, where refusals are made).
         {
             let _w = hub.query.jobs.waiting.lock().unwrap();
             if ticket.refused() {
@@ -2450,13 +2158,7 @@ async fn leased_job(
             }
             ticket.computing.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // Sweep any prior access change before writing under this job's key,
-        // so the post-job sweep does not record an earlier change after the
-        // write and drop rows written after that change (BUG-1711).
         sweep_keys(hub, key.0).await?;
-        // Kept blames written from here on are this job's or another's of
-        // the same key: a too-wide record is written only if none of a path
-        // the walk reached was (BUG-1555); the margin is for clocks.
         since = veil_core::now_millis() - (limits.lease / 6).as_millis() as i64;
         let (project, viewer, vk, start, lease) = (project.clone(), viewer.clone(), key.1.clone(), start.clone(), lease.clone());
         super::graph::blocking(hub, project.id, move |cx| {
@@ -2500,22 +2202,17 @@ async fn leased_job(
         .bind(&holder)
         .execute(&hub.db)
         .await;
-    // Rows of view keys out of use since the access changed (BUG-1413).
     sweep_keys(hub, key.0).await?;
     r
 }
 
-/// The JSON of blame `b` of `text` (path `path` at snapshot `rev`): lines
-/// `after + 1` on, at most `n`, each with its origin, and the changes they
-/// name, newest first (the viewer's generations).
+/// The JSON of blame `b` of `text` (path `path` at snapshot `rev`): lines `after + 1` on, at most `n`, each with its origin, and the changes they name, newest first (the viewer's generations).
 #[allow(clippy::too_many_arguments)]
 pub fn blame_json(_g: &G, rev: ObjectId, path: &str, follow: bool, text: &Text, b: &Blame, after: usize, n: usize) -> Result<Value> {
     let total = text.lines.len();
     let from = after.min(total);
     let to = from.saturating_add(n).min(total);
     let mut lines = Vec::with_capacity(to - from);
-    // What an answer shows of each change is kept with the blame (S14
-    // cycle 3): no snapshot is read here.
     let mut named: HashMap<ObjectId, Arc<Meta>> = HashMap::with_capacity(b.origins.len());
     let origin_hex: Vec<String> = b.origins.iter().map(|(id, _, _)| id.hex()).collect();
     for i in from..to {
@@ -2569,14 +2266,9 @@ pub fn blame_json(_g: &G, rev: ObjectId, path: &str, follow: bool, text: &Text, 
     }))
 }
 
-// ---- file history -----------------------------------------------------------------
-
-/// Most bytes of a history's frontier (its cursor's text): a page ends
-/// before a step would pass it, so a kept cursor is at most about this
-/// (BUG-1213).
+/// Most bytes of a history's frontier (its cursor's text): a page ends before a step would pass it, so a kept cursor is at most about this (BUG-1213).
 pub const FRONTIER_BYTES: usize = 1 << 20;
 
-/// The bytes a version takes in a cursor.
 fn cursor_bytes(v: &Version) -> usize {
     66 + 2 * v.path.len()
 }
@@ -2586,8 +2278,7 @@ pub fn cursor(nodes: &[Version]) -> String {
     nodes.iter().map(|v| format!("{}.{}", v.id.hex(), hex::encode(v.path.as_bytes()))).collect::<Vec<_>>().join(",")
 }
 
-/// The versions a cursor names (syntax only; the walk checks each against
-/// the viewer's graph and file history).
+/// The versions a cursor names (syntax only; the walk checks each against the viewer's graph and file history).
 pub fn parse_cursor(s: &str, max: usize) -> Result<Vec<(ObjectId, String)>> {
     let invalid = || Error::bad_request("invalid cursor");
     let parts: Vec<&str> = s.split(',').filter(|p| !p.is_empty()).collect();
@@ -2608,13 +2299,7 @@ pub fn parse_cursor(s: &str, max: usize) -> Result<Vec<(ObjectId, String)>> {
     Ok(out)
 }
 
-/// One page of the file history from `starts`: the versions newest first
-/// by the viewer's generation (ties by id, then path), each with the
-/// snapshot that made it; a version's parents are its row's `prev`, and
-/// with `follow`, a rename's source. Stops at `n` entries, `page_bytes`, a
-/// work budget, or before the frontier would pass `frontier` versions or
-/// [`FRONTIER_BYTES`]. Answers the page without `next`, and the versions
-/// still to walk (the caller makes the cursor: `query::history`).
+/// One page of the file history from `starts`: the versions newest first by the viewer's generation (ties by id, then path), each with the snapshot that made it; a version's parents are its row's `prev`, and with `follow`, a rename's source. Stops at `n` entries, `page_bytes`, a work budget, or before the frontier would pass `frontier` versions or [`FRONTIER_BYTES`]. Answers the page without `next`, and the versions still to walk (the caller makes the cursor: `query::history`).
 #[allow(clippy::too_many_arguments)]
 pub fn history_page(
     f: &Files,
@@ -2707,9 +2392,6 @@ pub fn history_page(
 mod tests {
     use super::*;
 
-    /// BUG-1306, BUG-1410 and BUG-1553: a freed slot goes to the next
-    /// requester in turn, not to whoever queued the most first, whatever
-    /// projects and view keys they ask in.
     #[test]
     fn slots_go_to_requesters_in_turn() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2718,8 +2400,6 @@ mod tests {
             let held = slots.take(Some(1)).await;
             let order = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut tasks = Vec::new();
-            // Person 1: three jobs; then everyone without an account, and
-            // person 2, one each.
             for who in [Some(1), Some(1), Some(1), None, Some(2)] {
                 let (slots, order) = (slots.clone(), order.clone());
                 tasks.push(tokio::spawn(async move {
@@ -2738,30 +2418,21 @@ mod tests {
         });
     }
 
-    /// BUG-1553 and BUG-1554: a requester is refused at once only when it
-    /// has its share waiting itself; at the ceiling a new job takes the
-    /// place of the newest waiting job (not computing) of the requester
-    /// with the most waiting.
     #[test]
     fn the_queue_refuses_only_on_the_requesters_own_jobs() {
         let mut w = Waiting::default();
         let key = |i: u8| -> JobKey { (1, "k".into(), format!("p{i}"), false, ObjectId::hash(&[i])) };
         let rx = || tokio::sync::watch::channel(None).1;
         let (per, all) = (3, 5);
-        // Person 1 takes its share of 3; a fourth is refused, whoever else
-        // waits.
         for i in 0..3 {
             assert!(matches!(w.admit(Some(1), per, all), Some(None)));
             w.insert(key(i), rx(), Some(1));
         }
         assert!(w.admit(Some(1), per, all).is_none(), "past its own share");
-        // Person 2 and everyone without an account fill the ceiling of 5.
         assert!(matches!(w.admit(Some(2), per, all), Some(None)));
         w.insert(key(3), rx(), Some(2));
         assert!(matches!(w.admit(None, per, all), Some(None)));
         w.insert(key(4), rx(), None);
-        // Person 3 at the ceiling: person 1's newest waiting job goes (its
-        // ticket is told), not one computing.
         w.jobs[&key(2)].ticket.computing.store(true, std::sync::atomic::Ordering::Relaxed);
         let (gone, e) = w.admit(Some(3), per, all).unwrap().expect("a place taken");
         assert_eq!(gone, key(1), "person 1's newest job not computing");
@@ -2769,40 +2440,24 @@ mod tests {
         w.insert(key(5), rx(), Some(3));
         assert_eq!(w.jobs.len(), all, "the ceiling holds");
         assert_eq!(w.per[&Some(1)], 2);
-        // Person 2, below its share, is admitted too.
         assert!(matches!(w.admit(Some(2), per, all), Some(Some(_))));
     }
 
-    /// Guarantee 3: a computing job is never displaced at the ceiling, and
-    /// a waiter that leaves `Slots` before its turn (displaced at the
-    /// ceiling while waiting for a slot) gives its turn and releases the
-    /// slot cleanly.
     #[test]
     fn a_computing_job_is_never_displaced_and_a_refused_waiter_releases_its_slot() {
         let mut w = Waiting::default();
         let key = |i: u8| -> JobKey { (1, "k".into(), format!("p{i}"), false, ObjectId::hash(&[i])) };
         let rx = || tokio::sync::watch::channel(None).1;
         let (per, all) = (2, 2);
-        // Person 1 has 2 jobs, filling the ceiling of 2; both are marked
-        // computing under the lock.
         for i in 0..2 {
             assert!(matches!(w.admit(Some(1), per, all), Some(None)));
             let (_, ticket) = w.insert(key(i), rx(), Some(1));
             ticket.computing.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // Neither computing job is displaced: admit returns None and leaves
-        // both tickets unrefused.
         assert!(w.admit(Some(2), per, all).is_none(), "computing jobs are never displaced");
         for i in 0..2 {
             assert!(!w.jobs[&key(i)].ticket.refused(), "computing job {i} not refused");
         }
-        // If only the newest job of the requester with the most waiting (2)
-        // is computing, its older non-computing job is displaced first; if
-        // all of that requester's jobs are computing, the next requester in
-        // `most` with a non-computing job gives its newest waiting place;
-        // and a requester with fewer waiting jobs (`Some(99)` with 1 job) is
-        // never displaced while any requester with more waiting jobs (`Some(2)`
-        // with 2 waiting jobs) has a non-computing job.
         let mut w2 = Waiting::default();
         let (per2, all2) = (3, 5);
         let (_, t0) = w2.insert(key(0), rx(), Some(1));
@@ -2816,10 +2471,6 @@ mod tests {
         assert_eq!(gone, key(3), "newest non-computing job of the requester with the most waiting gives its place");
         assert!(!t0.refused() && !t1.refused() && !t_few.refused() && !t2.refused() && t3.refused());
 
-        // In `Slots`, a waiter cancelled before its turn (as when `ticket.wake`
-        // wins the `select!` in `leased_job`) drops its receiver; when the
-        // held slot drops, `Slots::give` skips the cancelled waiter, hands
-        // the slot to the next requester in turn, and ends with all slots free.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let slots = Arc::new(Slots::new(1));
@@ -2850,8 +2501,6 @@ mod tests {
         });
     }
 
-    /// BUG-1307: a lease not renewed stops being live before it ends (less
-    /// a sixth of it), and a lost one at once.
     #[test]
     fn a_lease_not_renewed_is_not_live() {
         let now = veil_core::now_millis();

@@ -1,20 +1,4 @@
-//! The OpenScion workloads, Veil's speed gates (`docs/OVERVIEW.md`, "Speed
-//! gates"): repositories of 4 KiB files (1,000 and 10,000), and four
-//! operations, each the median of `runs` separate processes, with Git on the
-//! same machine as the reference.
-//!
-//! | case | Veil | Git |
-//! |---|---|---|
-//! | import a directory (first snapshot) | `vl init` | `git init && git add -A && git commit` |
-//! | clone everything | `vl clone veil://…` (the server, PostgreSQL) | `git clone --no-local file://…` |
-//! | commit one changed file | `vl commit -m` | `git commit -qam` |
-//! | clone one directory | `vl clone veil://… --only DIR` | `git clone --filter=blob:none --sparse` + `sparse-checkout set DIR` |
-//!
-//! Files sit in directories of 100 (`d000/f000.txt` …), so "one directory"
-//! is 100 files at both sizes. Both clones always go through the server:
-//! a release `veil-server` started here (`server.rs`), on `127.0.0.1` over
-//! TLS, with the PostgreSQL the caller names and objects in S3 (MinIO) or a
-//! local directory. The clones sign in as the project's admin.
+//! The OpenScion workloads, Veil's speed gates (`docs/OVERVIEW.md`, "Speed gates"): repositories of 4 KiB files (1,000 and 10,000), and four operations, each the median of `runs` separate processes, with Git on the same machine as the reference.
 
 use std::{
     path::{Path, PathBuf},
@@ -33,8 +17,6 @@ pub struct Args {
     pub runs: usize,
 }
 
-/// The targets (ms) by size: import, clone everything, commit one file,
-/// clone one directory.
 fn targets(files: usize) -> [f64; 4] {
     match files {
         1_000 => [22.0, 51.0, 2.5, 6.1],
@@ -62,8 +44,6 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// The files of a repository of `files` 4 KiB files in directories of
-/// 100: `(d000/f000.txt, content)`.
 fn files_of(files: usize, seed: u64) -> Vec<(String, String)> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..files)
@@ -123,7 +103,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         generate(&src, files, files as u64)?;
         let mut veil = [vec![], vec![], vec![], vec![]];
         let mut gits = [vec![], vec![], vec![], vec![]];
-        // Import: a fresh copy each run.
         for r in 0..a.runs {
             let d = a.dir.join(format!("imp-{files}-{r}"));
             copy_dir(&src, &d)?;
@@ -136,13 +115,10 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             run(git(&g).args(["commit", "-qm", "import"]))?;
             gits[0].push(t.elapsed().as_secs_f64() * 1000.0);
         }
-        // The project on the server, and the Git origin.
         let proj = a.dir.join(format!("imp-{files}-0"));
         run(vl(&proj).args(["remote", "add", "origin", &format!("{hub}/{name}")]))?;
         run(vl(&proj).args(["commit", "-m", "import"]))?;
         run(vl(&proj).args(["tag", "set", "main", "-r", "@-"]))?;
-        // The server's bytes read and written by the push and by the first
-        // clone of everything (bytes received and stored; bytes sent).
         let io = || crate::server::io_bytes(tag).unwrap_or_default();
         let before = io();
         run(vl(&proj).args(["push"]))?;
@@ -150,14 +126,12 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         let mut push_io = json!({ "push_server_read_bytes": after.0.saturating_sub(before.0), "push_server_written_bytes": after.1.saturating_sub(before.1) });
         let gorigin = a.dir.join(format!("gimp-{files}-0"));
         run(git(&gorigin).args(["config", "uploadpack.allowFilter", "true"]))?;
-        // Commit one changed file.
         for r in 0..a.runs {
             std::fs::write(proj.join("d001/f001.txt"), format!("change {r}\n"))?;
             veil[2].push(time(vl(&proj).args(["commit", "-m", &format!("one file {r}")]))?);
             std::fs::write(gorigin.join("d001/f001.txt"), format!("change {r}\n"))?;
             gits[2].push(time(git(&gorigin).args(["commit", "-qam", &format!("one file {r}")]))?);
         }
-        // Clone everything, and one directory.
         for r in 0..a.runs {
             let d = a.dir.join(format!("clone-{files}-{r}"));
             let before = io();
@@ -200,11 +174,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             }));
         }
     }
-    // The G2 gate's extra cases (no OpenScion targets), after everything
-    // above so that those numbers are measured as before: `status` and
-    // `log -n 20` beside Git, with the Veil daemon as the cases above left
-    // it (it starts on demand, and its file watcher, S7, spares `vl` the
-    // scan); then `vl daemon stop`, and status and the same commit by a scan.
     let daemon = vl(&a.dir).args(["daemon", "status"]).output()?;
     let daemon = String::from_utf8_lossy(&daemon.stdout).lines().next().unwrap_or("").to_string();
     eprintln!("the Veil daemon during the cases above: {daemon}");
@@ -248,21 +217,7 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
     }))
 }
 
-/// The workloads measured as OpenScion measures its own numbers
-/// (`benchmarks/README.md` of tinyhumansai/openscion): in one process, in
-/// memory (a `MemoryBackend`), so no process start, no disk and no fsync,
-/// for a like-for-like comparison of the design with its targets. The
-/// engine work is the same as `vl`'s (secret scanning, sealing, the stat
-/// cache, the op log); packing and compression are not skipped either.
-///
-/// | case | in process |
-/// |---|---|
-/// | import a directory | `Repo::init`, then the first snapshot |
-/// | commit one changed file | one file written, the snapshot, the commit |
-/// | clone everything | `init_for_clone`, a pull of every object, the checkout |
-///
-/// "Clone one directory" fetches on demand from the server; it has no
-/// in-memory equivalent here.
+/// The workloads measured as OpenScion measures its own numbers (`benchmarks/README.md` of tinyhumansai/openscion): in one process, in memory (a `MemoryBackend`), so no process start, no disk and no fsync, for a like-for-like comparison of the design with its targets. The engine work is the same as `vl`'s (secret scanning, sealing, the stat cache, the op log); packing and compression are not skipped either.
 pub fn run_in_memory(sizes: &[usize], runs: usize) -> Result<serde_json::Value> {
     use std::sync::Arc;
     use veil_core::{remote, statcache::StatCache, Identity, MemoryBackend, Repo, StorageBackend, VPath};

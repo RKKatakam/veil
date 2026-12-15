@@ -173,7 +173,6 @@ pub fn print_renames(renames: &[FollowedRename]) {
     }
 }
 
-/// Each spec's snapshots, parents before children, each once.
 fn resolve_all(ctx: &Ctx, specs: &[String]) -> Result<Vec<ObjectId>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();

@@ -12,7 +12,7 @@ use veil_core::{
         collect_tree_paths, default_dest_name, import_git, load_state, open_git_source, redact_git_url,
         translate_gitignore, GitImportOptions, GitImportReport, GIT_IMPORT_STATE,
     },
-    policy::{POLICY_FILE, SYNCED_SECRETS_POLICY},
+    policy::{save_accepted, POLICY_FILE, SYNCED_SECRETS_POLICY},
     remote,
     repo::DEFAULT_WORKSPACE,
     tree::lookup,
@@ -23,34 +23,10 @@ use crate::{
     cli::ImportCmd,
     ctx::{self, load_identity, save_checkout, user_for, CheckoutState, Ctx},
     hooks, hub, hub_cmd,
-    render::{bold, cyan, dim, green, safe, warn, yellow},
+    render::{bold, cyan, dim, green, safe, warn, warn_untrusted, yellow},
 };
 
-const POLICY_HEADER: &str = "\
-# Veil visibility policy — the last matching rule wins.
-#
-#   <pattern>          public | public! | cloak [scope] | isolate | ignore
-#
-#   public    plaintext, synced everywhere (default)
-#   public!   public with secret scanning disabled (deliberate exposure)
-#   cloak     encrypted for members of a scope (default scope: team)
-#   isolate   local-only: never snapshotted, never pushed
-#   ignore    not tracked at all
-#
-# Patterns are globs. Escape * ? [ ] { } # and spaces with \\ to match them
-# literally (`vl cloak <existing path>` does this for you).
-#
-# Access lines name who may see a folder on the Veil server (the last
-# matching line wins; everything else is private to admins):
-#
-#   src/                 public          everyone on Earth may read
-#   billing/             finance         the group finance, or a person
-#
-# Engine-enforced: .env, .env.*, *.pem, *.key, id_rsa, … are secrets and
-# cannot be made public by a plain `public` rule. Public files are scanned
-# for credentials on every snapshot and quarantined on a hit.
-
-";
+use crate::POLICY_HEADER;
 
 pub fn run(repo_arg: Option<&Path>, cmd: &ImportCmd) -> Result<ExitCode> {
     match cmd {
@@ -162,8 +138,6 @@ fn resolve_target(repo_arg: Option<&Path>, source: Option<&str>, dest: Option<&P
             Ok(ImportTarget::Existing { root, source: src })
         }
         Some(src) => {
-            // Re-running inside a directory that already holds a previously
-            // imported Veil repository updates it in place.
             if cwd.join(GIT_IMPORT_STATE).is_file() && cwd.join(".veil").is_dir() {
                 let root = cwd.canonicalize()?;
                 return Ok(ImportTarget::Existing {
@@ -252,8 +226,6 @@ fn cmd_import_git(
                     warn(&format!("checkout could not write {}: {}", safe(p.as_str()), safe(why)));
                 }
 
-                // Write a default `.veilpolicy` (with translated `.gitignore` rules)
-                // when the imported tip tree does not already have one.
                 let tip_tree = repo.snapshot(&checkout_target)?.tree;
                 let policy_vpath = VPath::new(POLICY_FILE)?;
                 let has_policy = lookup(repo.store(), &tip_tree, &policy_vpath)?.is_some();
@@ -277,14 +249,14 @@ fn cmd_import_git(
 
                     let mut text = String::from(POLICY_HEADER);
                     let mut wrote_default_ignore = false;
-                    let has_tracked_under = |prefix: &str| {
-                        tracked.iter().any(|p| p == prefix || p.starts_with(&format!("{prefix}/")))
+                    let has_tracked_dir = |name: &str| {
+                        tracked.iter().any(|p| p.split('/').rev().skip(1).any(|c| c == name))
                     };
-                    if !has_tracked_under("target") && !gi_rules.iter().any(|r| r == "target/ ignore") {
+                    if !has_tracked_dir("target") && !gi_rules.iter().any(|r| r == "target/ ignore") {
                         text.push_str("target/                  ignore\n");
                         wrote_default_ignore = true;
                     }
-                    if !has_tracked_under("node_modules") && !gi_rules.iter().any(|r| r == "node_modules/ ignore") {
+                    if !has_tracked_dir("node_modules") && !gi_rules.iter().any(|r| r == "node_modules/ ignore") {
                         text.push_str("node_modules/            ignore\n");
                         wrote_default_ignore = true;
                     }
@@ -305,6 +277,11 @@ fn cmd_import_git(
                     let out = repo.snapshot_workspace(DEFAULT_WORKSPACE, &*fs)?;
                     repo.capture_local_files(&*fs, &out.report)?;
                     save_checkout(&fs, &CheckoutState::new(DEFAULT_WORKSPACE, out.snapshot, co_state.materialised))?;
+                } else {
+                    // Never auto-accept an untrusted `.veilpolicy` imported from Git (exact or case-folded on disk):
+                    // pin the safe default baseline so `guarded_policy` holds back any weakening rules until `vl policy accept`.
+                    save_accepted(&*fs, SYNCED_SECRETS_POLICY.as_bytes())?;
+                    warn("the imported Git repository contains a `.veilpolicy`; review it with `vl policy show` and run `vl policy accept` to accept any relaxed rules");
                 }
 
                 Ok((report, gi_count, gi_negs))
@@ -315,6 +292,10 @@ fn cmd_import_git(
                 Err(e) => {
                     if !existed {
                         let _ = std::fs::remove_dir_all(&root);
+                    } else if let Ok(rd) = std::fs::read_dir(&root) {
+                        for entry in rd.flatten() {
+                            let _ = veil_core::vfs::remove_tree(&entry.path());
+                        }
                     }
                     return Err(e);
                 }
@@ -463,7 +444,7 @@ fn print_report(root: &Path, report: &GitImportReport, is_fresh: bool, gi_rules:
         }
     }
     for w in &report.warnings {
-        warn(w);
+        warn_untrusted(w);
     }
 
     if !is_fresh && !report.branches_updated.is_empty() {

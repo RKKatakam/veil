@@ -1,21 +1,4 @@
-//! Edit sets, the fast path and the landing check
-//! (`docs/design/server/phase-4-agent-scale.md` §4.2), on real trees.
-//!
-//! * A change's **edit set** is every leaf (file, link, secret, conflict)
-//!   where its snapshot's tree differs from its first parent's, with the
-//!   entry on each side: the same diff the push's checks walk
-//!   ([`Graft`] with nothing hidden). It is read from the objects, never
-//!   stored: objects are the authority.
-//! * **The fast path:** the change lands on a newer tip, without merging
-//!   anything, when every path of its edit set is, in the tip, what it was
-//!   in the change's base: the same entry (kind, content, mode, label), or
-//!   absent in both, or under the same non-folder in both. The check is
-//!   exact per path; nothing else in the tip matters.
-//! * [`apply`] rewrites only the folder listings on the way to the edited
-//!   paths, creating folders as needed and dropping those left empty.
-//! * **The landing check:** the new tree's edit set against the tip must be
-//!   the change's edit set, path for path ([`same_edits`]); a mismatch is a
-//!   bug, and the change never lands.
+//! Edit sets, the fast path and the landing check (`docs/design/server/phase-4-agent-scale.md` §4.2), on real trees.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -28,12 +11,7 @@ use veil_core::{
     ObjectId, Result,
 };
 
-/// The edit set of a change whose tree is `new` on a parent whose tree is
-/// `old` (real root trees), in tree order: what [`Graft`] with nothing
-/// hidden reports ([`edit_set_as_the_push`]), read without copying the
-/// listings the two trees share (a landing asks it twice, of a root and a
-/// folder of hundreds of entries each: a fifth of a batch's build,
-/// BUG-1955).
+/// The edit set of a change whose tree is `new` on a parent whose tree is `old` (real root trees), in tree order: what [`Graft`] with nothing hidden reports ([`edit_set_as_the_push`]), read without copying the listings the two trees share (a landing asks it twice, of a root and a folder of hundreds of entries each: a fifth of a batch's build, BUG-1955).
 pub fn edit_set(src: &dyn TreeSource, new: ObjectId, old: ObjectId) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     if new != old {
@@ -42,8 +20,7 @@ pub fn edit_set(src: &dyn TreeSource, new: ObjectId, old: ObjectId) -> Result<Ve
     Ok(out)
 }
 
-/// The edit set as the push's checks walk it: [`Graft`] with nothing
-/// hidden. [`edit_set`] is equal to it (a property test).
+/// The edit set as the push's checks walk it: [`Graft`] with nothing hidden. [`edit_set`] is equal to it (a property test).
 pub fn edit_set_as_the_push(src: &dyn TreeSource, new: ObjectId, old: ObjectId) -> Result<Vec<Change>> {
     let policy = AccessPolicy::default();
     let everything = View::admin(&policy);
@@ -61,13 +38,7 @@ pub fn paths_overlap(a: &str, b: &str) -> bool {
     long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'/')
 }
 
-/// The edits of [`edit_set`]`(src, new, old)` whose path overlaps `path`
-/// ([`paths_overlap`]), in the same order, reading only the folders on the
-/// way to `path` and under it: what a branch changed where one change
-/// edits, whatever else landed on it meanwhile. (A content merge and a
-/// conflict report ask this for each overlapping path; the whole edit set
-/// of a busy branch since a change's base is every folder that anyone
-/// touched, BUG-1955.)
+/// The edits of [`edit_set`]`(src, new, old)` whose path overlaps `path` ([`paths_overlap`]), in the same order, reading only the folders on the way to `path` and under it: what a branch changed where one change edits, whatever else landed on it meanwhile. (A content merge and a conflict report ask this for each overlapping path; the whole edit set of a busy branch since a change's base is every folder that anyone touched, BUG-1955.)
 pub fn touching(src: &dyn TreeSource, new: ObjectId, old: ObjectId, path: &str) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     if new != old {
@@ -79,7 +50,6 @@ pub fn touching(src: &dyn TreeSource, new: ObjectId, old: ObjectId, path: &str) 
     Ok(out)
 }
 
-/// The folder listing `id`, if it is one (a sealed folder is a leaf).
 fn folder(src: &dyn TreeSource, id: &ObjectId) -> Result<Option<Arc<Tree>>> {
     if *id == veil_core::hub::project::empty_tree_id() {
         return Ok(Some(Arc::new(Tree::default())));
@@ -90,16 +60,10 @@ fn folder(src: &dyn TreeSource, id: &ObjectId) -> Result<Option<Arc<Tree>>> {
     })
 }
 
-/// A root tree `id` (it is a folder, or the object is corrupt).
 fn root(src: &dyn TreeSource, id: &ObjectId) -> Result<Arc<Tree>> {
     folder(src, id)?.ok_or_else(|| veil_core::VeilError::Corrupt(id.hex(), "'' is not a directory".into()))
 }
 
-/// Every leaf that differs between folders `o` and `n` at `dir`, as
-/// `Graft`'s diff reports them (the push's own diff, with nothing hidden):
-/// the entries of both in name order (listings are strictly sorted), each
-/// pair that differs through [`diff_entry`]. Nothing is copied for an
-/// entry that is the same on both sides.
 fn diff_folders(src: &dyn TreeSource, dir: &str, o: Option<&Tree>, n: Option<&Tree>, depth: usize, out: &mut Vec<Change>) -> Result<()> {
     if depth > veil_core::tree::MAX_TREE_DEPTH {
         return Err(veil_core::VeilError::Corrupt("tree".into(), format!("nested deeper than {} directories", veil_core::tree::MAX_TREE_DEPTH)));
@@ -127,9 +91,6 @@ fn diff_folders(src: &dyn TreeSource, dir: &str, o: Option<&Tree>, n: Option<&Tr
     Ok(())
 }
 
-/// What the diff reports for the entry `name` of `dir`, `oe` before and
-/// `ne` after: all of it (`rest` is `None`), or only what overlaps the path
-/// `rest` below it.
 #[allow(clippy::too_many_arguments)]
 fn diff_entry(
     src: &dyn TreeSource,
@@ -155,7 +116,6 @@ fn diff_entry(
         }
     };
     let (o, n) = (sub(oe)?, sub(ne)?);
-    // Below `child`: the next part of the path, or every entry of either side.
     let below = |o: Option<&Tree>, n: Option<&Tree>, out: &mut Vec<Change>| -> Result<()> {
         match rest {
             Some([next, more @ ..]) => diff_entry(src, &child, next, o.and_then(|t| t.get(next)), n.and_then(|t| t.get(next)), Some(more), depth + 1, out),
@@ -173,7 +133,6 @@ fn diff_entry(
         }
     };
     match (o.as_deref(), n.as_deref()) {
-        // (The same folder under another entry, a label or a mode: nothing below it differs.)
         (Some(_), Some(_)) if oe.map(|e| e.id) == ne.map(|e| e.id) => {}
         (Some(o), Some(n)) => below(Some(o), Some(n), out)?,
         (Some(o), None) => {
@@ -189,8 +148,6 @@ fn diff_entry(
     Ok(())
 }
 
-/// The same entry, as the push's checks compare them: kind, content, mode
-/// and label (the name is the path's).
 fn same(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -199,7 +156,6 @@ fn same(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
     }
 }
 
-/// What a path reaches in a tree.
 #[derive(Debug)]
 enum At {
     Entry(TreeEntry),
@@ -226,9 +182,7 @@ fn at(src: &dyn TreeSource, root: ObjectId, path: &str) -> Result<At> {
     Ok(At::Absent)
 }
 
-/// The fast path: may the edit set `edits`, made on real tree `base`, be
-/// applied to real tree `tip` as it is? `Ok(None)` if so, else the first
-/// path where `tip` differs from `base` (one of the change's own paths).
+/// The fast path: may the edit set `edits`, made on real tree `base`, be applied to real tree `tip` as it is? `Ok(None)` if so, else the first path where `tip` differs from `base` (one of the change's own paths).
 pub fn fast_path(src: &dyn TreeSource, base: ObjectId, tip: ObjectId, edits: &[Change]) -> Result<Option<String>> {
     if base == tip {
         return Ok(None);
@@ -247,17 +201,13 @@ pub fn fast_path(src: &dyn TreeSource, base: ObjectId, tip: ObjectId, edits: &[C
     Ok(None)
 }
 
-/// Why [`apply`] could not place an edit (a tip the fast path did not
-/// clear): the path.
+/// Why [`apply`] could not place an edit (a tip the fast path did not clear): the path.
 #[derive(Debug)]
 pub struct Blocked(pub String);
 
 type Edit<'a> = (Vec<&'a str>, &'a Change);
 
-/// Apply edit set `edits` to real root tree `root`: the new root, with every
-/// tree made on the way in `made` (id → raw object, decoded tree,
-/// encoding). Folders are made where an added path needs them, and left out
-/// once empty, as trees never record empty folders.
+/// Apply edit set `edits` to real root tree `root`: the new root, with every tree made on the way in `made` (id → raw object, decoded tree, encoding). Folders are made where an added path needs them, and left out once empty, as trees never record empty folders.
 pub fn apply(
     src: &dyn TreeSource,
     root: ObjectId,
@@ -293,8 +243,6 @@ fn dir(
     made: &mut HashMap<ObjectId, (Vec<u8>, Arc<Tree>)>,
 ) -> Result<std::result::Result<Option<ObjectId>, Blocked>> {
     let (mut t, enc) = match tree {
-        // The empty tree is always the format-1 encoding: a tree grown from
-        // it is a new one, binary as new trees are.
         Some(id) => match load(src, &id)? {
             Some((t, _)) if t.entries.is_empty() => (Tree::default(), TreeEncoding::Binary),
             Some((t, enc)) => ((*t).clone(), enc),
@@ -316,8 +264,6 @@ fn dir(
         let here = if below.is_empty() {
             exact.expect("a group names this entry or something below it").map(|e| TreeEntry { name: name.to_string(), ..e })
         } else {
-            // The folder the edits below apply to: the one here, unless an
-            // edit replaces it with something else (it is then emptied).
             let sub = match &orig {
                 Some(o) if o.kind == EntryKind::Dir => Some(o.id),
                 Some(_) if matches!(exact, Some(None)) => None,
@@ -329,8 +275,6 @@ fn dir(
                 Err(b) => return Ok(Err(b)),
             };
             match exact {
-                // A folder replaced by a file (or link): the edits below
-                // must have emptied it.
                 Some(Some(e)) => match rewritten {
                     None => Some(TreeEntry { name: name.to_string(), ..e }),
                     Some(_) => return Ok(Err(Blocked(e.name.clone()))),
@@ -356,9 +300,7 @@ fn dir(
     Ok(Ok(Some(id)))
 }
 
-
-/// The landing check: is `got` (a new snapshot's edit set against the tip
-/// it lands on) exactly `want` (the change's edit set against its base)?
+/// The landing check: is `got` (a new snapshot's edit set against the tip it lands on) exactly `want` (the change's edit set against its base)?
 pub fn same_edits(got: &[Change], want: &[Change]) -> bool {
     got.len() == want.len()
         && got
@@ -375,7 +317,6 @@ mod tests {
 
     use super::*;
 
-    /// Objects in memory, with what [`apply`] made added as it goes.
     #[derive(Default)]
     struct Mem(RefCell<HashMap<ObjectId, Vec<u8>>>);
 
@@ -397,7 +338,6 @@ mod tests {
             id
         }
 
-        /// A tree of `(path, content)` files (content `"@"`: a link).
         fn build(&self, files: &BTreeMap<String, String>) -> ObjectId {
             fn go(m: &Mem, files: &[(String, String)]) -> Option<ObjectId> {
                 let mut sub: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
@@ -448,14 +388,12 @@ mod tests {
         let m = Mem::default();
         let base = files(&[("a/x", "1"), ("a/y", "2"), ("b/z", "3"), ("c", "4")]);
         let base_t = m.build(&base);
-        // The change: edit a/x, delete c, add d/new.
         let mut mine = base.clone();
         mine.insert("a/x".into(), "1'".into());
         mine.remove("c");
         mine.insert("d/new".into(), "5".into());
         let edits = edit_set(&m, m.build(&mine), base_t).unwrap();
         assert_eq!(edits.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["a/x", "c", "d/new"]);
-        // Others landed b/z and a/y: no overlap; it lands, keeping theirs.
         let mut tip = base.clone();
         tip.insert("b/z".into(), "3'".into());
         tip.insert("a/y".into(), "2'".into());
@@ -468,7 +406,6 @@ mod tests {
         want.insert("d/new".into(), "5".into());
         assert_eq!(landed, m.build(&want));
         assert!(same_edits(&edit_set(&m, landed, tip_t).unwrap(), &edits));
-        // Someone else changed a/x, deleted c, or added d/new: each overlaps.
         for (path, content) in [("a/x", Some("other")), ("c", None), ("d/new", Some("theirs"))] {
             let mut t = tip.clone();
             match content {
@@ -477,7 +414,6 @@ mod tests {
             };
             assert_eq!(fast_path(&m, base_t, m.build(&t), &edits).unwrap().as_deref(), Some(path));
         }
-        // A file where the change needs a folder.
         let mut t = tip.clone();
         t.insert("d".into(), "file".into());
         assert_eq!(fast_path(&m, base_t, m.build(&t), &edits).unwrap().as_deref(), Some("d/new"));
@@ -488,7 +424,6 @@ mod tests {
         let m = Mem::default();
         let base = files(&[("a/x", "1"), ("f", "2"), ("k/only", "3")]);
         let base_t = m.build(&base);
-        // A file replaced by a folder, a folder by a file, a folder emptied.
         let mine = files(&[("a", "now a file"), ("f/inside", "4")]);
         let edits = edit_set(&m, m.build(&mine), base_t).unwrap();
         let tip = files(&[("a/x", "1"), ("f", "2"), ("k/only", "3"), ("z", "elsewhere")]);
@@ -499,12 +434,8 @@ mod tests {
         assert!(same_edits(&edit_set(&m, landed, tip_t).unwrap(), &edits));
         let busy = files(&[("a/x", "1"), ("a/y", "new"), ("f", "2"), ("k/only", "3")]);
         let busy_t = m.build(&busy);
-        // Someone added a/y: the folder the change turns into a file is not
-        // what its base had there, so it overlaps (at `a`, one of its own
-        // paths), and applying it anyway would drop a/y.
         assert_eq!(fast_path(&m, base_t, busy_t, &edits).unwrap().as_deref(), Some("a"));
         assert!(m.land(&edits, busy_t).is_err());
-        // Deleting everything leaves the empty tree.
         let all = edit_set(&m, m.build(&BTreeMap::new()), base_t).unwrap();
         assert_eq!(m.land(&all, base_t).unwrap(), m.build(&BTreeMap::new()));
     }
@@ -513,12 +444,10 @@ mod tests {
     fn touching_reads_only_the_path_and_reports_what_overlaps_it() {
         let m = Mem::default();
         let old = m.build(&files(&[("a/x", "1"), ("a/y", "2"), ("b/z/q", "3"), ("b/z/r", "3"), ("c", "4"), ("d/e", "5")]));
-        // a/x edited, a/y deleted, b/z became a file, c became a folder, d untouched.
         let new = m.build(&files(&[("a/x", "9"), ("b/z", "7"), ("c/in", "8"), ("d/e", "5")]));
         let paths = |cs: Vec<Change>| cs.into_iter().map(|c| c.path).collect::<Vec<_>>();
         assert_eq!(paths(touching(&m, new, old, "a/x").unwrap()), ["a/x"]);
         assert_eq!(paths(touching(&m, new, old, "a").unwrap()), ["a/x", "a/y"]);
-        // Under a folder that became a file, and above a file that became a folder.
         assert_eq!(paths(touching(&m, new, old, "b/z/q").unwrap()), ["b/z/q", "b/z"]);
         assert_eq!(paths(touching(&m, new, old, "b/z").unwrap()), ["b/z/q", "b/z/r", "b/z"]);
         assert_eq!(paths(touching(&m, new, old, "c/in/deeper").unwrap()), ["c", "c/in"]);
@@ -531,8 +460,6 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 256, ..Default::default() })]
-        /// [`edit_set`] is the push's own diff ([`Graft`] with nothing
-        /// hidden): the same edits, entries and order, for any two trees.
         #[test]
         fn the_edit_set_is_the_pushs_diff(
             old in proptest::collection::btree_map("[a-c]/[a-c]/[a-b]|[a-c]/[a-c]|[a-d]", "[xy@]", 0..10),
@@ -553,9 +480,6 @@ mod tests {
             }
         }
 
-        /// [`touching`] is the whole edit set, filtered: the same edits in
-        /// the same order, for any two trees and any path (files that became
-        /// folders and folders that became files among them).
         #[test]
         fn touching_is_the_edit_set_filtered(
             old in proptest::collection::btree_map("[a-c]/[a-c]/[a-b]|[a-c]/[a-c]|[a-d]", "[xy]", 0..10),
@@ -580,17 +504,12 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, ..Default::default() })]
-        /// Changes that pass the fast path, applied one after another on a
-        /// moving tip, give what applying each one's edits to the tip by hand
-        /// gives, and each passes the landing check (threat 4).
         #[test]
         fn batched_landings_equal_sequential_edits(
             start in proptest::collection::btree_map("[a-c]/[a-c]|[a-d]", "[xy]", 0..8),
             changes in proptest::collection::vec(proptest::collection::btree_map("[a-c]/[a-c]|[a-d]", proptest::option::of("[xyz]"), 1..4), 1..6),
         ) {
             let m = Mem::default();
-            // Paths that are both a file and a folder are dropped (a tree
-            // cannot hold both).
             let clean = |f: &BTreeMap<String, String>| -> BTreeMap<String, String> {
                 f.iter().filter(|(p, _)| !f.keys().any(|q| q.starts_with(&format!("{p}/")))).map(|(a, b)| (a.clone(), b.clone())).collect()
             };
@@ -616,7 +535,6 @@ mod tests {
                     Err(_) => continue,
                 };
                 proptest::prop_assert!(same_edits(&edit_set(&m, landed, tip_t).unwrap(), &edits));
-                // By hand: the tip with each edited path set as the change has it.
                 for c in &edits {
                     match &c.new {
                         Some(_) => { tip.insert(c.path.clone(), mine[&c.path].clone()); }

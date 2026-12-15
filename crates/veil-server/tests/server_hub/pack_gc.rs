@@ -1,8 +1,3 @@
-//! Tests for object-kind validation (`BUG-2622`), staged-pack discard cache
-//! hygiene (`BUG-2770`), and clean server shutdown (`BUG-2635`).
-//!
-//! Unreachable-object collection and online pack merging were removed for v1
-//! (append-only storage, `objects` layout default; owner decision 2026-11-18).
 
 use std::time::Duration;
 
@@ -26,8 +21,6 @@ fn make_blob(text: &str) -> (ObjectId, Bytes) {
     (ObjectId::hash(&raw), raw)
 }
 
-/// On `main`, a directory two levels under `src/` with a file: the commit,
-/// the directory's tree as stored, and the file's blob.
 fn victim_directory(hub: &TestHub, p: &Project, pid: i64, content: &str) -> (ObjectId, Tree, ObjectId) {
     let api = hub.api();
     let h = hub.hub();
@@ -48,11 +41,6 @@ fn victim_directory(hub: &TestHub, p: &Project, pid: i64, content: &str) -> (Obj
     (main1, deep, make_blob(content).0)
 }
 
-/// BUG-2622, the push's end: an entry's object is of the entry's kind. A
-/// file or symlink entry names a file's content (a blob, or a secret's
-/// sealed envelope), a directory entry a tree, a conflict entry a conflict:
-/// a push of anything else is refused, as is an API commit that puts a
-/// tree at a file's path.
 #[test]
 fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_is_refused() {
     let hub = TestHub::start();
@@ -63,7 +51,6 @@ fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_
     let (_main1, deep, _blob) = victim_directory(&hub, &p, pid, "VICTIM-2622-KINDS\n");
     let branches = || api.tips(Some(&dev_tok), &p.name).unwrap().branches;
 
-    // The member's ordinary push is accepted: what is refused below is the entry.
     let mut ok = Craft::new(&api, &p.dev, &p.name, "main");
     ok.file("src/ordinary-2622.txt", "ORDINARY-2622\n");
     let (_, r) = ok.push_edited("ordinary-2622", None, |_| {});
@@ -76,14 +63,12 @@ fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_
         assert!(body.contains(message), "{what}: the refusal says why ({message}): {body}");
         assert!(!branches().contains_key(branch), "{what}: nothing was pushed");
     };
-    // A file entry, and a symlink entry, naming a directory's tree.
     for (what, kind, branch) in [("a file entry naming a tree", EntryKind::File, "forge-file-2622"), ("a symlink entry naming a tree", EntryKind::Symlink, "forge-link-2622")] {
         let mut forge = Craft::new(&api, &p.dev, &p.name, "main");
         forge.set_kind("src/aaa-forged", Object::Tree(deep.clone()), kind, Visibility::Public);
         let (_, r) = forge.push_edited(branch, None, |_| {});
         refused(what, branch, r, "'src/aaa-forged': a file entry names something that is not a file's content");
     }
-    // A directory entry naming a file's blob.
     {
         let mut forge = Craft::new(&api, &p.dev, &p.name, "main");
         let id = forge.put(Object::Blob(b"NOT-A-DIRECTORY-2622\n".to_vec()));
@@ -91,14 +76,12 @@ fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_
         let (_, r) = forge.push_edited("forge-dir-2622", None, |_| {});
         refused("a directory entry naming a blob", "forge-dir-2622", r, "'src/aaa-notadir': a directory entry names something that is not a directory");
     }
-    // A conflict entry naming a blob.
     {
         let mut forge = Craft::new(&api, &p.dev, &p.name, "main");
         forge.set_kind("src/aaa-conflict", Object::Blob(b"NOT-A-CONFLICT-2622\n".to_vec()), EntryKind::Conflict, Visibility::Public);
         let (_, r) = forge.push_edited("forge-conflict-2622", None, |_| {});
         refused("a conflict entry naming a blob", "forge-conflict-2622", r, "'src/aaa-conflict': a conflict entry names something else");
     }
-    // An API commit that puts the tree, uploaded first, at a file's path.
     {
         let raw = Object::Tree(deep.clone()).encode_with(veil_core::object::TreeEncoding::Binary);
         let id = ObjectId::hash(&raw);
@@ -117,11 +100,6 @@ fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_
     }
 }
 
-/// BUG-2770: calling `Packs::discard` with a pack that was already promoted
-/// from `STAGED` to `LISTED` leaves the DB row and stored blob intact, and
-/// must NOT poison the in-memory `staged` LRU cache with a `None` tombstone
-/// for that pack (only packs actually transitioned to `DISCARDED` by the DB
-/// `UPDATE ... RETURNING name` may be tombstoned).
 #[test]
 fn bug_2770_discard_on_listed_pack_does_not_tombstone_staged_cache() {
     let hub = TestHub::start_own();
@@ -129,7 +107,6 @@ fn bug_2770_discard_on_listed_pack_does_not_tombstone_staged_cache() {
     let pid = project_id(&hub, &p.name);
     let h = hub.hub();
 
-    // Find admin's person_id to stage two packs under it.
     let person_id: i64 = hub
         .rt
         .block_on(sqlx::query_scalar("SELECT id FROM people LIMIT 1").fetch_one(&h.db))
@@ -143,7 +120,6 @@ fn bug_2770_discard_on_listed_pack_does_not_tombstone_staged_cache() {
     let listed_pack = hub.rt.block_on(h.objects.stage(pid, person_id, vec![(id1, raw1)])).unwrap();
     let abandoned_pack = hub.rt.block_on(h.objects.stage(pid, person_id, vec![(id2, raw2)])).unwrap();
 
-    // Simulate a pre-existing `LISTED` pack alongside a `STAGED` upload pack.
     hub.rt
         .block_on(
             sqlx::query("UPDATE packs SET state = 1 WHERE project_id = $1 AND name = $2")
@@ -153,18 +129,15 @@ fn bug_2770_discard_on_listed_pack_does_not_tombstone_staged_cache() {
         )
         .unwrap();
 
-    // Discard both names together: DB only transitions `abandoned_pack` to DISCARDED.
     hub.rt
         .block_on(h.objects.discard(pid, &[listed_pack.clone(), abandoned_pack.clone()]))
         .unwrap();
 
-    // `abandoned_pack` was genuinely discarded: tombstoned in cache and gone from DB/store.
     assert!(
         hub.rt.block_on(h.objects.staged_slots(pid, &abandoned_pack, &[id2])).unwrap().is_none(),
         "genuinely discarded pack must return None"
     );
 
-    // `listed_pack` stayed LISTED: its staged-cache entry must NOT be poisoned with None.
     assert!(
         h.objects.packs().staged_cached(pid, &listed_pack).is_some(),
         "already-listed pack must not be tombstoned to None in staged cache"
@@ -175,10 +148,6 @@ fn bug_2770_discard_on_listed_pack_does_not_tombstone_staged_cache() {
     );
 }
 
-/// BUG-2635: a clean server stop (`Running::stop`) must stop and wait for
-/// background `derive` (`landed` and `resume`) and `query::graph` fills (both
-/// row fills and leased file-history fills) before returning, so no background
-/// writer keeps running or writing to the database after `Running::stop` returns.
 #[test]
 fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
     let mut hub = TestHub::start_own();
@@ -187,8 +156,6 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
     let h = hub.hub();
     let api = hub.api();
 
-    // Hold the project's derive advisory lock on a separate connection before
-    // pushing a new branch so `snap_b` stays underived until we unblock it.
     const DERIVE_LOCK_BASE: i64 = 0x7665_696c_6472_0000;
     let lock_key = DERIVE_LOCK_BASE ^ pid;
     let mut derive_lock = hub.rt.block_on(h.db.acquire()).unwrap();
@@ -204,7 +171,6 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["results"][0]["ok"], serde_json::json!(true));
 
-    // Confirm `snap_b` is not derived yet.
     let pre_graph: i64 = hub
         .rt
         .block_on(
@@ -216,14 +182,9 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
         .unwrap();
     assert_eq!(pre_graph, 0, "snap_b must start underived while derive lock is held");
 
-    // Start both `derive::landed` and `derive::resume` in the background while
-    // the derive lock is held.
     veil_server::derive::landed(&h, pid, vec!["b_stop".to_string()]);
     let resume_handle = hub.rt.spawn(veil_server::derive::resume(h.clone(), Some(pid)));
 
-    // Load project and a fresh uncached viewer (`Viewer::default()`), block
-    // row fills via `hold_row_fills()` and file-history fills via an external
-    // `view_fills` lease, then start both background fills.
     let project = hub.rt.block_on(async {
         let mut c = h.db.acquire().await.unwrap();
         veil_server::perm::load_project(&mut c, &p.name).await.unwrap().unwrap()
@@ -277,25 +238,18 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
         assert!(std::time::Instant::now() < wait_until, "both row and file fills must start");
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Give `derive::landed` / `derive::resume` time to enter `locked_landing`.
     std::thread::sleep(Duration::from_millis(150));
 
-    // Clean stop: must stop and wait for all derive and viewer-graph fill tasks
-    // promptly (well under 5 s).
     let stop_started = std::time::Instant::now();
     hub.stop_serving();
     let stop_took = stop_started.elapsed();
     assert!(stop_took < Duration::from_secs(5), "clean stop took too long: {stop_took:?}");
 
-    // `derive::resume` must already have exited by the time `Running::stop` returned.
     assert!(
         resume_handle.is_finished(),
         "derive::resume was still running after Running::stop returned"
     );
 
-    // Release every external blocker after `Running::stop` returned. If any
-    // zombie derive or viewer-graph fill task survived `Running::stop`, it will
-    // wake up and write rows now.
     hub.rt.block_on(async {
         let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
             .bind(lock_key)
@@ -316,7 +270,6 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
         )
         .unwrap();
 
-    // Wait past locked_landing's 100 ms sleep and leased_fill's 250 ms sleep.
     std::thread::sleep(Duration::from_millis(450));
 
     let post_graph: i64 = hub

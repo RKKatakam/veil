@@ -33,24 +33,13 @@ pub enum VeilError {
     Repo(String),
     #[error("repository is locked: {0}")]
     Locked(String),
-    /// A tree holds names that the target filesystem would store as one
-    /// entry (they differ only in case or Unicode normalisation), so it
-    /// cannot be checked out there. Nothing was written.
+    /// A tree holds names that the target filesystem would store as one entry (they differ only in case or Unicode normalisation), so it cannot be checked out there. Nothing was written.
     #[error("{0}")]
     NameCollision(String),
-    /// Data written in a format this build cannot read, or that the
-    /// destination repository's format does not allow (see
-    /// `docs/FORMAT.md`). Never a redaction: it must not be treated as
-    /// "exists, but not for you".
+    /// Data written in a format this build cannot read, or that the destination repository's format does not allow (see `docs/FORMAT.md`). Never a redaction: it must not be treated as "exists, but not for you".
     #[error("unsupported format: {0}")]
     Unsupported(String),
-    /// A thin clone needed an object or a page of history from the Veil
-    /// server and could not get it: the server could not be reached, timed
-    /// out or failed, or this command has no connection to it
-    /// (`docs/HUB.md` §13.21). **Never a redaction:** unlike
-    /// [`VeilError::Missing`] it is not [`VeilError::is_unreadable`], so
-    /// every caller that would leave a hidden object out fails instead,
-    /// before writing anything. The message names no object id.
+    /// A thin clone needed an object or a page of history from the Veil server and could not get it: the server could not be reached, timed out or failed, or this command has no connection to it (`docs/HUB.md` §13.21). **Never a redaction:** unlike [`VeilError::Missing`] it is not [`VeilError::is_unreadable`], so every caller that would leave a hidden object out fails instead, before writing anything. The message names no object id.
     #[error("the Veil server could not be reached: {0}")]
     Unavailable(String),
     #[error(transparent)]
@@ -62,8 +51,7 @@ impl VeilError {
         matches!(self, VeilError::NotFound(_))
     }
 
-    /// True when content exists in the graph but this reader cannot see it
-    /// (missing key or object stripped by a public remote).
+    /// True when content exists in the graph but this reader cannot see it (missing key or object stripped by a public remote).
     pub fn is_unreadable(&self) -> bool {
         matches!(self, VeilError::Redacted { .. } | VeilError::Missing(_))
     }

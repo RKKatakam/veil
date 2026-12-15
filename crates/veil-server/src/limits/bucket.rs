@@ -1,8 +1,4 @@
-//! Token buckets in the server's memory (`docs/HUB.md` §13.25): two per
-//! key, a short one (`per_second` tokens, refilled `per_second` a second:
-//! the burst) and a long one (`per_hour` tokens, refilled over the hour). A
-//! request takes one token from both; a full bucket is the same as none,
-//! so idle keys are forgotten.
+//! Token buckets in the server's memory (`docs/HUB.md` §13.25): two per key, a short one (`per_second` tokens, refilled `per_second` a second: the burst) and a long one (`per_hour` tokens, refilled over the hour). A request takes one token from both; a full bucket is the same as none, so idle keys are forgotten.
 
 use std::{
     collections::HashMap,
@@ -12,8 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A rate: a burst of `per_second` (refilled at that rate) within
-/// `per_hour` an hour.
+/// A rate: a burst of `per_second` (refilled at that rate) within `per_hour` an hour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rate {
     pub per_second: u32,
@@ -36,31 +31,22 @@ impl Rate {
 /// Who a request is counted against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
-    /// A signed-in device (its Ed25519 key), whichever session or grant it
-    /// came with.
+    /// A signed-in device (its Ed25519 key), whichever session or grant it came with.
     Device([u8; 32]),
-    /// An agent session (S11, `docs/HUB.md` §13.32): its stored session
-    /// hash, at [`super::Settings::device`]'s rate.
+    /// An agent session (S11, `docs/HUB.md` §13.32): its stored session hash, at [`super::Settings::device`]'s rate.
     Session([u8; 32]),
-    /// A signed-in person (`people.id`): the 10× umbrella bucket over all
-    /// of their devices and agent sessions.
+    /// A signed-in person (`people.id`): the 10× umbrella bucket over all of their devices and agent sessions.
     Person(i64),
-    /// A multitenant organization (`tenants.id`): optional per-tenant rate
-    /// umbrella over all devices and people acting on its projects.
+    /// A multitenant organization (`tenants.id`): optional per-tenant rate umbrella over all devices and people acting on its projects.
     Tenant(i64),
-    /// An address: IPv4, or an IPv6 /56 (one subscriber's usual delegated
-    /// prefix, RFC 6177: every /64 of it is routed to the one caller,
-    /// BUG-1891).
+    /// An address: IPv4, or an IPv6 /56 (one subscriber's usual delegated prefix, RFC 6177: every /64 of it is routed to the one caller, BUG-1891).
     Ip(u128),
 }
 
-/// The bits of an IPv6 address below the prefix that counts as one caller
-/// (a /56).
 const IPV6_HOST_BITS: u32 = 128 - 56;
 
 impl Key {
-    /// The one key of an address, for every limit an address has (the
-    /// rates, the body and answer shares, the connection share).
+    /// The one key of an address, for every limit an address has (the rates, the body and answer shares, the connection share).
     pub fn ip(ip: IpAddr) -> Key {
         match ip {
             IpAddr::V4(v4) => Key::Ip(u128::from(u32::from(v4))),
@@ -71,11 +57,19 @@ impl Key {
         }
     }
 
-    /// A device by its key in hex; `None` if it is not one.
+    /// A device by its key in hex (or `"web-noprf:<sha256-hex>"` for non-PRF browser passkeys); `None` if it is neither.
     pub fn device(hex_key: &str) -> Option<Key> {
         let mut k = [0u8; 32];
-        hex::decode_to_slice(hex_key, &mut k).ok()?;
-        Some(Key::Device(k))
+        if hex::decode_to_slice(hex_key, &mut k).is_ok() {
+            return Some(Key::Device(k));
+        }
+        if hex_key
+            .strip_prefix("web-noprf:")
+            .is_some_and(|rest| rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Some(Key::Device(*blake3::hash(hex_key.as_bytes()).as_bytes()));
+        }
+        None
     }
 
     /// An agent session by its stored hash in hex; `None` if it is not one.
@@ -98,18 +92,20 @@ impl Key {
 struct Bucket {
     short: f64,
     long: f64,
+    rate: Rate,
     at: Instant,
 }
 
 impl Bucket {
     fn full(r: Rate, now: Instant) -> Bucket {
-        Bucket { short: f64::from(r.per_second), long: f64::from(r.per_hour), at: now }
+        Bucket { short: f64::from(r.per_second), long: f64::from(r.per_hour), rate: r, at: now }
     }
 
     fn refill(&mut self, r: Rate, now: Instant) {
         let dt = now.saturating_duration_since(self.at).as_secs_f64();
         self.short = (self.short + dt * f64::from(r.per_second)).min(f64::from(r.per_second));
         self.long = (self.long + dt * f64::from(r.per_hour) / 3600.0).min(f64::from(r.per_hour));
+        self.rate = r;
         self.at = now;
     }
 
@@ -117,7 +113,6 @@ impl Bucket {
         self.short >= f64::from(r.per_second) && self.long >= f64::from(r.per_hour)
     }
 
-    /// How long until a token is in both buckets.
     fn wait(&self, r: Rate) -> Duration {
         let short = (1.0 - self.short).max(0.0) / f64::from(r.per_second);
         let long = (1.0 - self.long).max(0.0) * 3600.0 / f64::from(r.per_hour);
@@ -125,9 +120,6 @@ impl Bucket {
     }
 }
 
-/// Most keys a shard keeps; past it, the full (idle) ones go, then the
-/// fullest half. A bucket forgotten too early only lets its key start
-/// afresh: never a refusal.
 const SHARD_KEYS: usize = 1 << 14;
 const SHARDS: usize = 16;
 
@@ -152,8 +144,7 @@ impl Buckets {
         self.take_at(k, Instant::now())
     }
 
-    /// Take a token for `k` at an explicit per-key `rate` override (for
-    /// per-tenant quotas).
+    /// Take a token for `k` at an explicit per-key `rate` override (for per-tenant quotas).
     pub fn take_with_rate(&self, k: Key, rate: Rate) -> Result<(), Duration> {
         self.take_at_rate(k, rate, Instant::now())
     }
@@ -166,14 +157,20 @@ impl Buckets {
         let mut m = self.shard(&k).lock().unwrap();
         if m.len() >= SHARD_KEYS && !m.contains_key(&k) {
             m.retain(|_, b| {
-                b.refill(r, now);
-                !b.is_full(r)
+                let br = b.rate;
+                b.refill(br, now);
+                !b.is_full(br)
             });
             if m.len() >= SHARD_KEYS {
-                let mut longs: Vec<f64> = m.values().map(|b| b.long).collect();
-                longs.sort_by(|a, b| a.total_cmp(b));
-                let median = longs[longs.len() / 2];
-                m.retain(|_, b| b.long < median);
+                let drop_n = m.len() / 2;
+                let mut ranked: Vec<(Key, f64)> = m
+                    .iter()
+                    .map(|(key, b)| (*key, b.long / f64::from(b.rate.per_hour.max(1))))
+                    .collect();
+                ranked.select_nth_unstable_by(drop_n, |a, b| b.1.total_cmp(&a.1));
+                for (key, _) in ranked.into_iter().take(drop_n) {
+                    m.remove(&key);
+                }
             }
         }
         let b = m.entry(k).or_insert_with(|| Bucket::full(r, now));
@@ -203,24 +200,18 @@ mod tests {
 
     const DEVICE: Key = Key::Device([7; 32]);
 
-    /// A client within its rate is never refused: 60 a second for an
-    /// hour's worth of seconds stays inside the burst, and 5,000 spread over
-    /// the hour inside the hour's bucket.
     #[test]
     fn a_client_within_its_rate_is_never_refused() {
         let b = Buckets::new(Rate { per_second: 60, per_hour: 5000 });
         let t0 = Instant::now();
-        // The whole burst at once.
         for _ in 0..60 {
             assert_eq!(b.take_at(DEVICE, t0), Ok(()));
         }
-        // Then 5,000 an hour, evenly: one every 0.72 s, for two hours.
         let mut k = Key::Device([8; 32]);
         for i in 0..10_000u64 {
             let at = t0 + Duration::from_millis(720 * i);
             assert_eq!(b.take_at(k, at), Ok(()), "request {i}");
         }
-        // And someone else's flood never touches it.
         let other = Key::Device([9; 32]);
         for _ in 0..1000 {
             let _ = b.take_at(other, t0);
@@ -229,8 +220,6 @@ mod tests {
         assert_eq!(b.take_at(k, t0), Ok(()));
     }
 
-    /// Past the burst a request is refused with the time until the next
-    /// token; past the hour's most, with the time the hour refills one.
     #[test]
     fn past_its_rate_a_client_is_told_when_to_come_back() {
         let b = Buckets::new(Rate { per_second: 10, per_hour: 100 });
@@ -240,7 +229,6 @@ mod tests {
         }
         let w = b.take_at(DEVICE, t0).unwrap_err();
         assert!(w > Duration::from_millis(50) && w <= Duration::from_millis(100), "{w:?}");
-        // After the burst refills, the hour runs out at 100.
         let mut at = t0;
         let mut served = 10;
         loop {
@@ -256,7 +244,6 @@ mod tests {
         assert_eq!(served, 100);
     }
 
-    /// Keys from anywhere (a flood of addresses) keep the map bounded.
     #[test]
     fn many_keys_keep_the_map_bounded() {
         let b = Buckets::new(Rate { per_second: 2, per_hour: 10 });

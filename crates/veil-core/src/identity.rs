@@ -1,33 +1,4 @@
 //! Public-key identities, key wrapping and signatures.
-//!
-//! Each person or agent has two keypairs:
-//!
-//! * an **X25519** keypair for *receiving* scope keys. Scope keys are
-//!   wrapped to it with **HPKE** (RFC 9180, base mode,
-//!   DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305) in
-//!   repository format 3 and later. Formats 1–2 used a homemade sealed box
-//!   (ephemeral X25519 → BLAKE3 KDF → XChaCha20-Poly1305), which is still
-//!   read, and still written into format-1/2 repositories so older vl can
-//!   read their rings. Wrapped keys are safe to publish, so key rings travel
-//!   with the repository;
-//! * an **Ed25519** signing keypair. Identities created by this release
-//!   have an **independent** random signing seed. Identities created
-//!   earlier derive it from the X25519 secret
-//!   (`BLAKE3-derive(LEGACY_ED25519_SEED, secret)`); they keep working
-//!   unchanged, and [`Identity::signing_key_is_derived`] flags them.
-//!
-//! The *member id* of an identity is `veil1<x25519-hex>` (64 hex digits, the
-//! historical public key form). The *full public identity* appends the
-//! Ed25519 verifying key and a **binding**, the Ed25519 signature (context
-//! `member-binding`) over the X25519 public key:
-//! `veil1<x25519-hex><ed25519-hex><binding-hex>` (256 hex digits). The
-//! binding proves that the holder of the signing key chose this encryption
-//! key, so nobody can register their own encryption key with someone else's
-//! signing key (BUG-069). Only the full form lets a key ring bind a member to
-//! a signing key, so it is what `vl identity show` prints. The format is the
-//! same whether the signing key is independent or derived: a verifier cannot
-//! (and need not) tell. The earlier, unbound form `veil1<x25519><ed25519>`
-//! (128 hex digits) still parses, but a grant refuses it.
 
 use std::fmt;
 
@@ -46,8 +17,7 @@ type HpkeKem = hpke::kem::X25519HkdfSha256;
 type HpkeKdf = hpke::kdf::HkdfSha256;
 type HpkeAead = hpke::aead::ChaCha20Poly1305;
 
-/// The HPKE ciphersuite of a wrapped key: mode, KEM, KDF, AEAD (RFC 9180
-/// identifiers 0x00, 0x0020, 0x0001, 0x0003). Any other value is refused.
+/// The HPKE ciphersuite of a wrapped key: mode, KEM, KDF, AEAD (RFC 9180 identifiers 0x00, 0x0020, 0x0001, 0x0003). Any other value is refused.
 pub const HPKE_SUITE: &str = "base/x25519-hkdf-sha256/hkdf-sha256/chacha20poly1305";
 
 /// Newest identity file format this build reads.
@@ -75,14 +45,6 @@ impl fmt::Debug for Identity {
     }
 }
 
-/// `identity.json`. Two shapes:
-///
-/// * legacy (no `format`): `{name, public, secret, signing?}`, the signing
-///   key derived from `secret`. Rewritten in the same shape.
-/// * format 2: `{format: 2, name, public, signing, encryption_secret,
-///   signing_secret}`. It has no `secret` field on purpose: an older vl
-///   refuses the file instead of deriving a signing key the rings do not
-///   know.
 #[derive(Serialize, Deserialize)]
 struct IdentityFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,8 +74,6 @@ impl Drop for IdentityFile {
     }
 }
 
-// ---- wrapped keys ------------------------------------------------------------
-
 /// A scope key wrapped to one recipient with HPKE (format 3+).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,9 +93,7 @@ pub struct LegacyWrappedKey {
     pub sealed: Envelope,
 }
 
-/// A scope key encrypted to one recipient. The JSON shapes differ (HPKE:
-/// `{hpke, enc, ct}`; legacy: `{ephemeral, sealed}`), and the legacy shape
-/// is exactly what formats 1–2 wrote (it is inside signed ring changes).
+/// A scope key encrypted to one recipient. The JSON shapes differ (HPKE: `{hpke, enc, ct}`; legacy: `{ephemeral, sealed}`), and the legacy shape is exactly what formats 1–2 wrote (it is inside signed ring changes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WrappedKey {
@@ -161,15 +119,12 @@ fn wrap_label(scope: &str) -> String {
     format!("{}{scope}", domains::WRAP_LABEL_PREFIX)
 }
 
-/// A parsed public identity: the X25519 key, plus the Ed25519 verifying key
-/// when the full form was given, plus the binding (a verified signature by
-/// that key over the X25519 key) when the current full form was given.
+/// A parsed public identity: the X25519 key, plus the Ed25519 verifying key when the full form was given, plus the binding (a verified signature by that key over the X25519 key) when the current full form was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicIdentity {
     pub x25519: [u8; 32],
     pub ed25519: Option<[u8; 32]>,
-    /// Ed25519 signature (context [`domains::SIG_CONTEXT_MEMBER_BINDING`])
-    /// over `x25519`, already verified by [`parse_public_identity`].
+    /// Ed25519 signature (context [`domains::SIG_CONTEXT_MEMBER_BINDING`]) over `x25519`, already verified by [`parse_public_identity`].
     pub binding: Option<[u8; 64]>,
 }
 
@@ -186,17 +141,13 @@ impl PublicIdentity {
         self.binding.map(hex::encode)
     }
 
-    /// The unbound full form (`veil1<x25519><ed25519>`, written by earlier
-    /// builds): a signing key with no proof that its holder chose this
-    /// encryption key.
+    /// The unbound full form (`veil1<x25519><ed25519>`, written by earlier builds): a signing key with no proof that its holder chose this encryption key.
     pub fn is_unbound(&self) -> bool {
         self.ed25519.is_some() && self.binding.is_none()
     }
 }
 
-/// Parse `veil1<x25519>`, the full `veil1<x25519><ed25519><binding>`, or the
-/// earlier unbound `veil1<x25519><ed25519>`. A binding that does not verify
-/// is refused.
+/// Parse `veil1<x25519>`, the full `veil1<x25519><ed25519><binding>`, or the earlier unbound `veil1<x25519><ed25519>`. A binding that does not verify is refused.
 pub fn parse_public_identity(s: &str) -> Result<PublicIdentity> {
     let s = s.trim().trim_start_matches("veil1");
     let v = hex::decode(s).map_err(|_| VeilError::Crypto(format!("invalid public key '{s}'")))?;
@@ -229,15 +180,12 @@ pub fn parse_public_identity(s: &str) -> Result<PublicIdentity> {
     Ok(id)
 }
 
-/// Does `binding` (hex) prove that the holder of `signing_key` (hex) chose
-/// the X25519 key `x25519`? (Ed25519, context `member-binding`, strict
-/// verification.)
+/// Does `binding` (hex) prove that the holder of `signing_key` (hex) chose the X25519 key `x25519`? (Ed25519, context `member-binding`, strict verification.)
 pub fn verify_binding(x25519: &[u8; 32], signing_key: &str, binding: &str) -> bool {
     verify_signature(signing_key, domains::SIG_CONTEXT_MEMBER_BINDING, x25519, binding)
 }
 
-/// Is `pk` a low-order X25519 point (the DH result with it is all zeros
-/// whatever the secret)? A key wrapped to one is readable by anyone.
+/// Is `pk` a low-order X25519 point (the DH result with it is all zeros whatever the secret)? A key wrapped to one is readable by anyone.
 pub fn is_low_order_public_key(pk: &[u8; 32]) -> bool {
     !StaticSecret::from(random_bytes::<32>())
         .diffie_hellman(&PublicKey::from(*pk))
@@ -253,10 +201,7 @@ pub fn format_public_key(k: &[u8; 32]) -> String {
     format!("veil1{}", hex::encode(k))
 }
 
-/// Encrypt `key` so only the holder of `recipient`'s X25519 secret can
-/// recover it, bound to `scope`: HPKE base mode, `info` =
-/// [`domains::HPKE_KEY_WRAP_INFO`], associated data `wrap:<scope>`. What
-/// repository format 3 writes.
+/// Encrypt `key` so only the holder of `recipient`'s X25519 secret can recover it, bound to `scope`: HPKE base mode, `info` = [`domains::HPKE_KEY_WRAP_INFO`], associated data `wrap:<scope>`. What repository format 3 writes.
 pub fn wrap_key(recipient: &[u8; 32], key: &Key, scope: &str) -> Result<WrappedKey> {
     wrap_key_with_rng(
         recipient,
@@ -311,7 +256,6 @@ pub fn wrap_key_legacy(recipient: &[u8; 32], key: &Key, scope: &str) -> Result<W
     }))
 }
 
-/// The message actually signed: a domain-separated context plus the payload.
 fn signed_message(context: &str, msg: &[u8]) -> Vec<u8> {
     let mut m = Vec::with_capacity(domains::SIG_PREFIX.len() + context.len() + 1 + msg.len());
     m.extend_from_slice(domains::SIG_PREFIX);
@@ -321,9 +265,7 @@ fn signed_message(context: &str, msg: &[u8]) -> Vec<u8> {
     m
 }
 
-/// An Ed25519 key from a 32-byte seed that is not a device identity (an
-/// invite's key, `hub::wire::InviteKey`): its verifying key (hex), and
-/// signatures under the same domain separation as [`Identity::sign`].
+/// An Ed25519 key from a 32-byte seed that is not a device identity (an invite's key, `hub::wire::InviteKey`): its verifying key (hex), and signatures under the same domain separation as [`Identity::sign`].
 pub struct SeedSigner(SigningKey);
 
 impl SeedSigner {
@@ -340,8 +282,7 @@ impl SeedSigner {
     }
 }
 
-/// Verify an Ed25519 signature (hex) by `verifying_key` (hex) over `msg`
-/// under `context`. Malformed input verifies as `false`.
+/// Verify an Ed25519 signature (hex) by `verifying_key` (hex) over `msg` under `context`. Malformed input verifies as `false`.
 pub fn verify_signature(verifying_key: &str, context: &str, msg: &[u8], signature: &str) -> bool {
     let Some(vk) = hex::decode(verifying_key)
         .ok()
@@ -361,11 +302,6 @@ pub fn verify_signature(verifying_key: &str, context: &str, msg: &[u8], signatur
 }
 
 /// A detached Ed25519 signature plus the identity that claims it.
-///
-/// `signer` is the member id (`veil1<x25519>`) the signer claims to be and
-/// `key` the Ed25519 verifying key that produced `sig`. A valid signature only
-/// proves possession of `key`; whether `key` belongs to `signer` (and whether
-/// that signer was authorised) is decided against the key rings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub signer: String,
@@ -415,9 +351,7 @@ impl Identity {
         }
     }
 
-    /// Legacy identity: the signing key is derived from the X25519 secret
-    /// (identities created before format 3). Such an identity works
-    /// everywhere; replacing it (`vl identity new`) gives independent keys.
+    /// Legacy identity: the signing key is derived from the X25519 secret (identities created before format 3). Such an identity works everywhere; replacing it (`vl identity new`) gives independent keys.
     pub fn signing_key_is_derived(&self) -> bool {
         matches!(self.signing, SigningSeed::Derived)
     }
@@ -440,8 +374,7 @@ impl Identity {
         hex::encode(self.verifying_key())
     }
 
-    /// The binding: this identity's signing key signs its X25519 public key
-    /// (hex). Ed25519 is deterministic, so it never changes.
+    /// The binding: this identity's signing key signs its X25519 public key (hex). Ed25519 is deterministic, so it never changes.
     pub fn binding_hex(&self) -> String {
         self.sign(domains::SIG_CONTEXT_MEMBER_BINDING, &self.public_key())
     }
@@ -456,8 +389,7 @@ impl Identity {
         hex::encode(self.signing_key().sign(&signed_message(context, msg)).to_bytes())
     }
 
-    /// Recover a scope key wrapped to this identity for `scope` (either
-    /// construction).
+    /// Recover a scope key wrapped to this identity for `scope` (either construction).
     pub fn unwrap_key(&self, w: &WrappedKey, scope: &str) -> Result<Key> {
         let raw = match w {
             WrappedKey::Hpke(h) => Zeroizing::new(self.unwrap_hpke(h, scope)?),
@@ -500,8 +432,7 @@ impl Identity {
         .map_err(|_| fail())
     }
 
-    /// Per-repository key that never leaves this device. Protects the local
-    /// vault (isolated files and `vl secret` values).
+    /// Per-repository key that never leaves this device. Protects the local vault (isolated files and `vl secret` values).
     pub fn local_key(&self, repo_id: &str) -> Key {
         let mut material = Zeroizing::new(self.secret.to_vec());
         material.extend_from_slice(repo_id.as_bytes());
@@ -628,8 +559,6 @@ mod tests {
             alice.unwrap_key(&WrappedKey::Hpke(other), "team"),
             Err(VeilError::Unsupported(_))
         ));
-        // Unknown fields are refused (no ignorable fields), and an unknown
-        // shape matches neither construction.
         let mut v = serde_json::to_value(WrappedKey::Hpke(h.clone())).unwrap();
         v["extra"] = 1.into();
         assert!(serde_json::from_value::<WrappedKey>(v).is_err());
@@ -639,8 +568,6 @@ mod tests {
 
     #[test]
     fn hpke_refuses_low_order_recipients() {
-        // The all-zero point (and other low-order points) make the DH
-        // output zero; RFC 9180 requires the sender to abort.
         let mut one = [0u8; 32];
         one[0] = 1;
         assert!(!is_low_order_public_key(&Identity::generate("x").public_key()));
@@ -666,7 +593,6 @@ mod tests {
         assert_eq!(back.public_id(), a.public_id());
         let sig = back.sign("ctx", b"m");
         assert!(verify_signature(&a.verifying_hex(), "ctx", b"m", &sig));
-        // Damaged or newer files are refused.
         let mut bad = v.clone();
         bad["public"] = Identity::generate("x").public_hex().into();
         assert!(Identity::from_json(&bad.to_string()).is_err());
@@ -683,13 +609,11 @@ mod tests {
 
     #[test]
     fn legacy_identity_files_load_and_gain_a_stable_signing_key() {
-        // The format written before signatures existed: no `signing` field.
         let a = Identity::from_json(LEGACY).unwrap();
         let b = Identity::from_json(LEGACY).unwrap();
         assert!(a.signing_key_is_derived());
         assert_eq!(a.verifying_key(), b.verifying_key(), "deterministic derivation");
         assert_ne!(a.verifying_key(), a.public_key());
-        // Pinned: legacy identities must keep their signing key forever.
         assert_eq!(
             a.verifying_hex(),
             hex::encode(
@@ -704,11 +628,9 @@ mod tests {
         assert!(!verify_signature(&a.verifying_hex(), "test", b"msg2", &sig));
         assert!(!verify_signature(&Identity::generate("x").verifying_hex(), "test", b"msg", &sig));
         assert!(!verify_signature("zz", "test", b"msg", &sig));
-        // A legacy identity is written back in the legacy shape.
         let v: serde_json::Value = serde_json::from_str(&a.to_json()).unwrap();
         assert!(v.get("format").is_none() && v.get("secret").is_some(), "{v}");
         assert!(Identity::from_json(&a.to_json()).unwrap().signing_key_is_derived());
-        // Both secrets in one legacy file is malformed.
         let mut both: serde_json::Value = serde_json::from_str(LEGACY).unwrap();
         both["signing_secret"] = "02".repeat(32).into();
         assert!(Identity::from_json(&both.to_string()).is_err());
@@ -726,7 +648,6 @@ mod tests {
             let short = parse_public_identity(&a.public_hex()).unwrap();
             assert_eq!(short.ed25519, None);
             assert_eq!(parse_public_key(&a.public_id()).unwrap(), a.public_key());
-            // The earlier unbound form still parses, flagged as unbound.
             let unbound = parse_public_identity(&format!("{}{}", a.public_hex(), a.verifying_hex())).unwrap();
             assert!(unbound.is_unbound());
             assert_eq!(unbound.ed25519, Some(a.verifying_key()));
@@ -734,19 +655,14 @@ mod tests {
         assert!(parse_public_identity("veil1abcd").is_err());
     }
 
-    /// BUG-069: the binding ties the two halves together. Pasting someone
-    /// else's signing key (with or without their binding) after your own
-    /// encryption key is refused, for new and legacy identities alike.
     #[test]
     fn public_identities_bind_their_two_keys() {
         let mallory = Identity::generate("mallory");
         for alice in [Identity::generate("alice"), Identity::from_json(LEGACY).unwrap()] {
             assert!(verify_binding(&alice.public_key(), &alice.verifying_hex(), &alice.binding_hex()));
-            // Alice's binding is over Alice's X25519 key, not Mallory's.
             let forged = format!("{}{}{}", mallory.public_hex(), alice.verifying_hex(), alice.binding_hex());
             assert!(parse_public_identity(&forged).is_err());
             assert!(!verify_binding(&mallory.public_key(), &alice.verifying_hex(), &alice.binding_hex()));
-            // Mallory cannot sign for Alice's key either.
             let forged = format!(
                 "{}{}{}",
                 mallory.public_hex(),
@@ -754,10 +670,8 @@ mod tests {
                 mallory.sign(domains::SIG_CONTEXT_MEMBER_BINDING, &mallory.public_key())
             );
             assert!(parse_public_identity(&forged).is_err());
-            // The binding is only valid in its own context.
             let other_ctx = alice.sign(domains::SIG_CONTEXT_SNAPSHOT, &alice.public_key());
             assert!(!verify_binding(&alice.public_key(), &alice.verifying_hex(), &other_ctx));
-            // Damaged bindings are refused.
             let mut damaged = alice.public_id().into_bytes();
             let last = damaged.len() - 1;
             damaged[last] = if damaged[last] == b'0' { b'1' } else { b'0' };
@@ -765,13 +679,9 @@ mod tests {
         }
     }
 
-    /// Pinned: the binding of the legacy test identity (Ed25519 is
-    /// deterministic). Changing the message or context would invalidate every
-    /// binding already recorded in rings.
     #[test]
     fn binding_known_answer() {
         let a = Identity::from_json(LEGACY).unwrap();
-        // Spelled out: Ed25519 over prefix ‖ "member-binding" ‖ 0 ‖ X25519 key.
         let mut msg = b"veil 2026 sig v1\0member-binding\0".to_vec();
         msg.extend_from_slice(&a.public_key());
         let sk = SigningKey::from_bytes(&blake3::derive_key("veil 2026 ed25519-seed v1", &[1u8; 32]));
@@ -782,8 +692,6 @@ mod tests {
         );
     }
 
-    /// The HPKE secret key Veil derives from an identity is the X25519 key
-    /// of its member id (both clamp the same 32 bytes).
     #[test]
     fn hpke_and_x25519_agree_on_the_public_key() {
         let a = Identity::generate("a");
@@ -791,7 +699,6 @@ mod tests {
         assert_eq!(&HpkeKem::sk_to_pk(&sk).to_bytes()[..], &a.public_key()[..]);
     }
 
-    /// An RNG that replays fixed bytes (known-answer tests only).
     struct Replay(Vec<u8>);
 
     impl hpke::rand_core::TryRng for Replay {
@@ -816,17 +723,12 @@ mod tests {
         hex::decode(s).unwrap()
     }
 
-    /// RFC 9180 Appendix A.2.1: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
-    /// ChaCha20Poly1305, base mode — the exact suite Veil uses. Checks key
-    /// derivation, encapsulation (with the RFC's ephemeral key) and the
-    /// first encryption, in both directions.
     #[test]
     fn rfc9180_a2_known_answer() {
         let info = h("4f6465206f6e2061204772656369616e2055726e");
         let ikm_e = h("909a9b35d3dc4713a5e72a4da274b55d3d3821a37e5d099e74a647db583a904b");
         let ikm_r = h("1ac01f181fdf9f352797655161c58b75c656a6cc2716dcb66372da835542e1df");
         let (sk_r, pk_r) = HpkeKem::derive_keypair(&ikm_r);
-        // The crate stores the clamped scalar; the RFC prints it unclamped.
         let sk_rfc = h("8057991eef8f1f1af18f4a9491d16a1ce333f695d4db8e38da75975c4478e0fb");
         let sk_rfc = <HpkeKem as hpke::Kem>::PrivateKey::from_bytes(&sk_rfc).unwrap();
         assert_eq!(sk_r.to_bytes(), sk_rfc.to_bytes());
@@ -857,8 +759,6 @@ mod tests {
         assert_eq!(opened, pt);
     }
 
-    /// Veil's own use of HPKE, pinned: recipient from the RFC's `skRm`, the
-    /// RFC's ephemeral input, Veil's `info` and `wrap:<scope>` aad.
     #[test]
     fn veil_key_wrap_known_answer() {
         let recipient = Identity {

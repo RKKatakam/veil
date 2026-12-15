@@ -1,15 +1,4 @@
-//! The hunk picker of `vl split -i` and `vl squash -i`: one question per
-//! hunk, answered with a line (`y`, `n`, `s`, `q`, `a`, `d`, `?`), as
-//! `git add -p` asks. It reads answers from standard input whether or not it
-//! is a terminal, so a script (or a test) can pipe them in, one per line;
-//! the hunks and questions go to standard error, which keeps standard
-//! output for the result (`--json`).
-//!
-//! Every unit of the change is asked about in `vl diff` order. A file whose
-//! hunks cannot be chosen (binary, conflicted, sealed for a scope this
-//! reader cannot read, …: `selection::Whole`) is asked about once, whole.
-//! The answers running out before every question is answered is an error
-//! (nothing is changed): a script that means "leave the rest" says `q`.
+//! The hunk picker of `vl split -i` and `vl squash -i`: one question per hunk, answered with a line (`y`, `n`, `s`, `q`, `a`, `d`, `?`), as `git add -p` asks. It reads answers from standard input whether or not it is a terminal, so a script (or a test) can pipe them in, one per line; the hunks and questions go to standard error, which keeps standard output for the result (`--json`).
 
 use std::io::{BufRead, Write};
 
@@ -48,7 +37,6 @@ pub struct Picker<R, W> {
     echo: bool,
 }
 
-/// How a question was answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Yes,
@@ -62,7 +50,6 @@ enum Answer {
     Quit,
 }
 
-/// What happens after a unit.
 enum Flow {
     Next,
     Quit,
@@ -82,8 +69,7 @@ impl<R: BufRead, W: Write> Picker<R, W> {
         Picker { input, out, color, purpose, echo: false }
     }
 
-    /// Repeat each answer after its question (answers piped in are not
-    /// echoed by a terminal, and the transcript would run together).
+    /// Repeat each answer after its question (answers piped in are not echoed by a terminal, and the transcript would run together).
     pub fn echo(mut self, on: bool) -> Self {
         self.echo = on;
         self
@@ -97,8 +83,7 @@ impl<R: BufRead, W: Write> Picker<R, W> {
         }
     }
 
-    /// Ask about every unit at or below one of `only` (every unit if
-    /// empty); the units not asked about are left.
+    /// Ask about every unit at or below one of `only` (every unit if empty); the units not asked about are left.
     pub fn run(&mut self, units: &[Unit], only: &[VPath]) -> Result<Selection> {
         let mut sel = Selection::new();
         let asked: Vec<&Unit> = units.iter().filter(|u| only.is_empty() || only.iter().any(|p| u.path.starts_with(p))).collect();
@@ -145,7 +130,6 @@ impl<R: BufRead, W: Write> Picker<R, W> {
         };
         let total = t.diff.hunks.len() + usize::from(t.mode.is_some());
         let mut n = 0;
-        // Once `a` or `d` is answered, the rest of the file follows it.
         let mut rest: Option<bool> = None;
         if let Some((old, new)) = t.mode {
             n += 1;
@@ -233,7 +217,6 @@ impl<R: BufRead, W: Write> Picker<R, W> {
         writeln!(self.out, "{}", self.paint(head, "36"))?;
         for l in lines {
             let text = l.text.strip_suffix('\n').unwrap_or(&l.text);
-            // File content comes from the repository (possibly a remote).
             let shown = format!("{}{}", l.kind.prefix(), safe_content_line(text));
             let shown = match l.kind {
                 LineKind::Added => self.paint(&shown, "32"),
@@ -248,7 +231,6 @@ impl<R: BufRead, W: Write> Picker<R, W> {
         Ok(())
     }
 
-    /// Ask until a known answer comes.
     fn ask(&mut self, question: &str, can_split: bool) -> Result<Answer> {
         loop {
             write!(self.out, "{}", self.paint(question, "34;1"))?;
@@ -320,7 +302,6 @@ mod tests {
     #[test]
     fn answers_choose_hunks_and_blocks() {
         let units = vec![text_unit("a.txt", OLD, NEW, Some((false, true)))];
-        // mode: n; hunk 1: split → block 1 yes, block 2 no; hunk 2: yes.
         let (sel, out) = run(&units, "n\ns\ny\nn\ny\n").unwrap();
         let pick = &sel[&VPath::new("a.txt").unwrap()];
         assert!(!pick.mode);
@@ -367,7 +348,6 @@ mod tests {
         assert!(sel[&VPath::new("bin").unwrap()].whole);
         assert!(out.contains("whole file: binary"));
         assert!(!out.contains('\x1b'), "escape sequences in content never reach the terminal: {out:?}");
-        // `s` on a hunk of one block is refused, not taken as an answer.
         let (_, out) = run(&units[1..], "s\nn\n").unwrap();
         assert!(out.contains("cannot be split further"));
     }

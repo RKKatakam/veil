@@ -772,4 +772,4 @@ Printed instead of a command's document when it fails (see
 
 ---
 
-[All commands](README.md) · [User guide](../guide/README.md)
+[All commands](README.md) · [User guide](../guide/getting-started.md)

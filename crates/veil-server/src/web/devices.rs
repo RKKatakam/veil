@@ -1,18 +1,4 @@
-//! "Your devices" (`GET /devices`) and removing a browser
-//! (`POST /web/devices/remove`), `docs/HUB.md` §13.40.
-//!
-//! Every passkey signs in to the web client as its person, so every one is
-//! listed here with the person's `vl` devices, and removed here or with `vl
-//! identity remove` (BUG-1901). "Sign out" ends a session and nothing else;
-//! removing a browser is this separate action, named "Remove this browser"
-//! for the browser the session is in (BUG-1905). It does what removing any
-//! device does (`api::remove_own_device`): the device and its passkey no
-//! longer sign in, its sessions end, the server deletes the wrapped keys it
-//! kept for it, and the person's projects rotate their keys away from it.
-//!
-//! The web client removes browsers only: a `vl` device is removed with `vl
-//! identity remove`, where its key rings are (S25: no device management for
-//! a web session but this removal of its person's own passkeys).
+//! "Your devices" (`GET /devices`) and removing a browser (`POST /web/devices/remove`), `docs/HUB.md` §13.40.
 
 use std::fmt::Write as _;
 
@@ -33,8 +19,6 @@ use crate::{
     HubState,
 };
 
-/// The most devices of one kind the page lists (a person's own browsers; a
-/// stranger makes none: an enrollment needs the person's `vl web` code).
 const LISTED: i64 = 200;
 
 /// `GET /devices`: the signed-in person's devices and passkeys.
@@ -51,7 +35,6 @@ pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller) -> 
     .bind(2 * LISTED)
     .fetch_all(&hub.db)
     .await?;
-    // Anyone can sign in under a taken name (a pending device): the newest few.
     let waiting: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT fingerprint FROM devices WHERE person_id = $1 AND removed_at IS NULL AND pending AND NOT browser ORDER BY id DESC LIMIT $2",
     )
@@ -103,7 +86,6 @@ pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller) -> 
 
     body.push_str("<h3><code>vl</code> devices</h3><table class=\"listing\"><tbody>");
     for (key, .., identity) in rows.iter().filter(|r| !r.2) {
-        // (The stored fingerprint is only of devices that waited to be confirmed.)
         let fingerprint = veil_core::identity::parse_public_identity(identity).ok().and_then(|i| veil_core::hub::wire::device_fingerprint(&i));
         let _ = write!(
             body,
@@ -136,9 +118,7 @@ pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller) -> 
     ))
 }
 
-/// `2026-11-11` of Unix milliseconds (UTC).
 fn day(ms: i64) -> String {
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
     let z = ms.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -149,9 +129,7 @@ fn day(ms: i64) -> String {
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }
 
-/// `POST /web/devices/remove` (same origin, CSRF): remove one of the
-/// signed-in person's own browsers, by its fingerprint. Removing the browser
-/// the session is in ("Remove this browser") also clears its cookie.
+/// `POST /web/devices/remove` (same origin, CSRF): remove one of the signed-in person's own browsers, by its fingerprint. Removing the browser the session is in ("Remove this browser") also clears its cookie.
 pub async fn remove_browser_route(State(hub): State<HubState>, caller: Caller, headers: HeaderMap, body: Bytes) -> Result<Response> {
     let me = caller.person_only()?.clone();
     let form = parse_form(&body);

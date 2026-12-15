@@ -1,22 +1,4 @@
-//! The commit graph (phase-3 design §3.2): per snapshot, its generation,
-//! first-parent depth, parents, change id, embargo flags and a first-parent
-//! jump table, so that ancestry, merge bases and "the first-parent ancestor
-//! at depth d" read tens of rows, not the history.
-//!
-//! * **Generation** is the client's corrected commit date
-//!   (`veil_core::graph_index`): the larger of the snapshot's timestamp (at
-//!   least 0) and 1 plus its parents' largest generation. It strictly
-//!   decreases along every parent edge, which is all the walks rely on; a
-//!   hostile timestamp only lengthens a walk (timestamps are clamped to
-//!   [`MAX_STAMP`], so the sum never overflows: BUG-866). **It is never shown to a
-//!   viewer:** hidden snapshots take part in it, so it is not the same in a
-//!   viewer's projected history (S13 orders answers by something else).
-//! * **Depth** counts first parents down to the universal root (depth 0).
-//! * **Jump table** (`skip`): the first parent, then the first-parent
-//!   ancestors at the largest multiple of 16, 256 and 4096 below the
-//!   snapshot's depth. Each comes from the first parent's row alone (O(1)
-//!   per landing), and [`Graph::at_depth`] reaches any depth in at most
-//!   15 steps per level plus one per 4096.
+//! The commit graph (phase-3 design §3.2): per snapshot, its generation, first-parent depth, parents, change id, embargo flags and a first-parent jump table, so that ancestry, merge bases and "the first-parent ancestor at depth d" read tens of rows, not the history.
 
 use std::{
     collections::{BinaryHeap, HashMap, HashSet},
@@ -31,17 +13,12 @@ use crate::{error::Result, sync::root_snapshot_id};
 
 /// The snapshot carries an embargo (`embargo` set).
 pub const FLAG_EMBARGO: i32 = 1;
-/// The snapshot or one of its ancestors carries an embargo: its changes are
-/// not indexed or listed until release (design §6, row 8).
+/// The snapshot or one of its ancestors carries an embargo: its changes are not indexed or listed until release (design §6, row 8).
 pub const FLAG_EMBARGO_LINE: i32 = 2;
 
-/// The largest timestamp a generation takes from a snapshot (about 73
-/// million years in milliseconds): far above any real clock, and far
-/// enough below `i64::MAX` that no history can count up to it. The
-/// clients' value too (`veil_core::graph_index::generation`, BUG-1316).
+/// The largest timestamp a generation takes from a snapshot (about 73 million years in milliseconds): far above any real clock, and far enough below `i64::MAX` that no history can count up to it. The clients' value too (`veil_core::graph_index::generation`, BUG-1316).
 pub use veil_core::graph_index::MAX_STAMP;
 
-/// The jump-table levels after the first parent.
 const LEVELS: [i64; 3] = [16, 256, 4096];
 
 /// One snapshot's row.
@@ -74,10 +51,6 @@ impl GraphRow {
 
     /// The row of `s`, whose parents' rows are `parents` (in order).
     pub fn compute(s: &Snapshot, parents: &[(ObjectId, Arc<GraphRow>)]) -> GraphRow {
-        // The timestamp is the author's choice (BUG-866): clamped, so that
-        // 1 plus a parent's generation never overflows, and generations
-        // strictly decrease along every edge whatever was pushed.
-        // `veil_core`'s one arithmetic, the clients' too (BUG-1316).
         let generation = veil_core::graph_index::generation(s.timestamp, parents.iter().map(|(_, p)| p.generation as u64)) as i64;
         let mut flags = if s.embargo.is_some() { FLAG_EMBARGO | FLAG_EMBARGO_LINE } else { 0 };
         for (_, p) in parents {
@@ -88,9 +61,6 @@ impl GraphRow {
             Some((p0, p)) => {
                 let mut skip = vec![*p0];
                 for (i, level) in LEVELS.iter().enumerate() {
-                    // The first parent is at depth `p.depth`: the ancestor at
-                    // the multiple of `level` below our depth is the first
-                    // parent itself when it sits on one, else its own.
                     let at = if p.depth % level == 0 { *p0 } else { p.skip.get(i + 1).copied().unwrap_or(*p0) };
                     skip.push(at);
                 }
@@ -109,8 +79,7 @@ impl GraphRow {
     }
 }
 
-/// Graph reads for one project: pending rows of the running batch, then
-/// the process-wide cache, then the database.
+/// Graph reads for one project: pending rows of the running batch, then the process-wide cache, then the database.
 pub struct Graph<'a> {
     pub cx: &'a Cx,
     pub pending: HashMap<ObjectId, Arc<GraphRow>>,
@@ -138,8 +107,7 @@ impl<'a> Graph<'a> {
             .ok_or_else(|| crate::error::Error::Other(anyhow::anyhow!("snapshot {} is not derived yet", id.short())))
     }
 
-    /// The first-parent ancestor of `x` (or `x`) at depth `d`; `None` when
-    /// `d` is deeper than `x`.
+    /// The first-parent ancestor of `x` (or `x`) at depth `d`; `None` when `d` is deeper than `x`.
     pub fn at_depth(&self, x: ObjectId, d: i64) -> Result<Option<ObjectId>> {
         let mut x = x;
         let mut row = self.get(&x)?;
@@ -161,9 +129,7 @@ impl<'a> Graph<'a> {
         Ok(Some(x))
     }
 
-    /// Is `a` an ancestor of `b`, or `b` itself? The walk stops below
-    /// `a`'s generation; first parents are tried first through the jump
-    /// table.
+    /// Is `a` an ancestor of `b`, or `b` itself? The walk stops below `a`'s generation; first parents are tried first through the jump table.
     pub fn is_ancestor(&self, a: ObjectId, b: ObjectId) -> Result<bool> {
         if a == b {
             return Ok(true);
@@ -190,19 +156,7 @@ impl<'a> Graph<'a> {
         Ok(false)
     }
 
-    /// Is `x` (derived) one of `starts` or below one (as [`Graph::is_ancestor`]
-    /// for each), with the walks of one submit's questions shared in
-    /// `walks` (BUG-2221)? A landing asks this of every snapshot of a
-    /// branch down to where it left `main`, each not below the tip when its
-    /// change landed as a rebased copy: one walk each, down to the
-    /// snapshot's generation, read every snapshot of `main` newer than it,
-    /// for every one of them, at every landing. Now first parents are
-    /// tried first through the jump table, as before; then a snapshot found
-    /// not below a tip once is remembered so (`Workers::not_below`), and
-    /// the walk for it stops there, since nothing below that tip is it: only
-    /// what `main` gained since is read. One walk serves every question with
-    /// the same starts and stop, read further down only as far as each
-    /// question's generation needs.
+    /// Is `x` (derived) one of `starts` or below one (as [`Graph::is_ancestor`] for each), with the walks of one submit's questions shared in `walks` (BUG-2221)? A landing asks this of every snapshot of a branch down to where it left `main`, each not below the tip when its change landed as a rebased copy: one walk each, down to the snapshot's generation, read every snapshot of `main` newer than it, for every one of them, at every landing. Now first parents are tried first through the jump table, as before; then a snapshot found not below a tip once is remembered so (`Workers::not_below`), and the walk for it stops there, since nothing below that tip is it: only what `main` gained since is read. One walk serves every question with the same starts and stop, read further down only as far as each question's generation needs.
     pub fn is_below(&self, walks: &mut Vec<Descent>, x: ObjectId, starts: &[ObjectId]) -> Result<bool> {
         if starts.contains(&x) {
             return Ok(true);
@@ -235,12 +189,8 @@ impl<'a> Graph<'a> {
         Ok(below)
     }
 
-    /// The best common ancestors of `a` and `b` (none an ancestor of
-    /// another), sorted by id: paint-down by generation, as the client's
-    /// `GraphIndex::merge_bases`.
+    /// The best common ancestors of `a` and `b` (none an ancestor of another), sorted by id: paint-down by generation, as the client's `GraphIndex::merge_bases`.
     pub fn merge_bases(&self, a: ObjectId, b: ObjectId) -> Result<Vec<ObjectId>> {
-        // One side below the other (a branch behind `main`): no paint-down
-        // through everything between them.
         if self.is_ancestor(a, b)? {
             return Ok(vec![a]);
         }
@@ -251,7 +201,6 @@ impl<'a> Graph<'a> {
         paint.push(self, a, A)?;
         paint.push(self, b, B)?;
         let mut found = Vec::new();
-        // Until every snapshot still queued is below a common ancestor.
         while paint.live > 0 {
             let Some((_, x)) = paint.heap.pop() else { break };
             paint.popped(x);
@@ -273,11 +222,7 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// A walk down from `starts` in generation order ([`Graph::is_below`]):
-/// `seen` holds every snapshot reached, which once it has read down to a
-/// generation is every snapshot of at least that generation below a start
-/// by a path that does not pass through `stop`, a snapshot the questions it
-/// serves are known not to be below.
+/// A walk down from `starts` in generation order ([`Graph::is_below`]): `seen` holds every snapshot reached, which once it has read down to a generation is every snapshot of at least that generation below a start by a path that does not pass through `stop`, a snapshot the questions it serves are known not to be below.
 pub struct Descent {
     starts: Vec<ObjectId>,
     stop: Option<ObjectId>,
@@ -304,8 +249,6 @@ impl Descent {
         Ok(w)
     }
 
-    /// Read on until every snapshot left to read is below generation `floor`
-    /// (parents' generations are strictly lower).
     fn down_to(&mut self, g: &Graph, floor: i64) -> Result<()> {
         while let Some(&(generation, y)) = self.heap.peek() {
             if generation < floor {
@@ -330,8 +273,6 @@ const A: u8 = 1;
 const B: u8 = 2;
 const STALE: u8 = 4;
 
-/// The paint-down queue: by generation, counting the queued snapshots
-/// that are not below a common ancestor yet (`live`).
 #[derive(Default)]
 struct Paint {
     heap: BinaryHeap<(i64, ObjectId)>,

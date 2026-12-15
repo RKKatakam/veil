@@ -1,50 +1,4 @@
-//! Garbage collection: op-log pruning and reachability. `vl gc` prunes
-//! (here), then packs loose objects and merges small packs
-//! ([`crate::maintenance`]).
-//!
-//! gc holds the gc lease on a lock-free repository and `.veil/lock`
-//! elsewhere (format ≤ 5, remotes), for its whole run
-//! (`maintenance::GcHold`). Pruning:
-//!
-//! 1. **Inventory**, strictly before marking: every pack index and the
-//!    loose listing. Each copy of an object has a *position* (pack by
-//!    pack in index order, then the sorted loose ids), found by a binary
-//!    search of each pack's ids and of the loose list; nothing is copied
-//!    into one big set. Objects written later are outside the inventory
-//!    and never touched.
-//! 2. **Operations to retain** (`keep_ops`): those inside the window,
-//!    plus every head file's operation and its parents (so `vl undo`
-//!    always works). The others are pruned.
-//! 3. **Mark into a bitmap**, one bit per position (objects outside the
-//!    inventory in a small set of their own), from the views of every
-//!    retained operation, the universal root, the project directory's
-//!    checkout pointer, keep markers and `extra_roots`: snapshot →
-//!    parents, attempts and tree; tree → entries, and a subtree already marked is
-//!    not entered again; file entry → object.
-//!    Snapshot `predecessors` (the evolution log) are weak references.
-//!    Memory is the bitmap, the walk stack, the packs' index tables and
-//!    the store's cache limits, never the objects' content.
-//! 4. **Grace period.** An unreachable object is first recorded in
-//!    `objects/gc/pending` with when gc first saw it unreachable; a later
-//!    run deletes it once it stayed unreachable for `grace`. Any process
-//!    that touches a pending object (see [`crate::store`]) writes a keep
-//!    marker `objects/gc/keep/<id>` and makes sure there is a loose copy.
-//!    Markers are roots for the next run, and gc re-checks the marker
-//!    *after* deleting each loose object, restoring it if one appeared.
-//! 5. **Packed garbage** goes by rewriting the packs where deletable
-//!    garbage is more than [`REWRITE_SHARE`] of the bytes (any share with
-//!    grace 0, or in a pack of at most [`REWRITE_SMALL`]): their other
-//!    entries are copied as stored into a new pack, and a delta whose base
-//!    goes is stored whole. Other packs (the big old one) are left as they
-//!    are, and their garbage stays pending.
-//! 6. **Deletion under the fence** (lock-free repositories, BUG-811): no
-//!    transaction runs while gc deletes; the roots are read and marked
-//!    again first, and what became reachable survives
-//!    ([`crate::maintenance`]).
-//!
-//! If any part of the graph cannot be read (a missing or undecryptable
-//! snapshot or tree, an unreadable operation), gc deletes nothing and
-//! says why: it never guesses about what an unreadable node references.
+//! Garbage collection: op-log pruning and reachability. `vl gc` prunes (here), then packs loose objects and merges small packs ([`crate::maintenance`]).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -72,10 +26,7 @@ const PENDING_MAGIC: &[u8; 8] = b"VEILGCP1";
 pub struct GcOptions {
     /// Prune operations older than this. `None` keeps the whole op log.
     pub keep_ops: Option<Duration>,
-    /// How long an object must have been unreachable before it is deleted.
-    /// `Duration::ZERO` deletes immediately; on a lock-free repository
-    /// still only under the deletion fence ([`crate::maintenance`]), so
-    /// never under a running transaction.
+    /// How long an object must have been unreachable before it is deleted. `Duration::ZERO` deletes immediately; on a lock-free repository still only under the deletion fence ([`crate::maintenance`]), so never under a running transaction.
     pub grace: Duration,
     /// zstd level for packed objects.
     pub level: i32,
@@ -117,15 +68,13 @@ pub struct GcReport {
     pub bytes_after: u64,
     /// Name of the (first) pack written, if any.
     pub pack: Option<String>,
-    /// Every pack written (consolidation, rewrites, a merge; each streamed,
-    /// BUG-800).
+    /// Every pack written (consolidation, rewrites, a merge; each streamed, BUG-800).
     pub packs: Vec<String>,
     /// Totals over [`GcReport::packs`].
     pub pack_stats: PackStats,
     /// Why nothing was deleted, if the graph could not be fully read.
     pub incomplete: Vec<String>,
-    /// Why nothing was deleted although the graph was read: other commands
-    /// kept running past gc's wait for its deletion fence (BUG-811).
+    /// Why nothing was deleted although the graph was read: other commands kept running past gc's wait for its deletion fence (BUG-811).
     pub deferred: Option<String>,
     /// Loose objects packed (consolidation, `maintenance.rs`).
     pub consolidated: usize,
@@ -133,14 +82,11 @@ pub struct GcReport {
     pub merged: usize,
     /// Packs rewritten to drop their garbage.
     pub rewritten: usize,
-    /// Crash debris removed: temp files and the staging of dead
-    /// transactions ([`crate::maintenance::sweep_debris`]).
+    /// Crash debris removed: temp files and the staging of dead transactions ([`crate::maintenance::sweep_debris`]).
     pub debris_removed: usize,
 }
 
-/// One pack a gc task writes, streamed ([`PackWriter`], BUG-800), so its
-/// size never bounds memory. One pack per task, whatever its size: split
-/// packs would only be merged again by the next geometric merge.
+/// One pack a gc task writes, streamed ([`PackWriter`], BUG-800), so its size never bounds memory. One pack per task, whatever its size: split packs would only be merged again by the next geometric merge.
 pub(crate) struct GcPacks<'a> {
     level: i32,
     backend: &'a dyn StorageBackend,
@@ -187,9 +133,7 @@ impl<'a> GcPacks<'a> {
         Ok(())
     }
 
-    /// Add an entry as another pack stored it ([`PackWriter::add_entry`]);
-    /// false (nothing added) if it is a delta whose base is not in the
-    /// pack being written.
+    /// Add an entry as another pack stored it ([`PackWriter::add_entry`]); false (nothing added) if it is a delta whose base is not in the pack being written.
     pub(crate) fn add_entry(&mut self, id: ObjectId, e: &crate::pack::Entry) -> Result<bool> {
         if !self.writer()?.add_entry(id, e)? {
             return Ok(false);
@@ -219,15 +163,11 @@ impl<'a> GcPacks<'a> {
     }
 }
 
-// ---- pending list -------------------------------------------------------------
-
 fn pending_path(gc_dir: &VPath) -> VPath {
     gc_dir.join("pending")
 }
 
-/// The pending list: unreachable objects and when gc first saw them
-/// unreachable. A missing or damaged file reads as empty, which is safe: it
-/// only restarts the grace period.
+/// The pending list: unreachable objects and when gc first saw them unreachable. A missing or damaged file reads as empty, which is safe: it only restarts the grace period.
 pub(crate) fn read_pending(backend: &dyn StorageBackend, gc_dir: &VPath) -> Result<HashMap<ObjectId, i64>> {
     let raw = match backend.read(&pending_path(gc_dir)) {
         Ok(r) => r,
@@ -269,8 +209,6 @@ fn write_pending(backend: &dyn StorageBackend, gc_dir: &VPath, pending: &HashMap
     backend.write(&pending_path(gc_dir), &out)
 }
 
-// ---- helpers --------------------------------------------------------------------
-
 fn list_hex_files(backend: &dyn StorageBackend, dir: &VPath) -> Result<Vec<ObjectId>> {
     match backend.list_dir(dir) {
         Ok(entries) => Ok(entries
@@ -287,42 +225,44 @@ fn op_path(id: &ObjectId) -> VPath {
     VPath::new(".veil/ops").unwrap().join(&id.hex())
 }
 
-/// Snapshots recorded in the project directory's checkout pointer: the one
-/// last materialised and the target of an unfinished move (its journal).
-/// The CLI diffs the working copy against them, so they must survive gc even
-/// if no retained view references them any more.
-fn checkout_snapshots(backend: &dyn StorageBackend) -> Vec<ObjectId> {
+fn checkout_roots(backend: &dyn StorageBackend) -> (Vec<ObjectId>, Vec<ObjectId>) {
     let Some(raw) = VPath::new(crate::working_copy::CHECKOUT_STATE_PATH)
         .ok()
         .and_then(|p| backend.read_opt(&p).ok().flatten())
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let id = |v: Option<&serde_json::Value>| v.and_then(|s| s.as_str()).and_then(|s| ObjectId::from_hex(s).ok());
-    [id(v.get("snapshot")), id(v.get("pending").and_then(|p| p.get("snapshot")))]
+    let snaps: Vec<ObjectId> = [id(v.get("snapshot")), id(v.get("pending").and_then(|p| p.get("snapshot")))]
         .into_iter()
         .flatten()
-        .collect()
+        .collect();
+    let mut trees = Vec::new();
+    if let Some(m) = v.get("materialised") {
+        if let Some(vid) = id(m.get("view")) {
+            trees.push(vid);
+        }
+        if let Some(left) = m.get("left").and_then(|l| l.as_object()) {
+            for val in left.values() {
+                if let Some(tid) = id(Some(val)) {
+                    trees.push(tid);
+                }
+            }
+        }
+    }
+    (snaps, trees)
 }
 
-/// A pack is rewritten to drop its deletable garbage once that is more
-/// than this share of its bytes (a quarter), or with any share when the
-/// grace period is zero (`--prune-now` deletes at once) or the pack is at
-/// most [`REWRITE_SMALL`] bytes.
+/// A pack is rewritten to drop its deletable garbage once that is more than this share of its bytes (a quarter), or with any share when the grace period is zero (`--prune-now` deletes at once) or the pack is at most [`REWRITE_SMALL`] bytes.
 pub const REWRITE_SHARE: (u64, u64) = (1, 4);
 
-/// Packs this small are cheap to rewrite: any deletable garbage in one
-/// goes (after geometric merging, small packs mix garbage with the rest).
+/// Packs this small are cheap to rewrite: any deletable garbage in one goes (after geometric merging, small packs mix garbage with the rest).
 pub const REWRITE_SMALL: u64 = 16 << 20;
 
-// ---- the inventory and its bitmap -------------------------------------------------
-
-/// Every object copy in the store when gc started: the packs and the loose
-/// ids. A position is a pack's start plus the index of the id in that
-/// pack's (sorted) index, or the loose start plus its index in `loose`.
+/// Every object copy in the store when gc started: the packs and the loose ids. A position is a pack's start plus the index of the id in that pack's (sorted) index, or the loose start plus its index in `loose`.
 pub(crate) struct Inventory {
     pub(crate) packs: Vec<Arc<Pack>>,
     starts: Vec<usize>,
@@ -354,7 +294,6 @@ impl Inventory {
         })
     }
 
-    /// Every position holding a copy of `id`.
     fn positions<'a>(&'a self, id: &ObjectId) -> impl Iterator<Item = usize> + 'a {
         let id = *id;
         self.packs
@@ -372,14 +311,11 @@ impl Inventory {
         self.packs[p].index().ids()[pos - self.starts[p]]
     }
 
-    /// Whether `pos` is the first copy of its object (to count objects once).
     fn is_first(&self, pos: usize) -> bool {
         self.positions(&self.id_at(pos)).next() == Some(pos)
     }
 }
 
-/// What the mark reached: one bit per inventory position, every copy of an
-/// object set together, and a set for objects outside the inventory.
 struct Reach<'a> {
     inv: &'a Inventory,
     bits: Vec<u64>,
@@ -399,7 +335,6 @@ impl<'a> Reach<'a> {
         self.bits[pos / 64] & (1 << (pos % 64)) != 0
     }
 
-    /// Mark `id`; false if it already was.
     fn insert(&mut self, id: ObjectId) -> bool {
         let inv = self.inv;
         let (mut any, mut new) = (false, false);
@@ -424,13 +359,9 @@ impl<'a> Reach<'a> {
     }
 }
 
-// ---- marking ----------------------------------------------------------------------
-
 struct Mark<'a> {
     store: &'a ObjectStore,
-    /// A thin clone: the server's history as the clone holds it. A gap in
-    /// it is on the server; a gap only this clone's own snapshots name is
-    /// lost work, and stops the sweep as in a full clone (BUG-1143).
+    /// A thin clone: the server's history as the clone holds it. A gap in it is on the server; a gap only this clone's own snapshots name is lost work, and stops the sweep as in a full clone (BUG-1143).
     server: Option<std::collections::HashSet<ObjectId>>,
     /// The snapshot whose tree is being marked.
     walking: Option<ObjectId>,
@@ -440,8 +371,6 @@ struct Mark<'a> {
 
 impl Mark<'_> {
     fn snapshots(&mut self, roots: impl IntoIterator<Item = ObjectId>) {
-        // The flag marks the merged-in parent of an unreleased embargoed
-        // merge, which a public remote (and its clones) legitimately lacks.
         let mut stack: Vec<(ObjectId, bool)> = roots.into_iter().map(|id| (id, false)).collect();
         while let Some((id, withheld)) = stack.pop() {
             if !self.reach.insert(id) {
@@ -451,8 +380,6 @@ impl Mark<'_> {
                 Ok(s) => {
                     let embargoed = s.embargo.as_deref().is_some_and(|e| !self.store.keys.embargo_released(e));
                     stack.extend(s.parents.iter().enumerate().map(|(i, p)| (*p, embargoed && i > 0)));
-                    // Attempts are strong references (format 10): kept as
-                    // long as the change that lists them.
                     stack.extend(s.attempts.iter().map(|a| (*a, false)));
                     self.walking = Some(id);
                     self.tree(s.tree, String::new());
@@ -464,8 +391,6 @@ impl Mark<'_> {
         }
     }
 
-    /// A thin clone: is `id`, missing at `path` of the snapshot being
-    /// marked, the server's (not fetched)?
     fn servers(&self, id: &ObjectId, path: &str) -> bool {
         match (&self.server, self.walking) {
             (Some(server), Some(snap)) => self.store.classify_gap(server, &snap, path, id) == crate::promisor::Gap::Server,
@@ -474,6 +399,14 @@ impl Mark<'_> {
     }
 
     fn tree(&mut self, root: ObjectId, root_path: String) {
+        self.tree_with(root, root_path, false);
+    }
+
+    fn checkout_tree(&mut self, root: ObjectId) {
+        self.tree_with(root, String::new(), self.server.is_some());
+    }
+
+    fn tree_with(&mut self, root: ObjectId, root_path: String, partial_missing_ok: bool) {
         let mut stack = vec![(root, root_path)];
         while let Some((id, path)) = stack.pop() {
             if !self.reach.insert(id) {
@@ -481,7 +414,7 @@ impl Mark<'_> {
             }
             let t = match self.store.tree_object(&id) {
                 Ok(t) => t,
-                Err(VeilError::Missing(_)) if self.servers(&id, &path) => continue,
+                Err(VeilError::Missing(_)) if partial_missing_ok || self.servers(&id, &path) => continue,
                 Err(e) => {
                     self.incomplete.push(format!("tree {} at '{path}': {e}", id.short()));
                     continue;
@@ -494,18 +427,15 @@ impl Mark<'_> {
                 };
                 match e.kind {
                     EntryKind::Dir => stack.push((e.id, sub())),
-                    // Symlink targets are blobs too.
                     EntryKind::File | EntryKind::Symlink => {
                         self.reach.insert(e.id);
                     }
-                    EntryKind::Conflict => self.conflict(e.id, &sub()),
+                    EntryKind::Conflict => self.conflict(e.id, &sub(), partial_missing_ok),
                 }
             }
         }
     }
 
-    /// An annotated tag object (format 5): kept, and its target returned
-    /// as a root.
     fn atag(&mut self, id: ObjectId) -> Option<ObjectId> {
         if !self.reach.insert(id) {
             return None;
@@ -524,8 +454,7 @@ impl Mark<'_> {
         }
     }
 
-    /// A conflict object and every version it names.
-    fn conflict(&mut self, id: ObjectId, path: &str) {
+    fn conflict(&mut self, id: ObjectId, path: &str, partial_missing_ok: bool) {
         if !self.reach.insert(id) {
             return;
         }
@@ -535,12 +464,11 @@ impl Mark<'_> {
                     self.reach.insert(t);
                 }
             }
-            Err(VeilError::Missing(_)) if self.servers(&id, path) => {}
+            Err(VeilError::Missing(_)) if partial_missing_ok || self.servers(&id, path) => {}
             Err(e) => self.incomplete.push(format!("conflict {} at '{path}': {e}", id.short())),
         }
     }
 
-    /// A keep marker names an object of unknown kind.
     fn any(&mut self, id: ObjectId) {
         if self.reach.contains(&id) {
             return;
@@ -556,7 +484,7 @@ impl Mark<'_> {
         match Object::decode(&raw) {
             Ok(Object::Snapshot(_)) => self.snapshots([id]),
             Ok(Object::Tree(_)) => self.tree(id, String::new()),
-            Ok(Object::Conflict(_)) => self.conflict(id, ""),
+            Ok(Object::Conflict(_)) => self.conflict(id, "", false),
             Ok(Object::Atag(_)) => {
                 if let Some(t) = self.atag(id) {
                     self.snapshots([t]);
@@ -594,31 +522,21 @@ impl Drop for FresheningOff<'_> {
     }
 }
 
-// ---- gc -----------------------------------------------------------------------
-
-/// Collect garbage in `repo`: prune, then pack loose objects and merge
-/// small packs. See the module docs.
+/// Collect garbage in `repo`: prune, then pack loose objects and merge small packs. See the module docs.
 pub fn gc(repo: &mut Repo, opts: &GcOptions) -> Result<GcReport> {
     let _hold = crate::maintenance::GcHold::take(repo, true)?
         .ok_or_else(|| VeilError::Locked("another `vl gc` is running".into()))?;
     run(repo, opts, true, Duration::ZERO)
 }
 
-/// The tasks of a gc run, its hold taken by the caller: prune (if
-/// `prune`), then consolidate loose objects older than `loose_age`, then
-/// merge packs geometrically.
+/// The tasks of a gc run, its hold taken by the caller: prune (if `prune`), then consolidate loose objects older than `loose_age`, then merge packs geometrically.
 pub(crate) fn run(repo: &mut Repo, opts: &GcOptions, prune: bool, loose_age: Duration) -> Result<GcReport> {
-    // A thin clone: gc never fetches. What it does not hold is on the
-    // server, and nothing local sits only below it (threat 5 of the
-    // partial-clone design), so the mark stops there.
     let store = repo.store.clone();
     store.without_fetching(|| run_here(repo, opts, prune, loose_age))
 }
 
 fn run_here(repo: &mut Repo, opts: &GcOptions, prune: bool, loose_age: Duration) -> Result<GcReport> {
     let backend = repo.backend.clone();
-    // Re-read under the hold: an upgrade since the repository was opened
-    // (it takes the gc lease too) changed what this run would write.
     if crate::repo::read_config(&*backend)?.format != repo.config.format {
         return Err(VeilError::repo("the repository was upgraded meanwhile; run `vl gc` again"));
     }
@@ -683,35 +601,50 @@ impl Written {
     }
 }
 
-/// Copy `id` from `pack` into `out` as stored, its delta base first; a
-/// delta whose base is in `drop` (or does not fit) is stored decoded.
+/// Copy `id` from `pack` into `out` as stored, its delta base first; a delta whose base is in `drop` (or does not fit) is stored decoded.
 pub(crate) fn copy_entry(
     store: &ObjectStore,
     pack: &Pack,
     id: &ObjectId,
     out: &mut GcPacks<'_>,
     drop: &HashSet<ObjectId>,
+    bases: &crate::cache::LruCache<Arc<Vec<u8>>>,
 ) -> Result<()> {
-    if out.contains(id) {
-        return Ok(());
-    }
+    const MAX_CHAIN: usize = 64;
     let backend = &**store.backend();
-    let Some(e) = pack.entry(backend, id)? else {
-        return Err(VeilError::Corrupt(id.hex(), format!("missing from pack {}", &pack.name()[..12])));
-    };
-    if let Some(b) = e.base.filter(|b| !drop.contains(b) && pack.contains(b)) {
-        copy_entry(store, pack, &b, out, drop)?;
+    let mut chain = Vec::new();
+    let mut cur = *id;
+    while !out.contains(&cur) {
+        if chain.iter().any(|(seen, _)| *seen == cur) || chain.len() > MAX_CHAIN {
+            return Err(VeilError::Corrupt(
+                cur.hex(),
+                "delta chain cycle or excessive depth in pack".into(),
+            ));
+        }
+        let Some(e) = pack.entry(backend, &cur)? else {
+            return Err(VeilError::Corrupt(cur.hex(), format!("missing from pack {}", &pack.name()[..12])));
+        };
+        let next = e.base.filter(|b| !drop.contains(b) && pack.contains(b));
+        chain.push((cur, e));
+        match next {
+            Some(b) => cur = b,
+            None => break,
+        }
     }
-    if !out.add_entry(*id, &e)? {
-        let raw = pack
-            .get(backend, id, &crate::cache::LruCache::new(32 << 20))?
-            .ok_or_else(|| VeilError::Corrupt(id.hex(), "vanished from its pack".into()))?;
-        out.add(*id, &raw, None)?;
+    for (oid, e) in chain.into_iter().rev() {
+        if out.contains(&oid) {
+            continue;
+        }
+        if !out.add_entry(oid, &e)? {
+            let raw = pack
+                .get(backend, &oid, bases)?
+                .ok_or_else(|| VeilError::Corrupt(oid.hex(), "vanished from its pack".into()))?;
+            out.add(oid, &raw, None)?;
+        }
     }
     Ok(())
 }
 
-/// Prune (the module docs' steps 1–6). Returns the objects left pending.
 fn prune_store(
     repo: &Repo,
     store: &Arc<ObjectStore>,
@@ -721,13 +654,10 @@ fn prune_store(
     written: &mut Written,
 ) -> Result<HashSet<ObjectId>> {
     let backend = repo.backend.clone();
-    // 1. Inventory, strictly before the roots are read.
     let inv = Inventory::take(store)?;
     report.objects_before = (0..inv.len).filter(|&p| inv.is_first(p)).count();
     let markers = list_hex_files(&*backend, &store.gc_dir().join("keep"))?;
 
-    // 2. Operations to retain: every head file's operation and its
-    // parents, and (with `keep_ops`) those inside the window.
     let op_ids = list_hex_files(&*backend, &VPath::new(".veil/ops")?)?;
     report.ops_before = op_ids.len();
     let heads: Vec<ObjectId> = repo.ops.raw_heads()?.all.into_iter().chain(repo.ops.heads()?).collect();
@@ -737,16 +667,11 @@ fn prune_store(
         retained.insert(*h);
         retained.extend(repo.ops.get(h)?.parents);
     }
-    // A staged release's operation, and everything newer, stays: the push
-    // reads the op log down to it to tell whether the release is in force
-    // (BUG-1532).
     let (_, staged_ops) = repo.staged_release_standing()?;
     retained.extend(staged_ops);
     let cutoff = opts.keep_ops.map(|keep| now.saturating_sub(keep.as_millis() as i64));
     let mut roots: Vec<ObjectId> = vec![repo.root_id];
     let mut annotations = Vec::new();
-    // Each operation's timestamp, so that the second marking (under the
-    // fence, while writers wait) reads only what is new.
     let mut stamps: HashMap<ObjectId, i64> = HashMap::new();
     for id in &op_ids {
         match repo.ops.get(id) {
@@ -764,7 +689,6 @@ fn prune_store(
             }
         }
     }
-    // A head (or a head's parent) not in the listing: written since.
     for id in retained.iter().filter(|id| !op_ids.contains(id)) {
         if let Some(op) = repo.ops.try_get(id)? {
             roots.extend(op.view.refs());
@@ -773,10 +697,9 @@ fn prune_store(
     }
     let mut pruned_ops: Vec<ObjectId> = op_ids.iter().filter(|id| !retained.contains(id)).copied().collect();
 
-    // 3. Mark.
     roots.extend(opts.extra_roots.iter().copied());
-    roots.extend(checkout_snapshots(&*backend));
-    // A thin clone: snapshots any retained operation saw on a remote.
+    let (co_snaps, co_trees) = checkout_roots(&*backend);
+    roots.extend(co_snaps);
     let server = store.is_partial().then(|| {
         let remote = repo.config.partial.as_ref().map_or(String::new(), |p| p.remote.clone());
         let mut tips: Vec<ObjectId> = crate::promisor::own_tips(&repo.view.remote_tags, &remote).collect();
@@ -802,12 +725,14 @@ fn prune_store(
     roots.sort();
     roots.dedup();
     mark.snapshots(roots);
+    for t in co_trees {
+        mark.checkout_tree(t);
+    }
     for m in &markers {
         mark.any(*m);
     }
     report.incomplete = std::mem::take(&mut mark.incomplete);
 
-    // 4. Classify the unreachable: delete, or keep for the grace period.
     let old_pending = read_pending(&*backend, &store.gc_dir()).unwrap_or_default();
     let grace = opts.grace.as_millis() as i64;
     let may_delete = report.incomplete.is_empty();
@@ -830,7 +755,6 @@ fn prune_store(
         }
     }
 
-    // 5. Rewrite the packs whose deletable garbage is worth it.
     let mut dropped: Vec<Arc<Pack>> = Vec::new();
     for p in &inv.packs {
         let garbage: u64 = p.index().ids().iter().filter(|id| delete.contains(id)).map(|id| p.entry_len(id)).sum();
@@ -840,9 +764,10 @@ fn prune_store(
             continue;
         }
         let mut out = GcPacks::new(opts.level, &*backend, store.pack_dir());
+        let bases = crate::cache::LruCache::new(32 << 20);
         for id in p.ids_in_pack_order() {
             if !delete.contains(&id) {
-                copy_entry(store, p, &id, &mut out, &delete)?;
+                copy_entry(store, p, &id, &mut out, &delete, &bases)?;
             }
         }
         let (names, stats) = out.finish()?;
@@ -851,10 +776,6 @@ fn prune_store(
         dropped.push(p.clone());
     }
 
-    // 6. Lock-free repositories delete only under the fence (BUG-811):
-    //    no transaction runs then, so the roots are read again and what
-    //    they reach now (published or reused since the first marking)
-    //    survives. Objects to delete that must survive are `kept_back`.
     let mut kept_back: HashSet<ObjectId> = HashSet::new();
     let fence = match repo.lock_free() && (!delete.is_empty() || !pruned_ops.is_empty()) {
         true => Some(crate::maintenance::raise_fence(store)?),
@@ -869,7 +790,6 @@ fn prune_store(
         Some(Ok(_)) => {
             let heads2: Vec<ObjectId> = repo.ops.raw_heads()?.all.into_iter().chain(repo.ops.heads()?).collect();
             let op_ids2 = list_hex_files(&*backend, &VPath::new(".veil/ops")?)?;
-            // Read only the heads and what the first listing did not have.
             let mut ops2: HashMap<ObjectId, crate::oplog::Operation> = HashMap::new();
             let to_read: Vec<ObjectId> = heads2.iter().chain(op_ids2.iter().filter(|id| !stamps.contains_key(id))).copied().collect();
             for id in &to_read {
@@ -897,9 +817,6 @@ fn prune_store(
                     retained2.insert(*id);
                 }
             }
-            // Only what the first listing saw is pruned, and every
-            // operation that stays has its view marked: those the first
-            // marking did not (new, or retained only now) are read.
             pruned_ops.retain(|id| !retained2.contains(id));
             let mut roots2: Vec<ObjectId> = Vec::new();
             let mut annotations2 = Vec::new();
@@ -927,11 +844,15 @@ fn prune_store(
                     annotations2.extend(op.view.annotations());
                 }
             }
-            roots2.extend(checkout_snapshots(&*backend));
+            let (co_snaps2, co_trees2) = checkout_roots(&*backend);
+            roots2.extend(co_snaps2);
             for a in annotations2 {
                 roots2.extend(mark.atag(a));
             }
             mark.snapshots(roots2);
+            for t in co_trees2 {
+                mark.checkout_tree(t);
+            }
             for m in list_hex_files(&*backend, &store.gc_dir().join("keep"))? {
                 mark.any(m);
             }
@@ -946,8 +867,6 @@ fn prune_store(
         }
         None => {}
     }
-    // What survives this way and was only in a pack that goes gets a loose
-    // copy (the old pack's bytes) first.
     let in_kept_pack = |id: &ObjectId| inv.packs.iter().any(|p| p.contains(id) && !dropped.iter().any(|d| d.name() == p.name()));
     for id in &kept_back {
         if inv.loose.binary_search(id).is_err() && !in_kept_pack(id) {
@@ -958,11 +877,6 @@ fn prune_store(
         }
     }
 
-    // 7. Delete: pruned operations (recorded first, so fsck can tell the
-    // pruning apart from loss), loose garbage, then the dropped packs. The
-    // prune epoch moves first: a gc that dies part-way (`kill -9`, EIO)
-    // has still told every command carrying an older view to check what
-    // it brought in (BUG-815).
     if matches!(fence, Some(Ok(_))) && (!delete.is_empty() || !pruned_ops.is_empty()) {
         crate::maintenance::bump_prune_epoch(store)?;
     }
@@ -974,8 +888,6 @@ fn prune_store(
     let loose_garbage: Vec<ObjectId> = inv.loose.iter().filter(|id| delete.contains(id)).copied().collect();
     for id in &loose_garbage {
         let path = store.loose_path(id);
-        // Read, delete, then look for a keep marker: a process that started
-        // using the object before the delete has written its marker by now.
         let raw = backend.read_opt(&path)?;
         backend.remove_file(&path)?;
         if backend.exists(&store.keep_marker(id))? {
@@ -993,7 +905,6 @@ fn prune_store(
         backend.remove_file(&index_file(&store.pack_dir(), p.name()))?;
         backend.remove_file(&pack_file(&store.pack_dir(), p.name()))?;
     }
-    // Garbage in a pack that stays is not deleted: it stays pending.
     for id in &delete {
         if in_kept_pack(id) {
             pending.insert(*id, old_pending.get(id).copied().unwrap_or(now).min(now));

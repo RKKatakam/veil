@@ -106,8 +106,6 @@ pub struct NoVerifyArgs {
     pub no_verify: bool,
 }
 
-// ---- hook points ---------------------------------------------------------------------------
-
 /// The points at which `vl` runs hooks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Hook {
@@ -141,18 +139,13 @@ impl Hook {
     }
 }
 
-// ---- limits --------------------------------------------------------------------------------
-
 /// The repository's suggested hooks.
 pub const VEILHOOKS: &str = ".veilhooks";
 const TRUST_FILE: &str = "hooks-trust.json";
 const RUN_DIR: &str = "hooks-run";
 const MAX_VEILHOOKS: u64 = 64 << 10;
 const MAX_TRUST_FILE: u64 = 1 << 20;
-/// A pinned repository file (a script, a Makefile), or all the files of a
-/// pinned directory together.
 const MAX_PINNED: u64 = 64 << 20;
-/// Entries (files and directories) below a pinned directory.
 const MAX_TREE_ENTRIES: usize = 1024;
 const MAX_TREE_DEPTH: usize = 32;
 const MAX_COMMANDS: usize = 16;
@@ -167,8 +160,6 @@ const MAX_TIMEOUT_SECS: u64 = 7 * 24 * 3600;
 /// `VEIL_HOME` is a location, not a secret: a `vl` the hook runs uses the
 /// same identity.
 pub const ALLOWED_ENV: &[&str] = &["HOME", "USER", "LOGNAME", "LANG", "TERM", "TMPDIR", "TZ", "VEIL_HOME"];
-
-// ---- .veilhooks ----------------------------------------------------------------------------
 
 /// One command of `.veilhooks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,8 +182,6 @@ fn digest(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
-/// A repository path as `.veilhooks` may name one: relative, canonical
-/// (no empty, `.` or `..` component), never in `.veil` or `.git`.
 fn repo_path(s: &str) -> Option<VPath> {
     if s.is_empty() || s.starts_with('/') || s.contains(['\0', '\\']) {
         return None;
@@ -341,8 +330,6 @@ enum Pin {
     Tree,
 }
 
-/// Read a regular repository file without following a final symbolic link,
-/// at most `max` bytes. `Ok(None)`: not there.
 fn read_regular(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     let f = match std::fs::OpenOptions::new()
         .read(true)
@@ -368,14 +355,8 @@ fn read_regular(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-/// A pinned directory, read whole: each entry below it (a path relative
-/// to it, in order) with its content, `None` for a directory.
-type TreeContent = Vec<(PathBuf, Option<Vec<u8>>)>;
+type TreeContent = Vec<(PathBuf, Option<(Vec<u8>, bool)>)>;
 
-/// Read every file below directory `dir`, never through a symbolic link:
-/// a link, a special file, more than [`MAX_TREE_ENTRIES`] entries, more
-/// than [`MAX_PINNED`] bytes in all or more than [`MAX_TREE_DEPTH`]
-/// levels is an error (such a directory cannot be pinned).
 fn read_tree(dir: &Path) -> std::io::Result<TreeContent> {
     fn walk(base: &Path, rel: &Path, depth: usize, out: &mut TreeContent, bytes: &mut u64) -> std::io::Result<()> {
         if depth > MAX_TREE_DEPTH {
@@ -395,10 +376,11 @@ fn read_tree(dir: &Path) -> std::io::Result<TreeContent> {
                 out.push((r.clone(), None));
                 walk(base, &r, depth + 1, out, bytes)?;
             } else if m.is_file() {
+                let executable = m.permissions().mode() & 0o111 != 0;
                 let data = read_regular(&full, MAX_PINNED.saturating_sub(*bytes))?
                     .ok_or_else(|| std::io::Error::other(format!("{} disappeared", r.display())))?;
                 *bytes += data.len() as u64;
-                out.push((r, Some(data)));
+                out.push((r, Some((data, executable))));
             } else {
                 return Err(std::io::Error::other(format!("{} is a symbolic link or a special file", r.display())));
             }
@@ -413,9 +395,6 @@ fn read_tree(dir: &Path) -> std::io::Result<TreeContent> {
     Ok(out)
 }
 
-/// The digest a [`Pin::Tree`] directory is pinned by: of every entry
-/// below it, its kind, its relative path and (for a file) its content's
-/// digest, NUL-separated, in path order.
 fn tree_digest(tree: &TreeContent) -> String {
     let mut h = blake3::Hasher::new();
     for (p, data) in tree {
@@ -425,8 +404,8 @@ fn tree_digest(tree: &TreeContent) -> String {
                 h.update(p.as_os_str().as_bytes());
                 h.update(b"\0");
             }
-            Some(d) => {
-                h.update(b"f\0");
+            Some((d, exec)) => {
+                h.update(if *exec { b"x\0" } else { b"f\0" });
                 h.update(p.as_os_str().as_bytes());
                 h.update(b"\0");
                 h.update(blake3::hash(d).as_bytes());
@@ -469,17 +448,11 @@ pub fn load(root: &Path) -> Result<Option<Veilhooks>> {
     Ok(Some(Veilhooks { digest: digest(&bytes), bytes, commands }))
 }
 
-// ---- what a command reads ------------------------------------------------------------------
-
-/// Build tools (and the like) that read repository files the argv does not
-/// name: trusting the command means trusting those files. The files listed
-/// are pinned too, so a change to them untrusts the hook; anything they
-/// pull in further is not (documented).
 const INDIRECT: &[(&[&str], &[&str])] = &[
     (&["make", "gmake"], &["Makefile", "makefile", "GNUmakefile"]),
     (
         &["npm", "npx", "yarn", "pnpm", "bun", "corepack"],
-        &["package.json", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs"],
+        &["package.json", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "bunfig.toml"],
     ),
     (
         &["cargo"],
@@ -523,34 +496,41 @@ fn base_name(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
-/// Programs that run another command given in their arguments (BUG-702):
-/// a command behind one of them is looked at as if it were the program,
-/// and since their own options differ, every argument after a launcher
-/// counts as a program that may run (see [`programs`]).
 const LAUNCHERS: &[&str] = &[
     "env", "nice", "nohup", "timeout", "exec", "command", "builtin", "sudo", "doas", "su", "runuser", "setpriv",
     "stdbuf", "ionice", "chrt", "taskset", "setsid", "time", "caffeinate", "flock", "unbuffer", "chronic",
     "eatmydata", "faketime", "firejail", "bwrap", "unshare", "nsenter", "systemd-run", "script", "busybox", "vl",
     "uvx", "pipx", "dotenv", "direnv", "strace", "ltrace", "valgrind", "catchsegv", "rlwrap", "torsocks",
     "proxychains", "proxychains4", "dbus-run-session", "xvfb-run", "tini", "dumb-init", "gosu", "su-exec", "chpst",
-    "setlock", "softlimit", "envdir", "nocache", "cpulimit", "prlimit", "numactl", "sg", "doppler", "op", "aws-vault",
+    "setlock", "softlimit", "envdir", "nocache", "cpulimit", "prlimit", "numactl", "doppler", "op", "aws-vault",
+    "setarch", "linux32", "linux64", "ssh-agent", "aa-exec", "find",
+    "systemd-inhibit", "systemd-cat", "run0", "fakeroot", "start-stop-daemon", "perf", "capsh", "pkexec", "chroot", "proot", "ifne", "mispipe",
+    "x86_64", "i386", "i686", "uname26", "aarch64", "arm64", "ppc64", "ppc64le", "s390", "s390x", "riscv64", "sparc", "sparc64", "mips", "mips64",
+    "coreutils", "toybox", "uclampset", "coresched", "enosys", "choom", "logsave", "runcon",
 ];
 
-/// Programs that run their arguments through a shell, or take them from
-/// their input: what they run cannot be pinned, so they are refused.
-const SHELL_RUNNERS: &[&str] = &["xargs", "watch", "parallel", "hyperfine", "entr", "eval", "source"];
+const SHELL_RUNNERS: &[&str] = &[
+    "xargs", "watch", "parallel", "hyperfine", "entr", "eval", "source", "sg", "capsh", "mispipe", "dotenv", "direnv", "envdir",
+];
 
-const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash", "fish", "csh", "tcsh", "rc", "es"];
+const SHELLS: &[&str] = &["sh", "bash", "rbash", "dash", "zsh", "rzsh", "ksh", "rksh", "mksh", "ash", "yash", "fish", "csh", "tcsh", "rc", "es"];
 
-/// Interpreters that run a directory given as their program
-/// (`__main__.py`, `index.js`, `package.json`'s `main`).
-fn runs_directories(b: &str) -> bool {
-    b.starts_with("python") || b.starts_with("pypy") || matches!(b, "node" | "nodejs" | "bun")
+fn versioned(b: &str, name: &str) -> bool {
+    b == name
+        || b.strip_prefix(name).is_some_and(|r| {
+            r.starts_with(|c: char| c.is_ascii_digit())
+                || r.strip_prefix('-').is_some_and(|r2| r2.starts_with(|c: char| c.is_ascii_digit()))
+        })
 }
 
-/// The positions of `run` that may be a program it runs: the first, and,
-/// once a launcher is among them, every later argument (BUG-702: `nice
-/// make`, `timeout 60 make`, `env A=b sudo -u x make`).
+fn versioned_any(b: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| versioned(b, n))
+}
+
+fn runs_directories(b: &str) -> bool {
+    b == "run-parts" || b.starts_with("python") || b.starts_with("pypy") || versioned_any(b, &["node", "nodejs", "bun"])
+}
+
 fn programs(run: &[String]) -> Vec<usize> {
     match run.first() {
         None => Vec::new(),
@@ -559,81 +539,405 @@ fn programs(run: &[String]) -> Vec<usize> {
     }
 }
 
-/// A short-option cluster (`-ec`, `-Im`): its letters. `None` for
-/// anything else (`--long`, `-`, a non-option).
 fn cluster(a: &str) -> Option<&str> {
     a.strip_prefix('-').filter(|r| !r.is_empty() && !r.starts_with('-'))
 }
 
-/// The letters of a cluster up to the first that takes the rest as its
-/// value (`stop`).
 fn letters<'a>(c: &'a str, stop: &str) -> &'a str {
     c.find(|ch| stop.contains(ch)).map_or(c, |i| &c[..=i])
 }
 
-/// Does the program at `run[j]` run code given as text in its arguments
-/// (`sh -c "make lint"`, `python3 -c`, `node -e`, `perl -e`, …)? That
-/// text can name any repository file, in a syntax `vl` does not parse,
-/// so such a command is never trusted (BUG-702). Also: the programs of
-/// [`SHELL_RUNNERS`], and `env -S`.
+fn long_prefix_min(a: &str, targets: &[&str], min_len: usize) -> bool {
+    a.strip_prefix("--").is_some_and(|r| {
+        let name = r.split('=').next().unwrap_or(r);
+        name.len() >= min_len && targets.iter().any(|t| t.starts_with(name))
+    })
+}
+
+fn long_prefix(a: &str, targets: &[&str]) -> bool {
+    long_prefix_min(a, targets, 2)
+}
+
 fn code_string(run: &[String], j: usize) -> Option<String> {
     let b = base_name(&run[j]);
     let after = &run[j + 1..];
-    // Options before the first operand (the script, for interpreters), or
-    // (`all`) every later argument.
-    let flagged = |short: &str, stop: &str, long: &[&str], all: bool| -> Option<String> {
-        let opts = after.iter().take_while(|a| all || (a.starts_with('-') && a.as_str() != "--"));
-        let mut it = opts;
-        it.find(|a| {
-            cluster(a).is_some_and(|c| letters(c, stop).contains(|ch| short.contains(ch)))
-                || long.iter().any(|l| a.as_str() == *l || a.strip_prefix(l).is_some_and(|r| r.starts_with('=')))
-        })
-        .map(|a| format!("`{b} {a}` runs code given as text, which can run repository files no trust pins"))
+    let flagged_opts = |short: &str, stop: &str, takes_arg: &str, long: &[&str], long_min: usize, all: bool| -> Option<String> {
+        let mut i = 0;
+        while i < after.len() {
+            let a = &after[i];
+            if !all && a == "--" {
+                break;
+            }
+            if !all && !a.starts_with('-') {
+                break;
+            }
+            let long_hit = a.starts_with("--") && {
+                let name = a.split('=').next().unwrap_or(a).replace('_', "-");
+                if long_min == 0 {
+                    long.iter().any(|l| name == *l)
+                } else {
+                    name.strip_prefix("--").is_some_and(|r| {
+                        r.len() >= long_min && long.iter().any(|l| l.strip_prefix("--").is_some_and(|t| t.starts_with(r)))
+                    })
+                }
+            };
+            if cluster(a).is_some_and(|c| letters(c, stop).contains(|ch| short.contains(ch))) || long_hit {
+                return Some(format!("`{b} {a}` runs code given as text, which can run repository files no trust pins"));
+            }
+            if !all {
+                let short_takes = cluster(a).is_some_and(|c| {
+                    c.char_indices()
+                        .find(|&(_, ch)| stop.contains(ch))
+                        .is_some_and(|(idx, ch)| takes_arg.contains(ch) && idx + ch.len_utf8() == c.len())
+                });
+                let long_takes = a.starts_with("--")
+                    && !a.contains('=')
+                    && after.get(i + 1).is_some_and(|n| n == "--" || !n.starts_with('-'));
+                if short_takes || long_takes {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        None
+    };
+    let flagged = |short: &str, stop: &str, takes_arg: &str, long: &[&str], all: bool| -> Option<String> {
+        flagged_opts(short, stop, takes_arg, long, 0, all)
     };
     if SHELL_RUNNERS.contains(&b) {
-        return Some(format!("`{b}` runs a command line, or arguments from its input, which no trust can pin"));
+        return Some(format!("`{b}` runs a command line, loads env files, or executes from its input, which no trust can pin"));
     }
-    if SHELLS.contains(&b) {
-        // Anywhere after the shell: `bash -o pipefail -c …`.
-        return flagged("c", "", &["--command"], true);
+    if b == "ld.so"
+        || b.starts_with("ld.so.")
+        || b.starts_with("ld64.so")
+        || b.starts_with("ld32.so")
+        || b.starts_with("ld-linux")
+        || b.starts_with("ld-musl")
+        || b.starts_with("ld-elf")
+        || b == "ld.elf_so"
+        || b.starts_with("ld-uClibc")
+    {
+        return Some(format!("`{b}` invokes a dynamic linker directly, which trust cannot pin"));
     }
+    if versioned(b, "fish") {
+        if let Some(why) = flagged_opts("cC", "", "", &["--command", "--init-command"], 2, true) {
+            return Some(why);
+        }
+        return after
+            .iter()
+            .find(|a| long_prefix_min(a, &["command"], 1))
+            .map(|a| format!("`{b} {a}` runs code given as text, which can run repository files no trust pins"));
+    }
+    if versioned_any(b, SHELLS) {
+        return flagged("c", "", "", &["--command"], true);
+    }
+    let check_git_sub = |sub: &str, rest: &[String]| -> Option<String> {
+        if sub == "filter-branch" {
+            return Some(format!("`{b} {sub}` runs arbitrary shell code, which trust cannot pin"));
+        }
+        for a in rest {
+            let bad_one = match sub {
+                "clone" | "ls-remote" => long_prefix_min(a, &["upload-pack"], 1),
+                "push" | "archive" | "send-pack" => long_prefix_min(a, &["exec"], 1),
+                "init" => long_prefix_min(a, &["template"], 1),
+                _ => false,
+            };
+            if bad_one
+                || long_prefix(
+                    a,
+                    &[
+                        "upload-pack",
+                        "receive-pack",
+                        "config",
+                        "config-env",
+                        "exec",
+                        "extcmd",
+                        "exec-path",
+                        "git-dir",
+                        "work-tree",
+                        "template",
+                        "open-files-in-pager",
+                    ],
+                )
+            {
+                return Some(format!("`{b} {sub} {a}` runs commands or overrides git config, which trust cannot pin"));
+            }
+            let bad_short = match sub {
+                "clone" | "fetch" | "ls-remote" | "pull" => {
+                    cluster(a).is_some_and(|c| letters(c, "uc").contains(|ch| "uc".contains(ch)))
+                }
+                "archive" => cluster(a).is_some_and(|c| letters(c, "e").contains('e')),
+                "rebase" | "difftool" => cluster(a).is_some_and(|c| letters(c, "x").contains('x')),
+                "grep" => cluster(a).is_some_and(|c| letters(c, "eOfmCAB").contains('O')),
+                _ => false,
+            };
+            if bad_short {
+                return Some(format!("`{b} {sub} {a}` runs commands or overrides git config, which trust cannot pin"));
+            }
+        }
+        if (sub == "bisect" && rest.iter().any(|a| a == "run"))
+            || (sub == "submodule" && rest.iter().any(|a| a == "foreach"))
+        {
+            return Some(format!("`{b} {sub}` runs arbitrary commands, which trust cannot pin"));
+        }
+        None
+    };
     match b {
-        "su" | "runuser" | "flock" | "script" => flagged("c", "", &["--command"], true),
-        "env" => flagged("S", "uC", &["--split-string"], false),
-        b if b.starts_with("python") || b.starts_with("pypy") => flagged("c", "WX", &[], false),
-        "node" | "nodejs" | "bun" => flagged("ep", "rC", &["--eval", "--print"], false),
-        "deno" => after
+        "chpst" => flagged("eC/b", "uUbe/CnmlLodfpcrst", "uUbe/CnmlLodfpcrst", &[], false),
+        "coreutils" => after
+            .iter()
+            .find(|a| a.starts_with("--coreutils-prog"))
+            .map(|a| format!("`{b} {a}` hides the invoked program name, which trust cannot pin")),
+        "su" | "runuser" | "flock" | "script" => {
+            if let Some(why) = flagged("c", "", "", &["--command", "--session-command"], true) {
+                return Some(why);
+            }
+            after
+                .iter()
+                .find(|a| long_prefix_min(a, &["command"], 1) || long_prefix(a, &["session-command"]))
+                .map(|a| format!("`{b} {a}` runs code given as text, which can run repository files no trust pins"))
+        }
+        "find" => after
+            .iter()
+            .find(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+            .map(|a| format!("`{b} {a}` runs commands on discovered paths, which no trust can pin")),
+        "env" => {
+            let mut i = 0;
+            while i < after.len() {
+                let a = &after[i];
+                if a == "--" {
+                    break;
+                }
+                if !a.starts_with('-') {
+                    if assignment(a).is_some() {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let env_long = a.strip_prefix("--").is_some_and(|r| {
+                    let name = r.split('=').next().unwrap_or(r);
+                    !name.is_empty() && ["split-string", "chdir", "file", "argv0"].iter().any(|t| t.starts_with(name))
+                });
+                if cluster(a).is_some_and(|c| letters(c, "uCafPLU").contains(|ch| "SCfPa".contains(ch))) || env_long {
+                    return Some(format!("`{b} {a}` runs code, loads env files, or changes directory, which trust cannot pin"));
+                }
+                let short_takes = cluster(a).is_some_and(|c| {
+                    c.char_indices()
+                        .find(|&(_, ch)| "uaLU".contains(ch))
+                        .is_some_and(|(idx, _)| idx + 1 == c.len())
+                });
+                let long_takes = a.starts_with("--")
+                    && !a.contains('=')
+                    && after.get(i + 1).is_some_and(|n| n == "--" || !n.starts_with('-'));
+                i += if short_takes || long_takes { 2 } else { 1 };
+            }
+            None
+        }
+        b if b.starts_with("python") || b.starts_with("pypy") => flagged("c", "WX", "WX", &[], false),
+        b if versioned_any(b, &["node", "nodejs"]) => flagged(
+            "epr",
+            "rC",
+            "C",
+            &[
+                "--eval",
+                "--print",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--cwd",
+                "--run",
+                "--test",
+                "--entry-url",
+                "--experimental-default-config-file",
+                "--experimental-config-file",
+                "--env-file",
+                "--env-file-if-exists",
+                "--build-snapshot-config",
+                "--openssl-config",
+            ],
+            false,
+        ),
+        b if versioned(b, "bun") => flagged(
+            "eprc",
+            "rCc",
+            "C",
+            &[
+                "--eval",
+                "--print",
+                "--require",
+                "--preload",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--cwd",
+                "--run",
+                "--test",
+                "--config",
+                "--entry-url",
+                "--experimental-default-config-file",
+                "--experimental-config-file",
+                "--env-file",
+                "--env-file-if-exists",
+            ],
+            false,
+        ),
+        b if versioned(b, "deno") => after
             .iter()
             .find(|a| !a.starts_with('-'))
             .filter(|a| *a == "eval" || *a == "repl")
             .map(|_| "`deno eval` runs code given as text, which can run repository files no trust pins".to_string()),
-        "perl" => flagged("eE", "IMmxiCDd", &[], false),
-        "ruby" => flagged("e", "IrCExF0KTW", &[], false),
-        "php" => flagged("rBRE", "cdzF", &[], false),
-        "lua" | "luajit" | "Rscript" | "julia" | "osascript" | "tclsh" => flagged("eE", "l", &["--eval"], false),
-        "awk" | "gawk" | "mawk" | "nawk" => {
-            (!after.iter().any(|a| a == "-f" || a.starts_with("--file") || cluster(a).is_some_and(|c| c.ends_with('f'))))
-                .then(|| format!("`{b}` runs a program given as text, which can run repository files no trust pins; put it in a file and use `-f`"))
+        b if versioned(b, "perl") => flagged("eEMmdx", "IMmxiCDd", "I", &[], false),
+        b if versioned(b, "ruby") => flagged("eCx", "IrCExF", "IrE", &[], false),
+        b if versioned(b, "php") => flagged(
+            "rBREdc",
+            "cdzFtfS",
+            "zFtfS",
+            &["--run", "--process-begin", "--process-code", "--process-end", "--process-file", "--define", "--php-ini"],
+            false,
+        ),
+        b if versioned(b, "julia") => flagged_opts("eE", "lLCJptOg", "LCJpt", &["--eval", "--print"], 1, false),
+        b if versioned(b, "luajit") => flagged("eEljb", "ljO", "", &["--eval"], false),
+        b if versioned(b, "lua") => flagged("eEl", "l", "", &["--eval"], false),
+        "osascript" => flagged("eE", "ls", "ls", &["--eval"], false),
+        b if versioned_any(b, &["Rscript", "tclsh"]) => flagged("eE", "l", "l", &["--eval", "--print"], false),
+        b if versioned(b, "git") => {
+            let mut i = 0;
+            while i < after.len() {
+                let a = &after[i];
+                if a == "--" || !a.starts_with('-') {
+                    break;
+                }
+                if cluster(a).is_some_and(|c| letters(c, "cC").contains(|ch| "cC".contains(ch)))
+                    || long_prefix(a, &["config-env", "exec-path", "git-dir", "work-tree", "namespace", "attr-source", "super-prefix"])
+                {
+                    return Some(format!("`{b} {a}` overrides git config, directory, or command execution, which trust cannot pin"));
+                }
+                i += 1;
+            }
+            if let Some(sub) = after.get(i).map(String::as_str).filter(|s| *s != "--") {
+                return check_git_sub(sub, &after[i + 1..]);
+            }
+            None
+        }
+        b if b.starts_with("git-") => check_git_sub(&b["git-".len()..], after),
+        b if versioned_any(b, &["awk", "gawk", "mawk", "nawk"]) => {
+            let mut has_file = false;
+            let mut i = 0;
+            while i < after.len() {
+                let a = &after[i];
+                if a == "--" || !a.starts_with('-') {
+                    break;
+                }
+                if a == "-e"
+                    || a == "-W"
+                    || long_prefix(a, &["source", "eval"])
+                    || cluster(a).is_some_and(|c| {
+                        c.char_indices()
+                            .find(|&(_, ch)| "eEWfFvilo".contains(ch))
+                            .is_some_and(|(_, ch)| matches!(ch, 'e' | 'W'))
+                    })
+                {
+                    return Some(format!("`{b} {a}` runs code given as text, which can run repository files no trust pins"));
+                }
+                if a == "-f" || a == "-E" || long_prefix(a, &["file", "exec"]) {
+                    has_file = true;
+                    i += if a.contains('=') { 1 } else { 2 };
+                    continue;
+                }
+                if let Some(c) = cluster(a) {
+                    if let Some((idx, ch)) = c.char_indices().find(|&(_, ch)| "fEFvil".contains(ch)) {
+                        if matches!(ch, 'f' | 'E') {
+                            has_file = true;
+                        }
+                        if idx + ch.len_utf8() == c.len() {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+                if long_prefix(a, &["assign", "field-separator", "include", "load"])
+                    || long_prefix_min(a, &["assign", "include"], 1)
+                {
+                    i += if a.contains('=') { 1 } else { 2 };
+                    continue;
+                }
+                i += 1;
+            }
+            (!has_file).then(|| {
+                format!("`{b}` runs a program given as text, which can run repository files no trust pins; put it in a file and use `-f`")
+            })
+        }
+        b if versioned_any(b, &["sed", "gsed"]) => {
+            let mut has_file = false;
+            let mut i = 0;
+            while i < after.len() {
+                let a = &after[i];
+                if a == "--" {
+                    break;
+                }
+                if !a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if a == "-e"
+                    || long_prefix_min(a, &["expression"], 1)
+                    || cluster(a).is_some_and(|c| {
+                        c.char_indices()
+                            .find(|&(_, ch)| "efil".contains(ch))
+                            .is_some_and(|(_, ch)| ch == 'e')
+                    })
+                {
+                    return Some(format!("`{b} {a}` runs code given as text, which can run repository files no trust pins"));
+                }
+                if a == "-f" || long_prefix(a, &["file"]) {
+                    has_file = true;
+                    i += if a.contains('=') { 1 } else { 2 };
+                    continue;
+                }
+                if let Some(c) = cluster(a) {
+                    if let Some((idx, ch)) = c.char_indices().find(|&(_, ch)| "fil".contains(ch)) {
+                        if ch == 'f' {
+                            has_file = true;
+                        }
+                        if ch != 'i' && idx + ch.len_utf8() == c.len() {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+                if long_prefix(a, &["line-length"]) {
+                    i += if a.contains('=') { 1 } else { 2 };
+                    continue;
+                }
+                i += 1;
+            }
+            (!has_file).then(|| {
+                format!("`{b}` runs a program given as text, which can run repository files no trust pins; put it in a file and use `-f`")
+            })
         }
         _ => None,
     }
 }
 
-/// Does the command run something that reads repository files beyond its
-/// argv? The files to pin with it, if so.
 fn indirect(run: &[String]) -> Option<Vec<&'static str>> {
     let mut out: Vec<&'static str> = Vec::new();
     let mut any = false;
     for j in programs(run) {
         let b = base_name(&run[j]);
-        // `python -m mod` imports from the current directory.
         if (b.starts_with("python") || b.starts_with("pypy"))
             && run[j + 1..].iter().any(|a| a == "-m" || cluster(a).is_some_and(|c| letters(c, "WX").contains('m')))
         {
             any = true;
             out.extend(["pyproject.toml", "setup.cfg"]);
         }
-        if let Some((_, files)) = INDIRECT.iter().find(|(names, _)| names.contains(&b)) {
+        if let Some((_, files)) = INDIRECT.iter().find(|(names, _)| versioned_any(b, names)) {
             any = true;
             out.extend(files.iter());
         }
@@ -658,8 +962,8 @@ enum Arg {
     /// path as written, given as is when no copy replaces it (a path with
     /// `..` is refused, so it names what `path` names).
     Repo { prefix: String, path: String, whole: Option<String>, spelled: String },
-    /// Anything else, given as is.
-    Literal(String),
+    /// Anything else, given as is (with optional `whole` repository path pinned absent for `VAR=outside` forms).
+    Literal { value: String, whole: Option<String> },
     /// An argument trust refuses (why).
     Refused(String),
 }
@@ -677,10 +981,6 @@ fn under_proc(abs: &Path) -> bool {
     ["/proc", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"].iter().any(|p| abs.starts_with(p))
 }
 
-/// Normalise `s`, a path as an argument spells it, against the project
-/// `root` (BUG-701). In doubt, refused: a path through `..` that ends in
-/// the project, an absolute path into the project (or through `/proc`,
-/// which can name it), a path into `.veil` or `.git`.
 fn spelled(root: &Path, s: &str) -> Spelled {
     if s.is_empty() {
         return Spelled::Outside;
@@ -688,10 +988,11 @@ fn spelled(root: &Path, s: &str) -> Spelled {
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     if s.starts_with('/') {
         let p = Path::new(s);
-        if under_proc(p) {
+        let norm = lexically(Path::new("/"), s);
+        if under_proc(p) || under_proc(&norm) {
             return Spelled::Refused(format!("`{}` goes through /proc or /dev/fd, which can name the project", safe(s)));
         }
-        if inside(root, p) || lexically(Path::new("/"), s).starts_with(&canon_root) {
+        if inside(root, p) || norm.starts_with(&canon_root) {
             return Spelled::Refused(format!("`{}` is inside the project: name repository files by relative path", safe(s)));
         }
         return Spelled::Outside;
@@ -700,6 +1001,9 @@ fn spelled(root: &Path, s: &str) -> Spelled {
     if parts.contains(&"..") {
         let full = lexically(&canon_root, s);
         let real = canon_root.join(s).canonicalize().ok();
+        if under_proc(&full) || real.as_ref().is_some_and(|r| under_proc(r)) {
+            return Spelled::Refused(format!("`{}` goes through /proc or /dev/fd, which can name the project", safe(s)));
+        }
         if full.starts_with(&canon_root) || real.is_some_and(|r| r.starts_with(&canon_root)) {
             return Spelled::Refused(format!(
                 "`{}` names a project path through `..`: write it as its path in the repository",
@@ -717,7 +1021,6 @@ fn spelled(root: &Path, s: &str) -> Spelled {
     Spelled::Repo(parts.join("/"))
 }
 
-/// `base` joined with `s`, `..` and `.` resolved lexically.
 fn lexically(base: &Path, s: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     for c in s.split('/') {
@@ -732,7 +1035,6 @@ fn lexically(base: &Path, s: &str) -> PathBuf {
     out
 }
 
-/// `NAME=value`, as `env` and `make` read it: the value.
 fn assignment(a: &str) -> Option<(&str, &str)> {
     let (name, value) = a.split_once('=')?;
     let mut ch = name.chars();
@@ -743,52 +1045,258 @@ fn assignment(a: &str) -> Option<(&str, &str)> {
 fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
     let as_path = |prefix: &str, value: &str, whole: Option<String>, original: &str| match spelled(root, value) {
         Spelled::Repo(path) => Arg::Repo { prefix: prefix.to_string(), path, whole, spelled: value.to_string() },
-        Spelled::Outside => Arg::Literal(original.to_string()),
+        Spelled::Outside => Arg::Literal { value: original.to_string(), whole },
         Spelled::Refused(why) => Arg::Refused(why),
     };
+    let progs = programs(run);
+    let interp_attached_short = |b: &str| -> &'static str {
+        if versioned_any(b, &["awk", "gawk", "mawk", "nawk"]) {
+            "fEilW"
+        } else if versioned(b, "perl") {
+            "IMm"
+        } else if versioned(b, "ruby") {
+            "IrC"
+        } else if versioned_any(b, &["node", "nodejs", "bun"]) {
+            "rC"
+        } else if versioned(b, "php") {
+            "cdFft"
+        } else if versioned_any(b, &["lua", "luajit"]) {
+            "l"
+        } else if versioned(b, "julia") {
+            "LC"
+        } else if b == "env" {
+            "Cuaf"
+        } else if versioned_any(b, &["sed", "gsed"]) {
+            "efl"
+        } else if versioned(b, "git") || b.starts_with("git-") {
+            "cC"
+        } else {
+            ""
+        }
+    };
+    let attached_flags: String = progs.iter().map(|&j| interp_attached_short(base_name(&run[j]))).collect();
+    let has_env = progs.iter().any(|&j| base_name(&run[j]) == "env");
+    let has_php = progs.iter().any(|&j| versioned(base_name(&run[j]), "php"));
+    let dangerous_env = |name: &str| -> bool {
+        matches!(
+            name,
+            "SHELLOPTS"
+                | "BASHOPTS"
+                | "PS4"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "FPATH"
+                | "NODE_OPTIONS"
+                | "PERL5OPT"
+                | "PERL5DB"
+                | "PERL5DB_THREADED"
+                | "RUBYOPT"
+                | "PYTHONSTARTUP"
+                | "PYTHONWARNINGS"
+                | "LD_AUDIT"
+                | "LD_CONFIG"
+                | "DYLD_INSERT_LIBRARIES"
+                | "GCONV_PATH"
+                | "IFS"
+                | "CDPATH"
+                | "PHP_INI_SCAN_DIR"
+                | "PHPRC"
+                | "OPENSSL_CONF"
+                | "JULIA_LOAD_PATH"
+                | "JULIA_DEPOT_PATH"
+                | "AWKPATH"
+                | "AWKLIBPATH"
+                | "PAGER"
+                | "MANPAGER"
+                | "SYSTEMD_PAGER"
+                | "EDITOR"
+                | "VISUAL"
+                | "SHELL"
+                | "LESSOPEN"
+                | "LESSCLOSE"
+                | "FCEDIT"
+                | "SSH_ASKPASS"
+        ) || name.starts_with("LUA_INIT")
+            || name.starts_with("LUA_PATH")
+            || name.starts_with("LUA_CPATH")
+            || name.starts_with("GIT_")
+            || name.ends_with("_PAGER")
+            || name.ends_with("_EDITOR")
+    };
+    let mut after_double_dash = false;
     run.iter()
         .enumerate()
         .map(|(i, a)| {
             if i == 0 {
-                return if a.contains('/') && !a.starts_with('/') {
+                if a.starts_with('/') {
+                    if let Spelled::Refused(why) = spelled(root, a) {
+                        return Arg::Refused(why);
+                    }
+                    return Arg::Program(a.clone());
+                }
+                return if a.contains('/') {
                     as_path("", a, None, a)
                 } else {
                     Arg::Program(a.clone())
                 };
             }
-            if a.starts_with('-') {
-                // `--opt=path`: the value is a path like any other.
-                if let Some((opt, value)) = a.split_once('=') {
-                    return as_path(&format!("{opt}="), value, None, a);
+            let prev_is_path_flag = i
+                .checked_sub(1)
+                .and_then(|k| run.get(k))
+                .is_some_and(|p| is_file_opt_flag(p) || is_dir_opt_flag(p, has_php));
+            if a == "--" && !after_double_dash && !prev_is_path_flag {
+                after_double_dash = true;
+                return Arg::Literal { value: a.clone(), whole: None };
+            }
+            if let Some(body) = a.strip_prefix('-') {
+                if (after_double_dash || prev_is_path_flag) && root.join(a).symlink_metadata().is_ok() {
+                    return as_path("", a, None, a);
                 }
-                // `-Iscripts/x`, `--rcfile/x`: a path glued to an option.
+                if let Some((opt, value)) = a.split_once('=') {
+                    if !value.starts_with("http://")
+                        && !value.starts_with("https://")
+                        && (value.contains(':') || value.contains(';'))
+                        && value.split([':', ';']).any(|v| v.is_empty() || !matches!(spelled(root, v), Spelled::Outside))
+                    {
+                        return Arg::Refused(format!("`{}` names repository paths in a list: trust cannot pin them", safe(a)));
+                    }
+                    if let Some((_, inner)) = value.split_once('=') {
+                        if !inner.starts_with("http://")
+                            && !inner.starts_with("https://")
+                            && ((inner.contains(':') || inner.contains(';'))
+                                || !matches!(spelled(root, inner), Spelled::Outside))
+                        {
+                            return Arg::Refused(format!(
+                                "`{}` nests a key=value assignment inside an option: trust cannot pin it",
+                                safe(a)
+                            ));
+                        }
+                    }
+                    let whole = if after_double_dash || prev_is_path_flag {
+                        match spelled(root, a) {
+                            Spelled::Repo(p) => Some(p),
+                            Spelled::Refused(why) => return Arg::Refused(why),
+                            Spelled::Outside => None,
+                        }
+                    } else {
+                        None
+                    };
+                    return as_path(&format!("{opt}="), value, whole, a);
+                }
                 if a.contains('/') {
                     return Arg::Refused(format!(
                         "`{}` attaches a path to an option: write it as two arguments, or as `--opt=path`",
                         safe(a)
                     ));
                 }
-                return Arg::Literal(a.clone());
+                if !body.starts_with('-') && a.len() > 2 {
+                    if let Some((idx, ch)) = body.char_indices().find(|&(_, ch)| attached_flags.contains(ch)) {
+                        let split_at = 1 + idx + ch.len_utf8();
+                        let rest = &a[split_at..];
+                        if !rest.is_empty() {
+                            if matches!(ch, 'I' | 'f' | 'C' | 'L' | 'F' | 'E' | 'i') || (has_php && matches!(ch, 'c' | 't')) {
+                                if matches!(ch, 'I' | 'C' | 'L' | 'c' | 't')
+                                    && (rest.contains(':') || rest.contains(';'))
+                                    && rest.split([':', ';']).any(|v| v.is_empty() || !matches!(spelled(root, v), Spelled::Outside))
+                                {
+                                    return Arg::Refused(format!(
+                                        "`{}` names repository paths in a list: trust cannot pin them",
+                                        safe(a)
+                                    ));
+                                }
+                                let whole = if after_double_dash || prev_is_path_flag {
+                                    match spelled(root, a) {
+                                        Spelled::Repo(p) => Some(p),
+                                        Spelled::Refused(why) => return Arg::Refused(why),
+                                        Spelled::Outside => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                return as_path(&a[..split_at], rest, whole, a);
+                            }
+                            return Arg::Refused(format!(
+                                "`{}` attaches a path or module to an option: write it as two arguments, or as `--opt=path`",
+                                safe(a)
+                            ));
+                        }
+                    }
+                    let mut chars = body.chars();
+                    let _ = chars.next();
+                    let rest = chars.as_str();
+                    if !rest.is_empty() && (rest.contains('.') || root.join(rest).exists()) {
+                        return Arg::Refused(format!(
+                            "`{}` attaches a path or module to an option: write it as two arguments, or as `--opt=path`",
+                            safe(a)
+                        ));
+                    }
+                }
+                if after_double_dash || prev_is_path_flag {
+                    return as_path("", a, None, a);
+                }
+                return Arg::Literal { value: a.clone(), whole: None };
+            }
+            if a.starts_with("BASH_FUNC_") {
+                return Arg::Refused(format!("`{}` exports a shell function, which trust cannot pin", safe(a)));
             }
             if let Some((name, value)) = assignment(a) {
-                // `PYTHONPATH=lib:tools`: a list of paths.
-                if value.contains(':') && value.split(':').any(|v| !matches!(spelled(root, v), Spelled::Outside)) {
+                if dangerous_env(name) {
+                    return Arg::Refused(format!("`{}` sets `{name}`, which can run repository files no trust pins", safe(a)));
+                }
+                let list_sep = |c: char| {
+                    matches!(c, ':' | ';' | '<' | '>' | '|' | '&' | '$' | '`' | '(' | ')') || c.is_ascii_whitespace()
+                };
+                if value.contains(list_sep) && value.split(list_sep).any(|v| v.is_empty() || !matches!(spelled(root, v), Spelled::Outside)) {
                     return Arg::Refused(format!("`{}` names repository paths in a list: trust cannot pin them", safe(a)));
                 }
                 let whole = match spelled(root, a) {
                     Spelled::Repo(p) => Some(p),
-                    _ => None,
+                    Spelled::Refused(why) => return Arg::Refused(why),
+                    Spelled::Outside => None,
                 };
                 return as_path(&format!("{name}="), value, whole, a);
+            }
+            if has_env && a.contains('=') {
+                return Arg::Refused(format!("`{}` sets a non-identifier environment entry, which trust cannot pin", safe(a)));
             }
             as_path("", a, None, a)
         })
         .collect()
 }
 
-/// Why trust must refuse `c` whatever the files hold, if it must: an
-/// argument it cannot pin, code given as text, the project root given to
-/// an interpreter that would run it.
+fn is_dir_opt_flag(opt: &str, has_php: bool) -> bool {
+    let opt = opt.trim_end_matches('=');
+    long_prefix(opt, &["chdir", "include", "php-ini"])
+        || (opt.starts_with('-')
+            && !opt.starts_with("--")
+            && (opt.ends_with(['I', 'C', 'L']) || (has_php && opt.ends_with(['c', 't']))))
+}
+
+fn is_file_opt_flag(opt: &str) -> bool {
+    let opt = opt.trim_end_matches('=');
+    long_prefix(opt, &["file", "exec"])
+        || (opt.starts_with('-') && !opt.starts_with("--") && opt.ends_with(['f', 'F', 'E', 'i']))
+}
+
+fn implicit_extensions(run: &[String]) -> Vec<&'static str> {
+    let mut exts = Vec::new();
+    let progs = programs(run);
+    if progs.iter().any(|&j| versioned_any(base_name(&run[j]), &["node", "nodejs", "bun"])) {
+        exts.extend_from_slice(&[".js", ".cjs", ".mjs", ".json", ".node", ".ts", ".tsx", ".jsx", ".mts", ".cts"]);
+    }
+    if progs.iter().any(|&j| versioned_any(base_name(&run[j]), &["awk", "gawk", "mawk", "nawk"])) {
+        exts.extend_from_slice(&[".awk", ".so", ".dylib"]);
+    }
+    if progs.iter().any(|&j| versioned(base_name(&run[j]), "ruby")) {
+        exts.extend_from_slice(&[".rb", ".so", ".dylib"]);
+    }
+    if progs.iter().any(|&j| versioned_any(base_name(&run[j]), &["lua", "luajit"])) {
+        exts.extend_from_slice(&[".lua", ".so", ".dylib"]);
+    }
+    exts
+}
+
 fn refusal(root: &Path, c: &Suggested) -> Option<String> {
     let progs = programs(&c.run);
     for &j in &progs {
@@ -797,11 +1305,57 @@ fn refusal(root: &Path, c: &Suggested) -> Option<String> {
         }
     }
     let interp = progs.iter().any(|&j| runs_directories(base_name(&c.run[j])));
-    for a in classify(root, &c.run) {
+    let has_php = progs.iter().any(|&j| versioned(base_name(&c.run[j]), "php"));
+    let exts = implicit_extensions(&c.run);
+    for (i, a) in classify(root, &c.run).into_iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|k| c.run.get(k)).map(String::as_str);
+        if prev.is_some_and(|p| is_dir_opt_flag(p, has_php)) {
+            let raw = &c.run[i];
+            if (raw.contains(':') || raw.contains(';'))
+                && raw.split([':', ';']).any(|v| v.is_empty() || !matches!(spelled(root, v), Spelled::Outside))
+            {
+                return Some(format!("`{}` names repository paths in a list: trust cannot pin them", safe(raw)));
+            }
+        }
         match a {
             Arg::Refused(why) => return Some(why),
+            Arg::Literal { value: s, .. } if s.starts_with('-') && s != "--" && root.join(&s).symlink_metadata().is_ok() => {
+                return Some(format!(
+                    "`{}` matches a repository path starting with `-`: write it as `./{}`",
+                    safe(&s),
+                    safe(&s)
+                ));
+            }
+            Arg::Repo { prefix, .. } if prefix.starts_with('-') && root.join(&c.run[i]).symlink_metadata().is_ok() => {
+                return Some(format!(
+                    "`{}` matches a repository path starting with `-`: write it as `./{}`",
+                    safe(&c.run[i]),
+                    safe(&c.run[i])
+                ));
+            }
             Arg::Repo { path, .. } if path.is_empty() && interp => {
                 return Some("it gives the project directory to an interpreter that would run it (`__main__.py`, `index.js`), which trust cannot pin: name the script".into())
+            }
+            Arg::Repo { prefix, path, .. }
+                if path.is_empty()
+                    && ((!prefix.is_empty() && prefix.ends_with('=') && !prefix.starts_with('-'))
+                        || is_dir_opt_flag(&prefix, has_php)
+                        || is_file_opt_flag(&prefix)
+                        || (prefix.is_empty() && prev.is_some_and(|p| is_dir_opt_flag(p, has_php) || is_file_opt_flag(p)))) =>
+            {
+                let shown = if prefix.is_empty() { prev.unwrap_or("") } else { &prefix };
+                return Some(format!("`{shown}` points at the project directory, which trust cannot pin"));
+            }
+            Arg::Repo { path, .. } if !path.is_empty() && !exts.is_empty() && !root.join(&path).is_file() => {
+                for ext in &exts {
+                    if !path.ends_with(ext) && root.join(format!("{path}{ext}")).symlink_metadata().is_ok() {
+                        return Some(format!(
+                            "`{}` omits the extension of `{}{ext}`: name the file with its extension",
+                            safe(&path),
+                            safe(&path)
+                        ));
+                    }
+                }
             }
             _ => {}
         }
@@ -809,26 +1363,43 @@ fn refusal(root: &Path, c: &Suggested) -> Option<String> {
     None
 }
 
-/// Every repository path a command's trust pins, and how: its argv's, its
-/// `files`, and a build tool's own files. A directory in `files`, or an
-/// argument of a command whose program may run it (`python3 tools`), is
-/// pinned with everything below it.
 fn pinned_paths(root: &Path, c: &Suggested) -> BTreeMap<String, Pin> {
-    let interp = programs(&c.run).into_iter().any(|j| runs_directories(base_name(&c.run[j])));
+    let progs = programs(&c.run);
+    let interp = progs.iter().any(|&j| runs_directories(base_name(&c.run[j])));
+    let has_php = progs.iter().any(|&j| versioned(base_name(&c.run[j]), "php"));
+    let exts = implicit_extensions(&c.run);
     let arg_pin = if interp { Pin::Tree } else { Pin::Plain };
     let mut out: BTreeMap<String, Pin> = BTreeMap::new();
     let mut add = |p: String, pin: Pin| {
         let e = out.entry(p).or_insert(pin);
         *e = (*e).max(pin);
     };
-    for a in classify(root, &c.run) {
-        if let Arg::Repo { path, whole, .. } = a {
-            if !path.is_empty() {
-                add(path, arg_pin);
+    for (i, a) in classify(root, &c.run).into_iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|k| c.run.get(k)).map(String::as_str);
+        match a {
+            Arg::Repo { prefix, path, whole, .. } => {
+                if !path.is_empty() {
+                    let pin = if (!prefix.is_empty() && prefix.ends_with('=') && !prefix.starts_with('-'))
+                        || is_dir_opt_flag(&prefix, has_php)
+                        || (prefix.is_empty() && prev.is_some_and(|p| is_dir_opt_flag(p, has_php)))
+                    {
+                        Pin::Tree
+                    } else {
+                        arg_pin
+                    };
+                    for ext in &exts {
+                        if !path.ends_with(ext) {
+                            add(format!("{path}{ext}"), Pin::Plain);
+                        }
+                    }
+                    add(path, pin);
+                }
+                if let Some(w) = whole {
+                    add(w, Pin::Plain);
+                }
             }
-            if let Some(w) = whole {
-                add(w, Pin::Plain);
-            }
+            Arg::Literal { whole: Some(w), .. } => add(w, Pin::Plain),
+            _ => {}
         }
     }
     for f in &c.files {
@@ -841,8 +1412,6 @@ fn pinned_paths(root: &Path, c: &Suggested) -> BTreeMap<String, Pin> {
     }
     out
 }
-
-// ---- the trust record ----------------------------------------------------------------------
 
 /// `.veil/local/hooks-trust.json`.
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -884,7 +1453,6 @@ fn load_trust(root: &Path) -> Result<Option<TrustRecord>> {
     Ok(Some(r))
 }
 
-/// Create `dir` owner-only, refusing a symbolic link in its place.
 fn private_dir(dir: &Path) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => {}
@@ -913,7 +1481,6 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}{}-{nanos:08x}-{}", std::process::id(), UNIQUE.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Write `data` as `path`, `mode`, never half-written.
 fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     let dir = path.parent().unwrap();
     let tmp = dir.join(unique(".tmp-"));
@@ -955,16 +1522,25 @@ fn check_trust(root: &Path, hooks: &Veilhooks) -> Result<Trust> {
     }
     let mut out = Vec::new();
     let mut changed = BTreeSet::new();
+    let mut used = vec![false; rec.trusted.len()];
     for c in &hooks.commands {
-        let Some(t) = rec.trusted.iter().find(|t| t.hook == c.hook.name() && t.command == c.run) else {
+        let want = pinned_paths(root, c);
+        let found = rec
+            .trusted
+            .iter()
+            .enumerate()
+            .find(|(idx, t)| !used[*idx] && t.hook == c.hook.name() && t.command == c.run && want.keys().all(|p| t.digests.contains_key(p)))
+            .or_else(|| {
+                rec.trusted
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, t)| !used[*idx] && t.hook == c.hook.name() && t.command == c.run)
+            });
+        let Some((idx, t)) = found else {
             changed.insert(VEILHOOKS.to_string());
             continue;
         };
-        // The paths the trust pinned must be the ones this command reads
-        // (a record for another vl's notion of them does not do).
-        // A command this vl refuses is never trusted, whatever an older
-        // record says.
-        let want = pinned_paths(root, c);
+        used[idx] = true;
         if refusal(root, c).is_some() || want.keys().any(|p| !t.digests.contains_key(p)) {
             changed.insert(VEILHOOKS.to_string());
             continue;
@@ -985,8 +1561,6 @@ fn check_trust(root: &Path, hooks: &Veilhooks) -> Result<Trust> {
     Ok(Trust::Trusted(out))
 }
 
-/// The change that last changed one of `paths`, walking first parents from
-/// `@` (bounded): for "changed since you trusted it (by change X)".
 fn changed_by(repo: &Repo, wc: ObjectId, paths: &[String]) -> Option<String> {
     let vpaths: Vec<VPath> = paths.iter().filter_map(|p| VPath::new(p).ok()).collect();
     let mut cur = wc;
@@ -1003,8 +1577,6 @@ fn changed_by(repo: &Repo, wc: ObjectId, paths: &[String]) -> Option<String> {
     }
     None
 }
-
-// ---- which hooks run -----------------------------------------------------------------------
 
 /// Something to run for a hook point.
 enum Runnable {
@@ -1029,7 +1601,6 @@ fn local_hooks(root: &Path, hook: Hook) -> Vec<PathBuf> {
         .into_iter()
         .map(|d| d.join(hook.name()))
         .filter(|p| p.is_file())
-        // Run by absolute path: hooks run in the project root.
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect()
 }
@@ -1038,16 +1609,10 @@ fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
-/// Where hooks are being skipped by a hook: `vl` run from inside a hook
-/// never runs hooks itself (no recursion through `vl commit` in a
-/// pre-commit hook).
 fn inside_hook() -> bool {
     std::env::var_os("VEIL_HOOK").is_some()
 }
 
-/// The hooks to run at each of `points`, warning (once) about suggested
-/// ones that do not run because this device does not trust them as they
-/// are now.
 fn runnables(root: &Path, repo: &Repo, wc: Option<ObjectId>, points: &[Hook]) -> Vec<Vec<Runnable>> {
     let mut out: Vec<Vec<Runnable>> = points.iter().map(|_| Vec::new()).collect();
     for (i, hook) in points.iter().enumerate() {
@@ -1103,8 +1668,6 @@ fn runnables(root: &Path, repo: &Repo, wc: Option<ObjectId>, points: &[Hook]) ->
     out
 }
 
-// ---- running one ---------------------------------------------------------------------------
-
 /// What a hook is told.
 #[derive(Default)]
 pub struct Invocation {
@@ -1130,7 +1693,6 @@ fn inside(root: &Path, p: &Path) -> bool {
     canon.starts_with(&canon_root) || p.starts_with(root)
 }
 
-/// `PATH` for a hook: absolute entries outside the project only.
 fn clean_path(root: &Path) -> OsString {
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
     let kept: Vec<PathBuf> = std::env::split_paths(&path)
@@ -1139,8 +1701,18 @@ fn clean_path(root: &Path) -> OsString {
     std::env::join_paths(kept).unwrap_or_default()
 }
 
-/// Resolve a program a `.veilhooks` command names: never a repository file.
 fn resolve_program(root: &Path, name: &str, path: &OsString) -> Result<PathBuf> {
+    if name.starts_with('/') {
+        let p = Path::new(name);
+        let norm = lexically(Path::new("/"), name);
+        if under_proc(p) || under_proc(&norm) {
+            bail!("`{}` goes through /proc or /dev/fd, which can name the project", safe(name));
+        }
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if inside(root, p) || norm.starts_with(&canon_root) {
+            bail!("`{}` resolves inside the project ({}): name repository scripts by relative path", safe(name), p.display());
+        }
+    }
     let found = if name.starts_with('/') {
         Some(PathBuf::from(name)).filter(|p| p.is_file())
     } else {
@@ -1153,9 +1725,6 @@ fn resolve_program(root: &Path, name: &str, path: &OsString) -> Result<PathBuf> 
     Ok(p)
 }
 
-/// Read a pinned repository file, check it against its trusted digest and
-/// write that very content to a private copy. The command gets the copy:
-/// what runs is what was checked.
 fn trusted_copy(root: &Path, rel: &str, want: &str, copies: &mut Vec<PathBuf>) -> Result<PathBuf> {
     let data = read_regular(&root.join(rel), MAX_PINNED)
         .ok()
@@ -1179,9 +1748,6 @@ fn trusted_copy(root: &Path, rel: &str, want: &str, copies: &mut Vec<PathBuf>) -
     Ok(copy)
 }
 
-/// [`trusted_copy`] for a directory pinned with everything below it
-/// (BUG-700): read whole, checked against its trusted digest, and that
-/// very content written to a private directory the command gets.
 fn trusted_tree_copy(root: &Path, rel: &str, want: &str, copies: &mut Vec<PathBuf>) -> Result<PathBuf> {
     let changed = || anyhow!("`{}` changed since you trusted it", safe(rel));
     let tree = read_tree(&root.join(rel)).map_err(|_| changed())?;
@@ -1200,10 +1766,10 @@ fn trusted_tree_copy(root: &Path, rel: &str, want: &str, copies: &mut Vec<PathBu
         let to = copy.join(p);
         match data {
             None => std::fs::DirBuilder::new().mode(0o700).create(&to),
-            Some(d) => std::fs::OpenOptions::new()
+            Some((d, exec)) => std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o700)
+                .mode(if *exec { 0o700 } else { 0o600 })
                 .open(&to)
                 .and_then(|mut f| f.write_all(d)),
         }
@@ -1212,8 +1778,6 @@ fn trusted_tree_copy(root: &Path, rel: &str, want: &str, copies: &mut Vec<PathBu
     Ok(copy)
 }
 
-/// Remove a private copy (a file, or a directory [`trusted_tree_copy`]
-/// made).
 fn remove_copy(c: &Path) {
     match std::fs::symlink_metadata(c) {
         Ok(m) if m.is_dir() => {
@@ -1226,12 +1790,8 @@ fn remove_copy(c: &Path) {
     }
 }
 
-/// The process group of the hook running now (0: none), for the signal
-/// handler.
 static HOOK_GROUP: AtomicI32 = AtomicI32::new(0);
-/// The last signal received while a hook ran.
 static HOOK_SIGNAL: AtomicI32 = AtomicI32::new(0);
-/// One hook at a time per process (`vl serve` serialises writes anyway).
 static RUNNING: Mutex<()> = Mutex::new(());
 
 extern "C" fn forward(sig: libc::c_int) {
@@ -1260,7 +1820,6 @@ impl Forwarding {
         let mut old = Vec::new();
         for sig in FORWARDED {
             // SAFETY: a plain sigaction(2) with a handler that only touches
-            // atomics and calls kill(2).
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
                 sa.sa_sigaction = forward as extern "C" fn(libc::c_int) as libc::sighandler_t;
@@ -1287,7 +1846,6 @@ impl Drop for Forwarding {
         let sig = HOOK_SIGNAL.swap(0, Ordering::SeqCst);
         if sig != 0 {
             // SAFETY: re-raise what `vl` received, now under its own
-            // disposition (default: terminate; `vl serve`: stop serving).
             unsafe {
                 libc::raise(sig);
             }
@@ -1302,8 +1860,6 @@ enum Outcome {
 }
 
 fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    // A copy just written may still be open for writing in a child another
-    // thread is forking (ETXTBSY): try again shortly.
     let mut tries = 0;
     loop {
         match cmd.spawn() {
@@ -1335,8 +1891,6 @@ fn execute(program: &Path, args: &[OsString], root: &Path, hook: Hook, inv: &Inv
     for (k, v) in &inv.env {
         cmd.env(k, v);
     }
-    // Both streams to our stderr: stdout carries `--json` documents and
-    // `vl serve --call` replies, and a hook could print anything.
     let err = std::io::stderr().as_fd().try_clone_to_owned()?;
     cmd.stdout(Stdio::from(err.try_clone()?)).stderr(Stdio::from(err));
     cmd.stdin(if inv.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -1353,7 +1907,6 @@ fn execute(program: &Path, args: &[OsString], root: &Path, hook: Hook, inv: &Inv
     }
     let writer = inv.stdin.clone().and_then(|data| {
         child.stdin.take().map(|mut s| {
-            // A hook that does not read its input is not an error.
             std::thread::spawn(move || {
                 let _ = s.write_all(&data);
             })
@@ -1380,7 +1933,6 @@ fn execute(program: &Path, args: &[OsString], root: &Path, hook: Hook, inv: &Inv
         }
         std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
     };
-    // Nothing the hook started outlives it in its group.
     // SAFETY: as above; ESRCH (nothing left) is fine.
     unsafe {
         libc::kill(-group, libc::SIGKILL);
@@ -1392,12 +1944,6 @@ fn execute(program: &Path, args: &[OsString], root: &Path, hook: Hook, inv: &Inv
     Ok(outcome)
 }
 
-/// The program and arguments of trusted command `c`, given the states its
-/// paths were trusted at: every repository file or pinned directory it
-/// names is replaced by a private copy of the trusted bytes (written to
-/// `copies`), whatever spelling named it (`./a`, `--opt=a`, `VAR=a`), and
-/// every other pinned path is checked again. `Err` if anything changed
-/// since the trust, or the command is one trust refuses.
 fn suggested_argv(
     root: &Path,
     c: &Suggested,
@@ -1422,7 +1968,6 @@ fn suggested_argv(
                 let target: OsString = match states.get(&path) {
                     Some(PathState::File(d)) => trusted_copy(root, &path, d, copies)?.into_os_string(),
                     Some(PathState::Tree(d)) => trusted_tree_copy(root, &path, d, copies)?.into_os_string(),
-                    // The program itself is always a trusted copy.
                     Some(s) if program.is_some() && path_state(root, &path, pin) == *s => spelled.into(),
                     _ => return Err(changed(&path)),
                 };
@@ -1431,9 +1976,31 @@ fn suggested_argv(
                 v.push(target);
                 v
             }
-            Arg::Literal(s) => {
-                if s.starts_with('/') && (inside(root, Path::new(&s)) || under_proc(Path::new(&s))) {
-                    bail!("`{}` is inside the project: name repository files by relative path", safe(&s));
+            Arg::Literal { value: s, .. } => {
+                if s.starts_with('-') && s != "--" && root.join(&s).symlink_metadata().is_ok() {
+                    bail!("`{}` matches a repository path starting with `-`: write it as `./{}`", safe(&s), safe(&s));
+                }
+                if s.starts_with('/') {
+                    let p = Path::new(&s);
+                    let norm = lexically(Path::new("/"), &s);
+                    if under_proc(p) || under_proc(&norm) {
+                        bail!("`{}` goes through /proc or /dev/fd, which can name the project", safe(&s));
+                    }
+                    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                    if inside(root, p) || norm.starts_with(&canon_root) {
+                        bail!("`{}` is inside the project: name repository files by relative path", safe(&s));
+                    }
+                } else if s.split('/').any(|c| c == "..") {
+                    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+                    let full = lexically(&canon_root, &s);
+                    if under_proc(&full) {
+                        bail!("`{}` goes through /proc or /dev/fd, which can name the project", safe(&s));
+                    }
+                    if (!s.starts_with('-') && full.starts_with(&canon_root))
+                        || canon_root.join(&s).canonicalize().is_ok_and(|r| r.starts_with(&canon_root) || under_proc(&r))
+                    {
+                        bail!("`{}` resolves inside the project via `..`: write the relative path directly", safe(&s));
+                    }
                 }
                 s.into()
             }
@@ -1445,8 +2012,6 @@ fn suggested_argv(
             argv.push(v);
         }
     }
-    // Files the command reads but is not given (`files`, a build tool's):
-    // checked now.
     for (p, pin) in &pins {
         if !copied.contains(p) && states.get(p).is_none_or(|s| path_state(root, p, *pin) != *s) {
             return Err(changed(p));
@@ -1455,8 +2020,6 @@ fn suggested_argv(
     Ok((program.expect("a command has a program"), argv))
 }
 
-/// Run one hook; `Err` if it failed (a non-zero exit, a signal, the
-/// timeout, or it could not start).
 fn run_one(root: &Path, hook: Hook, r: &Runnable, inv: &Invocation, limit: Duration) -> Result<()> {
     let label = safe(&r.label(root)).into_owned();
     let mut copies = Vec::new();
@@ -1486,7 +2049,6 @@ fn run_one(root: &Path, hook: Hook, r: &Runnable, inv: &Invocation, limit: Durat
     }
 }
 
-/// Run every hook at `hook`, stopping at the first failure.
 fn run_all(root: &Path, hook: Hook, rs: &[Runnable], inv: &Invocation) -> Result<()> {
     if rs.is_empty() {
         return Ok(());
@@ -1497,8 +2059,6 @@ fn run_all(root: &Path, hook: Hook, rs: &[Runnable], inv: &Invocation) -> Result
     }
     Ok(())
 }
-
-// ---- the commands that run hooks -----------------------------------------------------------
 
 /// `pre-commit` and `commit-msg`, for `vl commit`, `vl describe` of `@` and
 /// `commit` / `describe` over `vl serve`. Returns the message to record
@@ -1522,8 +2082,6 @@ pub fn before_commit(ctx: &mut Ctx, verify: &NoVerifyArgs, message: &str, snapsh
     if pre.is_empty() && msg.is_empty() {
         return Ok(message.to_string());
     }
-    // The hooks read the recorded working copy: record it first (without
-    // hooks, `vl commit` records it in the commit's own operation).
     if snapshot {
         ctx.snapshot()?;
     }
@@ -1537,7 +2095,6 @@ pub fn before_commit(ctx: &mut Ctx, verify: &NoVerifyArgs, message: &str, snapsh
     if !msg.is_empty() {
         message = commit_msg(&ctx.root, &msg, &message, env).map_err(|e| anyhow!("{e:#}; {skip}"))?;
     }
-    // What the hooks did to the directory or the repository.
     ctx.refresh()?;
     if snapshot {
         ctx.snapshot()?;
@@ -1609,9 +2166,6 @@ pub fn before_push(ctx: &mut Ctx, verify: &NoVerifyArgs, remote: &str, url: &str
     Ok(())
 }
 
-/// The pre-push lines of a push of `only_tags` (all if empty) to `remote`:
-/// `<tag> <snapshot> <remote-snapshot-or-0>` for each tag whose target
-/// differs from the remote's (`<remote>/<tag>`), as the push sends it.
 fn push_lines(
     tags: &BTreeMap<String, veil_core::oplog::Tag>,
     remote_tags: &BTreeMap<String, ObjectId>,
@@ -1653,8 +2207,6 @@ pub fn post_checkout(ctx: &Ctx, cmd: &Cmd, before: Option<(String, ObjectId)>) {
         warn(&safe(&format!("{e:#}")));
     }
 }
-
-// ---- vl hooks ------------------------------------------------------------------------------
 
 /// `vl hooks`.
 pub fn run(ctx: &mut Ctx, cmd: &HooksCmd) -> Result<ExitCode> {
@@ -1735,8 +2287,6 @@ fn show(ctx: &mut Ctx) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// What `vl hooks trust` records for command `c`: the state of every
-/// path it pins. `Err` if trust must refuse it.
 fn trust_command(root: &Path, c: &Suggested) -> Result<TrustedCommand> {
     if let Some(why) = refusal(root, c) {
         bail!("the {} command `{}` cannot be trusted: {why}", c.hook.name(), safe(&c.run.join(" ")));
@@ -1748,7 +2298,7 @@ fn trust_command(root: &Path, c: &Suggested) -> Result<TrustedCommand> {
         }
     }
     for a in &args {
-        if let Arg::Repo { whole: Some(w), .. } = a {
+        if let Arg::Repo { whole: Some(w), .. } | Arg::Literal { whole: Some(w), .. } = a {
             if path_state(root, w, Pin::Plain) != PathState::Absent {
                 bail!(
                     "the {} command's argument `{}` is both a file of the project and an assignment: rename the file or the variable",
@@ -1822,7 +2372,6 @@ fn trust(ctx: &mut Ctx, yes: bool, i_understand_indirect: bool) -> Result<ExitCo
             return Ok(ExitCode::FAILURE);
         }
     }
-    // The file may have changed while we asked: trust what was shown.
     let again = load(&root)?.ok_or_else(|| anyhow!("{VEILHOOKS} disappeared"))?;
     if again.digest != hooks.digest {
         bail!("{VEILHOOKS} changed while you were reviewing it; run `vl hooks trust` again");
@@ -1859,7 +2408,6 @@ mod tests {
             commit-msg = { run = ["scripts/msg.sh"] }
             "#,
         );
-        // `commit-msg = …` above sits inside the last [[pre-push]] table.
         assert!(c.is_err(), "{c:?}");
         let c = parse(
             "commit-msg = { run = [\"scripts/msg.sh\"] }\n[pre-commit]\nrun = [\"sh\", \"scripts/lint.sh\"]\nfiles = [\"a/b\"]\n[[pre-push]]\nrun = [\"x/y\"]\n[[pre-push]]\nrun = [\"true\"]\n",
@@ -1897,7 +2445,6 @@ mod tests {
         assert!(parse(&many).is_err());
         let long = format!("[pre-commit]\nrun = [\"{}\"]\n", "a".repeat(MAX_ARG + 1));
         assert!(parse(&long).is_err());
-        // Deep nesting is an error, not a stack overflow.
         let deep = format!("[pre-commit]\nrun = {}{}\n", "[".repeat(5000), "]".repeat(5000));
         assert!(parse(&deep).is_err());
     }
@@ -1916,7 +2463,6 @@ mod tests {
         Arg::Repo { prefix: prefix.into(), path: path.into(), whole: None, spelled: path.into() }
     }
 
-    /// Only what pins and copies a path matters, not how it was written.
     fn norm(a: Arg) -> Arg {
         match a {
             Arg::Repo { prefix, path, whole, .. } => Arg::Repo { prefix, spelled: path.clone(), path, whole },
@@ -1939,14 +2485,13 @@ mod tests {
             vec![
                 Arg::Program("sh".into()),
                 repo("", "scripts/lint.sh"),
-                Arg::Literal("-x".into()),
-                Arg::Literal("/abs".into()),
+                Arg::Literal { value: "-x".into(), whole: None },
+                Arg::Literal { value: "/abs".into(), whole: None },
                 repo("", "lint"),
-                Arg::Literal("../up".into()),
+                Arg::Literal { value: "../up".into(), whole: None },
             ]
         );
         assert_eq!(classify(&root, &v(&["bin/check"]))[0], repo("", "bin/check"));
-        // BUG-701: every spelling of a repository path is that path.
         for a in ["./s/lint.sh", "s//lint.sh", "s/./lint.sh", ".//s/lint.sh/"] {
             assert_eq!(norm(classify(&root, &v(&["sh", a])).remove(1)), repo("", "s/lint.sh"), "{a}");
         }
@@ -1957,7 +2502,6 @@ mod tests {
         );
         assert_eq!(norm(classify(&root, &v(&["ruff", "."])).remove(1)), repo("", ""));
         assert_eq!(norm(classify(&root, &v(&["ruff", "./"])).remove(1)), repo("", ""));
-        // A path that names nothing is given as written.
         let states = BTreeMap::new();
         let c = Suggested { hook: Hook::PreCommit, run: v(&["curl", "https://example.com//x", "--url=a//b", "./"]), files: Vec::new() };
         assert!(suggested_argv(&root, &c, &states, &mut Vec::new(), &|n| Ok(PathBuf::from(n))).is_err(), "untrusted paths");
@@ -1965,7 +2509,6 @@ mod tests {
         let states = t.digests.iter().map(|(p, d)| (p.clone(), PathState::from_word(d))).collect();
         let (_, argv) = suggested_argv(&root, &c, &states, &mut Vec::new(), &|n| Ok(PathBuf::from(n))).unwrap();
         assert_eq!(argv, vec![OsString::from("https://example.com//x"), "--url=a//b".into(), "./".into()]);
-        // In doubt, refused.
         let abs = format!("{}/s/lint.sh", root.display());
         for a in ["s/../s/lint.sh", "../proj/s/lint.sh", abs.as_str(), "/proc/self/cwd/s/lint.sh", "-Is/lib", ".veil/local/x", ".git/hooks/x", "PYTHONPATH=lib:tools"] {
             assert!(matches!(classify(&root, &v(&["sh", a]))[1], Arg::Refused(_)), "{a}: {:?}", classify(&root, &v(&["sh", a])));
@@ -1976,7 +2519,6 @@ mod tests {
     fn launchers_and_code_strings() {
         let tmp = tempfile::tempdir().unwrap();
         let c = |run: &[&str]| Suggested { hook: Hook::PreCommit, run: v(run), files: Vec::new() };
-        // BUG-702: a build tool behind a launcher is still a build tool.
         for run in [
             &["nice", "make", "-s"][..],
             &["timeout", "60", "make"],
@@ -1987,7 +2529,6 @@ mod tests {
         ] {
             assert!(indirect(&v(run)).is_some(), "{run:?}");
         }
-        // Code given as text is refused.
         for run in [
             &["sh", "-c", "make lint"][..],
             &["bash", "-o", "pipefail", "-ec", "x"],
@@ -2009,8 +2550,6 @@ mod tests {
         for run in [&["sh", "scripts/lint.sh"][..], &["python3", "-W", "error", "x.py"], &["perl", "-Ilib", "x.pl"], &["ruff", "check", "."], &["awk", "-f", "x.awk", "y"]] {
             assert!(refusal(tmp.path(), &c(run)).is_none(), "{run:?}: {:?}", refusal(tmp.path(), &c(run)));
         }
-        // An interpreter given the project directory would run its
-        // `__main__.py`; a directory it is given is pinned whole.
         assert!(refusal(tmp.path(), &c(&["python3", "."])).is_some());
         assert!(refusal(tmp.path(), &c(&["nice", "node", "./"])).is_some());
         assert_eq!(pinned_paths(tmp.path(), &c(&["python3", "tools"])).get("tools"), Some(&Pin::Tree));
@@ -2035,9 +2574,6 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
-        /// The pre-push input names only the tags the push sends (whose
-        /// target differs from the remote's), each once, with their targets
-        /// and the remote's.
         #[test]
         fn pre_push_input_names_what_the_push_sends(
             tags in proptest::collection::btree_map(0u8..8, 0u8..8, 0..8),
@@ -2067,8 +2603,6 @@ mod tests {
         }
     }
 
-    /// A project for the argv property: a script, a directory an
-    /// interpreter runs, a Makefile, `Cargo.toml`, `package.json`.
     fn argv_project() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("proj");
@@ -2088,7 +2622,6 @@ mod tests {
         (tmp, root)
     }
 
-    /// How the argv property's generated arguments name repository files.
     const SPELLINGS: &[(&str, Option<&str>)] = &[
         ("s/lint.sh", Some("s/lint.sh")),
         ("./s/lint.sh", Some("s/lint.sh")),
@@ -2142,7 +2675,6 @@ mod tests {
         runs_directories(base_name(a))
     }
 
-    /// Does `flag` right after `program` make it run code given as text?
     fn code_flag(program: &str, flag: &str) -> bool {
         let b = base_name(program);
         match b {
@@ -2156,12 +2688,6 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
 
-        /// BUG-700/701/702: over generated argv shapes (launchers, programs,
-        /// options, every spelling of a repository path), any repository
-        /// file a trusted hook could execute or read as code is pinned, or
-        /// trust refuses the command; and the argv a trusted command runs
-        /// with never names a live repository file (only private copies of
-        /// the trusted bytes), nor a directory an interpreter would run.
         #[test]
         fn every_repository_file_a_hook_runs_is_pinned_or_refused(
             prefix in 0..PREFIXES.len(),
@@ -2188,7 +2714,6 @@ mod tests {
                 || (interp && args.iter().any(|&a| SPELLINGS[a].1.is_none() && SPELLINGS[a].0.starts_with('.')));
             let Ok(t) = trust_command(&root, &c) else { return Ok(()) };
             proptest::prop_assert!(!must_refuse, "trusted {run:?}");
-            // Every repository file named, in any spelling, is pinned.
             let mut want: Vec<(&str, bool)> = args.iter().filter_map(|&a| SPELLINGS[a].1).map(|p| (p, interp)).collect();
             if prog.contains('/') && !prog.starts_with('/') && !launched {
                 want.push((prog, false));
@@ -2201,7 +2726,6 @@ mod tests {
                     proptest::prop_assert!(matches!(s, PathState::File(_) | PathState::Tree(_)), "{run:?}: `{p}` pinned as {s:?}");
                 }
             }
-            // A build tool behind any launcher pins its files.
             for (tool, file) in [("make", "Makefile"), ("cargo", "Cargo.toml"), ("npm", "package.json")] {
                 if prog == tool || (launched && run.iter().any(|a| a == tool)) {
                     proptest::prop_assert!(t.indirect && t.digests.contains_key(file), "{run:?}: {file} not pinned");
@@ -2210,7 +2734,6 @@ mod tests {
             if base_name(prog).starts_with("python") && flag.is_some_and(|f| FLAGS[f] == "-m") {
                 proptest::prop_assert!(t.indirect && t.digests.contains_key("pyproject.toml"), "{run:?}");
             }
-            // What would run: copies only.
             let states: BTreeMap<String, PathState> = t.digests.iter().map(|(p, d)| (p.clone(), PathState::from_word(d))).collect();
             let mut copies = Vec::new();
             let built = suggested_argv(&root, &c, &states, &mut copies, &|n| Ok(PathBuf::from("/usr/bin").join(base_name(n))));

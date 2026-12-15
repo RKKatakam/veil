@@ -1,45 +1,4 @@
 //! `vl upgrade`: explicit, crash-safe, resumable repository migrations.
-//!
-//! A repository is read and written at the format in `.veil/repo.json`
-//! ([`crate::repo::REPO_FORMAT`] lists them). This build opens formats 8
-//! to 10; `vl upgrade` brings formats 6 to 9 to 10 (formats 1 to 5 are no
-//! longer read: an earlier vl upgrades them to 7 first). See
-//! `docs/FORMAT.md`, "Migrations".
-//!
-//! An upgrade runs under the repository lock and keeps a journal in
-//! `.veil/upgrade.json`:
-//!
-//! 1. **verify**: check that the repository holds nothing that only the
-//!    removed encryption of non-secret content wrote ([`removed_content`]:
-//!    encrypted descriptions and tag messages, cloaked tags and lines of
-//!    work, encrypted embargoes and folders, encrypted files that are not
-//!    secret files). Anything found stops the upgrade before anything is
-//!    written, and every path, snapshot, tag or record is named: nothing
-//!    is ever dropped silently. Then `fsck` the repository; any corruption
-//!    stops the upgrade too (unless forced), and a census counts the trees
-//!    in each encoding;
-//! 2. **set-format**: write `repo.json` with the new format, atomically.
-//!    This is the commit point: before it the repository is entirely the old
-//!    format, after it entirely the new one. No transition from 6 to 10
-//!    rewrites anything: every object keeps its bytes and id;
-//! 3. `3:hpke-ring-keys`, when one of this identity's rings still has a
-//!    legacy key wrap (BUG-071: a clone of an upgraded remote, or one a
-//!    non-admin upgraded): move every scope this identity administers to
-//!    HPKE key wrapping by appending a signed rotation to its ring (see
-//!    [`Keychain::migrate_to_hpke`]). A scope the step cannot rotate (a
-//!    member no key can be wrapped to is skipped, BUG-070; anything else)
-//!    is reported in a note and never blocks the upgrade after its commit
-//!    point. It also runs on its own in a repository already at format 8;
-//! 4. remove the journal.
-//!
-//! **Removed content is not converted.** Opening it would mean re-writing
-//! the objects that hold it, which changes their ids and with them every
-//! tree, snapshot id and signature above them: the whole history. A
-//! repository that holds it is refused, with the list.
-//!
-//! Each finished step is recorded in the journal before the next starts, so a
-//! crashed upgrade resumes where it stopped (`vl upgrade` again). Old data is
-//! never removed by an upgrade. A dry run takes no lock and writes nothing.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -112,8 +71,7 @@ pub struct UpgradeReport {
     pub objects: usize,
     /// Corruption `fsck` found (the upgrade refuses to run unless forced).
     pub corrupt: Vec<String>,
-    /// What only the removed encryption of non-secret content wrote
-    /// ([`removed_content`]): the upgrade refuses to run while any is left.
+    /// What only the removed encryption of non-secret content wrote ([`removed_content`]): the upgrade refuses to run while any is left.
     pub removed: Vec<String>,
     /// What the upgrade means for this repository and its users.
     pub notes: Vec<String>,
@@ -138,8 +96,6 @@ fn write_journal(backend: &dyn StorageBackend, j: &Journal) -> Result<()> {
     backend.write(&journal_path(), &serde_json::to_vec_pretty(j)?)
 }
 
-/// `3:hpke-ring-keys`: rotate every ring this identity may change whose
-/// current key was wrapped with the legacy sealed box. Returns notes.
 fn hpke_ring_keys(backend: &Arc<dyn StorageBackend>, identity: Option<&Identity>, repo_id: &str) -> Result<Vec<String>> {
     let Some(identity) = identity else {
         return Ok(vec![
@@ -156,10 +112,7 @@ fn hpke_ring_keys(backend: &Arc<dyn StorageBackend>, identity: Option<&Identity>
         let scope = ring.scope.clone();
         let outcome = match keys.migrate_to_hpke(&scope) {
             Ok(o) => o,
-            // The disk failing is not the scope's fault: stop, and resume.
             Err(e @ (VeilError::Io { .. } | VeilError::Locked(_))) => return Err(e),
-            // Past the commit point a scope must never block the upgrade
-            // (BUG-070): report it; `vl upgrade` retries the step.
             Err(e) => {
                 notes.push(format!(
                     "scope '{scope}': its key could not be moved to HPKE ({e}); fix that and run `vl upgrade` again"
@@ -218,15 +171,12 @@ fn notes_for(from: u32, to: u32) -> Vec<String> {
     notes
 }
 
-/// The refusal of an upgrade of a repository holding `removed`
-/// ([`removed_content`]), naming each thing.
 fn removed_refusal(removed: &[String]) -> VeilError {
     let n = removed.len();
     let mut list: Vec<String> = removed.iter().take(MAX_REMOVED_LISTED).cloned().collect();
     if n > MAX_REMOVED_LISTED {
         list.push(format!("… and {} more", n - MAX_REMOVED_LISTED));
     }
-    // One line: the CLI prints errors escaped (a path here is untrusted).
     VeilError::repo(format!(
         "upgrade refused: this repository holds {n} thing(s) encrypted by features vl no longer has \
          (only secret files are encrypted from format {ONLY_SECRETS_REPO_FORMAT} on), and converting them would \
@@ -236,23 +186,14 @@ fn removed_refusal(removed: &[String]) -> VeilError {
     ))
 }
 
-/// Most findings [`removed_content`] names one by one.
 const MAX_REMOVED_LISTED: usize = 50;
 
-/// What the repository on `backend` holds that only the removed encryption
-/// of non-secret content wrote (formats 7 and earlier), one line each:
-/// snapshots with an encrypted description or on a cloaked line of work,
-/// annotated tags whose message is encrypted, trees with encrypted
-/// directories, embargoed entries or fallback versions, encrypted files that
-/// are not secret files (`policy::names_secret`), cloaked tags and
-/// workspaces in any retained operation's view, and embargo records that
-/// hold an embargo key. Nothing is decrypted: labels and structure name it.
+/// What the repository on `backend` holds that only the removed encryption of non-secret content wrote (formats 7 and earlier), one line each: snapshots with an encrypted description or on a cloaked line of work, annotated tags whose message is encrypted, trees with encrypted directories, embargoed entries or fallback versions, encrypted files that are not secret files (`policy::names_secret`), cloaked tags and workspaces in any retained operation's view, and embargo records that hold an embargo key. Nothing is decrypted: labels and structure name it.
 pub fn removed_content(backend: &Arc<dyn StorageBackend>) -> Result<Vec<String>> {
     let keys = Arc::new(Keychain::new(backend.clone(), None, String::new()));
     let store = ObjectStore::new(backend.clone(), VPath::new(".veil/objects")?, keys);
     store.set_freshening(false);
     let mut found: BTreeSet<String> = BTreeSet::new();
-    // Every snapshot: its parents and its tree.
     let mut snapshots: HashMap<ObjectId, (Vec<ObjectId>, ObjectId)> = HashMap::new();
     for id in store.list_objects()? {
         let Ok(raw) = store.read_raw(&id) else { continue };
@@ -275,18 +216,6 @@ pub fn removed_content(backend: &Arc<dyn StorageBackend>) -> Result<Vec<String>>
             }
         }
     }
-    // The trees. A sealed file at a path no built-in secret rule names is
-    // what format 8 itself writes when it descends from a secret: a secret
-    // renamed (protection follows content across a rename), or edited at
-    // its new path (sealed content keeps its audience). Anything else
-    // sealed there (a file under a cloaked folder, a cloaked line's edit),
-    // and a conflict side sealed the same way, only the removed
-    // encryption wrote. So snapshots are visited parents first, and a
-    // sealed entry is a secret's when its path names a secret, when its
-    // object was a secret's anywhere before, when a parent held a
-    // secret's sealed entry at the same path, or when a parent's secret of
-    // the same scope left its path in this snapshot (a rename and an edit
-    // at once).
     let mut sealed_of: HashMap<ObjectId, Vec<SealedEntry>> = HashMap::new();
     let mut secret_ids: HashSet<ObjectId> = HashSet::new();
     let mut secret_paths: HashMap<ObjectId, HashMap<String, String>> = HashMap::new();
@@ -319,7 +248,6 @@ pub fn removed_content(backend: &Arc<dyn StorageBackend>) -> Result<Vec<String>>
         }
         secret_paths.insert(id, mine);
     }
-        // Every retained operation's view (an undo restores any of them).
     let ops = VPath::new(".veil/ops")?;
     if backend.exists(&ops)? {
         for f in backend.list_dir(&ops)? {
@@ -348,17 +276,13 @@ pub fn removed_content(backend: &Arc<dyn StorageBackend>) -> Result<Vec<String>>
     Ok(found.into_iter().collect())
 }
 
-/// Upgrade the repository on `backend` (a project or a bare remote) to
-/// `opts.to`. `identity` lets the verification open sealed objects.
+/// Upgrade the repository on `backend` (a project or a bare remote) to `opts.to`. `identity` lets the verification open sealed objects.
 pub fn upgrade(
     backend: Arc<dyn StorageBackend>,
     identity: Option<Identity>,
     opts: &UpgradeOptions,
 ) -> Result<UpgradeReport> {
     check_format_upgradable(opts.to)?;
-    // Before any lock is taken (a lock leaves its file): a format this
-    // build does not read, or a repository it would refuse, is left exactly
-    // as it was. The check is repeated under the lock.
     let config = read_config(&*backend)?;
     check_format_upgradable(config.format)?;
     config.check_known()?;
@@ -368,8 +292,6 @@ pub fn upgrade(
             return Err(removed_refusal(&removed));
         }
     }
-    // The gc lease first (threat 10 of the maintenance design): no gc or
-    // background maintenance runs while the format changes under it.
     let _lease = match opts.dry_run {
         true => None,
         false => Some(crate::maintenance::GcLease::acquire(&backend, true)?.ok_or_else(|| {
@@ -387,8 +309,6 @@ pub fn upgrade(
     let journal = read_journal(&*backend)?;
     let mut report = UpgradeReport {
         from: journal.as_ref().map_or(config.format, |j| j.from),
-        // A thin clone (format 9) goes to format 10 too, keeping its
-        // `partial` marker (`RepoConfig::partial`): nothing is rewritten.
         to: journal.as_ref().map_or(opts.to, |j| j.to),
         dry_run: opts.dry_run,
         resumed: journal.is_some(),
@@ -401,8 +321,6 @@ pub fn upgrade(
         )));
     }
     if config.format == report.to && journal.is_none() {
-        // BUG-071: the ring step is not tied to the format transition. It is
-        // pending whenever a ring's current key still has legacy wraps.
         let keys = Keychain::new(backend.clone(), identity.clone(), config.repo_id.clone());
         keys.set_format(config.format);
         let pending = if config.format >= HPKE_REPO_FORMAT {
@@ -426,18 +344,13 @@ pub fn upgrade(
         }
         report.steps.push(step);
         if !opts.dry_run {
-            // Idempotent, and each rotation is atomic: no journal needed.
             report.notes = hpke_ring_keys(&backend, identity.as_ref(), &config.repo_id)?;
         }
         census(&backend, &mut report)?;
         return Ok(report);
     }
 
-    // `6 → 7` and `7 → 8` rewrite nothing (see the module docs).
     let mut plan: Vec<String> = vec!["verify".into(), "set-format".into()];
-    // The ring step is not tied to a format transition (BUG-071); run it
-    // too when one of this identity's rings still needs it, as `vl upgrade`
-    // at the newest format would.
     let ring_step = format!("{HPKE_REPO_FORMAT}:hpke-ring-keys");
     if identity.is_some() {
         let keys = Keychain::new(backend.clone(), identity.clone(), config.repo_id.clone());
@@ -457,16 +370,12 @@ pub fn upgrade(
         write_journal(&*backend, &j)?;
     }
     for step in plan {
-        // set-format is the commit point; it may have happened before a
-        // crash that left the journal behind.
         let finished = j.done.contains(&step) || (step == "set-format" && config.format == report.to);
         if finished {
             continue;
         }
         if step == "verify" {
             census(&backend, &mut report)?;
-            // First: `fsck` would report what the removed features wrote
-            // as damage, without saying what it is.
             if report.from < ONLY_SECRETS_REPO_FORMAT {
                 report.removed = removed_content(&backend)?;
             }
@@ -509,7 +418,6 @@ pub fn upgrade(
         write_journal(&*backend, &j)?;
     }
     if report.trees_json + report.trees_binary == 0 && report.objects == 0 {
-        // Resumed after verification: the census was not repeated.
         census(&backend, &mut report)?;
     }
     report.notes = notes_for(report.from, report.to);
@@ -531,7 +439,6 @@ pub fn upgrade(
     Ok(report)
 }
 
-/// A sealed file, symlink or conflict side of a tree, at `path`.
 #[derive(Clone)]
 struct SealedEntry {
     path: String,
@@ -540,17 +447,12 @@ struct SealedEntry {
     conflict_side: bool,
 }
 
-/// The sealed entries of tree `tree` (paths relative to it), each tree
-/// object read once (`memo`). What cannot be read as format 8 reads it
-/// (an encrypted directory, an embargoed entry, a fallback version, a
-/// conflict that does not decode) goes to `found`, named by its path.
 fn sealed_entries(
     store: &ObjectStore,
     tree: ObjectId,
     memo: &mut HashMap<ObjectId, Vec<SealedEntry>>,
     found: &mut BTreeSet<String>,
 ) -> Result<Vec<SealedEntry>> {
-    // Iterative, parents after children: (tree, its path, children done).
     let mut stack: Vec<(ObjectId, String, bool)> = vec![(tree, String::new(), false)];
     let mut dirs: HashMap<ObjectId, Vec<(String, ObjectId)>> = HashMap::new();
     let mut owns: HashMap<ObjectId, Vec<SealedEntry>> = HashMap::new();
@@ -617,8 +519,6 @@ fn sealed_entries(
                 },
             }
         }
-        // Paths are relative to this tree (its parent prefixes them):
-        // children first, then this tree again to combine them.
         stack.push((id, dir.clone(), true));
         let mut names = Vec::new();
         for (name, sub, path) in subdirs {
@@ -633,7 +533,6 @@ fn sealed_entries(
     Ok(memo.get(&tree).cloned().unwrap_or_default())
 }
 
-/// Snapshot ids, every snapshot after the parents among them.
 fn parents_first(snapshots: &HashMap<ObjectId, (Vec<ObjectId>, ObjectId)>) -> Vec<ObjectId> {
     let mut out = Vec::new();
     let mut done: HashSet<ObjectId> = HashSet::new();
@@ -661,7 +560,6 @@ fn parents_first(snapshots: &HashMap<ObjectId, (Vec<ObjectId>, ObjectId)>) -> Ve
     out
 }
 
-/// Count objects and plaintext trees by encoding.
 fn census(backend: &Arc<dyn StorageBackend>, report: &mut UpgradeReport) -> Result<()> {
     let keys = Arc::new(crate::keychain::Keychain::new(backend.clone(), None, String::new()));
     let store = ObjectStore::new(backend.clone(), VPath::new(".veil/objects")?, keys);
@@ -670,7 +568,6 @@ fn census(backend: &Arc<dyn StorageBackend>, report: &mut UpgradeReport) -> Resu
     report.trees_binary = 0;
     for id in store.list_objects()? {
         report.objects += 1;
-        // Without gc freshening: a dry run writes nothing.
         let Ok(raw) = store.read_raw(&id) else { continue };
         match Object::tree_encoding(&raw) {
             Some(TreeEncoding::Json) => report.trees_json += 1,

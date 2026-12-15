@@ -1,20 +1,4 @@
-//! The walk and lock detector, without a hook in the product: `vl` runs
-//! under `strace -f -ttt -y` (see `proc.rs`), and this reads the trace.
-//!
-//! * **Snapshot reads.** A loose object is a file `.veil/objects/ab/cdef…`,
-//!   opened once per read that misses the in-process cache. The generator
-//!   lists every snapshot id (`snapshots.txt`), so an open of one of them
-//!   is a snapshot decode. On a packed store (after `gc`) objects are read
-//!   from the pack without an open each, so counts are only meaningful
-//!   before `gc`; the harness only traces then.
-//! * **Locks.** `.veil/lock` is created with `linkat(tmp, "lock")` (or
-//!   `O_CREAT|O_EXCL`), which fails with `EEXIST` while someone holds it,
-//!   and released with `unlinkat(…, "lock")`. A command's wait is the time
-//!   from its first failed attempt to its successful one; its hold is the
-//!   time from acquisition to release.
-//!
-//! strace slows each traced syscall, so traced runs are never the timed
-//! ones: they give counts, and lock times relative to each other.
+//! The walk and lock detector, without a hook in the product: `vl` runs under `strace -f -ttt -y` (see `proc.rs`), and this reads the trace.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -34,8 +18,7 @@ pub struct LockStats {
 pub struct TraceSummary {
     /// Distinct snapshots opened (decoded from disk).
     pub snapshots_distinct: u64,
-    /// Snapshot opens (a snapshot may be decoded more than once if it fell
-    /// out of the cache).
+    /// Snapshot opens (a snapshot may be decoded more than once if it fell out of the cache).
     pub snapshot_opens: u64,
     /// Every other loose object opened for reading.
     pub other_object_opens: u64,
@@ -78,7 +61,6 @@ struct Call {
     result: String,
 }
 
-/// Split strace's argument list at top-level commas.
 fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -121,7 +103,6 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-/// Joins `<unfinished ...>` / `resumed` pairs, one line at a time.
 #[derive(Default)]
 struct Parser {
     pending: HashMap<u32, String>,
@@ -151,7 +132,6 @@ impl Parser {
     }
 }
 
-/// `3</a/b>` → `/a/b`; `AT_FDCWD</cwd>` → `/cwd`.
 fn fd_path(a: &str) -> Option<&str> {
     let i = a.find('<')?;
     a[i + 1..].strip_suffix('>')
@@ -242,7 +222,6 @@ fn event(c: &Call) -> Option<(f64, Ev)> {
     out.pop()
 }
 
-/// The loose object id in `path`, if it is one under `.veil/objects/`.
 fn loose_id(path: &str) -> Option<String> {
     let i = path.find("/.veil/objects/")?;
     let rest = &path[i + "/.veil/objects/".len()..];
@@ -254,16 +233,13 @@ fn loose_id(path: &str) -> Option<String> {
     }
 }
 
-/// Summarise one trace. Lock files under `local_root` are `local`, the
-/// rest `remote`.
+/// Summarise one trace. Lock files under `local_root` are `local`, the rest `remote`.
 #[cfg(test)]
 pub fn summarise(text: &str, snapshots: &HashSet<String>, local_root: &Path) -> TraceSummary {
     summarise_lines(text.lines().map(str::to_string), snapshots, local_root)
 }
 
-/// Summarise a trace from a stream of lines (traces of whole-history commands
-/// run to gigabytes: never held in memory, which would also raise the
-/// harness's own peak RSS, the floor of every child's `ru_maxrss`).
+/// Summarise a trace from a stream of lines (traces of whole-history commands run to gigabytes: never held in memory, which would also raise the harness's own peak RSS, the floor of every child's `ru_maxrss`).
 pub fn summarise_lines(lines: impl Iterator<Item = String>, snapshots: &HashSet<String>, local_root: &Path) -> TraceSummary {
     let mut parser = Parser::default();
     let local = format!("{}/.veil/lock", local_root.display());
@@ -322,8 +298,6 @@ pub fn summarise_lines(lines: impl Iterator<Item = String>, snapshots: &HashSet<
             }
         }
     }
-    // A lock still held when the trace ends (killed, or released by
-    // another route) counts up to the last event.
     for (p, st) in state {
         let role = if p == local { "local" } else { "remote" };
         let l = s.locks.entry(role.to_string()).or_default();

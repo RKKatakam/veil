@@ -1,32 +1,4 @@
-//! Person-to-person secret shares (`docs/HUB.md` §13.17): `vl secret share
-//! PATH --with PERSON`, `vl secret unshare PATH --from PERSON`, `vl secret
-//! shares`, and the background pass that keeps them up to date.
-//!
-//! * **A share is a copy of one secret file**, sealed on the sharer's device
-//!   for the recipient's **confirmed** devices (and the sharing device), and
-//!   signed by it (`veil_core::secret_share`). It holds no key of the access
-//!   line that covers the file: it opens that one file, nothing else.
-//! * **Confirmed means confirmed outside the server**, as for every key
-//!   (`hub_keys::person_devices`): a device a verified key ring holds under
-//!   the person's name, one the sharer compared by fingerprint
-//!   (`--confirm`), one with a join under an invite for them, or one vouched
-//!   for by one of these. A device a ring once held and revoked counts only
-//!   if a ring holds it again or the sharer compares it again.
-//! * **Updates are explicit:** a new version of the content is sealed only
-//!   when the sharer runs `vl secret share` again ("send what I have now").
-//!   The background pass of the clone that shared it only seals **the same
-//!   content again** for the recipient's current confirmed devices (a device
-//!   they add receives it; a removed one is left out of every later
-//!   version), taken from the sharer's own signed last version, never from
-//!   the working copy. Unsharing stops every later version; it cannot take
-//!   back what the recipient already received.
-//! * **Delivery:** the recipient's `vl pull`, `vl secret shares` and
-//!   background pass write the file at its path, where it stays on their
-//!   device (an isolated file: never recorded, backed up in the local vault,
-//!   given to agents by `vl ws exec --with-isolated`). Each version is
-//!   checked first: signed by a device a verified key ring holds under the
-//!   sharer's name, for this project, newer than the last one received. A
-//!   file the recipient changed is never written over.
+//! Person-to-person secret shares (`docs/HUB.md` §13.17): `vl secret share PATH --with PERSON`, `vl secret unshare PATH --from PERSON`, `vl secret shares`, and the background pass that keeps them up to date.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,15 +22,8 @@ use crate::{
 pub const SHARE_SCHEMA: &str = "veil.secret.share/1";
 pub const SHARES_SCHEMA: &str = "veil.secret.shares/1";
 
-/// Device-local memory of this clone's shares (`docs/HUB.md` §13.17): what
-/// it received (the last version written here of each (sharer, path), and
-/// the newest genuine version seen, written or not), and **the shares this
-/// clone made**, which are the only ones its background pass touches
-/// (BUG-1060, BUG-1063). Records are ciphertext for this device. Every
-/// change is made under [`with_state`]'s lock (BUG-1066).
 const STATE_FILE: &str = ".veil/local/secret-shares.json";
 const STATE_LOCK: &str = ".veil/local/secret-shares.lock";
-/// Where a received copy goes when this device would now record it.
 const HELD_DIR: &str = ".veil/local/secret-shares-held";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -71,7 +36,6 @@ struct State {
     made: BTreeMap<String, Made>,
 }
 
-/// A share this clone made with `vl secret share`.
 #[derive(Clone, Serialize, Deserialize)]
 struct Made {
     /// `secret_share::share_id` of (project, path, sharer, recipient).
@@ -88,8 +52,6 @@ fn made_key(path: &str, recipient: &str) -> String {
     format!("{path}\u{0}{recipient}")
 }
 
-/// The record as it is now (no lock: for deciding what to try; every change
-/// goes through [`with_state`]).
 fn load_state(ctx: &Ctx) -> State {
     VPath::new(STATE_FILE)
         .ok()
@@ -98,10 +60,6 @@ fn load_state(ctx: &Ctx) -> State {
         .unwrap_or_default()
 }
 
-/// Change the record: under an exclusive lock of this clone's record (held
-/// for no network call), read it afresh, let `f` apply this command's own
-/// change to what is there now, and write it back (atomically). `f` never
-/// re-inserts an entry another command removed, nor an older version.
 fn with_state<T>(ctx: &Ctx, f: impl FnOnce(&mut State) -> T) -> Result<T> {
     let lock_path = ctx.root.join(STATE_LOCK);
     if let Some(dir) = lock_path.parent() {
@@ -123,13 +81,11 @@ fn with_state<T>(ctx: &Ctx, f: impl FnOnce(&mut State) -> T) -> Result<T> {
     Ok(out)
 }
 
-/// Does this clone take part in shares (it made or received one)? Then the
-/// background pass runs here even without a key of its own.
+/// Does this clone take part in shares (it made or received one)? Then the background pass runs here even without a key of its own.
 pub fn takes_part(ctx: &Ctx) -> bool {
     VPath::new(STATE_FILE).is_ok_and(|p| ctx.fs.exists(&p).unwrap_or(false))
 }
 
-/// The client of this clone's server, and who this device is there.
 fn client(ctx: &Ctx) -> Result<(Client, String)> {
     let (client, _) = crate::hub_cmd::client_for(ctx, "origin")?;
     let me = hub::signed_in_servers()?
@@ -140,8 +96,6 @@ fn client(ctx: &Ctx) -> Result<(Client, String)> {
     Ok((client, me))
 }
 
-/// The project this clone's device trusts the key rings of (BUG-845): what
-/// every share is bound to.
 fn project_id(ctx: &Ctx) -> Result<String> {
     ctx.repo.keys().project_id().filter(|_| ctx.repo.keys().anchor().is_some_and(|a| !a.is_empty())).ok_or_else(|| {
         anyhow!(
@@ -151,25 +105,20 @@ fn project_id(ctx: &Ctx) -> Result<String> {
     })
 }
 
-/// A recipient's devices: those a share may be sealed for (member id, full
-/// identity), and the fingerprints of the listed ones nothing confirms.
 type Recipient = (Vec<(String, String)>, Vec<String>);
 
 fn recipient_devices(ctx: &Ctx, client: &Client, person: &str, confirm: &[String]) -> Result<Recipient> {
-    let rings = local_states(ctx);
     let pd = person_devices(ctx, client, &[person.to_string()], confirm)?.pop().ok_or_else(|| anyhow!("no devices"))?;
+    let rings = local_states(ctx);
     let mut ok = Vec::new();
     for (id, how) in &pd.confirmed {
         let Ok(p) = parse_public_identity(id) else { continue };
         let member = p.member_id();
-        // A device a ring took the key from keeps its person's old vouch: it
-        // counts again only if a ring holds it now, or the sharer compared
-        // its fingerprint in this command.
         let revoked = rings.iter().any(|st| {
             !st.members.contains_key(&member)
                 && (st.ever_members.contains(&member) || p.signing_hex().is_some_and(|k| st.ever_signers.contains_key(&k)))
         });
-        if revoked && !matches!(how, How::Ring | How::Fingerprint) {
+        if revoked && !matches!(how, How::Ring(_) | How::Fingerprint) {
             continue;
         }
         ok.push((member, id.clone()));
@@ -184,7 +133,6 @@ fn recipient_devices(ctx: &Ctx, client: &Client, person: &str, confirm: &[String
     Ok((ok, unconfirmed))
 }
 
-/// The share of `path` with `recipient` on the server, if any.
 fn find<'a>(shares: &'a [ShareInfo], me: &str, path: &str, recipient: &str) -> Option<&'a ShareInfo> {
     shares.iter().find(|s| s.sharer == me && s.path == path && s.recipient == recipient)
 }
@@ -251,8 +199,6 @@ pub fn share(ctx: &mut Ctx, path: &str, with: &str, confirm: &[String], json: bo
             Err(why) => bail!("the share kept changing on the server: {why}"),
         }
     }
-    // This clone is now the share's source (any other clone of the person's
-    // sees the version move on and stops).
     let id = veil_core::secret_share::share_id(&project, vp.as_str(), &me, with);
     with_state(ctx, |st| {
         let m = st.made.entry(made_key(vp.as_str(), with)).or_insert(Made { id, version });
@@ -313,8 +259,6 @@ fn print_unconfirmed(person: &str, path: &str, fps: &[String]) {
 pub fn unshare(ctx: &mut Ctx, path: &str, from: &str, json: bool) -> Result<()> {
     let (client, _) = client(ctx)?;
     let vp = ctx.repo_path(path)?;
-    // Forgotten here first: whatever the server says later, this clone never
-    // seals another version of it (BUG-1060).
     with_state(ctx, |st| st.made.remove(&made_key(vp.as_str(), from)))?;
     let info = client.remove_share(vp.as_str(), from)?;
     ctx.repo.record_outside_view(
@@ -361,12 +305,17 @@ struct ShareItem {
     paused: Option<String>,
 }
 
-/// `vl secret shares`: the shares you make and receive (admins: every
-/// share of the project), never their content. Delivers what is new for you
-/// first.
+/// `vl secret shares`: the shares you make and receive (admins: every share of the project), never their content. Delivers what is new for you first.
 pub fn list(ctx: &mut Ctx, json: bool) -> Result<()> {
     let (client, me) = client(ctx)?;
     let shares = client.shares()?;
+    if shares.iter().any(|s| s.recipient == me && s.active) {
+        if let Ok(server_rings) = client.rings() {
+            for w in crate::hub_keys::merge_server_rings(ctx.repo.keys(), &client.url, server_rings)? {
+                warn_untrusted(&w);
+            }
+        }
+    }
     let notes = receive(ctx, &me, &shares);
     let items: Vec<ShareItem> = shares
         .into_iter()
@@ -427,22 +376,23 @@ pub fn after_pull(ctx: &mut Ctx, client: &Client) {
     }
 }
 
-/// The background pass (`vl share-keys`): keep the shares this clone made
-/// sealed for their recipients' current confirmed devices, then deliver
-/// what is new for this device. What it did, one line each.
+/// The background pass (`vl share-keys`): keep the shares this clone made sealed for their recipients' current confirmed devices, then deliver what is new for this device. What it did, one line each.
 pub fn pass(ctx: &mut Ctx, client: &Client) -> Result<Vec<String>> {
     let Some(me) = hub::signed_in_servers()?.into_iter().find(|(a, _)| *a == client.url.authority).map(|(_, p)| p) else {
         return Ok(vec![]);
     };
-    // The record before the listing: a listing is then never older than
-    // the entries it is judged against. Read the other way round, an unshare
-    // and a new share of the same file between the two reads made a stale
-    // "ended" look like the end of the new share, which was then forgotten.
     let made = load_state(ctx).made;
     let shares = client.shares()?;
     let mut out = Vec::new();
     if !made.is_empty() {
         out.extend(rewrap(ctx, client, &me, made, &shares)?);
+    }
+    if shares.iter().any(|s| s.recipient == me && s.active) {
+        if let Ok(server_rings) = client.rings() {
+            for w in crate::hub_keys::merge_server_rings(ctx.repo.keys(), &client.url, server_rings)? {
+                warn_untrusted(&w);
+            }
+        }
     }
     out.extend(receive(ctx, &me, &shares));
     if !shares.is_empty() && !takes_part(ctx) {
@@ -451,14 +401,6 @@ pub fn pass(ctx: &mut Ctx, client: &Client) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// For each share **this clone made** (its own record, never the server's
-/// listing: BUG-1060, BUG-1063) whose recipient's confirmed devices are
-/// not the ones its last version is sealed for, seal **that same content**
-/// again for them. The content comes from the sharer's own last version
-/// (this device is sealed for it), never from the working copy: a new
-/// content goes out only with `vl secret share`. A share the server lists
-/// as ended, paused or shared again elsewhere is forgotten here: only a new
-/// `vl secret share` starts it again.
 fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, Made>, shares: &[ShareInfo]) -> Result<Vec<String>> {
     let identity = load_identity()?;
     let project = project_id(ctx)?;
@@ -467,8 +409,6 @@ fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, M
         let Some((path, recipient)) = key.split_once('\u{0}') else { continue };
         let label = format!("share of {path} with {recipient}");
         let Some(s) = shares.iter().find(|s| s.sharer == me && s.path == path && s.recipient == recipient) else { continue };
-        // A listing older than what this clone recorded says nothing about
-        // it (a lying server, or a race): never acted on.
         if s.version < made.version {
             continue;
         }
@@ -478,8 +418,6 @@ fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, M
                 (None, Some(p)) => format!("paused ({p})"),
                 _ => "shared again from elsewhere".to_string(),
             };
-            // Forgotten only as it was seen: a newer version recorded since
-            // (a `vl secret share` meanwhile) stays.
             let gone = with_state(ctx, |st| match st.made.get(&key) {
                 Some(m) if m.version == made.version => st.made.remove(&key).is_some(),
                 _ => false,
@@ -489,8 +427,6 @@ fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, M
             }
             continue;
         }
-        // This clone's last version, as the server holds it: signed by this
-        // device, at the version recorded here, for this share.
         let Some(rec) = s.record.as_ref().filter(|r| r.version == made.version && r.signer == identity.verifying_hex()) else { continue };
         let ours = rec.sharer == me && rec.recipient == recipient && rec.path == path && rec.project == project;
         if rec.verify().is_err() || !ours || veil_core::secret_share::share_id(&project, path, me, recipient) != made.id {
@@ -517,15 +453,11 @@ fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, M
         };
         let ids: Vec<String> = want.into_iter().collect();
         let record = ShareRecord::seal(&identity, &target, veil_core::now_millis(), &content, &ids)?;
-        // Built on this clone's last version; if the share moved on the
-        // server refuses it, and the next pass decides again.
         if let Ok(()) = client.put_share(&SharePut {
             expect: made.version,
             reshare: false,
             record,
         })? {
-            // Recorded only if the share is still this clone's at the version
-            // it was built on (an unshare or a share meanwhile wins).
             with_state(ctx, |st| {
                 if let Some(m) = st.made.get_mut(&key).filter(|m| m.version == made.version) {
                     m.version += 1;
@@ -537,11 +469,6 @@ fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, M
     Ok(out)
 }
 
-/// Is `path` a secret file this device may share or receive? A shared
-/// secret by its name (`.env`, `.env.*`, `.envrc`, Terraform state), or one
-/// the working copy's `.veilpolicy` seals. Only admins' clones hold the
-/// root `.veilpolicy`; the server checks every share against the project's
-/// accepted one. Never a personal key.
 fn secret_path(ctx: &Ctx, path: &str) -> std::result::Result<VPath, String> {
     let named = shareable(&Policy::parse(SYNCED_SECRETS_POLICY), path);
     if named.is_ok() {
@@ -553,23 +480,15 @@ fn secret_path(ctx: &Ctx, path: &str) -> std::result::Result<VPath, String> {
     }
 }
 
-/// Would this device record `path` (seal it and sync it to everyone who may
-/// see its folder) if it were in the working copy? A received copy is
-/// written only where it stays on the device. In doubt, yes.
 fn would_record(ctx: &Ctx, policy: Option<&Policy>, path: &VPath) -> bool {
     let Some(policy) = policy else { return true };
     match policy.classify(path, false).tier {
-        // Classification names the access line's scope (`rule-…`), or
-        // `rule` itself where no line decides: the admins' `team`.
         Tier::Cloaked(s) => ctx.repo.keys().is_member(if s == RULE_SCOPE { DEFAULT_SCOPE } else { &s }),
         Tier::Isolated | Tier::Ignored => false,
         Tier::Public => true,
     }
 }
 
-/// Deliver the active shares for `me` this device can open and has not
-/// written yet. Never writes over a file the person changed. What it did
-/// or why not, one line each.
 fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
     let mine: Vec<&ShareInfo> = shares.iter().filter(|s| s.recipient == me && s.active).collect();
     if mine.is_empty() {
@@ -586,8 +505,6 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
     let rings = local_states(ctx);
     let policy = ctx.repo.effective_policy(&*ctx.fs).ok();
     let only = ctx.repo.config().remotes.get("origin").and_then(|r| r.only.clone());
-    // Decided on the record as it is now; recorded under the lock, keeping
-    // only what moves forward (BUG-1066).
     let state = load_state(ctx);
     let mut seen_now: Vec<(String, u64)> = Vec::new();
     let mut written: Vec<(String, ShareRecord)> = Vec::new();
@@ -595,8 +512,6 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
     for s in mine {
         let Some(rec) = &s.record else { continue };
         let from = format!("{} from {}", rec.path, s.sharer);
-        // Every check is the record's own, against this device's key rings:
-        // the server's listing is a hint.
         let bound = rec.recipient == me && rec.sharer == s.sharer && rec.path == s.path && rec.project == project;
         if rec.verify().is_err() || !bound {
             warn_untrusted(&format!("secret share {from}: refused, it is not a valid share for you in this project"));
@@ -617,8 +532,6 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
         if last.as_ref() == Some(rec) {
             continue;
         }
-        // Older than a genuine version seen here (written or not), or
-        // another record of the version written: refused.
         let seen = state.seen.get(&key).copied().unwrap_or(0).max(last.as_ref().map_or(0, |l| l.version));
         if rec.version < seen || last.as_ref().is_some_and(|l| l.version >= rec.version) {
             warn_untrusted(&format!("secret share {from}: refused version {}, older than the one received", rec.version));
@@ -645,10 +558,6 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
                 continue;
             }
         };
-        // What is at the path, from its own directory entry (BUG-1062): only
-        // nothing at all, or a regular file, is ever considered; a link, a
-        // folder or a special file is the person's, and so is a file that
-        // cannot be read.
         let current = match std::fs::symlink_metadata(ctx.root.join(vp.as_str())) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Ok(m) if m.file_type().is_file() => match ctx.fs.read_opt(&vp) {
@@ -714,12 +623,7 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
     out
 }
 
-/// Before a snapshot records this working copy: move every copy of a
-/// received share that this device would now record (it holds the key of
-/// the file's folder since, an admin's say) out of the working copy, into
-/// `.veil/local/secret-shares-held/`, so it never enters history for
-/// everyone in the folder. A file the project itself tracks there is left
-/// alone. Cheap when the clone received nothing.
+/// Before a snapshot records this working copy: move every copy of a received share that this device would now record (it holds the key of the file's folder since, an admin's say) out of the working copy, into `.veil/local/secret-shares-held/`, so it never enters history for everyone in the folder. A file the project itself tracks there is left alone. Cheap when the clone received nothing.
 pub fn hold_back_received(ctx: &Ctx) {
     if !takes_part(ctx) {
         return;
@@ -742,9 +646,6 @@ pub fn hold_back_received(ctx: &Ctx) {
         if tracked {
             continue;
         }
-        // A new name each time, never over a copy held before (BUG-1067);
-        // and the path is no longer "received": what the person puts there
-        // later is theirs to record.
         let id = veil_core::secret_share::share_id(&rec.project, &rec.path, &rec.sharer, &rec.recipient);
         let mut held = String::new();
         let moved = (|| -> Result<()> {

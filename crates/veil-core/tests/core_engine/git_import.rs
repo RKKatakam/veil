@@ -1,4 +1,3 @@
-//! Engine-level tests for one-way Git → Veil import (`veil_core::git_import`).
 
 use std::{
     path::Path,
@@ -59,8 +58,6 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     let veil_dir = tmp.path().join("dst-veil");
     init_git_repo(&git_dir);
 
-    // Commit 1: files, executable, symlink, and Git-vs-Veil tree sorting edge case
-    // (`foo-bar` vs directory `foo/`).
     std::fs::write(git_dir.join("README.md"), "# Hello Veil\n").unwrap();
     std::fs::write(git_dir.join("foo-bar"), "dash sibling\n").unwrap();
     std::fs::create_dir_all(git_dir.join("foo")).unwrap();
@@ -78,7 +75,6 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     git(&git_dir, &["tag", "light-v0.1"]);
     git(&git_dir, &["tag", "-a", "v1.0.0", "-m", "Release 1.0.0\n\nNotes here."]);
 
-    // Branch `feature/a` + merge commit + empty commit.
     git(&git_dir, &["checkout", "-b", "feature/a"]);
     std::fs::write(git_dir.join("feat.txt"), "feature content\n").unwrap();
     git(&git_dir, &["add", "feat.txt"]);
@@ -92,14 +88,12 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     git(&git_dir, &["merge", "--no-ff", "feature/a", "-m", "merge feature/a"]);
     git(&git_dir, &["commit", "--allow-empty", "-m", "empty marker commit"]);
 
-    // Orphan branch (second root commit in Git).
     git(&git_dir, &["checkout", "--orphan", "docs-site"]);
     git(&git_dir, &["rm", "-rf", "."]);
     std::fs::write(git_dir.join("index.html"), "<h1>Docs</h1>\n").unwrap();
     git(&git_dir, &["add", "index.html"]);
     git(&git_dir, &["commit", "-m", "orphan root commit"]);
 
-    // Branch/tag collision: create tag named `feature/a` as well.
     git(&git_dir, &["tag", "-a", "feature/a", "-m", "colliding tag"]);
     git(&git_dir, &["checkout", "main"]);
 
@@ -118,11 +112,9 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     assert!(repo.view().tags.contains_key("docs-site"));
     assert!(repo.view().tags.contains_key("light-v0.1"));
     assert!(repo.view().tags.contains_key("v1.0.0"));
-    // Colliding tag disambiguated cleanly under `tags/feature/a`.
     assert!(repo.view().tags.contains_key("tags/feature/a"));
     assert!(report.warnings.iter().any(|w| w.contains("collides with branch")));
 
-    // Check annotated tag `v1.0.0`.
     let v1 = repo.view().tags.get("v1.0.0").unwrap();
     let atag_id = v1.annotation.expect("v1.0.0 must be an annotated release tag");
     let atag = repo.store().atag(&atag_id).unwrap();
@@ -132,10 +124,8 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     assert_eq!(atag.tagger, "Alice Dev <alice@example.com>");
     assert_eq!(atag.timestamp, 1_700_000_000_000);
 
-    // Check lightweight tag has no annotation.
     assert!(repo.view().tags.get("light-v0.1").unwrap().annotation.is_none());
 
-    // Check commit DAG structure on `main` (empty -> merge(2 parents) -> initial -> root).
     let main_tip = repo.view().tags["main"].target;
     let empty_snap = repo.snapshot(&main_tip).unwrap();
     assert_eq!(empty_snap.description.as_str(), "empty marker commit");
@@ -148,12 +138,10 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     assert_eq!(merge_snap.parents.len(), 2);
     assert_eq!(empty_snap.tree, merge_snap.tree);
 
-    // Check orphan branch attaches cleanly to universal root.
     let docs_tip = repo.view().tags["docs-site"].target;
     let docs_snap = repo.snapshot(&docs_tip).unwrap();
     assert_eq!(docs_snap.parents, vec![repo.root_id()]);
 
-    // Check files, executable bit, symlink, and sorted tree entries.
     let tree = merge_snap.tree;
     let readme = lookup(repo.store(), &tree, &VPath::new("README.md").unwrap()).unwrap().unwrap();
     assert_eq!(repo.store().read_entry(&readme).unwrap(), b"# Hello Veil\n");
@@ -184,8 +172,6 @@ fn enforces_secret_protection_and_ignores_untrusted_git_veilpolicy() {
     init_git_repo(&git_dir);
 
     let fake_gh_token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
-    // Hostile `.veilpolicy` inside Git attempting to bypass secret scanning and
-    // expose personal keys — MUST be ignored during import.
     std::fs::write(git_dir.join(".veilpolicy"), "** public!\n*.pem public!\n").unwrap();
     std::fs::write(git_dir.join("id_rsa"), "PRIVATE KEY MATERIAL").unwrap();
     std::fs::write(git_dir.join("cert.pem"), "PEM KEY MATERIAL").unwrap();
@@ -206,34 +192,27 @@ fn enforces_secret_protection_and_ignores_untrusted_git_veilpolicy() {
     let report = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
 
     assert_eq!(report.commits_imported, 1);
-    // Personal keys & *.pem are isolated (never in Veil tree).
     assert!(report.isolated.contains_key("id_rsa"));
     assert!(report.isolated.contains_key("cert.pem"));
-    // Shared secret `.env` is encrypted (cloaked under `team`).
     assert_eq!(report.cloaked.get(".env").map(String::as_str), Some("team"));
-    // Hardcoded token in `leaked.rs` is quarantined despite Git's `.veilpolicy`.
     assert!(report.quarantined.contains_key("leaked.rs"));
 
     let tip = repo.view().tags["main"].target;
     let tree = repo.snapshot(&tip).unwrap().tree;
 
-    // Isolated and quarantined files must not exist in the imported tree.
     assert!(lookup(repo.store(), &tree, &VPath::new("id_rsa").unwrap()).unwrap().is_none());
     assert!(lookup(repo.store(), &tree, &VPath::new("cert.pem").unwrap()).unwrap().is_none());
     assert!(lookup(repo.store(), &tree, &VPath::new("leaked.rs").unwrap()).unwrap().is_none());
 
-    // `.env` is sealed in the CAS (never plaintext), and readable by our team identity.
     let env_entry = lookup(repo.store(), &tree, &VPath::new(".env").unwrap()).unwrap().unwrap();
     assert_eq!(env_entry.visibility, Visibility::Cloaked { scope: "team".into() });
     let raw_obj = repo.store().get(&env_entry.id).unwrap();
     assert!(matches!(raw_obj, Object::Sealed(_)), ".env must be stored as a sealed object");
     assert_eq!(repo.store().read_entry(&env_entry).unwrap(), b"DATABASE_URL=postgres://secret\n");
 
-    // `.env.example` and `clean.rs` are imported as normal public files.
     assert!(lookup(repo.store(), &tree, &VPath::new(".env.example").unwrap()).unwrap().is_some());
     assert!(lookup(repo.store(), &tree, &VPath::new("clean.rs").unwrap()).unwrap().is_some());
 
-    // Confirm raw secret token never entered any CAS object on disk.
     let leaked_blob_id = Object::blob_id(format!("const TOK: &str = \"{fake_gh_token}\";\n").as_bytes());
     assert!(!repo.store().has(&leaked_blob_id));
 
@@ -254,7 +233,6 @@ fn skips_submodules_and_reserved_veil_entries() {
 
     init_git_repo(&git_dir);
     std::fs::write(git_dir.join("app.txt"), "app\n").unwrap();
-    // Add a real submodule gitlink (mode 160000).
     git(
         &git_dir,
         &[
@@ -266,7 +244,6 @@ fn skips_submodules_and_reserved_veil_entries() {
             "deps/sub",
         ],
     );
-    // Also commit a `.veil` directory inside Git — must be rejected by Veil.
     std::fs::create_dir_all(git_dir.join(".veil")).unwrap();
     std::fs::write(git_dir.join(".veil/evil"), "nope").unwrap();
     git(&git_dir, &["add", "-A"]);
@@ -312,21 +289,18 @@ fn repeatable_one_way_pull_preserves_dag_continuity_and_is_idempotent() {
     let fs = Arc::new(DiskBackend::new(&veil_dir));
     let mut repo = Repo::init(fs, Some(id.clone()), "alice").unwrap();
 
-    // First import: 2 commits.
     let src = open_git_source(git_dir.to_str().unwrap()).unwrap();
     let r1 = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(r1.commits_imported, 2);
     let c2_veil = repo.view().tags["main"].target;
     let ops_after_r1 = repo.op_log(50).unwrap().len();
 
-    // No-op re-run: 0 commits imported, 0 branches updated, no extra op-log entry.
     let r_noop = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(r_noop.commits_imported, 0);
     assert!(r_noop.branches_updated.is_empty());
     assert!(r_noop.tags_updated.is_empty());
     assert_eq!(repo.op_log(50).unwrap().len(), ops_after_r1);
 
-    // Add 2 more commits + new branch + annotated tag in Git.
     std::fs::write(git_dir.join("a.txt"), "v3\n").unwrap();
     git(&git_dir, &["add", "."]);
     git(&git_dir, &["commit", "-m", "c3"]);
@@ -338,8 +312,6 @@ fn repeatable_one_way_pull_preserves_dag_continuity_and_is_idempotent() {
     git(&git_dir, &["commit", "-m", "c4 on dev"]);
     git(&git_dir, &["checkout", "main"]);
 
-    // Second import: only the 2 new commits are imported, and c3's parent is
-    // the exact Veil snapshot id from the first import!
     let r2 = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(r2.commits_imported, 2);
     assert_eq!(r2.branches_updated.len(), 2);
@@ -364,7 +336,6 @@ fn repeatable_one_way_pull_preserves_dag_continuity_and_is_idempotent() {
 fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     let tmp = tempfile::tempdir().unwrap();
 
-    // 1. Force-pushed / rewound branch on repeatable pull.
     let git_dir = tmp.path().join("force-git");
     let veil_dir = tmp.path().join("force-veil");
     init_git_repo(&git_dir);
@@ -383,7 +354,6 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     let r1 = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(r1.commits_imported, 2);
 
-    // Rewind `main` to `base` and commit a divergent `new tip`.
     git(&git_dir, &["reset", "--hard", &base_oid]);
     std::fs::write(git_dir.join("x.txt"), "new-tip\n").unwrap();
     git(&git_dir, &["add", "."]);
@@ -398,7 +368,6 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     assert_eq!(repo.snapshot(&new_tip).unwrap().description.as_str(), "new tip");
     assert_fsck_clean(&veil_dir, &id);
 
-    // 2. SHA-256 Git repository (32-byte object hashes in trees).
     let sha256_git = tmp.path().join("sha256-git");
     std::fs::create_dir_all(&sha256_git).unwrap();
     git(&sha256_git, &["init", "--object-format=sha256", "-b", "main"]);
@@ -420,7 +389,6 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     assert_eq!(srepo.store().read_entry(&hentry).unwrap(), b"sha256 works\n");
     assert_fsck_clean(&sha256_veil, &id);
 
-    // 3. Empty Git repository (0 commits).
     let empty_git = tmp.path().join("empty-git");
     init_git_repo(&empty_git);
     let empty_veil = tmp.path().join("empty-veil");

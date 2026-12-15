@@ -1,39 +1,4 @@
-//! PRs and review (milestone S21; `docs/HUB.md` §13.24; phase-4 design
-//! §4.9). PRs, their titles, bodies, threads and reviews are **plain text
-//! behind the server's permissions**, never encrypted
-//! (`docs/VISIBILITY.md`).
-//!
-//! | Route (`/v1/projects/{p}/prs…`) | |
-//! |---|---|
-//! | `GET prs?state=&q=&n=&after=` | the PRs the caller may see, newest first, with their count; `q` searches titles and bodies |
-//! | `POST prs {head, onto?, title, body?}` | a PR for the stack of changes from `onto`'s tip (the default branch) to `head` |
-//! | `GET prs/{id}` | the PR, its revisions (the caller's snapshot ids), its review gate |
-//! | `GET prs/{id}/diff?revision=&change=&stat=` | a revision's diff, or one change's: S13's diff on the caller's projected history |
-//! | `POST prs/{id}/revisions {head}` | a new revision (the author or an admin) |
-//! | `POST prs/{id}/close` | close it (the author or an admin) |
-//! | `GET|POST prs/{id}/threads`, `POST prs/{id}/threads/{t}` | threads, anchored to lines (`threads`); replies; resolve |
-//! | `POST prs/{id}/reviews {patch, verdict, body?, signature}` | a device-signed verdict on the current patch (`review`) |
-//! | `POST prs/{id}/land` | the review gate; submitting to the landing service comes with S17 |
-//!
-//! **Who sees a PR** ([`class`]): exactly the people who can read every
-//! path any of its revisions touched. For anyone else it does not exist:
-//! not in lists, counts or search, and every route answers "no such PR
-//! that you can see", the answer for an id nobody made, by the same code
-//! path. PR ids are random (`pr-` and 8 hex digits), so no gap in a
-//! sequence counts hidden PRs.
-//!
-//! **What a viewer is shown** is computed on their projected history
-//! (`docs/HUB.md` §13.4, S13's `query`): snapshot ids are theirs (a
-//! projection, or the real snapshot where it is the same), diffs are S13's
-//! diffs between them, and a change of the stack that is not in their
-//! history (it changed only an empty folder they are not shown) is left
-//! out. **Revisions are numbered per viewer:** consecutive revisions with
-//! the same base and head in their history (a rebase over changes of
-//! folders they cannot see) are one revision to them, so nothing hidden
-//! makes a revision appear; for the same reason lists are ordered by
-//! creation, and no "updated" time is shown. Everything else (title, body,
-//! risk, file count, patch, threads, reviews) is about paths they may
-//! read.
+//! PRs and review (milestone S21; `docs/HUB.md` §13.24; phase-4 design §4.9). PRs, their titles, bodies, threads and reviews are **plain text behind the server's permissions**, never encrypted (`docs/VISIBILITY.md`).
 
 pub mod class;
 pub mod embargo;
@@ -93,7 +58,6 @@ pub const MAX_THREADS: i64 = 1_000;
 pub const MAX_COMMENTS: i64 = 500;
 /// The most PRs a list page holds.
 pub const MAX_PAGE: i64 = 200;
-/// How long the work of one PR request may take.
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn no_pr() -> Error {
@@ -117,9 +81,7 @@ pub struct PrRow {
     pub land_at_release: bool,
 }
 
-/// One revision's row. `risk` and `reasons` are the revision's files rated
-/// under the rules whose key is `rules_key` ([`Review::risk_key`]): a cache,
-/// which `rated` brings to the rules in force (BUG-1424).
+/// One revision's row. `risk` and `reasons` are the revision's files rated under the rules whose key is `rules_key` ([`Review::risk_key`]): a cache, which `rated` brings to the rules in force (BUG-1424).
 #[derive(Clone, Debug)]
 pub struct RevRow {
     pub n: i32,
@@ -139,14 +101,11 @@ fn hex_id(s: &str) -> Result<ObjectId> {
     ObjectId::from_hex(s).map_err(|e| Error::Other(anyhow::anyhow!("a stored id: {e}")))
 }
 
-/// The caller's view of the project.
 async fn open(hub: &Hub, project: &str, caller: &Caller) -> Result<Ask> {
     Ask::open(hub, project, caller).await
 }
 
-/// The PR `id` if the caller may see it; otherwise, and for an id nobody
-/// made, "no such PR" (one statement either way). Every PR's class is
-/// computed under the current access lines first.
+/// The PR `id` if the caller may see it; otherwise, and for an id nobody made, "no such PR" (one statement either way). Every PR's class is computed under the current access lines first.
 pub async fn visible(hub: &Hub, ask: &Ask, id: &str) -> Result<PrRow> {
     class::reclassify(hub, &ask.project).await?;
     if !valid_pr_id(id) {
@@ -201,7 +160,6 @@ pub async fn visible(hub: &Hub, ask: &Ask, id: &str) -> Result<PrRow> {
     })
 }
 
-/// The PR's revisions, with their risk as last rated (see [`rated`]).
 async fn revisions(hub: &Hub, project: i64, pr: &str) -> Result<Vec<RevRow>> {
     type Row = (i32, String, String, String, String, String, String, String, i32, i64, i64);
     let rows: Vec<Row> = sqlx::query_as(
@@ -230,12 +188,6 @@ async fn revisions(hub: &Hub, project: i64, pr: &str) -> Result<Vec<RevRow>> {
         .collect()
 }
 
-/// Rate revisions `which` of `pr` (each with the key its stored class was
-/// rated under) under `rules`, the rules in force (BUG-1424): the files of
-/// every revision whose key differs are read and classified again, and
-/// the cache is replaced (only while it still holds what was read: two
-/// raters under different rules never overwrite each other's newer
-/// rating). Answers, per revision in `which`, the risk and its reasons.
 async fn rate(hub: &Hub, project: i64, pr: &str, which: &[(i32, String, Vec<String>, String)], rules: &Review) -> Result<Vec<(Risk, Vec<String>)>> {
     let key = rules.risk_key();
     let stale: Vec<i32> = which.iter().filter(|(_, _, _, k)| *k != key).map(|(n, ..)| *n).collect();
@@ -269,7 +221,6 @@ async fn rate(hub: &Hub, project: i64, pr: &str, which: &[(i32, String, Vec<Stri
         .collect())
 }
 
-/// The PR's revisions, every one rated under `rules` (the rules in force).
 async fn rated(hub: &Hub, project: i64, pr: &str, rules: &Review) -> Result<Vec<RevRow>> {
     let mut revs = revisions(hub, project, pr).await?;
     let which: Vec<_> = revs.iter().map(|r| (r.n, r.risk.clone(), r.reasons.clone(), r.rules_key.clone())).collect();
@@ -281,10 +232,7 @@ async fn rated(hub: &Hub, project: i64, pr: &str, rules: &Review) -> Result<Vec<
     Ok(revs)
 }
 
-/// The review gate of `pr` now: the rules in force on the default branch,
-/// its revisions rated under them, and the gate of the current one. The
-/// one function every answer about readiness goes through, and S17's
-/// landing will (BUG-1424).
+/// The review gate of `pr` now: the rules in force on the default branch, its revisions rated under them, and the gate of the current one. The one function every answer about readiness goes through, and S17's landing will (BUG-1424).
 pub async fn gate(hub: &Arc<Hub>, ask: &Ask, pr: &PrRow) -> Result<(Vec<RevRow>, review::Gate)> {
     let rules = rules(hub, ask).await?;
     let revs = rated(hub, ask.project.id, &pr.id, &rules).await?;
@@ -300,8 +248,6 @@ async fn names(hub: &Hub, ids: &[i64]) -> Result<HashMap<i64, String>> {
     Ok(rows.into_iter().collect())
 }
 
-
-/// The real tip of `branch`, if it exists and is not a hidden embargo line.
 async fn tip(hub: &Hub, project: i64, branch: &str) -> Result<Option<ObjectId>> {
     let t: Option<String> = sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL")
         .bind(project)
@@ -311,14 +257,11 @@ async fn tip(hub: &Hub, project: i64, branch: &str) -> Result<Option<ObjectId>> 
     t.map(|t| hex_id(&t)).transpose()
 }
 
-/// The review rules of the default branch's tip.
 async fn rules(hub: &Arc<Hub>, ask: &Ask) -> Result<Review> {
     state::rules_in_force(hub, &ask.project, &ask.project.default_branch).await
 }
 
-/// The review rules in force at the tip of `default_branch`: the state
-/// recorded at the last landing (`state`, BUG-1279), brought up to the tip
-/// if the branch moved without a landing.
+/// The review rules in force at the tip of `default_branch`: the state recorded at the last landing (`state`, BUG-1279), brought up to the tip if the branch moved without a landing.
 pub async fn rules_of_project(hub: &Arc<Hub>, project: i64, default_branch: &str) -> Result<Review> {
     let name: Option<String> = sqlx::query_scalar("SELECT name FROM projects WHERE id = $1").bind(project).fetch_optional(&hub.db).await?;
     let Some(name) = name else { return Ok(Review::default()) };
@@ -326,10 +269,7 @@ pub async fn rules_of_project(hub: &Arc<Hub>, project: i64, default_branch: &str
     state::rules_in_force(hub, &p, default_branch).await
 }
 
-/// After a landing that moved `branches` of `project` (the derive workers):
-/// a landing records its rules state in its own transaction
-/// (`state::record_landing`); this only brings up a record that is behind
-/// the tip (a move that recorded nothing).
+/// After a landing that moved `branches` of `project` (the derive workers): a landing records its rules state in its own transaction (`state::record_landing`); this only brings up a record that is behind the tip (a move that recorded nothing).
 pub async fn landed(hub: &Arc<Hub>, project: i64, branches: &[String]) -> Result<()> {
     let default: Option<String> = sqlx::query_scalar("SELECT default_branch FROM projects WHERE id = $1").bind(project).fetch_optional(&hub.db).await?;
     match default {
@@ -338,10 +278,7 @@ pub async fn landed(hub: &Arc<Hub>, project: i64, branches: &[String]) -> Result
     }
 }
 
-/// Mark `pr` landed at `revision`, where it is open at that revision and no
-/// embargo holds it (an embargo's release marks its own PRs): in the
-/// transaction that lands it (the landing batch's, BUG-1924) or that finds
-/// its changes on the target already. Whether it was marked here.
+/// Mark `pr` landed at `revision`, where it is open at that revision and no embargo holds it (an embargo's release marks its own PRs): in the transaction that lands it (the landing batch's, BUG-1924) or that finds its changes on the target already. Whether it was marked here.
 pub(crate) async fn mark_landed(c: &mut sqlx::PgConnection, project: i64, pr: &str, revision: i32, now: i64) -> Result<bool> {
     let n = sqlx::query(
         "UPDATE prs SET state = 'landed', updated_at = $1 WHERE project_id = $2 AND id = $3 AND state = 'open' AND revision = $4 AND embargo = ''",
@@ -356,11 +293,7 @@ pub(crate) async fn mark_landed(c: &mut sqlx::PgConnection, project: i64, pr: &s
     Ok(n > 0)
 }
 
-/// The landing service's hook for a landed entry of a PR (BUG-1924), after
-/// the batch that marked it committed, whether or not the request that
-/// queued it still waits: the event (when that batch `marked` it), and its
-/// source branch deleted (BUG-1885). Best effort: a branch it leaves is
-/// deleted by anyone who may write.
+/// The landing service's hook for a landed entry of a PR (BUG-1924), after the batch that marked it committed, whether or not the request that queued it still waits: the event (when that batch `marked` it), and its source branch deleted (BUG-1885). Best effort: a branch it leaves is deleted by anyone who may write.
 pub(crate) async fn pr_landed(hub: &Arc<Hub>, project: i64, pr: &str, revision: i32, actor: i64, marked: bool) {
     if marked {
         crate::events::emit_pr(hub, project, pr, "pr.landed").await;
@@ -384,8 +317,6 @@ fn admin() -> Viewer {
     }
 }
 
-/// Compute the revision of `head` (real) onto `onto` (real), on the real
-/// history.
 async fn compute(hub: &Arc<Hub>, ask: &Ask, head: ObjectId, onto: ObjectId) -> Result<Computed> {
     let deadline = Instant::now() + DEADLINE;
     ensure(hub, &ask.project, &admin(), &[head, onto], Some(deadline)).await?;
@@ -396,17 +327,11 @@ async fn compute(hub: &Arc<Hub>, ask: &Ask, head: ObjectId, onto: ObjectId) -> R
     })
     .await;
     match r {
-        // The stack's refusals name its changes and count its paths, as the
-        // server has them: only admins (who see all of it) are told which;
-        // anyone else gets the one refusal `readable_by` gives.
         Err(Error::Api { code: "bad_request", message, .. }) if !ask.viewer.admin && !message.starts_with(revision::NOTHING_TO_REVIEW) => Err(not_a_pr()),
         r => r,
     }
 }
 
-/// The one refusal of a stack to anyone but an admin (whatever the reason:
-/// a merge, a change twice, too many changes or paths, a path they cannot
-/// see), so a refusal says nothing of the part they cannot see.
 fn not_a_pr() -> Error {
     Error::forbidden(format!(
         "this cannot be a PR of yours: a PR is a stack of at most {} changes with one parent each, touching at most {} paths, \
@@ -420,7 +345,6 @@ fn signed_in(caller: &Caller) -> Result<&crate::auth::Person> {
     caller.not_runner()
 }
 
-/// Writes need a person of the project (and never a CI runner session, S19).
 fn participant(ask: &Ask, caller: &Caller) -> Result<i64> {
     let p = caller.not_runner()?;
     if !ask.project.participant(&ask.viewer) {
@@ -448,10 +372,6 @@ fn check_title(t: &str) -> Result<String> {
     Ok(t.to_string())
 }
 
-/// The touched paths must all be readable by whoever makes the revision:
-/// otherwise they could not see their own PR. Like a push's merge across
-/// hidden folders (`docs/HUB.md` §13.4), this says only that the stack, as
-/// the server has it, holds something they cannot see.
 fn readable_by(ask: &Ask, touched: &BTreeSet<String>) -> Result<()> {
     let lines = class::lines_of(&ask.project.policy, touched.iter().map(String::as_str));
     if !class::satisfies(&ask.project.view(&ask.viewer), &lines, "") {
@@ -464,7 +384,6 @@ fn random_id() -> String {
     format!("pr-{}", hex::encode(veil_core::crypto::random_bytes::<4>()))
 }
 
-/// Write a new revision's rows (and the PR's paths and class) in `c`.
 async fn write_revision(c: &mut sqlx::PgConnection, project: i64, pr: &str, n: i32, r: &Computed, by: i64, at: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO pr_revisions (project_id, pr, n, base, head, changes, patch, files, risk, reasons, rules_key, files_count, pushed_by, at) \
@@ -496,9 +415,6 @@ async fn write_revision(c: &mut sqlx::PgConnection, project: i64, pr: &str, n: i
     Ok(())
 }
 
-// ---- answers ------------------------------------------------------------------
-
-/// The viewer's ids of `reals` (their projections), in one fill.
 async fn projected(hub: &Arc<Hub>, ask: &Ask, embargo: &str, reals: &[ObjectId]) -> Result<HashMap<ObjectId, ObjectId>> {
     if !embargo.is_empty() {
         return embargo::projected(hub, ask, embargo, reals).await;
@@ -507,9 +423,6 @@ async fn projected(hub: &Arc<Hub>, ask: &Ask, embargo: &str, reals: &[ObjectId])
     Ok(reals.iter().copied().zip(ps).collect())
 }
 
-/// A revision's changes as the viewer is shown them: each in their history,
-/// with their snapshot id (a change their history has no version of is
-/// left out).
 fn changes_json(r: &RevRow, p: &HashMap<ObjectId, ObjectId>) -> Vec<Value> {
     r.changes
         .iter()
@@ -518,9 +431,6 @@ fn changes_json(r: &RevRow, p: &HashMap<ObjectId, ObjectId>) -> Vec<Value> {
         .collect()
 }
 
-/// The viewer's number of each revision (by index in `revs`): a revision
-/// whose base and head are, in their history, those of the one before is
-/// the same revision to them.
 fn viewer_numbers(revs: &[RevRow], p: &HashMap<ObjectId, ObjectId>) -> Vec<i32> {
     let mut out = Vec::with_capacity(revs.len());
     let mut n = 0;
@@ -534,7 +444,6 @@ fn viewer_numbers(revs: &[RevRow], p: &HashMap<ObjectId, ObjectId>) -> Vec<i32> 
     out
 }
 
-/// Every real snapshot the revisions name.
 fn reals_of(revs: &[RevRow]) -> Vec<ObjectId> {
     let mut reals: Vec<ObjectId> = Vec::new();
     for r in revs {
@@ -548,15 +457,11 @@ fn reals_of(revs: &[RevRow]) -> Vec<ObjectId> {
     reals
 }
 
-/// The PR's revisions, the viewer's ids of every snapshot they name, and
-/// the viewer's number of each.
-async fn viewer_revisions(hub: &Arc<Hub>, ask: &Ask, pr: &str, embargo: &str) -> Result<(Vec<RevRow>, HashMap<ObjectId, ObjectId>, HashMap<i32, i32>)> {
+pub(crate) async fn viewer_revisions(hub: &Arc<Hub>, ask: &Ask, pr: &str, embargo: &str) -> Result<(Vec<RevRow>, HashMap<ObjectId, ObjectId>, HashMap<i32, i32>)> {
     let revs = revisions(hub, ask.project.id, pr).await?;
     numbered(hub, ask, embargo, revs).await
 }
 
-/// `revs` with the viewer's ids of every snapshot they name, and the
-/// viewer's number of each.
 async fn numbered(hub: &Arc<Hub>, ask: &Ask, embargo: &str, revs: Vec<RevRow>) -> Result<(Vec<RevRow>, HashMap<ObjectId, ObjectId>, HashMap<i32, i32>)> {
     let p = projected(hub, ask, embargo, &reals_of(&revs)).await?;
     let numbers = viewer_numbers(&revs, &p);
@@ -588,8 +493,6 @@ pub async fn pr_json(hub: &Arc<Hub>, ask: &Ask, pr: &PrRow) -> Result<Value> {
         }
     }
     let checks = crate::ci::checks_for(hub, &ask.project, &ask.viewer, current_head_proj, &current_reals).await?;
-    // One entry per revision as the viewer numbers them: the first real
-    // revision of each run (the later ones are the same to them).
     let mut shown = Vec::new();
     let mut last = 0;
     for r in &revs {
@@ -636,8 +539,6 @@ pub async fn pr_json(hub: &Arc<Hub>, ask: &Ask, pr: &PrRow) -> Result<Value> {
     Ok(out)
 }
 
-// ---- operations (the routes call these; the tests call them directly) ------------
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CreatePr {
     pub head: String,
@@ -658,15 +559,12 @@ pub async fn create_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr
     check_text("the body", &body, MAX_TEXT)?;
     let onto = q.onto.unwrap_or_else(|| ask.project.default_branch.clone());
     let deadline = Instant::now() + DEADLINE;
-    // The target is a branch, named as the caller names it.
     let (onto_tip, onto_emb) = embargo::resolve_onto(hub, ask, &onto, deadline).await?;
     let (head, head_emb) = embargo::resolve_head(hub, ask, &q.head, deadline).await?;
     let pr_embargo = embargo::combine_embargo(ask, head_emb, onto_emb.clone())?;
     if land_at_release && pr_embargo.is_empty() {
         return Err(Error::bad_request("land_at_release applies only to an embargoed PR"));
     }
-    // The branch landing deletes (BUG-1885). An embargoed PR has none: its
-    // head is the embargo's line, which only the release removes.
     let source_branch = if pr_embargo.is_empty() {
         crate::branches::source_of_pr(hub, ask.project.id, &q.head, &onto, head).await?
     } else {
@@ -679,6 +577,19 @@ pub async fn create_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr
         embargo::compute(hub, ask, head, onto_tip, onto_emb.is_some(), &pr_embargo, rules).await?
     };
     readable_by(ask, &r.touched)?;
+    if land_at_release {
+        let touched: Vec<String> = r.touched.iter().cloned().collect();
+        if !review::writes_all(&ask.project, &ask.viewer, &touched) {
+            return Err(Error::forbidden(
+                "only someone who may write every file of this PR may set it to land at release",
+            ));
+        }
+        if !ask.viewer.admin
+            && r.touched.iter().any(|p| p == veil_core::policy::POLICY_FILE || p == ".veilrules")
+        {
+            return Err(Error::forbidden("only admins may land changes to .veilpolicy or .veilrules"));
+        }
+    }
     if ask.viewer.only.is_some() && r.touched.iter().any(|p| !ask.viewer.within_narrowing(p)) {
         return Err(crate::sync::agent_refusal(crate::sync::NARROWED_MOVE));
     }
@@ -776,8 +687,7 @@ pub struct ListParams {
     pub after: Option<String>,
 }
 
-/// The PRs the viewer may see, newest first by creation: only rows of
-/// classes they satisfy are read.
+/// The PRs the viewer may see, newest first by creation: only rows of classes they satisfy are read.
 pub async fn list(hub: &Arc<Hub>, ask: &Ask, q: ListParams) -> Result<Value> {
     let state = q.state.unwrap_or_else(|| "open".into());
     if !matches!(state.as_str(), "open" | "closed" | "landed" | "all") {
@@ -810,13 +720,8 @@ pub async fn list(hub: &Arc<Hub>, ask: &Ask, q: ListParams) -> Result<Value> {
     let states: Vec<String> = if state.is_empty() { vec!["open".into(), "closed".into(), "landed".into()] } else { vec![state] };
     let narrowed = ask.viewer.only.is_some();
     let only: Vec<String> = ask.viewer.only.as_deref().cloned().unwrap_or_default();
-    // Each PR's current revision's risk as last rated, with the key of the
-    // rules it was rated under: rated again under the rules in force where
-    // they differ (BUG-1424).
     type Row = (String, String, String, String, String, String, i64, i32, String, String, String, bool);
     let (rows, count): (Vec<Row>, i64) = if like.is_empty() {
-        // Newest first without sorting the classes' PRs: one ordered scan
-        // of `prs_by_class` per (class, state), at most a page each, merged.
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT p.id, p.title, pe.name, p.state, r.risk, p.target, p.created_at, p.revision, r.reasons, r.rules_key, p.embargo, p.land_at_release \
              FROM UNNEST($2::text[]) AS c(class_id) CROSS JOIN UNNEST($3::text[]) AS s(state), \
@@ -853,8 +758,6 @@ pub async fn list(hub: &Arc<Hub>, ask: &Ask, q: ListParams) -> Result<Value> {
         .await?;
         (rows, count)
     } else {
-        // A search reads every PR of the satisfied classes once: the page
-        // and the count from one scan.
         type Counted = (String, String, String, String, String, String, i64, i32, String, String, String, bool, i64);
         let rows: Vec<Counted> = sqlx::query_as(
             "SELECT p.id, p.title, pe.name, p.state, r.risk, p.target, p.created_at, p.revision, r.reasons, r.rules_key, p.embargo, p.land_at_release, p.total FROM ( \
@@ -881,7 +784,6 @@ pub async fn list(hub: &Arc<Hub>, ask: &Ask, q: ListParams) -> Result<Value> {
         .await?;
         let count = match rows.first() {
             Some(r) => r.12,
-            // An empty page (past the end) still counts every match.
             None => sqlx::query_scalar(
                 "SELECT COUNT(*) FROM prs q WHERE q.project_id = $1 AND q.class_id = ANY($2) AND q.state = ANY($3) AND (q.title ILIKE $4 OR q.body ILIKE $4) \
                  AND (NOT $5 OR NOT EXISTS (SELECT 1 FROM pr_paths pp WHERE pp.project_id = q.project_id AND pp.pr = q.id \
@@ -938,12 +840,10 @@ pub struct PrDiffParams {
     pub stat: Option<bool>,
 }
 
-/// A revision's diff (base to head), or one change's (its parent to it), as
-/// S13 computes it on the viewer's projected history.
+/// A revision's diff (base to head), or one change's (its parent to it), as S13 computes it on the viewer's projected history.
 pub async fn diff(hub: &Arc<Hub>, ask: &Ask, id: &str, q: PrDiffParams) -> Result<Value> {
     let pr = visible(hub, ask, id).await?;
     let (revs, _, vn) = viewer_revisions(hub, ask, &pr.id, &pr.embargo).await?;
-    // The viewer's number: the first real revision of that run.
     let n = q.revision.unwrap_or(vn[&pr.revision]);
     let r = revs.into_iter().find(|r| vn[&r.n] == n).ok_or_else(|| Error::not_found("no such revision of this PR"))?;
     let (from, to) = match &q.change {
@@ -969,7 +869,6 @@ pub struct RevisionRequest {
     pub head: String,
 }
 
-/// May the caller change the PR (a new revision, closing it)?
 fn owner_or_admin(ask: &Ask, me: i64, pr: &PrRow) -> Result<()> {
     if pr.author != me && !ask.viewer.admin {
         return Err(Error::forbidden("only the PR's author or an admin may do that"));
@@ -991,13 +890,11 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
     }
     let deadline = Instant::now() + DEADLINE;
     let (head, head_emb) = embargo::resolve_head(hub, ask, &q.head, deadline).await?;
-    // An embargoed PR never has a source branch to delete (BUG-1885).
     let source_branch = if pr.embargo.is_empty() {
         crate::branches::source_of_pr(hub, ask.project.id, &q.head, &pr.target, head).await?
     } else {
         None
     };
-    // The target as the caller sees it (never a withheld one), then its tip.
     let (onto, onto_emb) = embargo::resolve_onto(hub, ask, &pr.target, deadline)
         .await
         .map_err(|_| Error::conflict(format!("the target {} no longer exists", pr.target)))?;
@@ -1024,18 +921,12 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
     };
     let (revs, _, vn) = viewer_revisions(hub, ask, &pr.id, &pr.embargo).await?;
     let current = revs.iter().find(|x| x.n == pr.revision).cloned().ok_or_else(|| Error::Other(anyhow::anyhow!("the PR's revision is missing")))?;
-    // The same revision to the caller (BUG-1254): named by their number,
-    // and refused, as a revision only hidden content tells apart would be
-    // shown to them as this one anyway.
     let p = projected(hub, ask, &pr.embargo, &[current.base, current.head, r.base, r.head]).await?;
     if p[&current.head] == p[&r.head] && p[&current.base] == p[&r.base] {
         return Err(Error::bad_request(format!("that is revision {} already", vn[&pr.revision])));
     }
-    // What the PR touches is the union over every revision.
     let mut all: BTreeSet<String> = review::paths_of(hub, ask.project.id, &pr.id).await?.into_iter().collect();
     all.extend(r.touched.iter().cloned());
-    // Visibility first, then the bound (the union's size counts paths the
-    // caller may not see).
     readable_by(ask, &all)?;
     if ask.viewer.only.is_some() && all.iter().any(|p| !ask.viewer.within_narrowing(p)) {
         return Err(crate::sync::agent_refusal(crate::sync::NARROWED_MOVE));
@@ -1046,7 +937,6 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
     if all.len() > revision::MAX_PATHS {
         return Err(Error::bad_request(format!("a PR touches at most {} paths over all its revisions; open a new one", revision::MAX_PATHS)));
     }
-    // Carry every positioned anchor to the new revision.
     let threads: Vec<ThreadRow> = sqlx::query_as("SELECT id, anchor, now_at FROM pr_threads WHERE project_id = $1 AND pr = $2 AND now_at IS NOT NULL ORDER BY created_at, id")
         .bind(ask.project.id)
         .bind(&pr.id)
@@ -1073,9 +963,8 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
         Box::pin(async move {
             close_review_gate(&mut *c, project).await?;
             let class = class::put_class_for(&mut *c, project, &key, &lines, &pr_emb).await?;
-            // The compare-and-swap: two new revisions at once, one wins.
             let moved_on = sqlx::query(
-                "UPDATE prs SET revision = $1, class_id = $2, policy_key = $3, updated_at = $4, source_branch = COALESCE($9, source_branch) \
+                "UPDATE prs SET revision = $1, class_id = $2, policy_key = $3, updated_at = $4, source_branch = COALESCE($9, source_branch), land_at_release = FALSE \
                  WHERE project_id = $5 AND id = $6 AND revision = $7 AND embargo = $8 AND state = 'open'",
             )
             .bind(n)
@@ -1119,8 +1008,6 @@ pub async fn close(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str) -> Resu
     let pr = visible(hub, ask, id).await?;
     owner_or_admin(ask, me, &pr)?;
     let (project, prid, now) = (ask.project.id, pr.id.clone(), veil_core::now_millis());
-    // A closed PR's approvals count no more: the review gate, ordered
-    // against every landing batch (BUG-2111).
     let n = transaction(&hub.db, Isolation::ReadCommitted, move |c| {
         let prid = prid.clone();
         Box::pin(async move {
@@ -1141,8 +1028,6 @@ pub async fn close(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str) -> Resu
     show(hub, ask, id).await
 }
 
-// ---- threads -------------------------------------------------------------------
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NewThread {
     pub body: String,
@@ -1159,8 +1044,7 @@ fn random_short() -> String {
     hex::encode(veil_core::crypto::random_bytes::<6>())
 }
 
-/// About the most bytes of comment text one answer holds (BUG-1253); one
-/// comment is at most [`MAX_TEXT`], and an answer always holds at least one.
+/// About the most bytes of comment text one answer holds (BUG-1253); one comment is at most [`MAX_TEXT`], and an answer always holds at least one.
 pub const ANSWER_BYTES: usize = 1 << 20;
 /// Threads a listing page holds at most, and comments shown with each.
 pub const THREADS_PAGE: i64 = 100;
@@ -1168,7 +1052,6 @@ pub const COMMENTS_SHOWN: i64 = 20;
 /// Comments a thread's page holds at most.
 pub const COMMENTS_PAGE: i64 = 500;
 
-/// `"<time>:<id>"`, the cursor of threads and comments.
 fn cursor(s: Option<&str>) -> Result<(i64, String)> {
     let Some(s) = s else { return Ok((i64::MIN, String::new())) };
     let bad = || Error::bad_request("invalid cursor");
@@ -1180,10 +1063,8 @@ fn cursor(s: Option<&str>) -> Result<(i64, String)> {
 }
 
 type ThreadMeta = (String, Option<String>, Option<String>, String, i64, i64);
-/// A comment without its body: (thread, id, author, at, bytes).
 type CommentMeta = (String, String, i64, i64, i64);
 
-/// The bodies of the chosen comments (thread, id), read only once chosen.
 async fn comment_bodies(hub: &Hub, project: i64, pr: &str, chosen: &[(String, String)]) -> Result<HashMap<(String, String), String>> {
     if chosen.is_empty() {
         return Ok(HashMap::new());
@@ -1206,8 +1087,6 @@ fn comment_value(c: &CommentMeta, bodies: &HashMap<(String, String), String>, pp
     json!({ "id": c.1, "author": ppl.get(&c.2), "body": bodies.get(&(c.0.clone(), c.1.clone())), "at": c.3 })
 }
 
-/// A thread as the viewer is shown it, with `comments` (and the cursor of
-/// the rest, if any).
 fn thread_value(t: &ThreadMeta, comments: Vec<Value>, more: Option<String>, ppl: &HashMap<i64, String>, vn: &HashMap<i32, i32>) -> Value {
     let (tid, anchor, now, state, author, created_at) = t;
     let a: Option<Anchor> = anchor.as_deref().and_then(|a| serde_json::from_str(a).ok());
@@ -1233,10 +1112,7 @@ async fn people_of(hub: &Hub, ts: &[ThreadMeta], cs: &[CommentMeta]) -> Result<H
     names(hub, &people).await
 }
 
-/// A page of the PR's threads, oldest first, each with its first comments,
-/// within [`ANSWER_BYTES`] of comment text (BUG-1253): `next` names the
-/// rest of the threads, and a thread's `comments_next` the rest of its
-/// comments (`thread_json`).
+/// A page of the PR's threads, oldest first, each with its first comments, within [`ANSWER_BYTES`] of comment text (BUG-1253): `next` names the rest of the threads, and a thread's `comments_next` the rest of its comments (`thread_json`).
 pub async fn threads_json(hub: &Arc<Hub>, ask: &Ask, id: &str, after: Option<&str>) -> Result<Value> {
     let (after_at, after_id) = cursor(after)?;
     let pr = visible(hub, ask, id).await?;
@@ -1255,9 +1131,6 @@ pub async fn threads_json(hub: &Arc<Hub>, ask: &Ask, id: &str, after: Option<&st
     let more_threads = ts.len() as i64 > THREADS_PAGE;
     let ts = &ts[..ts.len().min(THREADS_PAGE as usize)];
     let ids: Vec<String> = ts.iter().map(|t| t.0.clone()).collect();
-    // Each thread's first comments and one more (to know there are more),
-    // without their bodies: the sizes decide which fit, then only those
-    // bodies are read (BUG-1258).
     let metas: Vec<CommentMeta> = sqlx::query_as(
         "SELECT t.id, c.id, c.author, c.at, c.size FROM UNNEST($3::text[]) AS t(id), \
          LATERAL (SELECT id, author, at, octet_length(body)::BIGINT AS size FROM pr_comments \
@@ -1276,7 +1149,6 @@ pub async fn threads_json(hub: &Arc<Hub>, ask: &Ask, id: &str, after: Option<&st
     for v in by_thread.values_mut() {
         v.sort_by(|a, b| (a.3, &a.1).cmp(&(b.3, &b.1)));
     }
-    // Choose within the bytes, in the answer's order.
     type Planned<'a> = (&'a ThreadMeta, Vec<&'a CommentMeta>, Option<String>);
     let mut chosen: Vec<(String, String)> = Vec::new();
     let mut plan: Vec<Planned> = Vec::new();
@@ -1312,8 +1184,7 @@ pub async fn threads_json(hub: &Arc<Hub>, ask: &Ask, id: &str, after: Option<&st
     Ok(json!({ "schema": "veil.pr.threads/2", "pr": pr.id, "revision": vn[&pr.revision], "threads": out, "next": next }))
 }
 
-/// One thread with a page of its comments from `after`, within
-/// [`ANSWER_BYTES`].
+/// One thread with a page of its comments from `after`, within [`ANSWER_BYTES`].
 pub async fn thread_json(hub: &Arc<Hub>, ask: &Ask, id: &str, thread: &str, after: Option<&str>) -> Result<Value> {
     let (after_at, after_id) = cursor(after)?;
     let pr = visible(hub, ask, id).await?;
@@ -1329,7 +1200,6 @@ pub async fn thread_json(hub: &Arc<Hub>, ask: &Ask, id: &str, thread: &str, afte
             .fetch_optional(&hub.db)
             .await?;
     let t = t.ok_or_else(|| Error::not_found("no such thread in this PR"))?;
-    // Sizes first; only the bodies that fit are read (BUG-1258).
     let cs: Vec<CommentMeta> = sqlx::query_as(
         "SELECT thread, id, author, at, octet_length(body)::BIGINT FROM pr_comments WHERE project_id = $1 AND pr = $2 AND thread = $3 \
          AND (at > $4 OR (at = $4 AND id > $5)) ORDER BY at, id LIMIT $6",
@@ -1387,8 +1257,6 @@ pub async fn new_thread(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q:
     let made = transaction(&hub.db, Isolation::ReadCommitted, move |c| {
         let (prid, body, tid, cid, anchor, at) = (prid.clone(), body.clone(), tid.clone(), cid.clone(), anchor.clone(), at.clone());
         Box::pin(async move {
-            // Bounded per PR; the lock on the PR's row orders thread
-            // creation, so the count holds.
             sqlx::query("SELECT id FROM prs WHERE project_id = $1 AND id = $2 FOR UPDATE").bind(project).bind(&prid).execute(&mut *c).await?;
             let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pr_threads WHERE project_id = $1 AND pr = $2")
                 .bind(project)
@@ -1509,8 +1377,6 @@ pub async fn update_thread(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str,
         None => Err(Error::bad_request(format!("a thread has at most {MAX_COMMENTS} comments"))),
     }
 }
-
-// ---- reviews and landing -----------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ReviewRequest {
@@ -1651,18 +1517,10 @@ pub struct StackReviewDiff {
     pub touched: BTreeSet<String>,
     pub files: Vec<rules::FileChange>,
     pub patch: String,
-    /// What "reverted twice" counts the stack's entries by (BUG-1884,
-    /// BUG-1921): each one's change id, and what its edits are whatever
-    /// change id carries them ([`edits_id`]).
+    /// What "reverted twice" counts the stack's entries by (BUG-1884, BUG-1921): each one's change id, and what its edits are whatever change id carries them ([`edits_id`]).
     pub changes: Vec<String>,
 }
 
-/// What a change's edits are, whatever change id it is given (BUG-1921):
-/// a hash of the leaves its tree differs at from its base's (each path,
-/// with the entry before and after), in a domain of its own. The same edit
-/// made again as a new change has the same one; a rebased version whose
-/// files differ has another, and is known by its change id. `None` for a
-/// change with no edits.
 fn edits_id_of(leaves: &[veil_core::hub::project::Change]) -> Option<String> {
     if leaves.is_empty() {
         return None;
@@ -1684,8 +1542,7 @@ pub fn edits_id(src: &crate::sync::Source, snapshot: ObjectId, parent: ObjectId)
     Ok(edits_id_of(&leaves))
 }
 
-/// What "reverted twice" counts the changes of a PR's revision by: their
-/// change ids and their edits ([`edits_id`]).
+/// What "reverted twice" counts the changes of a PR's revision by: their change ids and their edits ([`edits_id`]).
 pub(crate) async fn revert_identities(hub: &Arc<Hub>, project: i64, changes: &[StackChange]) -> Result<Vec<String>> {
     let stack = changes.to_vec();
     crate::sync::blocking(hub, project, move |src| {
@@ -1749,8 +1606,7 @@ pub fn stack_review_diff(src: &crate::sync::Source, stack: &[crate::landing::Ent
     })
 }
 
-/// Snapshot of the default branch's protection set and review rules prepared for
-/// a landing batch (`BUG-1880`).
+/// Snapshot of the default branch's protection set and review rules prepared for a landing batch (`BUG-1880`).
 #[derive(Clone, Debug)]
 pub struct BranchReviewContext {
     pub default_branch: String,
@@ -1826,8 +1682,7 @@ pub async fn branch_review_context(
     })
 }
 
-/// Verify inside a batch's commit transaction that the default branch's review
-/// rules have not changed since [`branch_review_context`] ran (`BUG-1880`).
+/// Verify inside a batch's commit transaction that the default branch's review rules have not changed since [`branch_review_context`] ran (`BUG-1880`).
 pub async fn rules_unchanged_in_tx(
     c: &mut sqlx::PgConnection,
     project_id: i64,
@@ -1874,25 +1729,7 @@ pub async fn rules_unchanged_in_tx(
 /// Every refusal of a landing under the review rules starts with this.
 pub const NOT_READY: &str = "not ready to land:";
 
-/// Evaluate the review rules for a landing on `c` (usable both in
-/// `Service::prepare` and inside `Service::commit`'s single transaction,
-/// `BUG-1880`), the one rule every route that lands meets (S17 + S21,
-/// `docs/HUB.md` §13.24: push, `POST …/land`, API commit with land,
-/// `POST …/prs/{id}/land`, an embargo's release): a protected branch's
-/// (`branch_protected`), and on any branch a person's approval of a change
-/// the server reverted twice (BUG-1884; the reverts as recorded:
-/// `bisect::settle_queued_reverts` comes first). On an unprotected branch
-/// with no such change there is nothing to meet.
-///
-/// A landing of a PR (`ReviewClaim::Pr`) meets that PR's gate at the revision
-/// it was submitted at. Any other: if an open PR on `branch` has the stack's
-/// patch as its current revision (and covers its paths), its gate decides;
-/// for an embargo's release (`ReviewClaim::Embargo`), a PR of that embargo
-/// may carry the approvals (BUG-1861). Otherwise the stack is rated directly
-/// under `rules` with 0 approvals.
-///
-/// Returns `Ok(Ok(matched_pr))` when ready, or `Ok(Err(message))` with the
-/// refusal message the submit route gives.
+/// Evaluate the review rules for a landing on `c` (usable both in `Service::prepare` and inside `Service::commit`'s single transaction, `BUG-1880`), the one rule every route that lands meets (S17 + S21, `docs/HUB.md` §13.24: push, `POST …/land`, API commit with land, `POST …/prs/{id}/land`, an embargo's release): a protected branch's (`branch_protected`), and on any branch a person's approval of a change the server reverted twice (BUG-1884; the reverts as recorded: `bisect::settle_queued_reverts` comes first). On an unprotected branch with no such change there is nothing to meet.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_landing_review(
     c: &mut sqlx::PgConnection,
@@ -2064,8 +1901,7 @@ pub async fn verify_landing_review(
 
 pub(crate) use self::review_gate::close_review_gate;
 
-/// One entry of a landing batch, for [`verify_landing_reviews`]: what
-/// [`verify_landing_review`] is asked of it.
+/// One entry of a landing batch, for [`verify_landing_reviews`]: what [`verify_landing_review`] is asked of it.
 pub struct LandingReview<'a> {
     pub project: &'a crate::perm::Project,
     pub viewer: &'a Viewer,
@@ -2073,23 +1909,7 @@ pub struct LandingReview<'a> {
     pub claim: Option<&'a crate::landing::ReviewClaim>,
 }
 
-/// [`verify_landing_review`] for every entry of a landing batch onto
-/// `branch` of `project`, with the same answers, in a number of statements
-/// that does not grow with the batch (BUG-1942: the batch asked for each
-/// entry in turn, three statements each, in its commit transaction too).
-///
-/// Three statements read, for all the entries at once, what could make an
-/// entry's answer anything but "nothing to meet": a change of it the server
-/// reverted twice, an open PR on `branch` whose current revision is its
-/// patch, a reviewer's hold on a path it touches. An entry none of them
-/// names, with no PR or embargo of its own (`ReviewClaim`) and a risk that
-/// needs no approval, is ready, as [`verify_landing_review`] would find from
-/// the same rows. Any other entry is asked alone, there.
-///
-/// `reverted_twice`: whether the project has a change the server reverted
-/// twice at all (`bisect::has_reverted_twice`, which the batch's
-/// transaction checks again). `asks` counts the statements for the whole
-/// batch and the entries asked alone (`landing::Stats::review_asks`).
+/// [`verify_landing_review`] for every entry of a landing batch onto `branch` of `project`, with the same answers, in a number of statements that does not grow with the batch (BUG-1942: the batch asked for each entry in turn, three statements each, in its commit transaction too).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_landing_reviews(
     c: &mut sqlx::PgConnection,
@@ -2105,7 +1925,6 @@ pub async fn verify_landing_reviews(
     if items.is_empty() || (!branch_protected && !reverted_twice) {
         return Ok(items.iter().map(|_| Ok(None)).collect());
     }
-    // Asked alone: an entry with a change reverted twice,
     let mut alone: Vec<bool> = vec![false; items.len()];
     if reverted_twice {
         let ids: Vec<String> = items.iter().flat_map(|i| i.diff.changes.iter().cloned()).collect();
@@ -2116,7 +1935,6 @@ pub async fn verify_landing_reviews(
         }
     }
     if branch_protected {
-        // one that lands a PR or releases an embargo,
         for (i, item) in items.iter().enumerate() {
             alone[i] |= matches!(item.claim, Some(crate::landing::ReviewClaim::Pr { .. } | crate::landing::ReviewClaim::Embargo { .. }));
         }
@@ -2124,7 +1942,6 @@ pub async fn verify_landing_reviews(
             Some(crate::landing::ReviewClaim::Patch { patch }) => patch.clone(),
             _ => item.diff.patch.clone(),
         };
-        // one whose patch is an open PR's current revision,
         let patches: Vec<String> = items.iter().zip(&alone).filter(|(_, a)| !**a).map(|(i, _)| patch_of(i)).collect();
         if !patches.is_empty() {
             count(1);
@@ -2143,7 +1960,6 @@ pub async fn verify_landing_reviews(
                 alone[i] |= with_pr.contains(&patch_of(item));
             }
         }
-        // one that touches a path a reviewer holds,
         let paths: Vec<String> = {
             let all: BTreeSet<&String> = items.iter().zip(&alone).filter(|(_, a)| !**a).flat_map(|(i, _)| i.diff.touched.iter()).collect();
             all.into_iter().cloned().collect()
@@ -2163,7 +1979,6 @@ pub async fn verify_landing_reviews(
                 }
             }
         }
-        // and one whose risk needs an approval (it has none: no PR).
         for (i, item) in items.iter().enumerate() {
             alone[i] = alone[i] || rules.need(classify(&item.diff.files, rules).0).approvals > 0;
         }
@@ -2180,10 +1995,7 @@ pub async fn verify_landing_reviews(
     Ok(out)
 }
 
-/// Check the review rules in force for a landing `stack` onto `branch`
-/// ([`verify_landing_review`]) when a route submits it: `Err` (`not_ready`)
-/// with the refusal, or what the landing batch checks again in its own
-/// transaction (BUG-1880), kept on the stack's first entry.
+/// Check the review rules in force for a landing `stack` onto `branch` ([`verify_landing_review`]) when a route submits it: `Err` (`not_ready`) with the refusal, or what the landing batch checks again in its own transaction (BUG-1880), kept on the stack's first entry.
 pub async fn check_landing_review(
     hub: &Arc<Hub>,
     project: &crate::perm::Project,
@@ -2196,8 +2008,7 @@ pub async fn check_landing_review(
     check_landing_review_for_embargo(hub, project, viewer, branch, stack, staged, branch_protected, None).await
 }
 
-/// [`check_landing_review`] for an embargo's release: a PR of that embargo
-/// may carry the approvals (BUG-1861), at submit and in the batch alike.
+/// [`check_landing_review`] for an embargo's release: a PR of that embargo may carry the approvals (BUG-1861), at submit and in the batch alike.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_landing_review_for_embargo(
     hub: &Arc<Hub>,
@@ -2216,8 +2027,6 @@ pub async fn check_landing_review_for_embargo(
     let entries = stack.to_vec();
     let diff = crate::sync::blocking_staged(hub, project.id, staged, move |src| stack_review_diff(src, &entries)).await?;
     crate::bisect::settle_queued_reverts(hub, project.id).await?;
-    // An embargo's release always says whose PRs count; any other landing
-    // names its patch where the branch's rules were met.
     let claim = match embargo_id {
         Some(e) => Some(crate::landing::ReviewClaim::Embargo { embargo: e.to_string(), patch: diff.patch.clone() }),
         None if branch_protected => Some(crate::landing::ReviewClaim::Patch { patch: diff.patch.clone() }),
@@ -2235,8 +2044,7 @@ pub struct LandPr {
     pub at_release: Option<bool>,
 }
 
-/// Land `pr` through the landing service (S17), after checking its review
-/// gate (S21) and S11's agent rules (`landing::agent_stack`).
+/// Land `pr` through the landing service (S17), after checking its review gate (S21) and S11's agent rules (`landing::agent_stack`).
 pub async fn land(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str) -> Result<Value> {
     let _ = participant(ask, caller)?;
     land_with(hub, ask, caller, id, LandPr::default()).await
@@ -2267,8 +2075,6 @@ pub async fn land_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: 
         Err(why) => return Err(Error::bad_request(why)),
     };
     crate::landing::agent_stack(hub, &ask.project, &ask.viewer, &pr.target, &judged, current.head, false, None).await?;
-    // Re-check the PR and its gate right before queueing so a revision,
-    // access, rule, or hold change during stack computation is never missed.
     let pr_now = visible(hub, ask, id).await?;
     if pr_now.state == "open" && pr_now.revision != pr.revision {
         return Err(Error::new(StatusCode::CONFLICT, "not_ready", "not ready to land: a new revision was pushed to the PR"));
@@ -2311,7 +2117,7 @@ pub async fn land_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: 
         lineage: judged.lineage,
         skipped: Arc::new(std::sync::Mutex::new(judged.skipped)),
     };
-    let w = hub.landing.register(&q.ticket);
+    let w = hub.landing.register(hub, &q.ticket);
     let pid = ask.project.id;
     let q2 = q.clone();
     let who2 = who.clone();
@@ -2334,9 +2140,6 @@ pub async fn land_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: 
     r.warnings.extend(crate::landing::skipped_warnings(hub, ask.project.id, &q.branch, &skipped, None).await?);
     use veil_core::hub::land::LandState;
     match r.state {
-        // The batch that landed it marked the PR and cleans its source
-        // branch (`mark_landed`, `pr_landed`: BUG-1924); the request only
-        // reports, as it does for a landing that outlasts its wait.
         LandState::Landed | LandState::Queued => {
             let mut v = show(hub, ask, id).await?;
             v["landing"] = serde_json::to_value(&r).unwrap_or_default();
@@ -2363,8 +2166,6 @@ pub async fn land_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: 
         }
     }
 }
-
-// ---- routes ------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CreatePrRoute {

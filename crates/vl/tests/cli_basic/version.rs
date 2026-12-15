@@ -1,6 +1,3 @@
-//! `vl --version` / `vl -V` report what a release must get right: the
-//! package version and the repository format this binary reads and writes
-//! (see docs/RELEASING.md).
 
 use std::process::Command;
 

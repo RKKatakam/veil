@@ -1,4 +1,3 @@
-//! `vl doctor`'s lock checks: leftover takeover guards and sub-guards.
 
 use crate::adversarial_support;
 
@@ -10,8 +9,6 @@ use veil_core::{
     MemoryBackend, StorageBackend,
 };
 
-/// A guard file as a `vl` on this machine that has since exited would have
-/// left it.
 #[cfg(unix)]
 fn dead_guard() -> String {
     let mem: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
@@ -29,9 +26,6 @@ fn dead_guard() -> String {
     v.to_string()
 }
 
-/// A crash mid-takeover can leave `.veil/lock.steal.<hash>` behind, which
-/// no later takeover contends for. `vl fsck` reports it, `vl doctor`
-/// removes it (it is provably stale) and says so; the next run is clean.
 #[cfg(unix)]
 #[test]
 fn doctor_removes_stale_takeover_guards() {

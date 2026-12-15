@@ -1,5 +1,3 @@
-//! Helpers for the adversarial CLI suites: run the real `vl` binary, and build
-//! hostile repositories on disk with `veil-core`.
 
 #![allow(dead_code)]
 
@@ -58,7 +56,6 @@ impl Env {
             .unwrap()
     }
 
-    /// stdout + stderr; asserts success.
     pub fn ok(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
         let out = self.vl(user, cwd, args);
         let text = text(&out);
@@ -66,9 +63,6 @@ impl Env {
         text
     }
 
-    /// stdout + stderr of a `vl commit`, `vl new` or `vl push` that did its
-    /// work while the working copy holds a quarantined file: exit status 3
-    /// exactly (BUG-2140).
     pub fn quarantined(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
         let out = self.vl(user, cwd, args);
         let text = text(&out);
@@ -83,7 +77,6 @@ impl Env {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// A fresh project with one commit tagged `main`.
     pub fn project(&self, user: &str, name: &str, files: &[(&str, &str)]) -> PathBuf {
         let proj = self.dir(name);
         self.ok(user, &proj, &["init"]);
@@ -100,7 +93,6 @@ pub fn text(out: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
-/// Did the process end normally (exit code, no signal, no Rust panic)?
 pub fn exited_cleanly(out: &Output) -> bool {
     out.status.code().is_some_and(|c| c != 101) && !text(out).contains("panicked")
 }
@@ -130,8 +122,6 @@ pub fn vp(s: &str) -> VPath {
     VPath::new(s).unwrap()
 }
 
-// ---- hostile remotes ------------------------------------------------------
-
 pub fn file(name: &str, id: ObjectId) -> TreeEntry {
     TreeEntry {
         name: name.into(),
@@ -155,8 +145,6 @@ pub fn raw_tree(r: &Repo, entries: Vec<TreeEntry>) -> ObjectId {
     r.store().put(&Object::Tree(Tree { entries })).unwrap()
 }
 
-/// Build a bare repository in memory whose tag `main` points at a snapshot
-/// with the tree produced by `build`, then dump it to `dest` on disk.
 pub fn evil_remote_on_disk(dest: &Path, description: &str, tags: &[&str], build: impl FnOnce(&Repo) -> ObjectId) {
     let mem = Arc::new(MemoryBackend::new());
     let mut r = Repo::init_bare(mem.clone()).unwrap();
@@ -189,7 +177,6 @@ pub fn evil_remote_on_disk(dest: &Path, description: &str, tags: &[&str], build:
     dump(&mem, dest);
 }
 
-/// Copy every file of a memory backend to a host directory (no fsync).
 pub fn dump(mem: &MemoryBackend, dest: &Path) {
     for f in mem.files() {
         let p = dest.join(f.as_str());
@@ -198,7 +185,6 @@ pub fn dump(mem: &MemoryBackend, dest: &Path) {
     }
 }
 
-/// Every path under `dir` (recursive), relative.
 pub fn tree_listing(dir: &Path) -> Vec<String> {
     fn go(base: &Path, d: &Path, out: &mut Vec<String>) {
         for e in std::fs::read_dir(d).unwrap() {

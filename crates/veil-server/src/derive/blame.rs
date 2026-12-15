@@ -1,22 +1,4 @@
-//! Blame values (milestone S14; phase-3 design §3.1, §3.6): who introduced
-//! each line of one version of a file, computed **from the blames of the
-//! versions it came from and one line diff each**, and stored as one
-//! object per version (`veil-derived blame 1` then JSON), addressed by its
-//! hash.
-//!
-//! A version is named by the snapshot that introduced it (the one whose
-//! change against its first parent set the file's entry) and the file's
-//! path there. Its blame is a function of that snapshot's history alone,
-//! so it is computed once and kept ([`step`] is the function; the query
-//! API walks the versions and memoises: `query::files`). The server
-//! computes it on a viewer's **projected** history only (snapshots and
-//! paths the viewer sees), so no origin ever names a hidden change or path.
-//!
-//! A line moves to the first parent version that holds it, through
-//! [`veil_core::blame::map_lines`] (the diff `vl blame` uses), and takes
-//! that version's origin for its line there; a line no parent holds is
-//! the version's own. A parent whose version is not plain text (absent,
-//! a secret, binary, too large) holds no line.
+//! Blame values (milestone S14; phase-3 design §3.1, §3.6): who introduced each line of one version of a file, computed **from the blames of the versions it came from and one line diff each**, and stored as one object per version (`veil-derived blame 1` then JSON), addressed by its hash.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -27,19 +9,14 @@ use crate::error::{Error, Result};
 
 const MAGIC: &[u8] = b"veil-derived blame 2\n";
 
-/// One version's blame, in memory: for each line, the index of its origin
-/// in `origins` and its line number there (from 1).
+/// One version's blame, in memory: for each line, the index of its origin in `origins` and its line number there (from 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blame {
-    /// 1 + the largest of its parent versions' (1 for a version with none
-    /// it came from): which versions are kept as checkpoints.
+    /// 1 + the largest of its parent versions' (1 for a version with none it came from): which versions are kept as checkpoints.
     pub vd: u64,
-    /// Some diff on the way was past its work limit (its differing middle
-    /// was attributed whole), as `vl blame` says.
+    /// Some diff on the way was past its work limit (its differing middle was attributed whole), as `vl blame` says.
     pub coarse: bool,
-    /// Distinct origins: the snapshot that introduced a line, the file's
-    /// path there (interned: shared by every blame of a job), and what an
-    /// answer shows of that snapshot.
+    /// Distinct origins: the snapshot that introduced a line, the file's path there (interned: shared by every blame of a job), and what an answer shows of that snapshot.
     pub origins: Vec<Origin>,
     pub lines: Vec<(u32, u32)>,
 }
@@ -47,10 +24,7 @@ pub struct Blame {
 /// An origin: snapshot, path, and what an answer shows of the snapshot.
 pub type Origin = (ObjectId, Arc<str>, Arc<Meta>);
 
-/// What a blame answer shows of a change its lines name, kept with the
-/// blame so that an answer reads nothing else (the viewer's projected
-/// snapshot: their change id, author, date and generation, and the first
-/// line of the description, as the viewer's log shows them).
+/// What a blame answer shows of a change its lines name, kept with the blame so that an answer reads nothing else (the viewer's projected snapshot: their change id, author, date and generation, and the first line of the description, as the viewer's log shows them).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     #[serde(rename = "c")]
@@ -94,9 +68,7 @@ impl Meta {
         }
     }
 
-    /// Decode only the metadata fields needed by blame from a trusted
-    /// canonical `veil:snap\n` payload, skipping parents, tree, and signature
-    /// hex decoding.
+    /// Decode only the metadata fields needed by blame from a trusted canonical `veil:snap\n` payload, skipping parents, tree, and signature hex decoding.
     pub fn from_raw_snapshot(raw: &[u8], generation: i64) -> Option<Meta> {
         #[derive(Deserialize)]
         struct RawSnap {
@@ -117,10 +89,6 @@ impl Meta {
     }
 }
 
-/// The stored form: runs of lines with one origin and consecutive lines
-/// there, `[count, origin, first line]`; each origin's path by its key
-/// (the paths are stored once per project, beside: BUG-1217), so a kept
-/// blame takes at most [`MAX_BYTES_PER_LINE`] a line, plus a little.
 #[derive(Serialize, Deserialize)]
 struct Stored {
     vd: u64,
@@ -131,13 +99,7 @@ struct Stored {
     changes: Vec<(ObjectId, Meta)>,
 }
 
-/// Most bytes a kept blame takes per line of its version (an origin, 64 hex
-/// digits and a 32-digit path key with their JSON, and a range), and per
-/// change its lines name (its id and [`Meta`], author and summary at most
-/// [`MAX_AUTHOR`] and [`MAX_SUMMARY`] bytes, their JSON escapes at most
-/// doubling them), past [`BASE_BYTES`]: the header and the JSON of an
-/// empty blame, at most 101 bytes with the largest depth (BUG-1219: it was
-/// stated as 64, and an empty file's kept blame took 82).
+/// Most bytes a kept blame takes per line of its version (an origin, 64 hex digits and a 32-digit path key with their JSON, and a range), and per change its lines name (its id and [`Meta`], author and summary at most [`MAX_AUTHOR`] and [`MAX_SUMMARY`] bytes, their JSON escapes at most doubling them), past [`BASE_BYTES`]: the header and the JSON of an empty blame, at most 101 bytes with the largest depth (BUG-1219: it was stated as 64, and an empty file's kept blame took 82).
 pub const MAX_BYTES_PER_LINE: usize = 128;
 pub const MAX_BYTES_PER_CHANGE: usize = 768;
 pub const BASE_BYTES: usize = 128;
@@ -218,8 +180,7 @@ fn write_json_str(out: &mut String, s: &str) {
 }
 
 impl Blame {
-    /// The bytes it takes in memory, about.
-    /// (Paths and metadata are shared: counted once, by their owner.)
+    /// The bytes it takes in memory, about. (Paths and metadata are shared: counted once, by their owner.)
     pub fn weight(&self) -> usize {
         64 + self.lines.len() * 8 + self.origins.len() * 64
     }
@@ -346,8 +307,7 @@ impl Blame {
         Ok(s.origins.into_iter().map(|(_, k)| k).collect())
     }
 
-    /// Decode a stored blame, its path keys resolved by `path`;
-    /// `max_lines` bounds what it may expand to.
+    /// Decode a stored blame, its path keys resolved by `path`; `max_lines` bounds what it may expand to.
     pub fn decode(raw: &[u8], max_lines: usize, path: impl Fn(&str) -> Option<Arc<str>>) -> Result<Blame> {
         let bad = |m: &str| Error::Other(anyhow::anyhow!("blame object: {m}"));
         let body = raw.strip_prefix(MAGIC).ok_or_else(|| bad("not a blame object"))?;
@@ -390,8 +350,7 @@ impl Text {
         Arc::new(Text { id, data, lines })
     }
 
-    /// Construct [`Text`] if `data` contains no NUL byte and is valid UTF-8,
-    /// scanning for NUL, UTF-8, and line boundaries in a single pass.
+    /// Construct [`Text`] if `data` contains no NUL byte and is valid UTF-8, scanning for NUL, UTF-8, and line boundaries in a single pass.
     pub fn try_plain(id: ObjectId, data: impl Into<bytes::Bytes>) -> Option<Arc<Text>> {
         let data = data.into();
         let lines = veil_core::blame::plain_text_line_ranges(&data)?;
@@ -426,9 +385,7 @@ pub enum ParentMap {
         diffs: Vec<usize>,
         cost: u64,
     },
-    /// `p` shared lines at the start, `mid` for the differing middle, `s` shared
-    /// lines at the end (referencing the end of `pt`, which has `old_len` lines),
-    /// plus `(coarse, cost)`.
+    /// `p` shared lines at the start, `mid` for the differing middle, `s` shared lines at the end (referencing the end of `pt`, which has `old_len` lines), plus `(coarse, cost)`.
     Trimmed {
         old_len: usize,
         p: usize,
@@ -494,10 +451,7 @@ pub fn diff_parent(pt: &Text, text: &Text) -> ParentMap {
     }
 }
 
-/// The blame of version `me` (introduced by snapshot `me.0` at path
-/// `me.1`), whose text is `text`, from its parent versions in parent
-/// order (`None`: that parent holds no plain-text version); and what the
-/// diffs cost ([`veil_core::blame::map_cost`]).
+/// The blame of version `me` (introduced by snapshot `me.0` at path `me.1`), whose text is `text`, from its parent versions in parent order (`None`: that parent holds no plain-text version); and what the diffs cost ([`veil_core::blame::map_cost`]).
 pub fn step(me: &Origin, text: &Text, parents: &[Option<(&Text, &Blame)>]) -> (Blame, u64) {
     let mapped: Vec<Option<(&Blame, ParentMap)>> = parents
         .iter()
@@ -506,8 +460,6 @@ pub fn step(me: &Origin, text: &Text, parents: &[Option<(&Text, &Blame)>]) -> (B
     step_mapped(me, text.lines.len(), &mapped)
 }
 
-/// Compact `out.origins` if any of the origins in `candidates` (which lost at
-/// least one line) are no longer referenced by `out.lines`.
 fn compact_origins_if_needed(out: &mut Blame, candidates: &[u32]) {
     if candidates.is_empty() || out.origins.len() <= 1 {
         return;
@@ -540,9 +492,7 @@ pub fn step_mapped(me: &Origin, n: usize, parents: &[Option<(&Blame, ParentMap)>
     step_mapped_with_counts(me, n, parents, &mut counts)
 }
 
-/// [`step_mapped_with_counts`], mutating `cur` in place when stepping from a
-/// single parent (`cur` itself) via `Same` or `Replaced` so neither `lines`
-/// nor `origins` is cloned unless a checkpoint needs an `Arc<Blame>`.
+/// [`step_mapped_with_counts`], mutating `cur` in place when stepping from a single parent (`cur` itself) via `Same` or `Replaced` so neither `lines` nor `origins` is cloned unless a checkpoint needs an `Arc<Blame>`.
 pub fn step_mapped_in_place(
     cur: &mut Blame,
     me: &Origin,
@@ -556,7 +506,7 @@ pub fn step_mapped_in_place(
         for &(o, _) in &cur.lines {
             counts[o as usize] += 1;
         }
-        if cur.origins.len() > 1 && counts.contains(&0) {
+        if counts.contains(&0) {
             let mut remap = vec![0u32; cur.origins.len()];
             let mut new_origins = Vec::with_capacity(cur.origins.len());
             let mut new_counts = Vec::with_capacity(cur.origins.len());
@@ -581,6 +531,13 @@ pub fn step_mapped_in_place(
         }
         ParentMap::Replaced { len, diffs, cost } if *len == cur.lines.len() && *len == n => {
             cur.vd += 1;
+            if diffs.is_empty() {
+                if cur.lines.is_empty() {
+                    cur.origins.clear();
+                    counts.clear();
+                }
+                return *cost;
+            }
             let o = if let Some(pos) = cur.origins.iter().position(|x| x.0 == me.0 && Arc::ptr_eq(&x.1, &me.1)) {
                 pos as u32
             } else {
@@ -599,7 +556,7 @@ pub fn step_mapped_in_place(
                 counts[o as usize] += 1;
                 cur.lines[d] = (o, d as u32 + 1);
             }
-            if any_dead && cur.origins.len() > 1 {
+            if any_dead {
                 let mut remap = vec![0u32; cur.origins.len()];
                 let mut new_origins = Vec::with_capacity(cur.origins.len());
                 let mut new_counts = Vec::with_capacity(cur.origins.len());
@@ -626,9 +583,7 @@ pub fn step_mapped_in_place(
     cost
 }
 
-/// [`step_mapped`], maintaining `counts[o]` (how many lines of the current
-/// single-parent chain reference `origins[o]`) across sequential single-parent
-/// steps so dead origins are detected in `O(1)` without scanning `out.lines`.
+/// [`step_mapped`], maintaining `counts[o]` (how many lines of the current single-parent chain reference `origins[o]`) across sequential single-parent steps so dead origins are detected in `O(1)` without scanning `out.lines`.
 pub fn step_mapped_with_counts(
     me: &Origin,
     n: usize,
@@ -651,6 +606,18 @@ pub fn step_mapped_with_counts(
                     return (out, 0);
                 }
                 ParentMap::Replaced { len, diffs, cost } if *len == pb.lines.len() && *len == n => {
+                    if diffs.is_empty() {
+                        let out = Blame {
+                            vd: pb.vd + 1,
+                            coarse: pb.coarse,
+                            origins: if pb.lines.is_empty() { Vec::new() } else { pb.origins.clone() },
+                            lines: pb.lines.clone(),
+                        };
+                        if out.lines.is_empty() {
+                            counts.clear();
+                        }
+                        return (out, *cost);
+                    }
                     let mut out = Blame {
                         vd: pb.vd + 1,
                         coarse: pb.coarse,
@@ -675,7 +642,7 @@ pub fn step_mapped_with_counts(
                         counts[o as usize] += 1;
                         out.lines[d] = (o, d as u32 + 1);
                     }
-                    if any_dead && out.origins.len() > 1 {
+                    if any_dead {
                         let mut remap = vec![0u32; out.origins.len()];
                         let mut new_origins = Vec::with_capacity(out.origins.len());
                         let mut new_counts = Vec::with_capacity(out.origins.len());
@@ -696,15 +663,24 @@ pub fn step_mapped_with_counts(
                 }
                 ParentMap::Trimmed { old_len, p, mid, s, coarse, cost } if *old_len == pb.lines.len() => {
                     counts.clear();
+                    if n == 0 {
+                        return (
+                            Blame {
+                                vd: pb.vd + 1,
+                                coarse: pb.coarse || *coarse,
+                                origins: Vec::new(),
+                                lines: Vec::new(),
+                            },
+                            *cost,
+                        );
+                    }
                     let mut out = Blame {
                         vd: pb.vd + 1,
                         coarse: pb.coarse || *coarse,
-                        origins: pb.origins.clone(),
+                        origins: if pb.lines.is_empty() { Vec::new() } else { pb.origins.clone() },
                         lines: Vec::with_capacity(n),
                     };
-                    // 1. Prefix `0..p` comes straight from `pb.lines[0..p]`.
                     out.lines.extend_from_slice(&pb.lines[..*p]);
-                    // 2. Middle `p..n - s`:
                     let mut me_idx: Option<u32> = None;
                     for (i, &mapped_j) in mid.iter().enumerate() {
                         match mapped_j {
@@ -725,10 +701,8 @@ pub fn step_mapped_with_counts(
                             }
                         }
                     }
-                    // 3. Suffix `n - s..n` comes straight from `pb.lines[old_len - s..old_len]`.
                     out.lines.extend_from_slice(&pb.lines[*old_len - *s..]);
-                    // Check if any origin present in the old middle `pb.lines[p..old_len - s]` became unused.
-                    if *old_len - *p - *s > 0 && out.origins.len() > 1 {
+                    if *old_len - *p - *s > 0 && !out.origins.is_empty() {
                         let mut candidates: Vec<u32> = Vec::new();
                         for &(old_o, _) in &pb.lines[*p..*old_len - *s] {
                             if !candidates.contains(&old_o) {
@@ -826,7 +800,6 @@ mod tests {
         Arc::new(Meta { change_id: format!("change {n}"), author: "a".into(), timestamp: n as i64, summary: format!("did {n}"), generation: n as i64 })
     }
 
-    /// A job's interner, as `query::files` keeps one.
     struct Paths(HashMap<String, Arc<str>>);
 
     impl Paths {
@@ -852,21 +825,17 @@ mod tests {
         let (b1, _) = step(&o(1, "f"), &v1, &[]);
         assert_eq!(who(&b1), [(1, "f".into(), 1), (1, "f".into(), 2), (1, "f".into(), 3)]);
         assert_eq!(b1.vd, 1);
-        // A rename with an edit: line 2 is new, the others keep their origin.
         let v2 = text("a\nX\nc\nd\n");
         let (b2, cost) = step(&o(2, "g"), &v2, &[Some((&v1, &b1))]);
         assert!(cost > 0);
         assert_eq!(who(&b2), [(1, "f".into(), 1), (2, "g".into(), 2), (1, "f".into(), 3), (2, "g".into(), 4)]);
         assert_eq!(b2.vd, 2);
-        // A merge: the first parent first, then the second; a parent with
-        // no version holds nothing.
         let v3 = text("a\nb\nX\nd\nnew\n");
         let (b3, _) = step(&o(3, "g"), &v3, &[Some((&v2, &b2)), None, Some((&v1, &b1))]);
         assert_eq!(who(&b3), [(1, "f".into(), 1), (1, "f".into(), 2), (2, "g".into(), 2), (2, "g".into(), 4), (3, "g".into(), 5)]);
         assert_eq!(b3.vd, 3);
         assert_eq!(b3.meta(4).summary, "did 3");
         assert_eq!(b3.meta(0).summary, "did 1");
-        // The same version passes every line without a diff.
         let (b4, cost) = step(&o(4, "g"), &v3, &[Some((&v3, &b3))]);
         assert_eq!((who(&b4), cost), (who(&b3), 0));
     }
@@ -887,9 +856,6 @@ mod tests {
         assert!(Blame::decode(&raw, 3, path).is_err(), "more lines than allowed");
         assert!(Blame::decode(&raw, 4, |_| None).is_err(), "a path not stored");
         assert!(Blame::decode(b"veil-derived changed-paths 1\n{}", 10, path).is_err());
-        // Bounded by its lines and changes: 400 lines from 400 changes at a
-        // 4 KB path, each with the longest author and summary kept, all of
-        // characters JSON escapes.
         let long: Arc<str> = Arc::from("d/".repeat(2000).as_str());
         let quoted = "\"".repeat(400);
         let m = |i: u32| {
@@ -909,7 +875,6 @@ mod tests {
         };
         let raw = many.encode(crate::derive::changes::path_key);
         assert!(raw.len() <= BASE_BYTES + (MAX_BYTES_PER_LINE + MAX_BYTES_PER_CHANGE) * 400, "{}", raw.len());
-        // An empty blame at the largest depth: the base alone (BUG-1219).
         let empty = Blame { vd: u64::MAX, coarse: false, origins: Vec::new(), lines: Vec::new() };
         let raw = empty.encode(crate::derive::changes::path_key);
         assert!(raw.len() <= BASE_BYTES, "{}", raw.len());

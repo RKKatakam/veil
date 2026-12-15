@@ -1,20 +1,4 @@
-//! Embargoed PRs (milestone S23; `docs/HUB.md` §13.38;
-//! `docs/design/server/phase-4-agent-scale.md` §4.9, decision 8, §8).
-//!
-//! * **Permission-based, never encrypted**: an embargoed PR's class hashes
-//!   `(policy_key, deciding_lines, embargo_id)`. Only project admins and
-//!   members of the embargo's groups who also read every touched path satisfy
-//!   the class; to everyone else it reads as `404` on every route.
-//! * **Zero derived-index footprint before release**: revisions, projections,
-//!   and diffs of an unreleased embargoed PR are computed directly over real
-//!   snapshots and `Projector` (`sync::projected`, `Trees::root`) without
-//!   touching `view_graph`, `view_changes`, `file_history`, `search`, or
-//!   public `pr_holds`.
-//! * **Release and land-at-release**: when `embargo::release_one` fires, PRs
-//!   with `land_at_release = true` whose S21 review gate is ready land once
-//!   onto the target branch via S17 (`embargo-pr-<project>-<pr>`); all PRs of
-//!   the embargo then move to their plain (`embargo = ''`) visibility class
-//!   in the release transaction.
+//! Embargoed PRs (milestone S23; `docs/HUB.md` §13.38; `docs/design/server/phase-4-agent-scale.md` §4.9, decision 8, §8).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -71,9 +55,7 @@ pub async fn visible_embargoes(hub: &Hub, project: &Project, viewer: &Viewer) ->
     Ok(out)
 }
 
-/// Resolve target branch `onto` for `ask`, returning `(real_onto_tip, onto_embargo_id)`.
-/// Outsiders naming a hidden `embargo/<id>` branch receive the exact `404` of a
-/// missing branch.
+/// Resolve target branch `onto` for `ask`, returning `(real_onto_tip, onto_embargo_id)`. Outsiders naming a hidden `embargo/<id>` branch receive the exact `404` of a missing branch.
 pub async fn resolve_onto(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -112,9 +94,7 @@ pub async fn resolve_onto(
     Ok((tip, None))
 }
 
-/// Resolve `head_spec` (an `embargo/<id>` branch, an embargoed real/projected
-/// snapshot hex or prefix, or an ordinary revision) for `ask`, returning
-/// `(real_head, head_embargo_id)`.
+/// Resolve `head_spec` (an `embargo/<id>` branch, an embargoed real/projected snapshot hex or prefix, or an ordinary revision) for `ask`, returning `(real_head, head_embargo_id)`.
 pub async fn resolve_head(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -124,7 +104,6 @@ pub async fn resolve_head(
     let spec = head_spec.trim();
     let not_found = || Error::not_found("no such revision that you can see");
 
-    // 1. Hidden `embargo/<id>` branch name.
     let hidden_branch: Option<(String, String)> = sqlx::query_as(
         "SELECT b.target, b.hidden_for_embargo \
          FROM branches b JOIN embargo_lines l \
@@ -144,53 +123,102 @@ pub async fn resolve_head(
         return Ok((real, Some(eid)));
     }
 
-    // 2. Snapshot id or prefix recorded in `embargo_snapshots` for an unreleased embargo.
     if (4..=64).contains(&spec.len()) && spec.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-        let rows: Vec<(String, String)> = if spec.len() == 64 {
-            sqlx::query_as(
-                "SELECT s.snapshot, s.embargo_id FROM embargo_snapshots s \
-                 JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
-                 WHERE s.project_id = $1 AND s.snapshot = $2 AND l.released_at IS NULL LIMIT 4",
-            )
-            .bind(ask.project.id)
-            .bind(spec)
-            .fetch_all(&hub.db)
+        let visible: Vec<String> = crate::embargo::embargoes_for(hub, &ask.project, &ask.viewer)
             .await?
-        } else {
-            let upper = format!("{spec}g");
-            sqlx::query_as(
-                "SELECT s.snapshot, s.embargo_id FROM embargo_snapshots s \
-                 JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
-                 WHERE s.project_id = $1 AND s.snapshot >= $2 AND s.snapshot < $3 AND l.released_at IS NULL LIMIT 8",
-            )
-            .bind(ask.project.id)
-            .bind(spec)
-            .bind(&upper)
-            .fetch_all(&hub.db)
-            .await?
-        };
-        let mut cands: Vec<(ObjectId, String)> = Vec::new();
-        for (snap_hex, eid) in rows {
-            if !crate::embargo::can_see(hub, &ask.project, &ask.viewer, &eid).await? {
-                continue;
-            }
-            let Ok(snap_id) = ObjectId::from_hex(&snap_hex) else { continue };
-            if let Some(real) = real_for_viewer(hub, &ask.project, &ask.viewer, snap_id).await? {
+            .into_iter()
+            .filter(|r| !r.is_released())
+            .map(|r| r.id)
+            .collect();
+        if !visible.is_empty() {
+            let vk = ask.project.view(&ask.viewer).key();
+            let mut cands: Vec<(ObjectId, String)> = Vec::new();
+            let mut add_cand = |real: ObjectId, eid: String| {
                 if !cands.iter().any(|(r, e)| *r == real && *e == eid) {
                     cands.push((real, eid));
                 }
+            };
+            let proj_rows: Vec<(String, String)> = if !ask.viewer.admin {
+                if spec.len() == 64 {
+                    sqlx::query_as(
+                        "SELECT p.real_id, s.embargo_id FROM projections p \
+                         JOIN embargo_snapshots s ON s.project_id = p.project_id AND s.snapshot = p.real_id \
+                         JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                         WHERE p.project_id = $1 AND p.view_key = $2 AND NOT p.collapsed \
+                           AND p.projected_id = $3 AND l.released_at IS NULL AND l.embargo_id = ANY($4) LIMIT 4",
+                    )
+                    .bind(ask.project.id)
+                    .bind(&vk)
+                    .bind(spec)
+                    .bind(&visible)
+                    .fetch_all(&hub.db)
+                    .await?
+                } else {
+                    let upper = format!("{spec}g");
+                    sqlx::query_as(
+                        "SELECT p.real_id, s.embargo_id FROM projections p \
+                         JOIN embargo_snapshots s ON s.project_id = p.project_id AND s.snapshot = p.real_id \
+                         JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                         WHERE p.project_id = $1 AND p.view_key = $2 AND NOT p.collapsed \
+                           AND p.projected_id >= $3 AND p.projected_id < $4 AND l.released_at IS NULL AND l.embargo_id = ANY($5) LIMIT 8",
+                    )
+                    .bind(ask.project.id)
+                    .bind(&vk)
+                    .bind(spec)
+                    .bind(&upper)
+                    .bind(&visible)
+                    .fetch_all(&hub.db)
+                    .await?
+                }
+            } else {
+                Vec::new()
+            };
+            for (real_hex, eid) in proj_rows {
+                if let Ok(real) = ObjectId::from_hex(&real_hex) {
+                    add_cand(real, eid);
+                }
             }
-        }
-        if cands.len() == 1 {
-            let (real, eid) = cands.remove(0);
-            return Ok((real, Some(eid)));
-        }
-        if cands.len() > 1 {
-            return Err(Error::bad_request("ambiguous revision prefix"));
+            let rows: Vec<(String, String)> = if spec.len() == 64 {
+                sqlx::query_as(
+                    "SELECT s.snapshot, s.embargo_id FROM embargo_snapshots s \
+                     JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                     WHERE s.project_id = $1 AND s.snapshot = $2 AND l.released_at IS NULL AND l.embargo_id = ANY($3) LIMIT 4",
+                )
+                .bind(ask.project.id)
+                .bind(spec)
+                .bind(&visible)
+                .fetch_all(&hub.db)
+                .await?
+            } else {
+                let upper = format!("{spec}g");
+                sqlx::query_as(
+                    "SELECT s.snapshot, s.embargo_id FROM embargo_snapshots s \
+                     JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                     WHERE s.project_id = $1 AND s.snapshot >= $2 AND s.snapshot < $3 AND l.released_at IS NULL AND l.embargo_id = ANY($4) LIMIT 8",
+                )
+                .bind(ask.project.id)
+                .bind(spec)
+                .bind(&upper)
+                .bind(&visible)
+                .fetch_all(&hub.db)
+                .await?
+            };
+            for (snap_hex, eid) in rows {
+                let Ok(snap_id) = ObjectId::from_hex(&snap_hex) else { continue };
+                if let Some(real) = real_for_viewer(hub, &ask.project, &ask.viewer, snap_id).await? {
+                    add_cand(real, eid);
+                }
+            }
+            if cands.len() == 1 {
+                let (real, eid) = cands.remove(0);
+                return Ok((real, Some(eid)));
+            }
+            if cands.len() > 1 {
+                return Err(Error::bad_request("ambiguous revision prefix"));
+            }
         }
     }
 
-    // 3. Ordinary revision resolution (which withholds unreleased embargo snapshots as 404).
     let (_, real) = query::resolve_real(hub, ask, head_spec, deadline).await?;
     let eids = crate::embargo::active_embargoes_of(hub, ask.project.id, &[real], &HashMap::new(), None).await?;
     if eids.len() > 1 {
@@ -236,9 +264,7 @@ pub fn combine_embargo(ask: &Ask, head_emb: Option<String>, onto_emb: Option<Str
     }
 }
 
-/// Compute an unreleased embargoed PR revision directly over `cx.src` without
-/// writing `head` or any embargoed ancestor into `view_graph`, `view_changes`,
-/// or `file_history`.
+/// Compute an unreleased embargoed PR revision directly over `cx.src` without writing `head` or any embargoed ancestor into `view_graph`, `view_changes`, or `file_history`.
 pub async fn compute(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -249,42 +275,78 @@ pub async fn compute(
     rules: Review,
 ) -> Result<Computed> {
     let deadline = Instant::now() + DEADLINE;
-    if !onto_is_hidden {
-        let admin = Viewer {
-            admin: true,
-            ..Viewer::default()
-        };
-        ensure(hub, &ask.project, &admin, &[onto], Some(deadline)).await?;
-    }
-    let eid = embargo_id.to_string();
-    let r = blocking(hub, ask.project.id, move |cx| {
-        let g = G::new(cx, "admin", Some(deadline));
-        let hidden_ancs: HashSet<ObjectId> = if onto_is_hidden {
-            let mut set = HashSet::new();
+    let admin = Viewer {
+        admin: true,
+        ..Viewer::default()
+    };
+    let (hidden_ancs, public_bases): (HashSet<ObjectId>, Vec<ObjectId>) = if onto_is_hidden {
+        let active_embargo_snaps: HashSet<ObjectId> = sqlx::query_scalar::<_, String>(
+            "SELECT es.snapshot FROM embargo_snapshots es \
+             JOIN embargo_lines el ON el.project_id = es.project_id AND el.embargo_id = es.embargo_id \
+             WHERE es.project_id = $1 AND el.released_at IS NULL",
+        )
+        .bind(ask.project.id)
+        .fetch_all(&hub.db)
+        .await?
+        .into_iter()
+        .filter_map(|h| ObjectId::from_hex(&h).ok())
+        .collect();
+        let eid_walk = embargo_id.to_string();
+        let (hidden, bases) = blocking(hub, ask.project.id, move |cx| {
+            let g = G::new(cx, "admin", Some(deadline));
+            let root = crate::sync::root_snapshot_id();
+            let mut hidden = HashSet::new();
+            let mut bases_set = HashSet::new();
             let mut st = vec![onto];
             while let Some(cur) = st.pop() {
-                if !set.insert(cur) || cur == crate::sync::root_snapshot_id() {
+                if hidden.contains(&cur) || bases_set.contains(&cur) {
+                    continue;
+                }
+                if cur == root {
+                    bases_set.insert(cur);
                     continue;
                 }
                 g.tick()?;
-                if let Ok(s) = cx.src.snapshot(&cur) {
+                let s = cx.src.snapshot(&cur)?;
+                if active_embargo_snaps.contains(&cur) || s.embargo.as_deref() == Some(eid_walk.as_str()) {
+                    hidden.insert(cur);
                     for p in &s.parents {
                         st.push(*p);
                     }
+                } else {
+                    bases_set.insert(cur);
                 }
             }
-            set
-        } else {
-            HashSet::new()
-        };
+            Ok((hidden, bases_set.into_iter().collect::<Vec<_>>()))
+        })
+        .await?;
+        if !bases.is_empty() {
+            ensure(hub, &ask.project, &admin, &bases, Some(deadline)).await?;
+        }
+        (hidden, bases)
+    } else {
+        ensure(hub, &ask.project, &admin, &[onto], Some(deadline)).await?;
+        (HashSet::new(), Vec::new())
+    };
+    let eid = embargo_id.to_string();
+    let r = blocking(hub, ask.project.id, move |cx| {
+        let g = G::new(cx, "admin", Some(deadline));
         let is_onto_anc = |x: ObjectId| -> Result<bool> {
-            if x == onto {
+            if x == onto || hidden_ancs.contains(&x) {
                 return Ok(true);
             }
-            if onto_is_hidden {
-                return Ok(hidden_ancs.contains(&x));
+            if !onto_is_hidden {
+                return Ok(g.row(&x)?.is_some() && g.is_ancestor(x, onto)?);
             }
-            Ok(g.row(&x)?.is_some() && g.is_ancestor(x, onto)?)
+            if g.row(&x)?.is_none() {
+                return Ok(false);
+            }
+            for &b in &public_bases {
+                if g.is_ancestor(x, b)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
 
         let mut chain = Vec::new();
@@ -395,13 +457,7 @@ pub async fn compute(
     }
 }
 
-/// Project `reals` for `ask`'s viewer via `sync::projected` (without filling
-/// `view_graph`) and tag any new projected snapshot ids in `embargo_snapshots`
-/// while `embargo_id` remains unreleased.
-///
-/// A tag is a root: its transaction waits in line with GC's switch, the
-/// guard its first statement (BUG-1881), and after a switch the snapshots
-/// are projected again under the new epoch.
+/// Project `reals` for `ask`'s viewer via `sync::projected` (without filling `view_graph`) and tag any new projected snapshot ids in `embargo_snapshots` while `embargo_id` remains unreleased.
 pub async fn projected(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -450,8 +506,7 @@ pub async fn projected(
     Ok(map)
 }
 
-/// Compute `veil.diff/2` between `from_real` and `to_real` in `ask.viewer`'s
-/// projected tree view without touching `view_graph`.
+/// Compute `veil.diff/2` between `from_real` and `to_real` in `ask.viewer`'s projected tree view without touching `view_graph`.
 pub async fn diff(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -485,9 +540,6 @@ pub async fn diff(
 }
 
 /// Handle `POST /prs/{id}/land` for an unreleased embargoed PR:
-/// - `at_release: Some(true)` arms `land_at_release` once the review gate is ready;
-/// - `at_release: Some(false)` disarms `land_at_release`;
-/// - `at_release: None` refuses immediate landing before release (`409 embargoed`).
 pub async fn land_embargoed(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -499,10 +551,17 @@ pub async fn land_embargoed(
         return Err(super::not_a_pr());
     }
     let paths = review::paths_of(hub, ask.project.id, &pr.id).await?;
-    if pr.author != me && !review::writes_all(&ask.project, &ask.viewer, &paths) {
+    let cancelling = at_release == Some(false);
+    if !review::writes_all(&ask.project, &ask.viewer, &paths) && !(cancelling && pr.author == me) {
         return Err(Error::forbidden(
-            "only the author, or someone who may write every file of this PR, lands it",
+            "only someone who may write every file of this PR may land it",
         ));
+    }
+    if !cancelling
+        && !ask.viewer.admin
+        && paths.iter().any(|p| p == veil_core::policy::POLICY_FILE || p == ".veilrules")
+    {
+        return Err(Error::forbidden("only admins may land changes to .veilpolicy or .veilrules"));
     }
     if pr.state != "open" {
         return Err(Error::conflict(format!("the PR is {}", pr.state)));
@@ -515,12 +574,20 @@ pub async fn land_embargoed(
     }
     if at_release == Some(false) {
         let now = veil_core::now_millis();
-        sqlx::query("UPDATE prs SET land_at_release = FALSE, updated_at = $1 WHERE project_id = $2 AND id = $3 AND state = 'open'")
-            .bind(now)
-            .bind(ask.project.id)
-            .bind(&pr.id)
-            .execute(&hub.db)
-            .await?;
+        let updated = sqlx::query(
+            "UPDATE prs SET land_at_release = FALSE, updated_at = $1 \
+             WHERE project_id = $2 AND id = $3 AND state = 'open' AND embargo = $4",
+        )
+        .bind(now)
+        .bind(ask.project.id)
+        .bind(&pr.id)
+        .bind(&pr.embargo)
+        .execute(&hub.db)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            return Err(Error::conflict("the PR changed meanwhile; look at it again (`vl pr show`)"));
+        }
         let out = super::show(hub, ask, &pr.id).await?;
         return Ok(out);
     }
@@ -535,12 +602,21 @@ pub async fn land_embargoed(
     match at_release {
         Some(true) => {
             let now = veil_core::now_millis();
-            sqlx::query("UPDATE prs SET land_at_release = TRUE, updated_at = $1 WHERE project_id = $2 AND id = $3 AND state = 'open'")
-                .bind(now)
-                .bind(ask.project.id)
-                .bind(&pr.id)
-                .execute(&hub.db)
-                .await?;
+            let updated = sqlx::query(
+                "UPDATE prs SET land_at_release = TRUE, updated_at = $1 \
+                 WHERE project_id = $2 AND id = $3 AND state = 'open' AND revision = $4 AND embargo = $5",
+            )
+            .bind(now)
+            .bind(ask.project.id)
+            .bind(&pr.id)
+            .bind(pr.revision)
+            .bind(&pr.embargo)
+            .execute(&hub.db)
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                return Err(Error::conflict("the PR changed meanwhile; look at it again (`vl pr show`)"));
+            }
             super::show(hub, ask, &pr.id).await
         }
         Some(false) => unreachable!(),
@@ -552,9 +628,7 @@ pub async fn land_embargoed(
     }
 }
 
-/// S11, when an agent session asks for an embargo's release: every path of
-/// the embargo's PRs lies inside its narrowing, and none decides access
-/// (the line's own changes: `landing::agent_stack`, in `release_one`).
+/// S11, when an agent session asks for an embargo's release: every path of the embargo's PRs lies inside its narrowing, and none decides access (the line's own changes: `landing::agent_stack`, in `release_one`).
 pub async fn agent_may_release(hub: &Arc<Hub>, project: &Project, embargo_id: &str, viewer: &Viewer) -> Result<()> {
     if viewer.only.is_none() && !viewer.agent {
         return Ok(());
@@ -576,28 +650,7 @@ pub async fn agent_may_release(hub: &Arc<Hub>, project: &Project, embargo_id: &s
     Ok(())
 }
 
-/// The last step of an embargo's release (`embargo::release_one`), once the
-/// line's own changes are on `target_branch` (BUG-1875: every release lands
-/// the line first, whatever PRs the embargo has):
-///
-/// 1. Each **open** PR of the embargo is judged against the branch it lands
-///    on (a PR onto `embargo/<id>`: `target_branch`):
-///    * nothing of it is left to land (the line carried it): it is `landed`;
-///    * a PR onto the line whose landing would carry a change its revision
-///      does not list (the line was rewritten under it) is `closed`: it is
-///      never retargeted to land changes under a review that did not cover
-///      them;
-///    * armed (`land_at_release`) and ready under S21's rules: it lands,
-///      under the deterministic ticket `embargo-pr-<project>-<pr>-<head>`;
-///    * otherwise it becomes an ordinary open PR.
-///
-///    Nothing here stops the release: the line has landed, so it finishes.
-/// 2. In one transaction guarded by `released_at IS NULL` (one server wins):
-///    `released_at`, the PRs' plain classes and states, the holds, and the
-///    hidden line and the embargo's snapshot rows. The line is deleted only
-///    at `etip`, the tip that landed: if a push moved it meanwhile the
-///    release is refused whole and tried again (its commits are never left
-///    on no branch).
+/// The last step of an embargo's release (`embargo::release_one`), once the line's own changes are on `target_branch` (BUG-1875: every release lands the line first, whatever PRs the embargo has):
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_release(
     hub: &Arc<Hub>,
@@ -606,7 +659,7 @@ pub async fn finish_release(
     target_branch: &str,
     ebranch: &str,
     etip: Option<&str>,
-    creator: &(i64, String, String),
+    creator: Option<&(i64, String, String)>,
     pushed_record: Option<EmbargoRecord>,
     record_json: &str,
     submitter: Option<(&Viewer, &crate::landing::Submitter)>,
@@ -623,7 +676,7 @@ pub async fn finish_release(
     .await?;
 
     let admin_viewer = Viewer {
-        person: Some(creator.0),
+        person: creator.map(|c| c.0),
         admin: true,
         groups: HashSet::new(),
         only: None,
@@ -637,7 +690,6 @@ pub async fn finish_release(
     let manual_retry = submitter.is_some() || pushed_record.is_some();
 
     for (id, pr_target, author, author_name, title, body, revision, created_at, updated_at, land_at_release) in &prs {
-        // Another server may have finished the release meanwhile.
         let still_unreleased: Option<bool> = sqlx::query_scalar(
             "SELECT released_at IS NULL FROM embargo_lines WHERE project_id = $1 AND embargo_id = $2",
         )
@@ -698,8 +750,6 @@ pub async fn finish_release(
         if !*land_at_release {
             continue;
         }
-        // BUG-1884: a change the server reverted twice needs a person's
-        // approval here too, as on every other route that lands a PR.
         let cids = super::revert_identities(hub, project.id, &current.changes).await?;
         let rev_twice = crate::bisect::any_reverted_twice(hub, project.id, &cids).await?;
         let gate = review::gate(
@@ -721,11 +771,12 @@ pub async fn finish_release(
                 continue;
             }
         }
-        let (_, who) = crate::embargo::choose_submitter(hub, project, &judged.stack, creator, submitter).await?;
-        // (Per revision: a ticket that landed an earlier head never stands in for this one.)
+        let (_, who) = match crate::embargo::choose_submitter(hub, project, &judged.stack, creator, submitter).await {
+            Ok(w) => w,
+            Err(Error::Api { code: "forbidden", .. }) => continue,
+            Err(e) => return Err(e),
+        };
         let ticket = format!("embargo-pr-{}-{id}-{}", project.id, &current.head.hex()[..16]);
-        // The landing batch asks this PR's gate again in its own
-        // transaction, at this revision (BUG-1880).
         if let Some(first) = judged.stack.first_mut() {
             first.review = Some(crate::landing::ReviewClaim::Pr {
                 id: id.clone(),
@@ -794,7 +845,6 @@ pub async fn finish_release(
                     return Ok((false, Vec::new()));
                 }
 
-                // The line goes only at the tip that landed (BUG-1875).
                 let line_now: Option<String> =
                     sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND name = $2 FOR UPDATE")
                         .bind(pid)
@@ -806,10 +856,6 @@ pub async fn finish_release(
                         "embargo {eid}'s line moved while it was being released; the release is tried again"
                     )));
                 }
-                // The holds and PRs this moves are review rules' rows: a
-                // batch that read them before waits for nothing else, so it
-                // commits first, or reads them after (BUG-2061). The review
-                // gate, exclusively, after the line's row.
                 super::close_review_gate(&mut *c, pid).await?;
 
                 let pr_rows: Vec<(String, String)> = sqlx::query_as(
@@ -862,7 +908,6 @@ pub async fn finish_release(
                     done.push((pr_id, event));
                 }
 
-                // Retarget any remaining PRs that targeted `embargo/<id>`.
                 sqlx::query("UPDATE prs SET target = $1 WHERE project_id = $2 AND target = $3")
                     .bind(&tbranch2)
                     .bind(pid)
@@ -870,7 +915,6 @@ pub async fn finish_release(
                     .execute(&mut *c)
                     .await?;
 
-                // Promote active `pr_embargo_holds` on PRs that remain open into `pr_holds`, then clear.
                 sqlx::query(
                     "INSERT INTO pr_holds (project_id, person, path, pr, at) \
                      SELECT h.project_id, h.person, h.path, h.pr, h.at \
@@ -904,7 +948,6 @@ pub async fn finish_release(
         })
         .await?;
 
-    // Every server's copy too, by a notice after the commit (BUG-2459).
     if updated {
         hub.caches.tips_moved(project.id);
     } else {

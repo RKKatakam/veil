@@ -1,32 +1,4 @@
-//! Content merges and conflict reports for the landing service
-//! (milestone S18; `docs/HUB.md` §13.30;
-//! `docs/design/server/phase-4-agent-scale.md` §4.3, §5).
-//!
-//! When a change's edited paths changed on the branch since its base
-//! ([`super::edits::fast_path`] is `Some`), the landing batch merges it by
-//! content onto the running tip, in the queue's order (`merge_onto`):
-//!
-//! * A change that merges cleanly onto what landed before it lands; one
-//!   that does not is answered `conflict`, never one that merges cleanly
-//!   (BUG-1956: until then a merge was made by a worker off the batch and
-//!   the change queued again at the back, at most three times, and more
-//!   than about four clean overlaps of one file at once were answered
-//!   `conflict`).
-//! * A path is merged (`veil_core::textmerge::merge`, or
-//!   `veil_core::attributes::union_merge` per `.veilattributes`) only when
-//!   both sides are plain-text `Public` files within
-//!   [`MAX_MERGE_FILE_BYTES`] that the submitter may read and write, and
-//!   what changed it on the branch is visible to them whole.
-//! * **Guarantee 1:** A merged change lands only after the push's checks
-//!   (`sync::complete`) on its new parent, as its submitter is now, as
-//!   every landing that needs them (`service::recheck`).
-//! * **Guarantee 2:** When a merge cannot be done cleanly, the conflict
-//!   report (`onto`, `base`, `paths`, `conflicts`, `landed_since`) names
-//!   nothing hidden from the submitter; any conflict involving a path the
-//!   submitter cannot read is reported solely as [`HIDDEN_CONFLICT`]
-//!   (`"conflicts with changes you can't see"`), never by path.
-//! * Rows a server before BUG-1956's fix left `merging` are queued again
-//!   when their claim expires (`landing::resume`, BUG-1883).
+//! Content merges and conflict reports for the landing service (milestone S18; `docs/HUB.md` §13.30; `docs/design/server/phase-4-agent-scale.md` §4.3, §5).
 
 use bytes::Bytes;
 use veil_core::{
@@ -49,15 +21,13 @@ use crate::{
     sync::{self, Source},
 };
 
-/// Largest plain-text file (in bytes) that the server content-merges; above
-/// this, an overlapping edit is answered `conflict` so the client merges it.
+/// Largest plain-text file (in bytes) that the server content-merges; above this, an overlapping edit is answered `conflict` so the client merges it.
 pub const MAX_MERGE_FILE_BYTES: u64 = 1 << 20;
 
 /// The sole message when a conflict involves a path the receiver cannot read.
 pub const HIDDEN_CONFLICT: &str = "conflicts with changes you can't see";
 
-/// Details of a conflict on a branch tip (real snapshot IDs, projected for
-/// the viewer by `landing::seen`).
+/// Details of a conflict on a branch tip (real snapshot IDs, projected for the viewer by `landing::seen`).
 #[derive(Clone, Debug)]
 pub struct ConflictReport {
     pub paths: Vec<String>,
@@ -103,8 +73,6 @@ impl ConflictReport {
     }
 }
 
-/// Read `.veilattributes` from a real tree `tree` in `src`, restricted to
-/// public regular files that `view` may read.
 struct ServerAttrSource<'a> {
     src: &'a Source,
     tree: ObjectId,
@@ -141,9 +109,7 @@ impl AttrSource for ServerAttrSource<'_> {
     }
 }
 
-/// Build a visibility-safe [`ConflictReport`] for an entry whose `set` (made
-/// on `base_snap` with tree `parent_tree`) conflicts with `tip_snap` (tree
-/// `chain_tree`).
+/// Build a visibility-safe [`ConflictReport`] for an entry whose `set` (made on `base_snap` with tree `parent_tree`) conflicts with `tip_snap` (tree `chain_tree`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_conflict(
     src: &Source,
@@ -156,9 +122,6 @@ pub fn build_conflict(
     merges: u32,
     change_id: Option<ChangeId>,
 ) -> Result<ConflictReport> {
-    // What the branch changed since the base, where the change edits: read
-    // per path (`edits::touching`), never the branch's whole edit set
-    // (every folder anyone landed in since, BUG-1955).
     let main_touching = |path: &str| edits::touching(src, chain_tree, parent_tree, path);
     let mut paths = Vec::new();
     let mut conflicts = Vec::new();
@@ -212,7 +175,6 @@ pub fn build_conflict(
     }
 
     if paths.is_empty() && !hidden {
-        // Blocked by a folder/file collision detected during `edits::apply`.
         for c in set {
             if !can_see(&c.path) || main_touching(&c.path)?.iter().any(|m| !can_see(&m.path)) {
                 hidden = true;
@@ -241,11 +203,6 @@ pub fn build_conflict(
     })
 }
 
-/// Walk the first-parent chain from `tip` down to `base` (at most 256 steps)
-/// and return the snapshots (oldest first) that touched at least one of the
-/// `overlapping` edits and have at least one edit readable by `view`.
-/// (`landing::seen` projects these for the viewer and drops any that
-/// collapsed.)
 fn collect_landed_since(
     src: &Source,
     view: &View<'_>,
@@ -274,9 +231,6 @@ fn collect_landed_since(
         let Ok(ps) = src.snapshot(&parent) else {
             continue;
         };
-        // Did the step touch an overlapping edit? Asked first: it reads the
-        // edits' own folders, and few steps did; the step's whole edit set
-        // only then (BUG-1955: 256 edit sets for every conflict).
         if !overlapping.is_empty() && edits::fast_path(src, ps.tree, tree, overlapping)?.is_none() {
             continue;
         }
@@ -320,8 +274,6 @@ fn can_merge_entries(
     if how == MergeAttr::Union {
         return true;
     }
-    // Without a common base file, two different newly added files conflict
-    // unless `merge=union` is set.
     be.is_some()
 }
 
@@ -335,13 +287,7 @@ pub(super) struct Merged {
     pub read: usize,
 }
 
-/// Merge the edits `set` of a change, made on `parent_tree`, onto the tree
-/// `chain_tree` that changed some of their paths since: `None` when it
-/// cannot be merged cleanly (a conflict), which is when it is a merge
-/// snapshot (`parents` of more than one), changes what decides access or
-/// review, holds a path `view` may not read or write, overlaps a change
-/// of the tip's at a path `view` does not see whole, or a path's three
-/// versions do not merge cleanly ([`merge_entry_bytes`]).
+/// Merge the edits `set` of a change, made on `parent_tree`, onto the tree `chain_tree` that changed some of their paths since: `None` when it cannot be merged cleanly (a conflict), which is when it is a merge snapshot (`parents` of more than one), changes what decides access or review, holds a path `view` may not read or write, overlaps a change of the tip's at a path `view` does not see whole, or a path's three versions do not merge cleanly ([`merge_entry_bytes`]).
 pub(super) fn merge_onto(
     src: &Source,
     view: &View<'_>,
@@ -376,25 +322,17 @@ pub(super) fn merge_onto(
             return Ok(None);
         }
         let oe = sync::entry_at(src, &chain_tree, &c.path)?;
-        // Deleted on the tip too, or replaced there by a folder: the file
-        // is gone on both sides, nothing to merge (BUG-2060, BUG-2070).
         if c.new.is_none() && oe.as_ref().is_none_or(|e| e.kind == EntryKind::Dir) {
             continue;
         }
         let Some(te) = &c.new else { return Ok(None) };
         let Some(oe) = oe else { return Ok(None) };
-        // The tip has this version of the path already (the same edit on
-        // both sides): no edit, whatever the file, a binary, `-merge` or
-        // over-cap one among them (BUG-2070).
         if oe.same_content(te) {
             continue;
         }
         let be = sync::entry_at(src, &parent_tree, &c.path)?;
         out.read += (oe.size + te.size + be.as_ref().map_or(0, |b| b.size)) as usize;
         let Some((merged, blob)) = merge_entry_bytes(src, &attrs, &c.path, be.as_ref(), &oe, te)? else { return Ok(None) };
-        // The tip holds this edit already (the same edit on both sides, or
-        // the tip's includes it): no edit, as the landing check finds
-        // (BUG-2060).
         if merged.id == oe.id && merged.executable == oe.executable {
             continue;
         }

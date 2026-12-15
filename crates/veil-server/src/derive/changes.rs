@@ -1,36 +1,4 @@
-//! Changed paths, copies and renames, and file history (phase-3 design
-//! §3.1): for each snapshot, every path it changed against its first
-//! parent, with the old and new entries, where an added file came from,
-//! and, per parent, the snapshot that last changed the path before it.
-//! These are the inputs blame and `history --follow` need (S14).
-//!
-//! * **Leaves only.** Files, symbolic links, conflicts, and directories the
-//!   server cannot look inside (sealed); folders are walked, not listed
-//!   (the folders above a path are its prefixes).
-//! * **Stored as one object per snapshot** (`veil-derived changed-paths 1`,
-//!   then JSON), addressed by its hash in the project's object space. It is
-//!   not an [`veil_core::object::Object`] encoding, so no upload can name it
-//!   and `fetch` (which serves only what a viewer's tree names) never
-//!   serves it. Above [`MAX_PATHS`] paths the snapshot is `many`: no
-//!   object, and queries walk the trees instead.
-//! * **Copies and renames** (for an added file): a source is a file the
-//!   same change deleted or modified, with the same object id (score 100),
-//!   or, for plain-text files under [`SIMILAR_MAX_BYTES`] that the change
-//!   deleted, one with at least [`SIMILAR_MIN`] % of its lines in common.
-//!   **Every** source is kept, ranked, so that each viewer is answered with
-//!   the best source *they* may read: a source in a hidden folder never
-//!   decides what a reader sees (design §3.6). Above the caps the object
-//!   says so (`similar: false`, `capped`), and the viewer's answer is
-//!   computed from the part they may read ([`sources`] on it), exactly as
-//!   it would be on a project holding only that part.
-//! * **Secrets are never read:** sources of sealed files are matched by
-//!   object id only (an id of ciphertext); their content is never decoded,
-//!   compared or stored. Nothing of any file's content is stored: only
-//!   paths, entries and scores.
-//! * **File history** (`prev`): per parent `p`, the snapshot that last
-//!   changed the path along `p`'s first parents (the one that introduced
-//!   `p`'s version of it), found through the `file_history` rows
-//!   ([`super::Batch::last_changes`]).
+//! Changed paths, copies and renames, and file history (phase-3 design §3.1): for each snapshot, every path it changed against its first parent, with the old and new entries, where an added file came from, and, per parent, the snapshot that last changed the path before it. These are the inputs blame and `history --follow` need (S14).
 
 use std::collections::HashMap;
 
@@ -51,29 +19,22 @@ use crate::{
 pub const NONE: &str = "none";
 /// `graph.changed` above [`MAX_PATHS`].
 pub const MANY: &str = "many";
-/// `graph.changed` for a snapshot on an embargo line: nothing is indexed
-/// until release (design §6, row 8).
+/// `graph.changed` for a snapshot on an embargo line: nothing is indexed until release (design §6, row 8).
 pub const WITHHELD: &str = "withheld";
 
 /// Most paths one changed-paths object lists.
 pub const MAX_PATHS: usize = 100_000;
-/// Most sources kept for one added path (the best ones): bounds the object
-/// at 16 sources a path whatever a change holds.
+/// Most sources kept for one added path (the best ones): bounds the object at 16 sources a path whatever a change holds.
 pub const MAX_SOURCES: usize = 16;
-/// Similarity: largest file compared, most added and deleted files of one
-/// change, most line comparisons, and the lowest score kept.
+/// Similarity: largest file compared, most added and deleted files of one change, most line comparisons, and the lowest score kept.
 pub const SIMILAR_MAX_BYTES: u64 = 1 << 20;
 pub const SIMILAR_MAX_FILES: usize = 1_000;
 pub const SIMILAR_BUDGET: u64 = 20_000_000;
 pub const SIMILAR_MIN: u32 = 50;
-/// Similarity: most memory its tables of line hashes take at once (the
-/// deleted files' and the added file being compared: BUG-1077), and most
-/// bytes read for one change (BUG-1072).
+/// Similarity: most memory its tables of line hashes take at once (the deleted files' and the added file being compared: BUG-1077), and most bytes read for one change (BUG-1072).
 pub const SIMILAR_MAX_HELD: u64 = 16 << 20;
 pub const SIMILAR_MAX_READ: u64 = 64 << 20;
-/// Most similarity passes running at once in the process (BUG-1077): with
-/// [`SIMILAR_MAX_HELD`], what rename detection holds in all, whatever the
-/// number of queries and derivations.
+/// Most similarity passes running at once in the process (BUG-1077): with [`SIMILAR_MAX_HELD`], what rename detection holds in all, whatever the number of queries and derivations.
 pub const SIMILAR_AT_ONCE: usize = 4;
 
 const MAGIC: &[u8] = b"veil-derived changed-paths 1\n";
@@ -85,9 +46,7 @@ pub struct Changed {
     pub paths: Vec<PathChange>,
     /// Similarity was computed for the whole change (false above the caps).
     pub similar: bool,
-    /// Folders that changed with no leaf changing below them (an empty
-    /// folder added or removed, a folder entry's metadata), deepest only:
-    /// listed under the lines deciding them (BUG-871).
+    /// Folders that changed with no leaf changing below them (an empty folder added or removed, a folder entry's metadata), deepest only: listed under the lines deciding them (BUG-871).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
 }
@@ -97,8 +56,7 @@ pub struct PathChange {
     pub path: String,
     pub old: Option<TreeEntry>,
     pub new: Option<TreeEntry>,
-    /// Per parent, in order: the snapshot that last changed this path along
-    /// that parent's first parents (`None`: never).
+    /// Per parent, in order: the snapshot that last changed this path along that parent's first parents (`None`: never).
     pub prev: Vec<Option<ObjectId>>,
     /// For an added file: where it may have come from, best first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -108,8 +66,7 @@ pub struct PathChange {
     pub capped: bool,
 }
 
-/// A source of an added file: a path the same change deleted (a rename) or
-/// modified (a copy).
+/// A source of an added file: a path the same change deleted (a rename) or modified (a copy).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct From {
     pub path: String,
@@ -140,8 +97,6 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// The tree `id` names, if it is one the server can read (a sealed
-/// directory is a leaf).
 fn tree_of(src: &dyn TreeSource, e: &TreeEntry) -> Result<Option<std::sync::Arc<veil_core::object::Tree>>> {
     if e.kind != EntryKind::Dir {
         return Ok(None);
@@ -152,9 +107,7 @@ fn tree_of(src: &dyn TreeSource, e: &TreeEntry) -> Result<Option<std::sync::Arc<
     })
 }
 
-/// Every leaf that differs between real trees `old` and `new`, sorted by
-/// path; and the folders that differ with no leaf differing below them,
-/// deepest only (`""` when only the root's own encoding differs).
+/// Every leaf that differs between real trees `old` and `new`, sorted by path; and the folders that differ with no leaf differing below them, deepest only (`""` when only the root's own encoding differs).
 pub fn diff(src: &dyn TreeSource, old: ObjectId, new: ObjectId) -> Result<(Vec<Change>, Vec<String>)> {
     let mut out = Vec::new();
     let mut dirs = Vec::new();
@@ -230,7 +183,6 @@ fn walk(
             Some(e) => tree_of(src, e)?,
             None => None,
         };
-        // A side that is a readable folder is walked; any other side is a leaf.
         let ol = if ot.is_some() { None } else { o.cloned() };
         let nl = if nt.is_some() { None } else { n.cloned() };
         if (ot.is_some() || nt.is_some()) && ot.as_ref().map(|t| t.as_ref()) != nt.as_ref().map(|t| t.as_ref()) {
@@ -239,18 +191,14 @@ fn walk(
         if ol.is_some() || nl.is_some() {
             out.push(Change { path, old: ol, new: nl });
         } else if out.len() == leaves && dirs.len() == folders {
-            // A folder that differs with nothing differing below it.
             dirs.push(path);
         }
     }
     Ok(())
 }
 
-/// A text's lines, as counts per line hash, and how many there are.
 type Lines = (HashMap<[u8; 8], u32>, u64);
 
-/// Lines of a plain-text file the server may read; `None` for anything
-/// else (sealed, binary, too large, not a blob). With the bytes read.
 fn text_lines(src: &Source, e: &TreeEntry) -> Result<(Option<Lines>, u64)> {
     if e.kind != EntryKind::File || e.visibility != Visibility::Public || e.size > SIMILAR_MAX_BYTES {
         return Ok((None, 0));
@@ -274,8 +222,6 @@ fn text_lines(src: &Source, e: &TreeEntry) -> Result<(Option<Lines>, u64)> {
     Ok((Some((lines, n)), read))
 }
 
-/// The memory a table of line hashes takes: its buckets (a 12-byte entry
-/// and a control byte each, at most 7/8 of them used) and the map itself.
 fn table_bytes(t: &Lines) -> u64 {
     t.0.capacity() as u64 * 8 / 7 * 13 + 64
 }
@@ -283,8 +229,6 @@ fn table_bytes(t: &Lines) -> u64 {
 static SIMILAR_RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static SIMILAR_FREED: std::sync::Condvar = std::sync::Condvar::new();
 
-/// One of the process's [`SIMILAR_AT_ONCE`] similarity passes, waited for
-/// with `tick` called every 50 ms (a query's deadline ends the wait).
 struct SimilarSlot;
 
 impl SimilarSlot {
@@ -312,30 +256,17 @@ impl Drop for SimilarSlot {
     }
 }
 
-/// The sources of each added file in `changes` (the same order), whether
-/// each list was capped, and whether similarity was computed for the whole
-/// of `changes`. A function of `changes` alone: run on the part a viewer
-/// may read, it gives what a project holding only that part would hold.
+/// The sources of each added file in `changes` (the same order), whether each list was capped, and whether similarity was computed for the whole of `changes`. A function of `changes` alone: run on the part a viewer may read, it gives what a project holding only that part would hold.
 pub fn sources(src: &Source, changes: &[Change]) -> Result<(Vec<Vec<From>>, Vec<bool>, bool)> {
     sources_with(src, changes, &|| Ok(()))
 }
 
-/// [`sources`], calling `tick` before each file it reads (the query API
-/// counts the reads and stops at its deadline). Memory and reading are
-/// bounded (BUG-1072, BUG-1077): the deleted files' tables of line hashes
-/// are held, and with the added file's being compared take at most
-/// [`SIMILAR_MAX_HELD`] bytes; each added file is read, compared and
-/// dropped; at most [`SIMILAR_MAX_READ`] bytes are read in all; and at
-/// most [`SIMILAR_AT_ONCE`] passes run at once in the process. Past either
-/// bound, similarity is skipped for the whole change (`similar: false`),
-/// as past the file and comparison caps: a function of the change alone.
+/// [`sources`], calling `tick` before each file it reads (the query API counts the reads and stops at its deadline). Memory and reading are bounded (BUG-1072, BUG-1077): the deleted files' tables of line hashes are held, and with the added file's being compared take at most [`SIMILAR_MAX_HELD`] bytes; each added file is read, compared and dropped; at most [`SIMILAR_MAX_READ`] bytes are read in all; and at most [`SIMILAR_AT_ONCE`] passes run at once in the process. Past either bound, similarity is skipped for the whole change (`similar: false`), as past the file and comparison caps: a function of the change alone.
 pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<()>) -> Result<(Vec<Vec<From>>, Vec<bool>, bool)> {
     let file_like = |e: &TreeEntry| e.kind.holds_blob();
     let adds: Vec<usize> = (0..changes.len())
         .filter(|&i| changes[i].old.is_none() && changes[i].new.as_ref().is_some_and(file_like))
         .collect();
-    // Sources by object id: deleted ones, then modified ones, each in path
-    // order (the order they rank in).
     let mut by_id: HashMap<ObjectId, (Vec<usize>, Vec<usize>)> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if let Some(o) = c.old.as_ref().filter(|o| file_like(o)) {
@@ -343,8 +274,6 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
             if c.new.is_none() { &mut e.0 } else { &mut e.1 }.push(i);
         }
     }
-    // (score, renamed, source index) per add. Only the best exact matches
-    // are collected: thousands of identical files cost linear work.
     let mut found: HashMap<usize, Vec<(u32, bool, usize)>> = HashMap::new();
     for &a in &adds {
         let id = changes[a].new.as_ref().unwrap().id;
@@ -355,7 +284,6 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
             }
         }
     }
-    // Similarity: added and deleted plain-text files, within the caps.
     let deleted: Vec<usize> = (0..changes.len())
         .filter(|&i| changes[i].new.is_none() && changes[i].old.as_ref().is_some_and(|o| o.kind == EntryKind::File))
         .collect();
@@ -392,7 +320,6 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
                     similar = false;
                     break;
                 }
-                // This file's lines are dropped at the end of its turn.
                 let Some((la, na)) = t else { continue };
                 let (la, na) = (&la, &na);
                 for &d in &deleted {
@@ -400,7 +327,6 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
                     if changes[a].new.as_ref().unwrap().id == changes[d].old.as_ref().unwrap().id {
                         continue;
                     }
-                    // The score cannot reach the minimum: skip the comparison.
                     if 200 * na.min(nd) < u64::from(SIMILAR_MIN) * (na + nd) {
                         continue;
                     }
@@ -428,7 +354,6 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
     let mut from = vec![Vec::new(); changes.len()];
     let mut capped = vec![false; changes.len()];
     for (a, mut list) in found {
-        // Best first: score, then a rename before a copy, then the path.
         list.sort_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(changes[x.2].path.cmp(&changes[y.2].path)));
         if list.len() > MAX_SOURCES {
             list.truncate(MAX_SOURCES);

@@ -1,39 +1,4 @@
-//! The query API (milestone S13; `docs/design/server/phase-3-server-history.md`
-//! §3.3): history answered by the server, per viewer, with no checkout.
-//!
-//! | Route (`/v1/projects/{p}/q/…`) | Answers |
-//! |---|---|
-//! | `GET log?rev=&n=&path=&after=` | a page of the viewer's history from `rev`, children first, newest first by generation (`vl log`'s order wherever every snapshot is dated after its parents); with `path`, only snapshots that changed something the viewer may read at or under it |
-//! | `GET show?rev=&path=&stat=` | a snapshot's fields and its diff against its first parent (the viewer's part) |
-//! | `GET tree?rev=&path=&after=` | a folder of the viewer's projected tree |
-//! | `GET file?rev=&path=` | a file's bytes (a secret's ciphertext) |
-//! | `GET diff?from=&to=&base=&path=&stat=` | the diff from the merge base of `from` and `to` (`base=merge`, the default) or from `from` itself (`base=from`), to `to` |
-//! | `POST ancestry {pairs}` | `is_ancestor` and merge bases, for pairs of revisions |
-//! | `GET blame?rev=&path=&follow=&after=&n=` | who introduced each line of a file (S14, [`files`]): a page of its lines, each with the change that introduced it, its path and line there |
-//! | `GET history?rev=&path=&follow=&n=&after=` | the changes that made each version of a file (S14), newest first; with `follow`, across renames between paths the viewer reads |
-//!
-//! **Every answer is computed on the viewer's projected history** (the
-//! history pulls give them, `docs/HUB.md` §13.4): its graph
-//! ([`graph`], one row per projected snapshot) and its trees ([`trees`],
-//! projected by path). Nothing hidden is walked, read, counted or ranked
-//! by a query, so each answer, and the work it took, equals what a copy of
-//! the project holding only that history would give (the
-//! projection-equivalence test). Real snapshot ids are accepted only from
-//! admins; anyone else names a revision by branch or by an id of their own
-//! history. A hidden path or revision and a missing one get the same
-//! error, by the same code path.
-//!
-//! Bounds: `n` ≤ 1,000 a page, and 8 MiB; a log stops after a fixed amount
-//! of work (which a log filtered by path reaches) and answers a cursor
-//! (`next`) to go on from; cursors
-//! name at most 1,000 snapshots; a diff lists 10,000 files and 8 MiB of
-//! changed lines; a folder listing 10,000 entries; 100 ancestry pairs; and
-//! every query has a 2 s deadline, past which it fails (never answers less).
-//! A viewer's graph not filled yet is filled once, in the background
-//! (`graph::ensure`); a query waits for it until its deadline, then answers
-//! `warming`.
-//! Every answer carries the policy version it was computed under, and its
-//! `work` (rows and objects read).
+//! The query API (milestone S13; `docs/design/server/phase-3-server-history.md` §3.3): history answered by the server, per viewer, with no checkout.
 
 pub mod files;
 pub mod graph;
@@ -69,26 +34,19 @@ use crate::{
 /// The bounds of one query.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Most entries of a log page, and about the most bytes (a page ends
-    /// after the entry that reaches it).
+    /// Most entries of a log page, and about the most bytes (a page ends after the entry that reaches it).
     pub page: usize,
     pub page_bytes: usize,
-    /// Work (rows and objects read) after which a log answers what it found
-    /// so far, with a cursor (a log filtered by path reaches it; others
-    /// hardly can).
+    /// Work (rows and objects read) after which a log answers what it found so far, with a cursor (a log filtered by path reaches it; others hardly can).
     pub work: u64,
     pub diff: DiffLimits,
     /// Most entries of a folder listing.
     pub list: usize,
-    /// Most snapshots a cursor names itself; a wider one is kept by the
-    /// server and named by a token (BUG-1076).
+    /// Most snapshots a cursor names itself; a wider one is kept by the server and named by a token (BUG-1076).
     pub cursor: usize,
-    /// Most snapshots a log's frontier (and a kept cursor) may hold: a page
-    /// ends before a step would pass it.
+    /// Most snapshots a log's frontier (and a kept cursor) may hold: a page ends before a step would pass it.
     pub frontier: usize,
-    /// How long a kept cursor lives from its last writing, and the most
-    /// bytes of kept cursors one view key of a project holds (its oldest
-    /// dropped first).
+    /// How long a kept cursor lives from its last writing, and the most bytes of kept cursors one view key of a project holds (its oldest dropped first).
     pub kept_for: Duration,
     pub kept_bytes: usize,
     /// Most ancestry pairs.
@@ -139,21 +97,14 @@ impl Ask {
         self.project.view(&self.viewer).key()
     }
 
-    /// The `path` a file route was given, checked (`clean_path`) and, for a
-    /// narrowed agent session, inside its paths (`Viewer::narrowed_to`):
-    /// **every** route that takes a path takes it through here, so none of
-    /// them answers anything about a path outside the narrowing, not even
-    /// whether it exists (BUG-1480). The root (`""`) is a path like any
-    /// other: it is the whole tree.
+    /// The `path` a file route was given, checked (`clean_path`) and, for a narrowed agent session, inside its paths (`Viewer::narrowed_to`):
     pub fn file_path(&self, raw: Option<&str>) -> Result<String> {
         let path = clean_path(raw.unwrap_or(""))?;
         self.viewer.narrowed_to(&path)?;
         Ok(path)
     }
 
-    /// [`Ask::file_path`] for the log, where no path is the whole history
-    /// (its person's projection, which a narrowed session reads): a path it
-    /// names is narrowed as every file route's is.
+    /// [`Ask::file_path`] for the log, where no path is the whole history (its person's projection, which a narrowed session reads): a path it names is narrowed as every file route's is.
     pub fn log_path(&self, raw: Option<&str>) -> Result<String> {
         match raw.unwrap_or("") {
             "" => Ok(String::new()),
@@ -174,17 +125,12 @@ fn parse_id(s: &str) -> Option<ObjectId> {
     (s.len() == 64).then(|| ObjectId::from_hex(s).ok()).flatten()
 }
 
-/// The viewer's id of revision `rev`: a branch, or a snapshot id of their
-/// own history (any committed snapshot for an admin). Hidden, withheld and
-/// missing revisions are all "no such revision".
+/// The viewer's id of revision `rev`: a branch, or a snapshot id of their own history (any committed snapshot for an admin). Hidden, withheld and missing revisions are all "no such revision".
 pub async fn resolve(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instant) -> Result<ObjectId> {
     Ok(resolve_real(hub, ask, rev, deadline).await?.0)
 }
 
-/// [`resolve`], with the real snapshot the viewer's id stands for (for the
-/// server's own use: PRs record real snapshots, `prs`): the one that made
-/// it, never a change on top of it that touched only what the viewer cannot
-/// see. Never answered to anyone but an admin.
+/// [`resolve`], with the real snapshot the viewer's id stands for (for the server's own use: PRs record real snapshots, `prs`): the one that made it, never a change on top of it that touched only what the viewer cannot see. Never answered to anyone but an admin.
 pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instant) -> Result<(ObjectId, ObjectId)> {
     let vk = ask.key();
     let project = ask.project.id;
@@ -218,10 +164,6 @@ pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instan
                         .await?
                 }
             } else {
-                // Only an id this viewer was given: a projection memoised
-                // under their view key, preferring the snapshot it stands for
-                // over a hidden change collapsed into it, and excluding
-                // unreleased embargo snapshots (BUG-2850).
                 let active_embargoes = crate::embargo::active_embargo_ids(hub, project).await?;
                 if active_embargoes.is_empty() {
                     sqlx::query_scalar(
@@ -232,7 +174,6 @@ pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instan
                             AND NOT EXISTS (SELECT 1 FROM projections WHERE project_id = $1 AND view_key = $2 AND projected_id = $3 AND NOT collapsed) LIMIT 1) \
                          ) q ORDER BY ord LIMIT 1",
                     )
-                    // Planned for its own id (`sync::resolve_for_mode`, BUG-2467).
                     .persistent(false)
                     .bind(project)
                     .bind(&vk)
@@ -251,7 +192,6 @@ pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instan
                               AND NOT EXISTS (SELECT 1 FROM embargo_snapshots es2 WHERE es2.project_id = $1 AND es2.snapshot = p2.real_id AND es2.embargo_id = ANY($4))) LIMIT 1) \
                          ) q ORDER BY ord LIMIT 1",
                     )
-                    // Planned for its own id (`sync::resolve_for_mode`, BUG-2467).
                     .persistent(false)
                     .bind(project)
                     .bind(&vk)
@@ -314,12 +254,6 @@ pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instan
     }
 }
 
-/// Wait (until `deadline`, then `warming`) for the file history of the
-/// viewer's snapshot `id`, which projects `real`, and of everything below
-/// it: what blame and the history of a path read (`graph::ensure_files`).
-/// Every other route reads rows and trees only, and never waits for it
-/// (BUG-1943: a push of 10,000 snapshots is read at once; the history of
-/// its files is ready a little later).
 async fn file_history_of(hub: &Arc<Hub>, ask: &Ask, id: ObjectId, real: ObjectId, deadline: Instant) -> Result<()> {
     let vk = ask.key();
     if blocking(hub, ask.project.id, move |cx| G::new(cx, &vk, None).have_files(&[id])).await? {
@@ -328,8 +262,6 @@ async fn file_history_of(hub: &Arc<Hub>, ask: &Ask, id: ObjectId, real: ObjectId
     graph::ensure_files(hub, &ask.project, &ask.viewer, &[real], Some(deadline)).await.map(|_| ())
 }
 
-/// Run `f` on the viewer's graph on a blocking thread, with the deadline;
-/// adds `policy_version` and `work` to the answer.
 async fn on_graph(
     hub: &Arc<Hub>,
     ask: &Ask,
@@ -353,14 +285,10 @@ async fn on_graph(
     .await
 }
 
-/// A snapshot as a log entry or a `show` shows it.
 fn snapshot_json(id: &ObjectId, s: &Snapshot, empty: bool) -> Value {
     snapshot_json_with_parents(id, s, empty, &[])
 }
 
-/// [`snapshot_json`], including `change_short` on parents when already loaded
-/// so thin clients (`vl log`) need not issue follow-up `/q/show` requests per
-/// boundary parent.
 fn snapshot_json_with_parents(id: &ObjectId, s: &Snapshot, empty: bool, parent_changes: &[Option<String>]) -> Value {
     let is_root = *id == root();
     let parents: Vec<Value> = s
@@ -388,15 +316,10 @@ fn snapshot_json_with_parents(id: &ObjectId, s: &Snapshot, empty: bool, parent_c
         "conflicts": s.conflicts,
         "empty": empty,
         "parents": parents,
-        // Plain text behind the change's permissions (format 10).
         "agent": s.agent,
     })
 }
 
-/// The recorded attempts of real snapshot `real` (the viewer's projection
-/// `s` names them by their projected ids, in the same order): each one's
-/// reason, attribution and the paths it changed at or under `under` that
-/// the viewer sees. At most `MAX_ATTEMPTS` by construction.
 fn attempts_json(g: &G, t: &Trees, real: &Snapshot, s: &Snapshot, under: &str) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for (i, a) in real.attempts.iter().enumerate() {
@@ -420,16 +343,6 @@ fn attempts_json(g: &G, t: &Trees, real: &Snapshot, s: &Snapshot, under: &str) -
     Ok(out)
 }
 
-// ---- log ---------------------------------------------------------------------------
-
-/// The log's walk on a viewer's graph: newest first by generation (the
-/// corrected commit date: a snapshot's timestamp, raised above its
-/// parents'), ties by id. Generations strictly decrease from child to
-/// parent, so children always come before their parents. Every read is one
-/// row (BUG-1071, BUG-1078): a snapshot's parents wait in `pending` and
-/// are read one at a time before the next snapshot is taken, so a page can
-/// stop between any two reads. What is left to walk is exactly the
-/// frontier (the heap and `pending`), which the cursor names.
 struct LogWalk<'g, 'a> {
     g: &'g G<'a>,
     heap: BinaryHeap<(i64, ObjectId)>,
@@ -455,9 +368,6 @@ impl<'g, 'a> LogWalk<'g, 'a> {
         w
     }
 
-    /// Read one waiting snapshot's row into the heap; false if none waits.
-    /// A snapshot a cursor names that is not in the viewer's graph (or is
-    /// withheld) is no revision of theirs.
     fn read_one(&mut self) -> Result<bool> {
         let Some(id) = self.pending.pop() else { return Ok(false) };
         let row = match self.g.row(&id)? {
@@ -469,10 +379,6 @@ impl<'g, 'a> LogWalk<'g, 'a> {
         Ok(true)
     }
 
-    /// The next snapshot of the log and its row, once nothing waits, unless
-    /// taking it would make the frontier wider than `max`. Every child of a
-    /// snapshot has a larger generation, so it was taken (and queued this
-    /// one) before this one is: none is queued twice or after it is taken.
     fn take(&mut self, max: usize) -> Option<(ObjectId, Arc<VRow>)> {
         debug_assert!(self.pending.is_empty());
         let &(_, id) = self.heap.peek()?;
@@ -491,8 +397,6 @@ impl<'g, 'a> LogWalk<'g, 'a> {
         Some((id, row))
     }
 
-    /// The snapshots the rest of the log starts from: the walk of the rest
-    /// from them is exactly the rest of this one.
     fn frontier(&self) -> Vec<ObjectId> {
         let mut out: Vec<ObjectId> = self.heap.iter().map(|(_, id)| *id).chain(self.pending.iter().copied()).collect();
         out.sort();
@@ -500,21 +404,8 @@ impl<'g, 'a> LogWalk<'g, 'a> {
     }
 }
 
-/// A cursor naming more than `Limits::cursor` snapshots is kept by the
-/// server (BUG-1076), under the hash of what it names and the viewer's key,
-/// and handed out as `frontier-<hash>`: a function of the viewer's history,
-/// as the cursor itself is (the same page always writes the same row).
 const STORED_CURSOR: &str = "frontier-";
 
-/// Keep a wide cursor (BUG-1076), and bound what the project keeps: one
-/// row per request, at most `Limits::frontier` snapshots in it (about
-/// 65 bytes each); a row lives `Limits::kept_for` from its last writing
-/// (the same frontier written again is the same row, refreshed); and every
-/// write deletes the project's expired rows, then the view key's oldest
-/// rows past `Limits::kept_bytes` (a view key's own: nothing one view key
-/// keeps drops another's, BUG-1308), and those of view keys no viewer has
-/// now (BUG-1413, `files::sweep_keys`). A cursor so dropped is refused when sent
-/// back (`invalid cursor`): the log is asked for again from its start.
 fn keep_cursor(cx: &crate::derive::Cx, vk: &str, id: &str, text: &str, limits: &Limits) -> Result<()> {
     cx.src.rt.block_on(files::sweep_keys(cx.hub(), cx.project()))?;
     let now = veil_core::now_millis();
@@ -551,11 +442,9 @@ fn keep_cursor(cx: &crate::derive::Cx, vk: &str, id: &str, text: &str, limits: &
         .bind(limits.kept_bytes as i64)
         .execute(pool)
     })?;
-    // Rows of view keys out of use since the access changed (BUG-1413).
     cx.src.rt.block_on(files::sweep_keys(cx.hub(), cx.project()))
 }
 
-/// The text of the cursor kept under `token` for the viewer, while fresh.
 fn kept_cursor(g: &G, token: &str, limits: &Limits) -> Result<String> {
     g.tick()?;
     let (cx, vk) = (g.cx, g.vk);
@@ -602,7 +491,6 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
             }
             let mut out = Vec::new();
             for s in ids {
-                // A cursor names snapshots of the viewer's own graph.
                 let id = parse_id(s).ok_or_else(|| Error::bad_request("invalid cursor"))?;
                 out.push(id);
             }
@@ -630,13 +518,29 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
             let stored = kept_cursor(g, token, &limits)?;
             roots = stored.split(',').map(|s| parse_id(s).ok_or_else(|| Error::bad_request("invalid cursor"))).collect::<Result<_>>()?;
         }
+        if after.is_some() && !roots.is_empty() {
+            let mut check = Vec::with_capacity(roots.len() * 2);
+            for id in &roots {
+                let r = match g.row(id)? {
+                    Some(r) if !r.withheld() => r,
+                    _ => return Err(no_revision()),
+                };
+                check.push(*id);
+                check.push(r.real);
+            }
+            let withheld = g.cx.src.rt.block_on(crate::embargo::withheld_for_query_set(
+                g.cx.hub(),
+                g.cx.project(),
+                &check,
+            ))?;
+            if !withheld.is_empty() {
+                return Err(no_revision());
+            }
+        }
         let mut walk = LogWalk::new(g, &roots);
         let start = g.work();
         let mut entries = Vec::new();
         let mut bytes = 0usize;
-        // Whether the page took a snapshot: reading the cursor's rows alone
-        // is no progress (BUG-1079), and a page that only reads them would
-        // hand back the cursor it was given.
         let mut took = false;
         let mut walked = 0u64;
         while entries.len() < n && g.work() - start < limits.work {
@@ -665,10 +569,8 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
             if let Some(ps) = &first_parent {
                 parent_changes.push(Some(ps.change_id.short()));
             }
-            // Only load additional merge parents for ordinary 2-way merges so
-            // wide merges (BUG-1078) never exceed the page's work budget.
-            if s.parents.len() == 2 {
-                parent_changes.push(g.snapshot(&s.parents[1]).ok().map(|ps| ps.change_id.short()));
+            for p in s.parents.iter().skip(1) {
+                parent_changes.push(g.snapshot(p).ok().map(|ps| ps.change_id.short()));
             }
             let e = snapshot_json_with_parents(&id, &s, empty, &parent_changes);
             bytes += e.to_string().len();
@@ -679,8 +581,6 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
         }
         let heads = walk.frontier();
         if !took && n > 0 && !heads.is_empty() {
-            // Nothing could be taken without a frontier wider than the
-            // server keeps: an error, never a cursor that goes nowhere.
             return Err(Error::bad_request("this history is too wide to page (more open lines than the server keeps in a cursor)"));
         }
         let next = if heads.is_empty() {
@@ -705,10 +605,6 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
     .await
 }
 
-// ---- resolve: names by id prefix (S3 cycle 3) ----------------------------------------
-
-/// Most matches of each kind a `resolve` answers (two already make a name
-/// ambiguous).
 const RESOLVE_MATCHES: usize = 16;
 fn prefix_too_short() -> Error {
     Error::bad_request("the prefix matches too much of your history to look up at once; give more of it")
@@ -717,18 +613,11 @@ fn prefix_too_short() -> Error {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ResolveParams {
     pub prefix: String,
-    /// Snapshots of the caller's (their ids, comma-separated, at most
-    /// [`veil_core::hub::wire::MAX_RESOLVE_FROM`]) whose history counts
-    /// too: a thin clone's own refs, which may stand on versions a rewrite
-    /// left off the branches (BUG-1319).
+    /// Snapshots of the caller's (their ids, comma-separated, at most [`veil_core::hub::wire::MAX_RESOLVE_FROM`]) whose history counts too: a thin clone's own refs, which may stand on versions a rewrite left off the branches (BUG-1319).
     #[serde(default)]
     pub from: Option<String>,
 }
 
-/// The smallest string above every string that starts with `prefix`, in
-/// the alphabet `digits` (ascending): `None` when there is none (all the
-/// alphabet's last digit). Comparisons stay within `[0-9a-z]`, which every
-/// collation orders as ASCII does.
 fn prefix_end(prefix: &str, digits: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(c) = chars.pop() {
@@ -741,27 +630,7 @@ fn prefix_end(prefix: &str, digits: &str) -> Option<String> {
     None
 }
 
-/// The snapshots of the viewer's own projected history whose id, or whose
-/// change id, starts with `prefix` (S3 cycle 3, BUG-1261 and 1266: a thin
-/// clone resolves the names its held history cannot decide). A snapshot
-/// id prefix is 4 to 64 hex digits; a change id prefix, as `vl` writes it,
-/// 1 to 32 letters k–z (a pulled tag of any length is checked).
-///
-/// **What the caller sees, and nothing else** (the S3 redesign review):
-/// a snapshot counts only if it is in the caller's projected history as
-/// the branches reach it (BUG-1268: not an old version a rewrite left
-/// behind) and not withheld (an embargo line). A change the caller cannot
-/// see is not in their history: its projection is its parent's, whose
-/// change id differs. Both steps read the caller's own viewer graph only
-/// (its rows by id, and by change id, BUG-1317), never the real graph, and
-/// start no fill but that of the branch tips every query makes: hidden
-/// history is never read, so it changes neither the answer nor its cost.
-/// Rows are read in a fixed order a chunk at a time, and those that do not
-/// count (old versions, withheld ones) are dropped before anything is
-/// counted: the answer, its 16-match bound and `more` depend only on what
-/// counts (BUG-1269). Each step reads at most `limits.work` rows of the
-/// caller's graph (BUG-1317): past it, the request fails, asking for more of
-/// the prefix.
+/// The snapshots of the viewer's own projected history whose id, or whose change id, starts with `prefix` (S3 cycle 3, BUG-1261 and 1266: a thin clone resolves the names its held history cannot decide). A snapshot id prefix is 4 to 64 hex digits; a change id prefix, as `vl` writes it, 1 to 32 letters k–z (a pulled tag of any length is checked).
 pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[ObjectId], limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
     let prefix = prefix.trim().to_ascii_lowercase();
@@ -776,7 +645,6 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
     if !snapshot && change.is_none() {
         return Ok(empty);
     }
-    // The viewer's graph over every branch (filled once, as for any query).
     let rows: Vec<String> = sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL")
         .bind(ask.project.id)
         .fetch_all(&hub.db)
@@ -787,9 +655,6 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
     }
     let mut ptips = ensure(hub, &ask.project, &ask.viewer, &tips, Some(deadline)).await?;
     let (vk, project) = (ask.key(), ask.project.id);
-    // The caller's own snapshots whose history counts too: those the
-    // caller has ids for (any other, a hidden one among them, is left out
-    // as unknown), in their graph and not withheld.
     if from.len() > veil_core::hub::wire::MAX_RESOLVE_FROM {
         return Err(Error::bad_request(format!("at most {} snapshots to resolve from", veil_core::hub::wire::MAX_RESOLVE_FROM)));
     }
@@ -810,9 +675,6 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
         }
     }
     if !reals.is_empty() {
-        // Only the caller's own ids count: a real id of a snapshot hidden
-        // from them (which `sync::resolve` takes, BUG-1070) projects onto
-        // another, and is left out as unknown.
         let projected = ensure(hub, &ask.project, &ask.viewer, &reals, Some(deadline)).await?;
         let roots: Vec<ObjectId> = projected.into_iter().filter(|p| from.contains(p)).collect();
         let vk = vk.clone();
@@ -829,8 +691,6 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
         .await?;
         ptips.extend(roots);
     }
-    // Of `ids` (rows of the viewer's graph, in order), those of the
-    // viewer's history as the branches (and `from`) reach it, not withheld.
     let counted = |ids: Vec<ObjectId>| {
         let (vk, ptips) = (vk.clone(), ptips.clone());
         blocking(hub, project, move |cx| {
@@ -901,8 +761,6 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
         let mut scanned = 0usize;
         while changes.len() <= RESOLVE_MATCHES {
             let (lo_c, lo_s) = after.clone().unwrap_or_else(|| (hexp.clone(), String::new()));
-            // The caller's own rows by change id (an index of the viewer
-            // graph), withheld ones left out in the query.
             let sql = format!(
                 "SELECT change_id, snapshot FROM view_changes WHERE project_id = $1 AND view_key = $2 \
                  AND (change_id, snapshot) > ($3, $4) {} AND (flags & {}) = 0 \
@@ -946,12 +804,7 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
     }))
 }
 
-/// The generations of `snapshots` in the viewer's own history (S3: a thin
-/// clone's history index takes those of its boundary from here, so it
-/// never needs the ancestry below). The viewer graph's rows, filled for the
-/// branch tips and for each snapshot asked about (BUG-1384); `None` for a
-/// snapshot not in the viewer's history, or a withheld one.
-/// Nothing but numbers of snapshots the caller already names.
+/// The generations of `snapshots` in the viewer's own history (S3: a thin clone's history index takes those of its boundary from here, so it never needs the ancestry below). The viewer graph's rows, filled for the branch tips and for each snapshot asked about (BUG-1384); `None` for a snapshot not in the viewer's history, or a withheld one. Nothing but numbers of snapshots the caller already names.
 pub async fn generations(hub: &Arc<Hub>, ask: &Ask, snapshots: Vec<ObjectId>, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
     if snapshots.len() > veil_core::hub::wire::MAX_GENERATIONS {
@@ -966,12 +819,6 @@ pub async fn generations(hub: &Arc<Hub>, ask: &Ask, snapshots: Vec<ObjectId>, li
         ensure(hub, &ask.project, &ask.viewer, &tips, Some(deadline)).await?;
     }
     let (vk, project) = (ask.key(), ask.project.id);
-    // Asked snapshots the graph has no rows for (an old version no branch
-    // reaches, or a cache cleared since): filled, as a page start is
-    // (`page_starts`), so the answer never depends on what the cache holds
-    // (BUG-1384). Only the caller's own ids get a row of their own: a real
-    // id of a snapshot hidden from them projects onto another, and stays
-    // unanswered.
     let unfilled: Vec<ObjectId> = {
         let (vk, ids) = (vk.clone(), snapshots.clone());
         blocking(hub, project, move |cx| {
@@ -986,44 +833,73 @@ pub async fn generations(hub: &Arc<Hub>, ask: &Ask, snapshots: Vec<ObjectId>, li
         })
         .await?
     };
+    let mut active_embargoes = crate::embargo::active_embargo_ids(hub, project).await?;
     let mut reals = Vec::new();
-    let active_embargoes = if unfilled.is_empty() {
-        Vec::new()
-    } else {
-        crate::embargo::active_embargo_ids(hub, project).await?
-    };
-    for id in &unfilled {
-        if crate::embargo::is_withheld_for_query(hub, project, id).await? {
-            continue;
+    if !unfilled.is_empty() {
+        let withheld_unfilled = if active_embargoes.is_empty() {
+            HashSet::new()
+        } else {
+            crate::embargo::withheld_for_query_set(hub, project, &unfilled).await?
+        };
+        let mut resolved_reals = Vec::new();
+        for id in &unfilled {
+            if Instant::now() > deadline {
+                return Err(graph::too_slow());
+            }
+            if withheld_unfilled.contains(id) {
+                continue;
+            }
+            if let Some(r) = crate::sync::resolve_first_excluding(hub, project, &vk, id, &active_embargoes).await? {
+                resolved_reals.push(r);
+            }
         }
-        if let Some(r) = crate::sync::resolve_first_excluding(hub, project, &vk, id, &active_embargoes).await? {
-            if !crate::embargo::is_withheld_for_query(hub, project, &r).await? {
-                reals.push(r);
+        if !resolved_reals.is_empty() {
+            if active_embargoes.is_empty() {
+                reals = resolved_reals;
+            } else {
+                let withheld_reals = crate::embargo::withheld_for_query_set(hub, project, &resolved_reals).await?;
+                reals = resolved_reals.into_iter().filter(|r| !withheld_reals.contains(r)).collect();
             }
         }
     }
     if !reals.is_empty() {
         ensure(hub, &ask.project, &ask.viewer, &reals, Some(deadline)).await?;
+        if active_embargoes.is_empty() {
+            active_embargoes = crate::embargo::active_embargo_ids(hub, project).await?;
+        }
     }
-    let snaps_for_rows = snapshots.clone();
+    // Only the caller's own ids get a row of their own: a real id of a snapshot hidden
+    // from them (or another view's projected id) projects onto another id and stays unanswered.
+    let ids = snapshots.clone();
     let rows: Vec<Option<(ObjectId, u64)>> = blocking(hub, project, move |cx| {
         let g = G::new(cx, &vk, Some(deadline));
         let mut out = Vec::new();
-        for id in &snaps_for_rows {
+        for id in &ids {
             out.push(g.row(id)?.filter(|r| !r.withheld()).map(|r| (r.real, r.generation.max(0) as u64)));
         }
         Ok(out)
     })
     .await?;
+    let withheld_out = if active_embargoes.is_empty() {
+        HashSet::new()
+    } else {
+        let mut check: HashSet<ObjectId> = HashSet::new();
+        for (id, row) in snapshots.iter().zip(&rows) {
+            if let Some((real, _)) = row {
+                check.insert(*id);
+                check.insert(*real);
+            }
+        }
+        let check: Vec<ObjectId> = check.into_iter().collect();
+        crate::embargo::withheld_for_query_set(hub, project, &check).await?
+    };
     let mut out = Vec::with_capacity(snapshots.len());
     for (id, row) in snapshots.iter().zip(rows) {
         let Some((real, gen)) = row else {
             out.push(None);
             continue;
         };
-        if crate::embargo::is_withheld_for_query(hub, project, id).await?
-            || crate::embargo::is_withheld_for_query(hub, project, &real).await?
-        {
+        if withheld_out.contains(id) || withheld_out.contains(&real) {
             out.push(None);
         } else {
             out.push(Some(gen));
@@ -1042,21 +918,26 @@ pub async fn generations_route(
     Ok(Json(generations(&hub, &ask, q.snapshots, Limits::default()).await?))
 }
 
-/// Which of `reals` (real snapshots the viewer has ids for) a history page
-/// may start from: those in the viewer's graph that are not withheld,
-/// whether the branches reach them now or not (S3, BUG-1319). A snapshot
-/// the person was sent is theirs to read below, also after a rewrite left
-/// it behind; which snapshot a *name* means is another question, answered
-/// from what the branches reach only ([`resolve_prefix`], BUG-1268).
+/// Which of `reals` (real snapshots the viewer has ids for) a history page may start from: those in the viewer's graph that are not withheld, whether the branches reach them now or not (S3, BUG-1319). A snapshot the person was sent is theirs to read below, also after a rewrite left it behind; which snapshot a *name* means is another question, answered from what the branches reach only ([`resolve_prefix`], BUG-1268).
 pub async fn page_starts(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, reals: Vec<ObjectId>) -> Result<Vec<bool>> {
     let deadline = Instant::now() + Limits::default().deadline;
-    let ps = ensure(hub, project, viewer, &reals, Some(deadline)).await?;
+    let withheld = crate::embargo::withheld_for_query_set(hub, project.id, &reals).await?;
+    let allowed: Vec<ObjectId> = reals.iter().copied().filter(|r| !withheld.contains(r)).collect();
+    if allowed.is_empty() {
+        return Ok(vec![false; reals.len()]);
+    }
+    let ps = ensure(hub, project, viewer, &allowed, Some(deadline)).await?;
     let vk = project.view(viewer).key();
-    blocking(hub, project.id, move |cx| {
+    let ok_allowed = blocking(hub, project.id, move |cx| {
         let g = G::new(cx, &vk, Some(deadline));
-        ps.iter().map(|p| Ok(g.row(p)?.is_some_and(|r| !r.withheld()))).collect()
+        ps.iter().map(|p| Ok(g.row(p)?.is_some_and(|r| !r.withheld()))).collect::<Result<Vec<bool>>>()
     })
-    .await
+    .await?;
+    let mut it = ok_allowed.into_iter();
+    Ok(reals
+        .iter()
+        .map(|r| if withheld.contains(r) { false } else { it.next().unwrap_or(false) })
+        .collect())
 }
 
 pub async fn resolve_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<ResolveParams>) -> Result<Json<Value>> {
@@ -1067,8 +948,6 @@ pub async fn resolve_route(State(hub): State<HubState>, caller: Caller, Path(p):
     }
     Ok(Json(resolve_prefix(&hub, &ask, &q.prefix, &from, Limits::default()).await?))
 }
-
-// ---- show, tree, file, diff ----------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ShowParams {
@@ -1154,9 +1033,7 @@ pub struct FileParams {
     pub path: String,
 }
 
-/// A file of the viewer's projected tree at a revision: its entry, and its
-/// bytes (a blob's content; for a secret or a conflict, the stored object,
-/// which only key holders can open).
+/// A file of the viewer's projected tree at a revision: its entry, and its bytes (a blob's content; for a secret or a conflict, the stored object, which only key holders can open).
 pub async fn file(hub: &Arc<Hub>, ask: &Ask, q: FileParams, limits: Limits) -> Result<(Value, Vec<u8>)> {
     let deadline = Instant::now() + limits.deadline;
     let path = ask.file_path(Some(&q.path))?;
@@ -1209,7 +1086,6 @@ pub async fn diff(hub: &Arc<Hub>, ask: &Ask, q: DiffParams, limits: Limits) -> R
     let content = !q.stat.unwrap_or(false);
     on_graph(hub, ask, deadline, move |g, t| {
         let bases = if merge { g.merge_bases(from, to)? } else { vec![from] };
-        // Every history starts at the root, so there is always one.
         let base = bases[0];
         let (old, new) = (t.root_of(&*g.get(&base)?)?, t.root_of(&*g.get(&to)?)?);
         let mut v = t.diff(old, new, &path, content, limits.diff)?;
@@ -1223,8 +1099,7 @@ pub async fn diff(hub: &Arc<Hub>, ask: &Ask, q: DiffParams, limits: Limits) -> R
     .await
 }
 
-/// The diff from `from` directly to `to` (projected ids of a PR revision or
-/// change whose paths the caller has already been checked to see).
+/// The diff from `from` directly to `to` (projected ids of a PR revision or change whose paths the caller has already been checked to see).
 pub async fn diff_pr(hub: &Arc<Hub>, ask: &Ask, from: ObjectId, to: ObjectId, stat: Option<bool>, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
     let content = !stat.unwrap_or(false);
@@ -1271,8 +1146,6 @@ pub async fn ancestry(hub: &Arc<Hub>, ask: &Ask, q: AncestryRequest, limits: Lim
     .await
 }
 
-// ---- blame and file history (S14) ------------------------------------------------------
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct BlameParams {
     pub rev: Option<String>,
@@ -1283,9 +1156,6 @@ pub struct BlameParams {
     pub n: Option<usize>,
 }
 
-/// The version of a file a blame or history starts from, at the viewer's
-/// snapshot `id`: its entry there must be a file (a missing and a hidden
-/// path are the same: absent from the projected tree).
 fn file_entry(g: &G, t: &Trees, id: &ObjectId, path: &str) -> Result<Option<veil_core::TreeEntry>> {
     let root = t.root_of(&*g.get(id)?)?;
     let e = t.entry_at(root, path)?;
@@ -1295,25 +1165,18 @@ fn file_entry(g: &G, t: &Trees, id: &ObjectId, path: &str) -> Result<Option<veil
     Ok(e)
 }
 
-/// Who introduced each line of a file at a revision: computed on the
-/// viewer's projected history from its versions' kept blames
-/// ([`files::Blamer`]), a page of lines at a time.
+/// Who introduced each line of a file at a revision: computed on the viewer's projected history from its versions' kept blames ([`files::Blamer`]), a page of lines at a time.
 pub async fn blame(hub: &Arc<Hub>, ask: &Ask, q: BlameParams, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
-    // Narrowed as every file route is (BUG-1690).
     let path = ask.file_path(Some(&q.path))?;
     if path.is_empty() {
         return Err(no_path());
     }
     let (id, real) = resolve_real(hub, ask, q.rev.as_deref().unwrap_or(&ask.project.default_branch), deadline).await?;
     file_history_of(hub, ask, id, real, deadline).await?;
-    // A narrowed session never follows a rename: the path it came from may
-    // be outside its paths (BUG-1690).
     let follow = q.follow.unwrap_or(false) && ask.viewer.only.is_none();
     let (after, n) = (q.after.unwrap_or(0), q.n.unwrap_or(limits.blame.lines).min(limits.blame.lines));
     let not_text = || Error::bad_request("not a plain-text file of at most 1 MiB: nothing to blame line by line");
-    // The answer from the kept blame of the version asked for; else the
-    // version, whose blame job the request waits for (S14 cycle 3).
     let seeded_win = std::sync::Arc::new(std::sync::Mutex::new(None));
     let answer = |path: String, take_win: bool| {
         let seeded_win = seeded_win.clone();
@@ -1348,15 +1211,12 @@ pub async fn blame(hub: &Arc<Hub>, ask: &Ask, q: BlameParams, limits: Limits) ->
     }
     let v = answer(path, false).await?;
     if v.get("pending").is_some() {
-        // Kept, then dropped by the project's cap (or another server's job
-        // found it kept before it was): ask again.
         return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "warming", "this blame is being prepared; try again in a few seconds"));
     }
     Ok(v)
 }
 
-/// Most bytes of a history cursor handed out in full; a longer one is kept
-/// by the server (BUG-1213).
+/// Most bytes of a history cursor handed out in full; a longer one is kept by the server (BUG-1213).
 pub const HISTORY_CURSOR_INLINE: usize = 8 << 10;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1368,19 +1228,15 @@ pub struct HistoryParams {
     pub after: Option<String>,
 }
 
-/// A page of a file's history: the changes that made each of its versions,
-/// newest first; with `follow`, across renames between readable paths.
+/// A page of a file's history: the changes that made each of its versions, newest first; with `follow`, across renames between readable paths.
 pub async fn history(hub: &Arc<Hub>, ask: &Ask, q: HistoryParams, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
     let n = q.n.unwrap_or(50).min(limits.page);
-    // A narrowed session never follows a rename: the path it came from may
-    // be outside its paths (BUG-1690).
     let follow = q.follow.unwrap_or(false) && ask.viewer.only.is_none();
     let start = match &q.after {
         Some(a) if a.starts_with(STORED_CURSOR) => Err(None),
         Some(a) => Err(Some(files::parse_cursor(a, limits.cursor)?)),
         None => {
-            // Narrowed as every file route is (BUG-1690).
             let path = ask.file_path(q.path.as_deref())?;
             if path.is_empty() {
                 return Err(no_path());
@@ -1408,19 +1264,27 @@ pub async fn history(hub: &Arc<Hub>, ask: &Ask, q: HistoryParams, limits: Limits
                     }
                 };
                 let mut out = Vec::new();
+                let mut check = Vec::with_capacity(nodes.len() * 2);
                 for (id, path) in nodes {
                     viewer.narrowed_to(&path)?;
-                    // A cursor names versions of the viewer's own graph.
                     let r = match g.row(&id)? {
                         Some(r) if !r.withheld() => r,
                         _ => return Err(no_revision()),
                     };
+                    check.push(id);
+                    check.push(r.real);
                     out.push(files::Version { id, depth: r.depth, path: Arc::from(path) });
                 }
-                // An earlier page's cursor names versions whose file
-                // history was written then. One that names anything else
-                // is never answered from half a history (BUG-1943: a row
-                // is there before its file history).
+                if !check.is_empty() {
+                    let withheld = g.cx.src.rt.block_on(crate::embargo::withheld_for_query_set(
+                        g.cx.hub(),
+                        g.cx.project(),
+                        &check,
+                    ))?;
+                    if !withheld.is_empty() {
+                        return Err(no_revision());
+                    }
+                }
                 let ids: Vec<ObjectId> = out.iter().map(|v| v.id).collect();
                 if !g.have_files(&ids)? {
                     return Err(graph::warming());
@@ -1428,9 +1292,14 @@ pub async fn history(hub: &Arc<Hub>, ask: &Ask, q: HistoryParams, limits: Limits
                 out
             }
         };
-        let (mut v, rest) = files::history_page(&f, t, starts, follow, n, limits.page_bytes, limits.work, limits.frontier, |id, s| snapshot_json(id, s, false))?;
-        // The cursor: in the request while it is small; else kept by the
-        // server, as the log's (BUG-1213: a request line carries 64 KiB).
+        let (mut v, rest) = files::history_page(&f, t, starts, follow, n, limits.page_bytes, limits.work, limits.frontier, |id, s| {
+            let parent_changes: Vec<Option<String>> = s
+                .parents
+                .iter()
+                .map(|p| g.snapshot(p).ok().map(|ps| ps.change_id.short()))
+                .collect();
+            snapshot_json_with_parents(id, s, false, &parent_changes)
+        })?;
         v["next"] = if rest.is_empty() {
             Value::Null
         } else {
@@ -1449,8 +1318,6 @@ pub async fn history(hub: &Arc<Hub>, ask: &Ask, q: HistoryParams, limits: Limits
     })
     .await
 }
-
-// ---- routes ---------------------------------------------------------------------------
 
 pub async fn log_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<LogParams>) -> Result<Json<Value>> {
     let ask = Ask::open(&hub, &p, &caller).await?;
@@ -1480,8 +1347,6 @@ pub async fn file_route(State(hub): State<HubState>, caller: Caller, Path(p): Pa
         .into_response())
 }
 
-/// `v` as JSON in visible ASCII only (a header value): every other
-/// character escaped as `\\uXXXX`.
 fn ascii_json(v: &Value) -> String {
     let mut out = String::new();
     for c in v.to_string().chars() {

@@ -1,12 +1,4 @@
-//! Projected trees for one viewer (milestone S13): the trees of their
-//! projected history (`hub::project::Projector`), read by path, listed and
-//! diffed. A hidden path and a missing one are the same thing here: the
-//! projected tree simply does not hold it, so both get the same answer by
-//! the same code path (phase-3 design §3.3, step 3).
-//!
-//! Reads of projected trees and blobs count as work ([`G::tick`]); the
-//! projector's own reads of the directories that hold an access rule do
-//! not (an admin's copy has none), and are bounded by the policy.
+//! Projected trees for one viewer (milestone S13): the trees of their projected history (`hub::project::Projector`), read by path, listed and diffed. A hidden path and a missing one are the same thing here: the projected tree simply does not hold it, so both get the same answer by the same code path (phase-3 design §3.3, step 3).
 
 use std::cell::RefCell;
 
@@ -48,9 +40,7 @@ impl Default for DiffLimits {
     }
 }
 
-/// A path as the routes take it: relative to the project root, `/`
-/// separated, no empty, `.` or `..` part; a trailing `/` is dropped. `""`
-/// is the root.
+/// A path as the routes take it: relative to the project root, `/` separated, no empty, `.` or `..` part; a trailing `/` is dropped. `""` is the root.
 pub fn clean_path(p: &str) -> Result<String> {
     let p = p.strip_suffix('/').unwrap_or(p);
     let invalid = || Error::bad_request("invalid path: relative to the project root, '/'-separated, without '.' or '..' parts");
@@ -81,8 +71,6 @@ pub struct Trees<'g, 'a> {
     pr: RefCell<Projector<'g>>,
 }
 
-/// Trees a long-lived [`Trees`] (a fill's) keeps created before it starts
-/// afresh ([`Trees::forget`]).
 const KEPT_CREATED: usize = 4096;
 
 impl<'g, 'a> Trees<'g, 'a> {
@@ -94,18 +82,14 @@ impl<'g, 'a> Trees<'g, 'a> {
         }
     }
 
-    /// Start afresh once the projector holds many created trees, so a
-    /// fill's memory stays bounded. Only between uses: no projected id
-    /// handed out before may be looked up after.
+    /// Start afresh once the projector holds many created trees, so a fill's memory stays bounded. Only between uses: no projected id handed out before may be looked up after.
     pub fn forget(&self) {
         if self.pr.borrow().created.len() > KEPT_CREATED {
             *self.pr.borrow_mut() = Projector::new(&self.g.cx.src, self.view);
         }
     }
 
-    /// Start afresh now if the projector made any trees: a blame job does
-    /// this between versions, so the trees a rename search made are not
-    /// held through its walk (BUG-1219).
+    /// Start afresh now if the projector made any trees: a blame job does this between versions, so the trees a rename search made are not held through its walk (BUG-1219).
     pub fn forget_now(&self) {
         if !self.pr.borrow().created.is_empty() {
             *self.pr.borrow_mut() = Projector::new(&self.g.cx.src, self.view);
@@ -123,8 +107,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         Ok(self.pr.borrow_mut().root(tree)?)
     }
 
-    /// Whether projecting a root tree for this viewer walks any policy-rule
-    /// directory.
+    /// Whether projecting a root tree for this viewer walks any policy-rule directory.
     pub(crate) fn has_rules(&self) -> bool {
         self.view.rule_below("")
     }
@@ -139,8 +122,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         self.pr.borrow().created.contains_key(id)
     }
 
-    /// Decoded tree `id` if already in memory (empty tree, projector-created,
-    /// or `Hub::trees`), without hitting storage.
+    /// Decoded tree `id` if already in memory (empty tree, projector-created, or `Hub::trees`), without hitting storage.
     pub(crate) fn cached_tree(&self, id: &ObjectId) -> Option<std::sync::Arc<Tree>> {
         static EMPTY: std::sync::OnceLock<(ObjectId, std::sync::Arc<Tree>)> = std::sync::OnceLock::new();
         let (empty_id, empty_tree) = EMPTY.get_or_init(|| (empty_tree_id(), std::sync::Arc::new(Tree::default())));
@@ -155,8 +137,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         hub.trees.get(&ck).map(|(t, _)| t)
     }
 
-    /// The projected root trees of the snapshot `row` stands for and of
-    /// its first parent (the empty tree for the root).
+    /// The projected root trees of the snapshot `row` stands for and of its first parent (the empty tree for the root).
     pub fn roots_of(&self, row: &VRow) -> Result<(ObjectId, ObjectId)> {
         let s = self.g.snapshot(&row.real)?;
         let now = self.pr.borrow_mut().root(s.tree)?;
@@ -170,9 +151,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         Ok((now, before))
     }
 
-    /// Does `path` (not the root) differ between projected trees `a` and
-    /// `b`? Walked down both at once, stopping where they meet: a change
-    /// elsewhere costs a tree or two.
+    /// Does `path` (not the root) differ between projected trees `a` and `b`? Walked down both at once, stopping where they meet: a change elsewhere costs a tree or two.
     pub fn differs_at(&self, a: ObjectId, b: ObjectId, path: &str) -> Result<bool> {
         let (mut a, mut b) = (a, b);
         let parts: Vec<&str> = path.split('/').collect();
@@ -193,8 +172,6 @@ impl<'g, 'a> Trees<'g, 'a> {
             match (ea, eb) {
                 (None, None) => return Ok(false),
                 (Some(ea), None) => {
-                    // Only `a` has this ancestor directory: `path` differs
-                    // only if `path` actually exists inside `a`.
                     return Ok(self.entry_at(ea.id, &parts[i + 1..].join("/"))?.is_some());
                 }
                 (None, Some(eb)) => {
@@ -234,8 +211,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         })
     }
 
-    /// Bytes of object `id` (a blob's content, or the encoded object for
-    /// anything else: a secret's ciphertext, a conflict).
+    /// Bytes of object `id` (a blob's content, or the encoded object for anything else: a secret's ciphertext, a conflict).
     pub fn content(&self, id: &ObjectId) -> Result<(bool, Vec<u8>)> {
         self.g.tick()?;
         let raw = self.g.cx.src.raw(id)?;
@@ -247,8 +223,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         Ok((false, raw.to_vec()))
     }
 
-    /// The changes from projected tree `old` to projected tree `new` at or
-    /// under `under`, sorted by path.
+    /// The changes from projected tree `old` to projected tree `new` at or under `under`, sorted by path.
     pub fn changes(&self, old: ObjectId, new: ObjectId, under: &str) -> Result<Vec<Change>> {
         if under.is_empty() {
             let mut out = changes::diff(self, old, new)?.0;
@@ -291,10 +266,7 @@ impl<'g, 'a> Trees<'g, 'a> {
         Ok(out)
     }
 
-    /// The diff from projected tree `old` to `new` at or under `under`, as
-    /// file diffs (renames and copies from the viewer's part only, lines
-    /// with `content`), and whether the files were cut at the limit and
-    /// whether inexact renames were skipped.
+    /// The diff from projected tree `old` to `new` at or under `under`, as file diffs (renames and copies from the viewer's part only, lines with `content`), and whether the files were cut at the limit and whether inexact renames were skipped.
     pub fn diff(&self, old: ObjectId, new: ObjectId, under: &str, content: bool, limits: DiffLimits) -> Result<Value> {
         let ch = self.changes(old, new, under)?;
         let (from, _capped, similar) = changes::sources_with(&self.g.cx.src, &ch, &|| self.g.tick())?;
@@ -354,11 +326,9 @@ impl<'g, 'a> Trees<'g, 'a> {
         Ok(out)
     }
 
-    /// The changed lines between two versions (`content` of a file diff).
     fn lines(&self, old: Option<&TreeEntry>, new: Option<&TreeEntry>, budget: &mut usize) -> Result<Value> {
         let sealed = |e: Option<&TreeEntry>| e.is_some_and(|e| !e.visibility.is_public());
         if sealed(old) || sealed(new) {
-            // A secret: ciphertext only, never decoded.
             return Ok(json!({ "binary": true, "hidden": "sealed" }));
         }
         let mut texts = Vec::new();
@@ -405,11 +375,7 @@ impl<'g, 'a> Trees<'g, 'a> {
 /// An added file's best source: `(source index, score, rename)`.
 pub type Pair = (usize, u32, bool);
 
-/// Each added file's best source among `changes` (`from`, as
-/// [`changes::sources`] ranks them): `(source index, score, rename)`, a
-/// rename when the change deleted the source and no added file before it
-/// (in path order) took it; and which changes a rename took (a diff lists
-/// them once, as the renamed file).
+/// Each added file's best source among `changes` (`from`, as [`changes::sources`] ranks them): `(source index, score, rename)`, a rename when the change deleted the source and no added file before it (in path order) took it; and which changes a rename took (a diff lists them once, as the renamed file).
 pub fn pairs(changes: &[Change], from: &[Vec<changes::From>]) -> (Vec<Option<Pair>>, Vec<bool>) {
     let index: std::collections::HashMap<&str, usize> = changes.iter().enumerate().map(|(i, c)| (c.path.as_str(), i)).collect();
     let mut claimed = vec![false; changes.len()];

@@ -70,15 +70,169 @@ use crate::{
 };
 
 pub const POLICY_FILE: &str = ".veilpolicy";
+
+/// Does root entry `name` resolve to `.veilpolicy` under `folding`?
+pub(crate) fn is_policy_name(name: &str, folding: crate::vpath::NameFolding) -> bool {
+    if !folding.folds() {
+        name == POLICY_FILE
+    } else {
+        folding.key(name) == folding.key(POLICY_FILE)
+    }
+}
+
+/// Does `path` resolve to the root `.veilpolicy` file under `folding`?
+pub(crate) fn is_policy_path(path: &VPath, folding: crate::vpath::NameFolding) -> bool {
+    !path.as_str().contains('/') && is_policy_name(path.as_str(), folding)
+}
+
+/// Result of looking up `.veilpolicy` in a root `Tree` under a backend's [`crate::vpath::NameFolding`].
+pub(crate) enum PolicyEntry<'a> {
+    Absent,
+    Single(&'a crate::object::TreeEntry),
+    Ambiguous,
+}
+
+/// Look up `.veilpolicy` in `tree` respecting `folding` (exact match when `!folding.folds()`, or unique folded match otherwise).
+pub(crate) fn find_policy_entry<'a>(tree: &'a crate::object::Tree, folding: crate::vpath::NameFolding) -> PolicyEntry<'a> {
+    if !folding.folds() {
+        match tree.get(POLICY_FILE) {
+            Some(e) => PolicyEntry::Single(e),
+            None => PolicyEntry::Absent,
+        }
+    } else {
+        let want = folding.key(POLICY_FILE);
+        let mut matched = tree.entries.iter().filter(|e| folding.key(&e.name) == want);
+        match (matched.next(), matched.next()) {
+            (Some(only), None) => PolicyEntry::Single(only),
+            (Some(_), Some(_)) => PolicyEntry::Ambiguous,
+            (None, _) => PolicyEntry::Absent,
+        }
+    }
+}
+
+/// Outcome of reading a root `.veilpolicy` entry directly from a `Tree`.
+pub(crate) enum PolicyTreeRead {
+    Bytes(Vec<u8>),
+    Unavailable(String),
+}
+
+/// Read a root `.veilpolicy` `TreeEntry` from `store`, refusing symlinks and special conflicts whose shown side is not a regular file.
+pub(crate) fn read_policy_entry(store: &crate::store::ObjectStore, e: &crate::object::TreeEntry) -> Result<PolicyTreeRead> {
+    let classify_err = |err: VeilError| -> Result<PolicyTreeRead> {
+        if err.is_unreadable() || err.is_not_found() || matches!(err, VeilError::Corrupt(..) | VeilError::Unsupported(_)) {
+            Ok(PolicyTreeRead::Unavailable(err.to_string()))
+        } else {
+            Err(err)
+        }
+    };
+    match e.kind {
+        crate::object::EntryKind::File => match store.read_entry(e) {
+            Ok(b) => Ok(PolicyTreeRead::Bytes(b)),
+            Err(err) => classify_err(err),
+        },
+        crate::object::EntryKind::Conflict => {
+            let c = match store.conflict(&e.id) {
+                Ok(c) => c,
+                Err(err) => return classify_err(err),
+            };
+            if c.has_special_terms() {
+                match crate::conflict::inspect(store, &c, crate::conflict::Audience::Reader) {
+                    Ok(v) if v.unreadable_side => {
+                        return Ok(PolicyTreeRead::Unavailable("conflict has an unreadable side".to_string()));
+                    }
+                    Err(err) => return classify_err(err),
+                    Ok(_) => {}
+                }
+                let file_adds = c.adds.iter().flatten().filter(|t| t.kind == crate::object::TermKind::File).count();
+                if file_adds > 1 {
+                    return Ok(PolicyTreeRead::Unavailable("special conflict has multiple file sides".to_string()));
+                }
+                return match crate::conflict::shown_side(&c) {
+                    Some((_, t)) if t.kind == crate::object::TermKind::File => match store.read_entry(&t.entry(&e.name)) {
+                        Ok(b) => Ok(PolicyTreeRead::Bytes(b)),
+                        Err(err) => classify_err(err),
+                    },
+                    Some(_) => Ok(PolicyTreeRead::Unavailable("it is a symlink entry".to_string())),
+                    None => Ok(PolicyTreeRead::Unavailable("conflict has no regular file side".to_string())),
+                };
+            }
+            match crate::conflict::materialize(store, &c, crate::conflict::Audience::Reader) {
+                Ok(m) if m.unreadable_side || m.redacted => {
+                    Ok(PolicyTreeRead::Unavailable("conflict has an unreadable or redacted side".to_string()))
+                }
+                Ok(m) => Ok(PolicyTreeRead::Bytes(m.content)),
+                Err(err) => classify_err(err),
+            }
+        }
+        crate::object::EntryKind::Symlink => Ok(PolicyTreeRead::Unavailable("it is a symlink entry".to_string())),
+        crate::object::EntryKind::Dir => Ok(PolicyTreeRead::Unavailable("not a regular file".to_string())),
+    }
+}
+
+/// Restore root `.veilpolicy` entries (respecting `folding`) in `tree` from `from_tree`.
+pub(crate) fn restore_policy_entries(
+    store: &crate::store::ObjectStore,
+    tree: &crate::id::ObjectId,
+    from_tree: &crate::id::ObjectId,
+    folding: crate::vpath::NameFolding,
+) -> Result<crate::id::ObjectId> {
+    if !folding.folds() {
+        let path = VPath::new(POLICY_FILE)?;
+        let recorded = store.tree(from_tree)?.get(POLICY_FILE).cloned();
+        return crate::conflict::set_entry(store, tree, &path, recorded);
+    }
+    let mut root = (*store.tree(tree)?).clone();
+    root.entries.retain(|e| !is_policy_name(&e.name, folding));
+    let from_root = store.tree(from_tree)?;
+    for e in &from_root.entries {
+        if is_policy_name(&e.name, folding) {
+            root.entries.push(e.clone());
+        }
+    }
+    root.entries.sort_by(|a, b| a.name.cmp(&b.name));
+    store.put_tree(&root)
+}
+
+/// Load the policy from a snapshot `tree` (respecting `folding`), falling back to `accepted` (or built-in defaults) with a warning whenever `.veilpolicy` is unreadable, ambiguous, a symlink, or a conflict with an unreadable/redacted side.
+pub(crate) fn load_from_tree_or_accepted(
+    store: &crate::store::ObjectStore,
+    tree: &crate::id::ObjectId,
+    folding: crate::vpath::NameFolding,
+    accepted: Option<&[u8]>,
+) -> Result<(Policy, Option<String>)> {
+    let unavailable = |why: String| {
+        let mut p = match accepted {
+            Some(t) => Policy::parse(&String::from_utf8_lossy(t)),
+            None => Policy::builtin(),
+        };
+        let w = format!(
+            "cannot read {POLICY_FILE} in this revision ({why}); the policy you accepted applies instead \
+             (a remote or an import may have recorded a broken one)"
+        );
+        p.warnings.push(w.clone());
+        (p, Some(w))
+    };
+    let root = match store.tree(tree) {
+        Ok(t) => t,
+        Err(err) if err.is_unreadable() || err.is_not_found() || matches!(err, VeilError::Corrupt(..) | VeilError::Unsupported(_)) => {
+            return Ok(unavailable(err.to_string()));
+        }
+        Err(err) => return Err(err),
+    };
+    match find_policy_entry(&root, folding) {
+        PolicyEntry::Absent => Ok((Policy::builtin(), None)),
+        PolicyEntry::Ambiguous => Ok(unavailable("multiple entries fold to .veilpolicy".to_string())),
+        PolicyEntry::Single(e) => match read_policy_entry(store, e)? {
+            PolicyTreeRead::Bytes(b) => Ok((Policy::parse(&String::from_utf8_lossy(&b)), None)),
+            PolicyTreeRead::Unavailable(why) => Ok(unavailable(why)),
+        },
+    }
+}
 pub const DEFAULT_SCOPE: &str = "team";
-/// `cloak rule`: seal under the scope of the access line that decides the
-/// path ([`rule_scope`]); a reserved word, never a scope of its own.
+/// `cloak rule`: seal under the scope of the access line that decides the path ([`rule_scope`]); a reserved word, never a scope of its own.
 pub const RULE_SCOPE: &str = "rule";
 
-/// The scope that seals a `cloak rule` secret at `path` (`docs/HUB.md`
-/// §13.12): that of the access line deciding it ([`rule_scope_of`]), or
-/// [`DEFAULT_SCOPE`] (the admins, on the server) when no line decides it
-/// or the deciding line names no group or person (`docs/  public`).
+/// The scope that seals a `cloak rule` secret at `path` (`docs/HUB.md` §13.12): that of the access line deciding it ([`rule_scope_of`]), or [`DEFAULT_SCOPE`] (the admins, on the server) when no line decides it or the deciding line names no group or person (`docs/  public`).
 pub fn rule_scope(access: &crate::hub::access::AccessPolicy, path: &str) -> String {
     match access.deciding(path).map(|i| &access.rules[i]) {
         Some(r) if !r.names.is_empty() => rule_scope_of(&r.path),
@@ -86,8 +240,7 @@ pub fn rule_scope(access: &crate::hub::access::AccessPolicy, path: &str) -> Stri
     }
 }
 
-/// The scope of the secrets of the access line for `path` (normalised):
-/// `rule-` and 20 hex digits of a BLAKE3 `derive_key` over it.
+/// The scope of the secrets of the access line for `path` (normalised): `rule-` and 20 hex digits of a BLAKE3 `derive_key` over it.
 pub fn rule_scope_of(path: &str) -> String {
     let h = blake3::derive_key(crate::crypto::domains::POLICY_RULE_SCOPE, path.as_bytes());
     format!("rule-{}", hex::encode(&h[..10]))
@@ -116,20 +269,10 @@ const BUILTIN_SECRETS: &[&str] = &[
     "*.tfstate.*",
 ];
 
-/// The built-in secrets that are **shared** (a team's `.env`, Terraform
-/// state): new repositories seal and sync them ([`SYNCED_SECRETS_POLICY`]).
-/// Every other built-in secret is a personal credential or private key
-/// (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `.netrc`, …) and stays on the
-/// device.
+/// The built-in secrets that are **shared** (a team's `.env`, Terraform state): new repositories seal and sync them ([`SYNCED_SECRETS_POLICY`]). Every other built-in secret is a personal credential or private key (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `.netrc`, …) and stays on the device.
 pub const SHARED_SECRETS: &[&str] = &[".env", ".env.*", ".envrc", "*.tfstate", "*.tfstate.*"];
 
-/// The `.veilpolicy` lines that seal the shared secrets ([`SHARED_SECRETS`])
-/// under the key of the access line that decides each one (`cloak rule`,
-/// [`rule_scope`]), so they are encrypted on the device and synced, and
-/// open for whoever may see their folder (`docs/VISIBILITY.md`, "Secrets
-/// are encrypted"). `vl init` writes them; `vl upgrade --sync-secrets` adds
-/// them to an existing repository after listing the files that would start
-/// syncing.
+/// The `.veilpolicy` lines that seal the shared secrets ([`SHARED_SECRETS`]) under the key of the access line that decides each one (`cloak rule`, [`rule_scope`]), so they are encrypted on the device and synced, and open for whoever may see their folder (`docs/VISIBILITY.md`, "Secrets are encrypted"). `vl init` writes them; `vl upgrade --sync-secrets` adds them to an existing repository after listing the files that would start syncing.
 pub const SYNCED_SECRETS_POLICY: &str = "\
 # Shared secrets are encrypted on this device and synced; only devices of
 # people who may see their folder hold the key (`vl access`, `vl group add`).
@@ -142,23 +285,14 @@ pub const SYNCED_SECRETS_POLICY: &str = "\
 *.tfstate.*              cloak rule
 ";
 
-/// The same lines as milestone S1 wrote them, under the one `team` key:
-/// what `vl upgrade --rule-keys` rewrites.
+/// The same lines as milestone S1 wrote them, under the one `team` key: what `vl upgrade --rule-keys` rewrites.
 pub const S1_SYNCED_SECRETS_LINES: &[&str] = &[".env", ".env.*", ".envrc", "*.tfstate", "*.tfstate.*"];
 
 const BUILTIN_PUBLIC_EXCEPTIONS: &[&str] = &[".env.example", ".env.sample", ".env.template", ".env.dist"];
 
-/// Metadata of other version control systems, ignored at every depth by
-/// the engine: a `.git` directory, or a `.git` *file* (Git worktrees use
-/// one), and `.jj/`, `.hg/`, `.svn/` directories. Names match in any ASCII
-/// case and with HFS+-ignorable code points (`.g\u{200C}it`): on macOS
-/// those all name the same directory. Only a `public!` rule that
-/// names such a directory itself (`fixtures/repo/.git/ public!`) records
-/// it; no other rule does (a broad `tests/ public!` or `** cloak` does not).
+/// Metadata of other version control systems, ignored at every depth by the engine: a `.git` directory, or a `.git` *file* (Git worktrees use one), and `.jj/`, `.hg/`, `.svn/` directories. Names match in any ASCII case and with HFS+-ignorable code points (`.g\u{200C}it`): on macOS those all name the same directory. Only a `public!` rule that names such a directory itself (`fixtures/repo/.git/ public!`) records it; no other rule does (a broad `tests/ public!` or `** cloak` does not).
 pub const BUILTIN_VCS_DIRS: &[&str] = &[".git", ".jj", ".hg", ".svn"];
 
-/// Is `name` a spelling of `target` (ASCII): any ASCII case, and with
-/// HFS+-ignorable code points anywhere.
 fn spells(name: &str, target: &str) -> bool {
     if name.is_ascii() {
         return name.eq_ignore_ascii_case(target);
@@ -167,28 +301,21 @@ fn spells(name: &str, target: &str) -> bool {
     target.chars().all(|r| folded.next().is_some_and(|c| c.eq_ignore_ascii_case(&r))) && folded.next().is_none()
 }
 
-/// Names of personal private keys (`docs/VISIBILITY.md`, "Personal private
-/// keys never leave your machine"): always `isolated` on this device,
-/// whatever `.veilpolicy` says.
+/// Names of personal private keys (`docs/VISIBILITY.md`, "Personal private keys never leave your machine"): always `isolated` on this device, whatever `.veilpolicy` says.
 pub const PERSONAL_KEYS: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 
-/// The personal private key (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`)
-/// the leaf of `path` spells, if any (in any ASCII case and with
-/// HFS+-ignorable code points).
+/// The personal private key (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`) the leaf of `path` spells, if any (in any ASCII case and with HFS+-ignorable code points).
 pub(crate) fn personal_key_name(path: &str) -> Option<&'static str> {
     let leaf = path.rsplit('/').next().unwrap_or(path);
     PERSONAL_KEYS.iter().copied().find(|t| spells(leaf, t))
 }
 
-/// The VCS metadata directory (`.git`, `.jj`, …) `name` spells, if any
-/// (see [`BUILTIN_VCS_DIRS`]).
+/// The VCS metadata directory (`.git`, `.jj`, …) `name` spells, if any (see [`BUILTIN_VCS_DIRS`]).
 pub fn vcs_metadata_name(name: &str) -> Option<&'static str> {
     BUILTIN_VCS_DIRS.iter().copied().find(|t| spells(name, t))
 }
 
-/// Is `path` VCS metadata: inside one of [`BUILTIN_VCS_DIRS`] at any
-/// depth, one of those directories itself, or a `.git` file? Returns the
-/// directory's name.
+/// Is `path` VCS metadata: inside one of [`BUILTIN_VCS_DIRS`] at any depth, one of those directories itself, or a `.git` file? Returns the directory's name.
 pub fn vcs_metadata(path: &VPath, is_dir: bool) -> Option<&'static str> {
     let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {
@@ -202,8 +329,6 @@ pub fn vcs_metadata(path: &VPath, is_dir: bool) -> Option<&'static str> {
     None
 }
 
-/// Does a policy pattern name a VCS metadata directory itself (one of its
-/// `/`-separated components, escapes removed, is `.git`, `.hg`, …)?
 fn names_vcs(pattern: &str) -> bool {
     pattern.split('/').any(|part| {
         let mut plain = String::with_capacity(part.len());
@@ -218,30 +343,19 @@ fn names_vcs(pattern: &str) -> bool {
     })
 }
 
-// ---- editor and backup artefacts -----------------------------------------
-
-/// Extensions of backup copies (`<name>.<ext>`, also with a number:
-/// `<name>.bak2`, `<name>.save.1`). Such a name is only an artefact of a
-/// file that exists by that name, so these have no rule of their own: they
-/// take their base's protection (see [`editor_artefact`]).
+/// Extensions of backup copies (`<name>.<ext>`, also with a number: `<name>.bak2`, `<name>.save.1`). Such a name is only an artefact of a file that exists by that name, so these have no rule of their own: they take their base's protection (see [`editor_artefact`]).
 pub const BACKUP_EXTENSIONS: &[&str] = &["orig", "rej", "bak", "backup", "old", "tmp", "temp", "save", "sav"];
 
-/// The built-in rules for editor scratch files, as patterns (see
-/// [`editor_artefact`] for exactly what they match).
+/// The built-in rules for editor scratch files, as patterns (see [`editor_artefact`] for exactly what they match).
 pub const SCRATCH_PATTERNS: &[&str] =
     &[".*.sw[a-p]", ".*.un~", ".*.kate-swp", "*~", "#*#", ".#*", "*___jb_tmp___", "*___jb_old___", ".~lock.*#"];
 
-/// How many artefact layers a name is unwrapped (`.env.bak~` → `.env.bak`
-/// → `.env`).
 const ARTEFACT_DEPTH: usize = 4;
 
 /// What [`editor_artefact`] recognised in a file name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artefact {
-    /// An editor's scratch file (swap, undo, auto-save, lock, backup or
-    /// safe-write temporary), recognised by its name alone: the pattern
-    /// shown as the deciding built-in rule (`.*.swp`, `*~`, …). `None` for
-    /// a backup copy (`<name>.bak`, …).
+    /// An editor's scratch file (swap, undo, auto-save, lock, backup or safe-write temporary), recognised by its name alone: the pattern shown as the deciding built-in rule (`.*.swp`, `*~`, …). `None` for a backup copy (`<name>.bak`, …).
     pub scratch: Option<&'static str>,
     /// The names, in the same directory, of the files it may belong to.
     pub bases: Vec<String>,
@@ -252,26 +366,7 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     (s.is_char_boundary(n) && s[n..].eq_ignore_ascii_case(suffix)).then(|| &s[..n])
 }
 
-/// Is `name` an editor or backup artefact of another file in its
-/// directory, and of which? Fixed parts match in any ASCII case.
-///
-/// Editor scratch files (built-in `ignore`, see [`Classification::builtin_artefact`]):
-///
-/// | name | written by | base |
-/// |---|---|---|
-/// | `.B.swp`, `.B.swo` … `.B.swa` | Vim, Neovim (swap), nano (lock) | `B`, `.B` |
-/// | `.B.un~` | Vim (`undofile`) | `B`, `.B` |
-/// | `.B.kate-swp` | Kate, KWrite | `B`, `.B` |
-/// | `B~`, `B.~N~` | Emacs, Vim (`backup`), gedit, Kate (backups) | `B` |
-/// | `#B#` | Emacs (auto-save) | `B` |
-/// | `.#B` | Emacs (lock symlink) | `B` |
-/// | `B___jb_tmp___`, `B___jb_old___` | JetBrains IDEs (safe write) | `B` |
-/// | `.~lock.B#` | LibreOffice (lock) | `B` |
-///
-/// (`B`, `.B`: Vim does not add a dot to a name that has one, so the swap
-/// file of `.env` is `.env.swp`.) Backup copies: `B.<ext>`, `B.<ext>N` and
-/// `B.<ext>.N` for each of [`BACKUP_EXTENSIONS`] (`.env.orig`,
-/// `server.pem.bak`, `secrets.yml.tmp`).
+/// Is `name` an editor or backup artefact of another file in its directory, and of which? Fixed parts match in any ASCII case.
 pub fn editor_artefact(name: &str) -> Option<Artefact> {
     let ok = |b: &str| !b.is_empty() && b != "." && b != ".." && !b.contains('/');
     let mut bases: Vec<String> = Vec::new();
@@ -283,9 +378,7 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
             bases.extend(names.into_iter().map(str::to_string));
         }
     };
-    // Dotted scratch files: `.B.swp`, `.B.un~`, `.B.kate-swp`.
     if let Some(rest) = name.strip_prefix('.') {
-        // (The last byte is checked first: it makes the slice below valid.)
         let swap = rest.len() > 4
             && matches!(rest.as_bytes()[rest.len() - 1].to_ascii_lowercase(), b'a'..=b'p')
             && rest.is_char_boundary(rest.len() - 4)
@@ -298,7 +391,6 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
         if let Some((stem, kind)) = stem {
             found(Some(kind), &[stem, &name[..stem.len() + 1]], &mut bases);
         }
-        // Emacs lock `.#B`, LibreOffice lock `.~lock.B#`.
         if let Some(b) = rest.strip_prefix('#') {
             found(Some(".#*"), &[b], &mut bases);
         }
@@ -306,7 +398,6 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
             found(Some(".~lock.*#"), &[b], &mut bases);
         }
     }
-    // `B~`, Emacs numbered backups `B.~N~`.
     if let Some(b) = name.strip_suffix('~') {
         let numbered = b
             .rfind(".~")
@@ -314,7 +405,6 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
             .map(|i| &b[..i]);
         found(Some("*~"), &[numbered.unwrap_or(b)], &mut bases);
     }
-    // Emacs auto-save `#B#`.
     if let Some(b) = name.strip_prefix('#').and_then(|r| r.strip_suffix('#')) {
         found(Some("#*#"), &[b], &mut bases);
     }
@@ -323,7 +413,6 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
             found(Some(kind), &[b], &mut bases);
         }
     }
-    // Backup copies: `B.bak`, `B.bak2`, `B.save.1`.
     let unnumbered = name.trim_end_matches(|c: char| c.is_ascii_digit());
     let unnumbered = match unnumbered.strip_suffix('.') {
         Some(u) if unnumbered.len() < name.len() => u,
@@ -338,12 +427,8 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
     (!bases.is_empty()).then_some(Artefact { scratch, bases })
 }
 
-/// Does a policy pattern's file name itself spell an editor scratch file
-/// (`*~`, `.*.swp`, `.*.sw?`, `#*#`)? As `public!`, such a rule records
-/// scratch files (see [`Classification::builtin_artefact`]).
 fn names_scratch(pattern: &str) -> bool {
     let last = pattern.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    // Escapes removed; a `?` or a character class stands for one letter.
     let mut plain = String::with_capacity(last.len());
     let mut chars = last.chars();
     while let Some(c) = chars.next() {
@@ -361,12 +446,11 @@ fn names_scratch(pattern: &str) -> bool {
             c => plain.push(c),
         }
     }
-    // `*.swp` matches `.x.swp` too (a `*` matches a leading dot).
     let dotted = plain.starts_with('*').then(|| format!(".{plain}"));
     [Some(plain), dotted].into_iter().flatten().any(|n| editor_artefact(&n).is_some_and(|a| a.scratch.is_some()))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Tier {
     Public,
     Cloaked(String),
@@ -389,38 +473,26 @@ impl Tier {
 pub struct Rule {
     pub pattern: String,
     pub tier: Tier,
-    /// The groups and people an access line names (empty for every other
-    /// rule, and for an access line that also names `public`). On the
-    /// device the rule is a plain `public` rule; one with grantees publishes
-    /// nothing, so it never warns that it exposes a built-in secret.
+    /// The groups and people an access line names (empty for every other rule, and for an access line that also names `public`). On the device the rule is a plain `public` rule; one with grantees publishes nothing, so it never warns that it exposes a built-in secret.
     pub grantees: Vec<String>,
     /// `public!` — deliberate exposure, secret scanning disabled.
     pub force: bool,
     pub builtin: bool,
     /// Built-in secret rule.
     pub secret: bool,
-    /// The pattern names a VCS metadata directory itself (`.git`, …): as
-    /// `public!`, it records one (see [`BUILTIN_VCS_DIRS`]).
+    /// The pattern names a VCS metadata directory itself (`.git`, …): as `public!`, it records one (see [`BUILTIN_VCS_DIRS`]).
     names_vcs: bool,
-    /// The pattern's file name spells an editor scratch file (`*~`,
-    /// `.*.swp`): as `public!`, it records them (see [`editor_artefact`]).
+    /// The pattern's file name spells an editor scratch file (`*~`, `.*.swp`): as `public!`, it records them (see [`editor_artefact`]).
     names_scratch: bool,
     dir_only: bool,
-    /// The globs, not compiled one by one: classification matches the
-    /// policy's [`GlobSet`] (compiling every rule's matchers too cost a
-    /// millisecond per command); [`Rule::matches`] compiles them on use.
+    /// The globs, not compiled one by one: classification matches the policy's [`GlobSet`] (compiling every rule's matchers too cost a millisecond per command); [`Rule::matches`] compiles them on use.
     exact: Glob,
     under: Glob,
 }
 
-/// The built-in rules, and their glob set, compiled once.
 static BUILTIN: std::sync::OnceLock<(Vec<Rule>, GlobSet)> = std::sync::OnceLock::new();
 
-/// Compile the built-in rules on another thread, for a command that is
-/// about to read the policy (half a millisecond, which the work before
-/// overlaps); one that reads it first waits for that compilation instead
-/// of starting its own (`OnceLock`). A thread that cannot start changes
-/// nothing.
+/// Compile the built-in rules on another thread, for a command that is about to read the policy (half a millisecond, which the work before overlaps); one that reads it first waits for that compilation instead of starting its own (`OnceLock`). A thread that cannot start changes nothing.
 #[cfg(feature = "os")]
 pub fn prepare() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -445,11 +517,6 @@ fn builtin_rules() -> &'static (Vec<Rule>, GlobSet) {
     })
 }
 
-/// Rules' globs compiled into one set (`2i` = rule `i` exact, `2i + 1` =
-/// rule `i` under), so classifying a path is one match instead of two per
-/// rule. Classification runs for every path on every snapshot. A policy's
-/// set holds its user rules; the built-in ones have their own
-/// ([`builtin_rules`]).
 fn compile_set(rules: &[Rule]) -> GlobSet {
     let mut b = GlobSetBuilder::new();
     for r in rules {
@@ -459,10 +526,7 @@ fn compile_set(rules: &[Rule]) -> GlobSet {
     b.build().expect("globs were already validated individually")
 }
 
-
-/// Is `name` a valid group or person name for an access line: 1 to 64
-/// lowercase ASCII letters, digits, `-`, `_` or `.`, starting with a letter
-/// or digit, and not a tier keyword?
+/// Is `name` a valid group or person name for an access line: 1 to 64 lowercase ASCII letters, digits, `-`, `_` or `.`, starting with a letter or digit, and not a tier keyword?
 pub fn valid_principal_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -471,24 +535,20 @@ pub fn valid_principal_name(name: &str) -> bool {
         && !TIER_KEYWORDS.contains(&name)
 }
 
-/// Words that are tiers, never group or person names.
 const TIER_KEYWORDS: &[&str] = &["public", "cloak", "cloaked", "isolate", "isolated", "local", "ignore", "ignored"];
 
-/// Is a split policy line (`fields`) an access line: a pattern, then
-/// `public` and/or one or more group or person names?
+/// Is a split policy line (`fields`) an access line: a pattern, then `public` and/or one or more group or person names?
 pub fn is_access_line(fields: &[String]) -> bool {
     fields.len() >= 2
         && fields[1..].iter().all(|f| f == "public" || valid_principal_name(f))
         && !(fields.len() == 2 && fields[1] == "public")
 }
 
-/// Split a policy line into fields: whitespace separates fields unless
-/// escaped, and an unescaped `#` starts a comment.
+/// Split a policy line into fields: whitespace separates fields unless escaped, and an unescaped `#` starts a comment.
 pub fn split_fields(line: &str) -> Vec<String> {
     fields(line)
 }
 
-/// Characters with a meaning in a policy pattern.
 const SPECIAL: &[char] = &['*', '?', '[', ']', '{', '}', '\\', '#'];
 
 /// Does `pattern` use glob syntax (or escapes)?
@@ -496,8 +556,7 @@ pub fn has_glob_syntax(pattern: &str) -> bool {
     pattern.contains(SPECIAL)
 }
 
-/// A pattern that matches exactly the literal path `path` (directory
-/// slashes kept): glob metacharacters, `#` and whitespace are escaped.
+/// A pattern that matches exactly the literal path `path` (directory slashes kept): glob metacharacters, `#` and whitespace are escaped.
 pub fn escape_literal(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for c in path.chars() {
@@ -509,8 +568,7 @@ pub fn escape_literal(path: &str) -> String {
     out
 }
 
-/// Escape what would otherwise split or end a policy field (whitespace and
-/// `#`), keeping glob syntax and existing escapes as they are.
+/// Escape what would otherwise split or end a policy field (whitespace and `#`), keeping glob syntax and existing escapes as they are.
 pub fn escape_field(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
@@ -530,9 +588,6 @@ pub fn escape_field(pattern: &str) -> String {
     out
 }
 
-/// Split a policy line into fields: whitespace separates fields unless
-/// escaped, and an unescaped `#` starts a comment. Escapes are kept in the
-/// fields (the glob compiler interprets them).
 fn fields(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -560,13 +615,10 @@ fn fields(line: &str) -> Vec<String> {
     out
 }
 
-/// Protective rules match case-insensitively (see the module docs).
 fn case_insensitive(builtin: bool, secret: bool, tier: &Tier) -> bool {
     (builtin && secret) || (!builtin && matches!(tier, Tier::Cloaked(_) | Tier::Isolated))
 }
 
-/// Strip leading `/` and `./` prefixes (reading `./` as the root), returning
-/// the remainder and whether a root anchor (`/` or `./`) was present.
 fn strip_root_prefix(s: &str) -> (&str, bool) {
     let mut anchored = s.starts_with('/');
     let mut p = s.trim_start_matches('/');
@@ -577,8 +629,22 @@ fn strip_root_prefix(s: &str) -> (&str, bool) {
     (p, anchored)
 }
 
-/// Unicode Default_Ignorable_Code_Point or control characters that editors or
-/// copy-paste can insert without `char::is_whitespace` splitting them.
+/// If `r` is a non-directory rule naming a single anchored literal path (no glob metacharacters), return that path.
+fn exact_anchored_file(r: &Rule) -> Option<VPath> {
+    if r.dir_only {
+        return None;
+    }
+    let p = r.pattern.trim();
+    if p.chars().any(|c| matches!(c, '*' | '?' | '[' | '{' | '\\')) {
+        return None;
+    }
+    let (stripped, anchored) = strip_root_prefix(p);
+    if !anchored && !stripped.contains('/') {
+        return None;
+    }
+    VPath::new(stripped).ok()
+}
+
 fn is_default_ignorable(c: char) -> bool {
     matches!(
         c as u32,
@@ -616,8 +682,6 @@ fn has_unescaped_quote(s: &str) -> bool {
     false
 }
 
-/// Strip quotes, invisible characters and `.`/`..`/empty components so an
-/// invalid protective rule still isolates what it appeared to name (or `**`).
 fn clean_protective_pattern(raw: &str) -> String {
     let stripped: String = raw
         .chars()
@@ -647,11 +711,7 @@ fn rule_matches_sample(r: &Rule) -> bool {
 
 impl Rule {
     fn new(pattern: &str, tier: Tier, force: bool, builtin: bool, secret: bool) -> Result<Rule, String> {
-        // Protective rules match case-insensitively (see the module docs).
         let case_insensitive = case_insensitive(builtin, secret, &tier);
-        // Patterns and paths are compared in NFC, so a rule typed in one
-        // Unicode normalisation form matches a name recorded in the other
-        // (macOS file names often come back in NFD).
         let mut p = crate::vpath::nfc(pattern.trim()).into_owned();
         if !builtin {
             if let Some(c) = p.chars().find(|c| is_default_ignorable(*c)) {
@@ -701,7 +761,6 @@ impl Rule {
         })
     }
 
-    /// Does this rule match case-insensitively (see the module docs)?
     fn case_insensitive(&self) -> bool {
         case_insensitive(self.builtin, self.secret, &self.tier)
     }
@@ -718,6 +777,92 @@ impl Rule {
             format!("{:<24} {}", self.pattern, self.grantees.join(" "))
         }
     }
+}
+
+/// Filter candidate `.gitignore`-derived ignore patterns in O(R + N), dropping any invalid pattern or any pattern that matches an already-tracked file or directory (without built-in ignore rules interfering).
+#[cfg(feature = "os")]
+pub(crate) fn filter_safe_ignore_patterns(candidates: &[String], tracked_files: &[VPath], tracked_dirs: &[VPath]) -> Vec<String> {
+    let mut valid: Vec<(usize, &String, bool)> = Vec::new();
+    let mut builder = GlobSetBuilder::new();
+    let mut glob_meta: Vec<(usize, bool)> = Vec::new(); // (valid_idx, is_exact)
+
+    for pat in candidates {
+        let parts = fields(&format!("{pat} ignore"));
+        if parts.len() != 2 || parts[1] != "ignore" {
+            continue;
+        }
+        let Ok(rule) = Rule::new(&parts[0], Tier::Ignored, false, false, false) else {
+            continue;
+        };
+        if !rule_matches_sample(&rule) {
+            continue;
+        }
+        let v_idx = valid.len();
+        valid.push((v_idx, pat, rule.dir_only));
+        builder.add(rule.exact);
+        glob_meta.push((v_idx, true));
+        builder.add(rule.under);
+        glob_meta.push((v_idx, false));
+    }
+
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    let Ok(set) = builder.build() else {
+        return Vec::new();
+    };
+
+    let mut hides_tracked = vec![false; valid.len()];
+    let mut matches = Vec::new();
+    let mut check_file_str = |s: &str| {
+        matches.clear();
+        set.matches_into(s, &mut matches);
+        for &m in &matches {
+            let (v_idx, is_exact) = glob_meta[m];
+            if !is_exact || !valid[v_idx].2 {
+                hides_tracked[v_idx] = true;
+            }
+        }
+    };
+    for vp in tracked_files {
+        let s = crate::vpath::nfc(vp.as_str());
+        check_file_str(&s);
+        // Also check unwrapped `editor_artefact` base paths (up to `ARTEFACT_DEPTH`) because tracked backup files
+        // like `build.log.old` inherit `Tier::Ignored` from their base name (`build.log`).
+        let mut stack: Vec<(VPath, usize)> = vec![(vp.clone(), 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            if depth >= ARTEFACT_DEPTH {
+                continue;
+            }
+            let name = cur.file_name();
+            if name.is_empty() {
+                continue;
+            }
+            let Some(art) = editor_artefact(name) else { continue };
+            let parent = cur.parent().unwrap_or_else(VPath::root);
+            for base in art.bases {
+                let bp = parent.join(&base);
+                let bs = crate::vpath::nfc(bp.as_str());
+                check_file_str(&bs);
+                stack.push((bp, depth + 1));
+            }
+        }
+    }
+    for vp in tracked_dirs {
+        let s = crate::vpath::nfc(vp.as_str());
+        matches.clear();
+        set.matches_into(&*s, &mut matches);
+        for &m in &matches {
+            let (v_idx, _) = glob_meta[m];
+            hides_tracked[v_idx] = true;
+        }
+    }
+
+    valid
+        .into_iter()
+        .filter(|(v_idx, _, _)| !hides_tracked[*v_idx])
+        .map(|(_, pat, _)| format!("{pat} ignore"))
+        .collect()
 }
 
 pub fn format_rule(pattern: &str, tier: &Tier, force: bool) -> String {
@@ -741,35 +886,20 @@ pub struct Classification {
     pub allow_secrets: bool,
     /// Pattern of the deciding rule, if any.
     pub rule: Option<String>,
+    /// True when the deciding rule was a Veil Hub access line (`folder/ group`) rather than a secret-tier rule.
+    pub(crate) access_rule: bool,
     pub builtin_secret: bool,
-    /// A user rule tried to make a built-in secret public without `public!`,
-    /// and no later rule decided the path.
+    /// A user rule tried to make a built-in secret public without `public!`, and no later rule decided the path.
     pub blocked_exposure: bool,
-    /// VCS metadata (`.git`, `.jj`, …), ignored by the engine (see
-    /// [`BUILTIN_VCS_DIRS`]).
+    /// VCS metadata (`.git`, `.jj`, …), ignored by the engine (see [`BUILTIN_VCS_DIRS`]).
     pub builtin_vcs: bool,
-    /// An editor scratch file ([`editor_artefact`]: `.x.swp`, `x~`, `#x#`,
-    /// …), ignored by the engine, or an artefact that took an ignored
-    /// built-in secret's or VCS metadata's protection. Only an `isolate`
-    /// rule, or a `public!` rule whose own file name spells a scratch file
-    /// (`*~ public!`), applies to a scratch file; lifting the ignore is a
-    /// weakening (see [`weakens`]).
+    /// An editor scratch file ([`editor_artefact`]: `.x.swp`, `x~`, `#x#`, …), ignored by the engine, or an artefact that took an ignored built-in secret's or VCS metadata's protection. Only an `isolate` rule, or a `public!` rule whose own file name spells a scratch file (`*~ public!`), applies to a scratch file; lifting the ignore is a weakening (see [`weakens`]).
     pub builtin_artefact: bool,
-    /// This path is an editor or backup artefact of `artefact_of` (in the
-    /// same directory) and has that path's protection, which it would not
-    /// have by its own rules: `rule` is the rule that decided the base.
+    /// This path is an editor or backup artefact of `artefact_of` (in the same directory) and has that path's protection, which it would not have by its own rules: `rule` is the rule that decided the base.
     pub artefact_of: Option<VPath>,
-    /// The working copy's `.veilpolicy` would weaken this path's protection
-    /// (see [`weakens`]), and the member has not accepted it: this is the
-    /// *accepted* classification, and `held_back` holds what the working
-    /// copy's policy wanted (`(tier, public!)`).
+    /// The working copy's `.veilpolicy` would weaken this path's protection (see [`weakens`]), and the member has not accepted it: this is the
     pub held_back: Option<(Tier, bool)>,
-    /// A `cloak` line decided this path, which is not a secret file: it is
-    /// isolated instead (only secret files are sealed). An editor or backup
-    /// artefact of a sealed secret still takes the secret's scope.
-    cloak_demoted: bool,
-    /// May this path be sealed by its own name (a built-in secret file, or an
-    /// editor/backup artefact of one, outside VCS metadata)?
+    /// May this path be sealed (a built-in secret file, or an editor/backup artefact of one, outside VCS metadata)?
     sealable: bool,
 }
 
@@ -778,10 +908,23 @@ impl Classification {
     pub fn keyword(&self) -> String {
         tier_keyword(&self.tier, self.allow_secrets)
     }
+
+    /// Did a policy change from `old` to `self` deliberately reclassify a file's sealing tier?
+    /// Veil Hub folder access lines (`access_rule`) are visibility grants, not secret-tier rules,
+    /// so adding, refining, or removing one never reclassifies a sealed file.
+    pub(crate) fn reclassifies_from(&self, old: &Classification) -> bool {
+        if self.tier == Tier::Public && !self.allow_secrets && (self.rule.is_none() || self.access_rule) {
+            return old.tier != Tier::Public;
+        }
+        fn norm(c: &Classification) -> (&Tier, bool, Option<&str>) {
+            let explicit_rule = if c.access_rule { None } else { c.rule.as_deref() };
+            (&c.tier, c.allow_secrets, explicit_rule)
+        }
+        norm(self) != norm(old)
+    }
 }
 
-/// A path kept under its accepted classification because the working
-/// copy's `.veilpolicy` would weaken its protection (see [`weakens`]).
+/// A path kept under its accepted classification because the working copy's `.veilpolicy` would weaken its protection (see [`weakens`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldBack {
     pub path: VPath,
@@ -789,8 +932,7 @@ pub struct HeldBack {
     pub accepted: String,
     /// What the working copy's `.veilpolicy` wants (`public!`, …).
     pub wanted: String,
-    /// A directory the accepted policy ignores (`.git/`, `target/`), held
-    /// back as a whole: what is in it is not listed.
+    /// A directory the accepted policy ignores (`.git/`, `target/`), held back as a whole: what is in it is not listed.
     pub dir: bool,
 }
 
@@ -804,15 +946,7 @@ impl HeldBack {
     }
 }
 
-/// Does moving a path from the `accepted` classification to `current`
-/// weaken its protection? That is: isolated → cloaked or public, cloaked →
-/// public or to another scope (another audience), secret scanning turned
-/// off (`public` → `public!`), or an `ignore` lifted from a built-in secret,
-/// from VCS metadata or from an editor scratch file (other than to
-/// `isolate`). Moving to `isolate` or `ignore` never weakens anything: the
-/// file stays on this device either way. An editor or backup artefact of a
-/// protected file ([`editor_artefact`]) has that file's protection, so a
-/// policy that would publish it, or its base, weakens it too.
+/// Does moving a path from the `accepted` classification to `current` weaken its protection? That is: isolated → cloaked or public, cloaked → public or to another scope (another audience), secret scanning turned off (`public` → `public!`), or an `ignore` lifted from a built-in secret, from VCS metadata or from an editor scratch file (other than to `isolate`). Moving to `isolate` or `ignore` never weakens anything: the file stays on this device either way. An editor or backup artefact of a protected file ([`editor_artefact`]) has that file's protection, so a policy that would publish it, or its base, weakens it too.
 pub fn weakens(accepted: &Classification, current: &Classification) -> bool {
     match (&accepted.tier, &current.tier) {
         (_, Tier::Isolated | Tier::Ignored) => false,
@@ -830,13 +964,9 @@ pub struct Policy {
     rules: Vec<Rule>,
     set: GlobSet,
     pub warnings: Vec<String>,
-    /// The member's own edit of `.veilpolicy` could not be folded into the
-    /// accepted policy and waits for `vl policy accept` (see
-    /// [`working_copy_policy`]): some of what is held back may be the
-    /// member's own change.
+    /// The member's own edit of `.veilpolicy` could not be folded into the accepted policy and waits for `vl policy accept` (see [`working_copy_policy`]): some of what is held back may be the member's own change.
     pub own_edit_pending: bool,
-    /// The policy the member accepted, if this one is guarded by it (see
-    /// [`Policy::guarded_by`]).
+    /// The policy the member accepted, if this one is guarded by it (see [`Policy::guarded_by`]).
     accepted: Option<Box<Policy>>,
     /// Its access lines: they decide the scope of `cloak rule` secrets.
     access: crate::hub::access::AccessPolicy,
@@ -869,7 +999,6 @@ impl Policy {
                 continue;
             }
             let at = format!("{POLICY_FILE}:{}", n + 1);
-            // Invalid rules fail safe: isolate what they name.
             let mut invalid = |why: String| {
                 policy.warnings.push(format!("{at}: {why}; treating '{}' as isolate", parts[0]));
                 (Tier::Isolated, false)
@@ -877,7 +1006,6 @@ impl Policy {
             let mut grantees = Vec::new();
             let (tier, force) = match parts.get(1).map(String::as_str) {
                 None => invalid("expected '<pattern> <tier>'".into()),
-                // An access line: plain text here, access decided by the server.
                 Some(_) if is_access_line(&parts) => {
                     grantees = parts[1..].to_vec();
                     (Tier::Public, false)
@@ -922,11 +1050,6 @@ impl Policy {
                     r.grantees = grantees;
                     policy.rules.push(r)
                 }
-                // Not a valid glob. A protective rule falls back to the
-                // literal name (`config[prod.yml`), or to its cleaned path
-                // when quotes, invisible characters or `.`/`..` components
-                // prevented matching, so it still protects what it names; an
-                // exposing one is dropped.
                 Err(e) if tier != Tier::Public => {
                     let literal = (!parts[0].chars().any(is_default_ignorable) && !has_unescaped_quote(&parts[0]))
                         .then(|| Rule::new(&escape_literal(&parts[0]), tier, force, false, false).ok())
@@ -948,11 +1071,7 @@ impl Policy {
         policy
     }
 
-    /// Load `.veilpolicy` from the root of a tree or of a backend that is
-    /// not the member's working copy (a symlink is followed, see
-    /// [`read_policy_file`]). A policy file that cannot be read is an error:
-    /// without the accepted policy there is nothing safe to fall back to.
-    /// The member's own working copy goes through [`working_copy_policy`].
+    /// Load `.veilpolicy` from the root of a tree or of a backend that is not the member's working copy (a symlink is followed, see [`read_policy_file`]). A policy file that cannot be read is an error: without the accepted policy there is nothing safe to fall back to. The member's own working copy goes through [`working_copy_policy`].
     pub fn load(fs: &dyn StorageBackend) -> Result<Policy> {
         Ok(match read_policy_file(fs)? {
             PolicyFile::File(b) | PolicyFile::Linked(b) => Self::parse(&String::from_utf8_lossy(&b)),
@@ -961,14 +1080,7 @@ impl Policy {
         })
     }
 
-    /// [`Policy::load`] for a tree that came from someone else (a checkout
-    /// target, a merge): a `.veilpolicy` that cannot be read
-    /// there (a directory, a symlink, sealed for a scope this reader lacks:
-    /// only a hostile or corrupt tree records one) never blocks the
-    /// command. The policy the member last accepted (`accepted`, the text
-    /// of [`ACCEPTED_POLICY`]; the built-in rules if none) applies instead,
-    /// with a warning, which is returned too (and added to the policy's
-    /// own [`Policy::warnings`]).
+    /// [`Policy::load`] for a tree that came from someone else (a checkout target, a merge): a `.veilpolicy` that cannot be read there (a directory, a symlink, sealed for a scope this reader lacks: only a hostile or corrupt tree records one) never blocks the command. The policy the member last accepted (`accepted`, the text of [`ACCEPTED_POLICY`]; the built-in rules if none) applies instead, with a warning, which is returned too (and added to the policy's own [`Policy::warnings`]).
     pub fn load_or_accepted(fs: &dyn StorageBackend, accepted: Option<&[u8]>) -> Result<(Policy, Option<String>)> {
         Ok(match read_policy_file(fs)? {
             PolicyFile::File(b) | PolicyFile::Linked(b) => (Self::parse(&String::from_utf8_lossy(&b)), None),
@@ -992,9 +1104,7 @@ impl Policy {
         &self.rules
     }
 
-    /// This policy, except that wherever it [weakens] the classification
-    /// `accepted` gives a path, `accepted`'s classification applies (with
-    /// [`Classification::held_back`] set).
+    /// This policy, except that wherever it [weakens] the classification `accepted` gives a path, `accepted`'s classification applies (with [`Classification::held_back`] set).
     pub fn guarded_by(mut self, accepted: Policy) -> Policy {
         self.accepted = Some(Box::new(accepted.unguarded()));
         self
@@ -1016,32 +1126,51 @@ impl Policy {
         &self.access
     }
 
-    /// The user rules, normalised (comments and spacing do not count).
     fn rule_lines(&self) -> Vec<String> {
         self.rules.iter().filter(|r| !r.builtin).map(Rule::to_line).collect()
     }
 
-    /// Do both policies have the same user rules (spacing and comments
-    /// aside)?
+    /// Do both policies have the same user rules (spacing and comments aside)?
     pub fn same_rules(&self, other: &Policy) -> bool {
         self.rule_lines() == other.rule_lines() && self.access.same_rules(&other.access)
     }
 
-    /// Is this policy `accepted` without some of its `public!` rules, plus
-    /// appended rules that only isolate or ignore? Neither can weaken any
-    /// path's protection (see [`weakens`]): a path a removed `public!` rule
-    /// decided was as exposed as it gets, and falls back to an earlier rule,
-    /// provided no enclosing access rule gains scope or redirects `cloak rule`.
+    /// Is this policy `accepted` without some of its `public!` rules, plus appended rules that only isolate or ignore? Neither can weaken any path's protection (see [`weakens`]): a path a removed `public!` rule decided was as exposed as it gets, and falls back to an earlier rule, provided no enclosing access rule gains scope or redirects `cloak rule`.
     pub fn only_adds_protection_to(&self, accepted: &Policy) -> bool {
         if access_widens_or_rescopes(&accepted.access, &self.access) {
             return false;
         }
         let mine: Vec<&Rule> = self.rules.iter().filter(|r| !r.builtin).collect();
+        let multi_cloak_scope = {
+            let mut first: Option<&str> = None;
+            let mut multi = false;
+            for r in &mine {
+                if let Tier::Cloaked(s) = &r.tier {
+                    if s == RULE_SCOPE {
+                        multi = true;
+                        break;
+                    }
+                    match first {
+                        None => first = Some(s.as_str()),
+                        Some(prev) if prev != s.as_str() => {
+                            multi = true;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            multi
+        };
         let mut i = 0;
         for r in accepted.rules.iter().filter(|r| !r.builtin) {
             if mine.get(i).is_some_and(|m| m.to_line() == r.to_line()) {
                 i += 1;
-            } else if !(r.tier == Tier::Public && r.force) {
+            } else if r.tier == Tier::Public && r.force {
+                if multi_cloak_scope {
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
@@ -1066,12 +1195,7 @@ impl Policy {
         self.classify_depth(path, is_dir, ARTEFACT_DEPTH)
     }
 
-    /// The classification of a symlink at `path` (repository format 5):
-    /// that of a file there (a link is a leaf, so directory-only rules such
-    /// as `build/` do not match it, as in Git), except that a link spelling
-    /// a VCS metadata directory (`.git`, `.jj`, `.hg`, `.svn`, a Git
-    /// worktree's `.git -> …`) is that metadata, never recorded or written
-    /// (see [`BUILTIN_VCS_DIRS`]).
+    /// The classification of a symlink at `path` (repository format 5): that of a file there (a link is a leaf, so directory-only rules such as `build/` do not match it, as in Git), except that a link spelling a VCS metadata directory (`.git`, `.jj`, `.hg`, `.svn`, a Git worktree's `.git -> …`) is that metadata, never recorded or written (see [`BUILTIN_VCS_DIRS`]).
     pub fn classify_link(&self, path: &VPath) -> Classification {
         let mut c = self.classify(path, false);
         if !c.builtin_vcs {
@@ -1082,11 +1206,14 @@ impl Policy {
         c
     }
 
-    /// [`Policy::classify_rules`], then, for an editor or backup artefact
-    /// ([`editor_artefact`]), the protection of the file it belongs to
-    /// ([`Classification::inherit`]), unwrapping up to `depth` layers.
+    pub(crate) fn classify_with_folding(&self, path: &VPath, is_dir: bool, folding: crate::vpath::NameFolding) -> Classification {
+        if is_policy_path(path, folding) {
+            return Classification::unmatched();
+        }
+        self.classify(path, is_dir)
+    }
+
     fn classify_depth(&self, path: &VPath, is_dir: bool, depth: usize) -> Classification {
-        // The policy file itself is always public: everyone must agree on it.
         if path.as_str() == POLICY_FILE {
             return Classification::unmatched();
         }
@@ -1094,20 +1221,29 @@ impl Policy {
             true => None,
             false => editor_artefact(path.file_name()),
         };
-        let mut c = self.classify_rules(path, is_dir, artefact.as_ref().and_then(|a| a.scratch));
-        let Some(artefact) = artefact.filter(|_| depth > 0) else { return c };
-        let dir = path.parent().unwrap_or_else(VPath::root);
-        for base in &artefact.bases {
-            let base = dir.join(base);
-            let b = self.classify_depth(&base, false, depth - 1);
-            c.inherit(&b, &base);
+        let bases: Vec<(VPath, Classification)> = match artefact.as_ref().filter(|_| depth > 0) {
+            Some(art) => {
+                let dir = path.parent().unwrap_or_else(VPath::root);
+                art.bases
+                    .iter()
+                    .map(|base| {
+                        let bp = dir.join(base);
+                        let b = self.classify_depth(&bp, false, depth - 1);
+                        (bp, b)
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let base_sealable = bases.iter().any(|(_, b)| b.sealable);
+        let mut c = self.classify_rules(path, is_dir, artefact.as_ref().and_then(|a| a.scratch), base_sealable);
+        for (bp, b) in &bases {
+            c.inherit(b, bp);
         }
         c
     }
 
-    /// The classification by the rules alone. `scratch`: the path is an
-    /// editor scratch file, with this built-in pattern.
-    fn classify_rules(&self, path: &VPath, is_dir: bool, scratch: Option<&'static str>) -> Classification {
+    fn classify_rules(&self, path: &VPath, is_dir: bool, scratch: Option<&'static str>, base_sealable: bool) -> Classification {
         let mut c = Classification::unmatched();
         let name = crate::vpath::nfc(path.as_str());
         let (builtin, builtin_set) = builtin_rules();
@@ -1149,11 +1285,7 @@ impl Policy {
             }
         }
         let mut hit = self.rules.iter().zip(&matched).filter(|(_, m)| **m).map(|(r, _)| r).peekable();
-        // A built-in rule names the path: a secret file (`.env`), or its
-        // public example (`.env.example`), the only paths a `cloak` line
-        // seals.
         let secret_file = hit.peek().is_some_and(|r| r.builtin);
-        // Built-in rules come first.
         while let Some(r) = hit.next_if(|r| r.builtin) {
             c.builtin_secret = r.secret;
             c.tier = r.tier.clone();
@@ -1172,28 +1304,19 @@ impl Policy {
         if c.tier == Tier::Cloaked(RULE_SCOPE.to_string()) {
             c.tier = Tier::Cloaked(rule_scope(&self.access, &name));
         }
-        c.sealable = secret_file && !c.builtin_vcs && !is_dir;
-        // Only secret files are ever sealed: a `cloak` line keeps any other
-        // file on the device, failing safe (its parse warned). A directory
-        // is not demoted: the secret files under it are sealed, the rest is
-        // isolated file by file (what walks directories descends into it).
+        c.sealable = (secret_file || base_sealable) && !c.builtin_vcs && !is_dir;
         if matches!(c.tier, Tier::Cloaked(_)) && !c.sealable && !is_dir {
             c.tier = Tier::Isolated;
-            c.cloak_demoted = true;
         }
         c
     }
 
-    /// Every scope that seals a secret at or below `only` (normalised
-    /// narrowing paths, [`crate::hub::agent::within`]), decided by
-    /// [`Policy::classify`] itself so the two cannot disagree (BUG-1567).
+    /// Every scope that seals a secret at or below `only` (normalised narrowing paths, [`crate::hub::agent::within`]), decided by [`Policy::classify`] itself so the two cannot disagree (BUG-1567).
     pub fn scopes_within(&self, only: &[String]) -> std::collections::HashSet<String> {
         self.scopes_matching(only, |c| crate::hub::agent::within(only, c))
     }
 
-    /// Every scope that seals a secret at a path `view` may read (within
-    /// `only`, if any), plus `team` and the `rule-…` scopes of readable access
-    /// lines when `only` is `None` (BUG-1853).
+    /// Every scope that seals a secret at a path `view` may read (within `only`, if any), plus `team` and the `rule-…` scopes of readable access lines when `only` is `None` (BUG-1853).
     pub fn scopes_for_view(
         &self,
         view: &crate::hub::access::View<'_>,
@@ -1285,8 +1408,6 @@ impl Policy {
     }
 }
 
-/// Concrete path strings matching glob pattern `pat` (trimmed of leading and
-/// trailing `/`), for [`Policy::scopes_within`].
 fn sample_patterns(pat: &str) -> Vec<String> {
     let (pat, _) = strip_root_prefix(pat.trim());
     let pat = pat.trim_end_matches('/');
@@ -1394,10 +1515,6 @@ fn sample_glob(pat: &str, empty_star: bool) -> String {
                     }
                     class.push(ch);
                 }
-                // Ask the class itself (ranges included, BUG-1568). A
-                // negated class is compiled case-insensitively, so what it
-                // admits is admitted under either case setting; a plain
-                // class case-sensitively, for the same reason.
                 let text: String = class.iter().collect();
                 let compiled = GlobBuilder::new(&format!("[{}{text}]", if neg { "!" } else { "" }))
                     .backslash_escape(true)
@@ -1417,19 +1534,14 @@ fn sample_glob(pat: &str, empty_star: bool) -> String {
     out
 }
 
-/// Does the pattern `pattern`, read as a path, name a built-in secret file
-/// (`.env`, `*.pem`, …)? A `cloak` line whose pattern does not is warned
-/// about (and `vl cloak` refuses it): it seals nothing.
+/// Does the pattern `pattern`, read as a path, name a built-in secret file (`.env`, `*.pem`, …)? A `cloak` line whose pattern does not is warned about (and `vl cloak` refuses it): it seals nothing.
 pub fn names_secret(pattern: &str) -> bool {
     let name = crate::vpath::nfc(pattern.trim().trim_end_matches('/'));
     let (name, _) = strip_root_prefix(&name);
     builtin_rules().1.is_match(name)
 }
 
-/// May `path` be sealed by its own name (without descending from a parent's
-/// secret)? Decided by [`Policy::classify`] itself (built-in secret files and
-/// their [`editor_artefact`] copies) so the sealing rule and `vl upgrade`
-/// cannot disagree (BUG-1834).
+/// May `path` be sealed by its own name (without descending from a parent's secret)? Decided by [`Policy::classify`] itself (built-in secret files and their [`editor_artefact`] copies) so the sealing rule and `vl upgrade` cannot disagree (BUG-1834).
 pub fn seals_secret(path: &str) -> bool {
     static BUILTIN: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
     let name = path.trim().trim_end_matches('/');
@@ -1440,16 +1552,7 @@ pub fn seals_secret(path: &str) -> bool {
     }
 }
 
-/// Is a sealed file at `path`, under `scope`, one format 8 itself seals
-/// (`docs/FORMAT.md` §5)? Yes when the path may be sealed by its own name
-/// ([`seals_secret`]), or when its content descends from a secret: its
-/// object was a secret's before (`known`), a parent held a secret sealed at
-/// the same path (`sealed_in_a_parent(path)`: an edit after a rename), or a
-/// parent's secret of the same scope left its path in this snapshot
-/// (`moved_away(scope)`: a rename, which `vl` keeps sealed). Anything else
-/// sealed only the removed encryption of non-secret content wrote. `vl
-/// upgrade` and the server's push checks decide by this one rule (BUG-1055);
-/// each clause is asked only if the ones before it say no.
+/// Is a sealed file at `path`, under `scope`, one format 8 itself seals (`docs/FORMAT.md` §5)? Yes when the path may be sealed by its own name ([`seals_secret`]), or when its content descends from a secret: its object was a secret's before (`known`), a parent held a secret sealed at the same path (`sealed_in_a_parent(path)`: an edit after a rename), or a parent's secret of the same scope left its path in this snapshot (`moved_away(scope)`: a rename, which `vl` keeps sealed). Anything else sealed only the removed encryption of non-secret content wrote. `vl upgrade` and the server's push checks decide by this one rule (BUG-1055); each clause is asked only if the ones before it say no.
 pub fn sealed_secret<E>(
     path: &str,
     scope: &str,
@@ -1461,19 +1564,18 @@ pub fn sealed_secret<E>(
 }
 
 impl Classification {
-    /// A path no rule matches.
     fn unmatched() -> Classification {
         Classification {
             tier: Tier::Public,
             allow_secrets: false,
             rule: None,
+            access_rule: false,
             builtin_secret: false,
             blocked_exposure: false,
             builtin_vcs: false,
             builtin_artefact: false,
             artefact_of: None,
             held_back: None,
-            cloak_demoted: false,
             sealable: false,
         }
     }
@@ -1485,8 +1587,6 @@ impl Classification {
         self.builtin_vcs = true;
     }
 
-    /// An editor scratch file, unless a built-in secret rule or the VCS
-    /// metadata rule (which are no weaker) already decided it.
     fn mark_scratch(&mut self, kind: &str) {
         if self.builtin_secret || self.builtin_vcs {
             return;
@@ -1497,19 +1597,9 @@ impl Classification {
         self.builtin_artefact = true;
     }
 
-    /// This path is an editor or backup artefact of `base_path`, classified
-    /// `base`: it gets the base's protection where its own is weaker. An
-    /// artefact of an isolated file is isolated (listed and backed up as
-    /// local-only, like the file). An artefact of a cloaked file is cloaked
-    /// under the same scope, unless its own classification keeps it on the
-    /// device (ignored, as editor scratch files are, or isolated). An
-    /// artefact of an ignored file is ignored, unless it is isolated. No
-    /// rule of the artefact's own can undo this: only a change of the base's
-    /// classification does.
     fn inherit(&mut self, base: &Classification, base_path: &VPath) {
         self.sealable |= base.sealable;
         let stronger = match (&self.tier, &base.tier) {
-            (Tier::Isolated, Tier::Cloaked(_)) if self.cloak_demoted => true,
             (_, Tier::Public) | (Tier::Isolated, _) => false,
             (_, Tier::Isolated) => true,
             (Tier::Ignored, _) => false,
@@ -1517,7 +1607,6 @@ impl Classification {
             (Tier::Public, Tier::Cloaked(_)) => true,
             (Tier::Cloaked(own), Tier::Cloaked(theirs)) => own != theirs,
         };
-        // Lifting an ignore that protects the base protects the artefact.
         if base.tier == Tier::Ignored && (stronger || self.tier == Tier::Ignored) {
             self.builtin_artefact |= base.builtin_secret || base.builtin_vcs || base.builtin_artefact;
         }
@@ -1525,28 +1614,20 @@ impl Classification {
             self.tier = base.tier.clone();
             self.allow_secrets = false;
             self.rule = base.rule.clone();
+            self.access_rule = base.access_rule;
             self.blocked_exposure = false;
             self.builtin_secret = base.builtin_secret;
-            self.cloak_demoted = false;
             self.artefact_of = Some(base.artefact_of.clone().unwrap_or_else(|| base_path.clone()));
         }
     }
 
-    /// Apply matching user rule `r` (rules are applied in order; the last
-    /// one that applies decides). Did it apply?
     fn apply(&mut self, r: &Rule) -> bool {
-        // VCS metadata: only a `public!` rule naming the directory records it.
         if self.builtin_vcs && !(r.force && r.names_vcs) {
             return false;
         }
-        // Editor scratch files: only `isolate`, or a `public!` rule naming
-        // scratch files, applies.
         if self.builtin_artefact && !(r.tier == Tier::Isolated || (r.force && r.names_scratch)) {
             return false;
         }
-        // A built-in secret: a plain `public` rule cannot expose it. An
-        // access line naming only groups and people publishes nothing, so it
-        // settles an earlier ignored `public` rule without a warning of its own.
         if r.tier == Tier::Public && self.builtin_secret && !r.force {
             self.blocked_exposure = r.grantees.is_empty() || r.grantees.iter().any(|g| g == "public");
             return false;
@@ -1554,7 +1635,7 @@ impl Classification {
         self.tier = r.tier.clone();
         self.allow_secrets = r.force;
         self.rule = Some(r.pattern.clone());
-        // A later rule decides: an ignored `public` before it no longer matters.
+        self.access_rule = !r.grantees.is_empty();
         self.blocked_exposure = false;
         if r.force {
             self.builtin_secret = false;
@@ -1565,18 +1646,12 @@ impl Classification {
     }
 }
 
-// ---- folding the member's own edit into the accepted policy ---------------
-
-/// Upper bound on the work [`fold_edit`] may do (alignment cells, checked
-/// rule combinations); beyond it the edit is not folded automatically.
 const FOLD_BUDGET: usize = 4_000_000;
 
-/// A normalised rule line for a message (without the column padding).
 fn shown(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Longest common subsequence of `a` and `b`, as increasing index pairs.
 fn lcs(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
     let mut t = vec![0u32; (n + 1) * (m + 1)];
@@ -1605,20 +1680,6 @@ fn lcs(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Apply the edit `parent` → `current` to `accepted`, *in place*: every
-/// rule the member removed goes, and every rule they added lands at the
-/// same position relative to the rules around it, so last-match-wins gives
-/// it the meaning it has in their file. The pending change (`accepted` →
-/// `parent`) is not applied: rules it added stay out, rules it removed stay
-/// in.
-///
-/// Where the member added rules exactly where the pending change removed
-/// others, their order relative to those is unknown: they go after them
-/// (`after`, so the member's rules decide where both match, as in their
-/// file, where the removed ones are gone) or before them; the second value
-/// returned describes the first such place. Refused (with the reason) where
-/// a rule the member "added" is one the pending change added (they moved
-/// it: accepting it would accept that change).
 fn positional_edit(
     accepted: &[String],
     parent: &[String],
@@ -1628,13 +1689,10 @@ fn positional_edit(
     if (accepted.len() + 1) * (parent.len() + 1) + (parent.len() + 1) * (current.len() + 1) > FOLD_BUDGET {
         return Err("the policies are too large to compare".into());
     }
-    // Where each rule of `parent` is in `accepted` (`None`: the pending
-    // change added it).
     let mut in_accepted = vec![None; parent.len()];
     for (a, p) in lcs(accepted, parent) {
         in_accepted[p] = Some(a);
     }
-    // The member's edit as hunks: `parent[s..e]` replaced by `ins`.
     let mut hunks: Vec<(usize, usize, &[String])> = Vec::new();
     let (mut pi, mut ci) = (0, 0);
     for (pm, cm) in lcs(parent, current).into_iter().chain([(parent.len(), current.len())]) {
@@ -1648,8 +1706,6 @@ fn positional_edit(
     let mut ambiguous = None;
     let mut k = 0;
     while k < hunks.len() {
-        // Hunks separated only by rules `accepted` does not have land in
-        // the same place there: take them together.
         let mut group = vec![hunks[k]];
         while let Some(next) = hunks.get(k + 1) {
             let prev = group.last().expect("non-empty").1;
@@ -1669,14 +1725,11 @@ fn positional_edit(
             }
         }
         let added: Vec<String> = group.iter().flat_map(|h| h.2.iter().cloned()).collect();
-        // A rule of the pending change, moved: not the member's to accept.
         if let Some(l) = added.iter().find(|l| (0..parent.len()).any(|i| in_accepted[i].is_none() && parent[i] == **l)) {
             return Err(format!("you moved or copied '{}', a rule of the change you have not accepted", shown(l)));
         }
-        // Rules of `accepted` here that the pending change removed.
         let removed: Vec<String> = (lo..hi).filter(|a| !delete[*a]).map(|a| accepted[a].clone()).collect();
         if added.is_empty() || added == removed {
-            // A pure removal, or already applied (folding is idempotent).
             continue;
         }
         let at = match (removed.is_empty(), after) {
@@ -1684,8 +1737,6 @@ fn positional_edit(
             (false, after) => {
                 ambiguous.get_or_insert_with(|| format!("you added '{}' where it removed '{}'", shown(&added[0]), shown(&removed[0])));
                 match after {
-                    // After the last of them (the ones the member deleted
-                    // go anyway).
                     true => (lo..hi).rev().find(|a| !delete[*a]).map_or(lo, |a| a + 1),
                     false => lo,
                 }
@@ -1704,40 +1755,13 @@ fn positional_edit(
     Ok((out, ambiguous))
 }
 
-/// A classification, with the position of the last rule that applied.
 type Applied = (Option<usize>, Classification);
 
-/// Check that `folded` (the accepted policy with the member's edit folded
-/// in) never classifies a path more weakly than both `accepted` and
-/// `current` (the member's own file) do: a rule's meaning depends on the
-/// rules around it, and the member's edit, applied next to rules other than
-/// the ones they saw, must not end up meaning something neither policy
-/// says.
-///
-/// Exhaustive over every combination of rules a path could match, not over
-/// paths, so any overlap of globs is covered (rules with the same pattern
-/// and case handling are matched together; any others are assumed to
-/// overlap in every way). A path's classification only depends on its
-/// built-in state (built-in secret, VCS metadata, editor scratch file), on
-/// which `public!` rules
-/// it matches (they decide which other rules apply), and on the last rule
-/// that applies. So a path that breaks the property has a witness that
-/// matches its `public!` rules plus at most one other rule per policy (the
-/// last one applying there), and with its `public!` rules fixed, each
-/// policy's classification of the witness is the one of the single rule
-/// (or none) that applies latest. That makes the check every built-in
-/// state × every set of `public!` rules × one rule (or none) per policy.
-///
-/// An editor or backup artefact then takes its base's protection where that
-/// is stronger ([`Classification::inherit`]); the check covers the base and
-/// the artefact's own rules, each on its own.
 fn access_grant<'a>(ap: &'a crate::hub::access::AccessPolicy, path: &str) -> (bool, &'a [String]) {
     ap.deciding(path)
         .map_or((false, &[][..]), |i| (ap.rules[i].public, ap.rules[i].names.as_slice()))
 }
 
-/// Does `next` widen server access or change `rule_scope` relative to `base`
-/// at any path? Checked over the exact finite witness set `{""} ∪ {r.path}`.
 fn access_widens_or_rescopes(base: &crate::hub::access::AccessPolicy, next: &crate::hub::access::AccessPolicy) -> bool {
     let mut regions: Vec<&str> = vec![""];
     for r in base.rules.iter().chain(&next.rules) {
@@ -1775,10 +1799,6 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
             ));
         }
     }
-    // Rules with the same pattern that match case the same way match the
-    // same paths (`notes/ isolate` and `notes/ cloak`): one atom, matched
-    // or not together. Any other two rules are taken as independent (an
-    // over-approximation: every combination is checked, possible or not).
     let mut universe: Vec<(String, bool)> = Vec::new();
     let mut has_bang: Vec<bool> = Vec::new();
     let lists: Vec<Vec<(usize, &Rule)>> = policies
@@ -1804,8 +1824,6 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
     let scope_regions: &[&str] = if uses_rule_scope { &regions } else { &regions[..1] };
     let bangs: Vec<usize> = (0..universe.len()).filter(|i| has_bang[*i]).collect();
     let others: Vec<usize> = (0..universe.len()).filter(|i| !has_bang[*i]).collect();
-    // Per policy: no atom, or one of its own atoms without a `public!` rule
-    // (those are in the set of matched `public!` atoms).
     let candidates: Vec<Vec<Option<usize>>> = lists
         .iter()
         .map(|l| {
@@ -1817,21 +1835,80 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
         })
         .collect();
     let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-    // Per set of `public!` rules: every combination, plus one pass over each
-    // policy per rule to precompute the single-rule classifications.
     let per_set = candidates.iter().map(Vec::len).product::<usize>() + 3 * (others.len() + 1) * (longest + 1) * (longest + 1);
     let sets = 1usize.checked_shl(bangs.len() as u32).filter(|_| bangs.len() < 24);
+    const STATES: [(bool, bool, bool, bool); 8] = [
+        (false, false, false, false),
+        (false, false, false, true),
+        (true, false, false, true),
+        (false, true, false, false),
+        (false, true, false, true),
+        (true, true, false, true),
+        (false, false, true, false),
+        (false, false, true, true),
+    ];
     match sets
-        .and_then(|n| n.checked_mul(5))
+        .and_then(|n| n.checked_mul(STATES.len()))
         .and_then(|n| n.checked_mul(per_set))
         .and_then(|n| n.checked_mul(scope_regions.len()))
     {
         Some(work) if work <= FOLD_BUDGET => {}
         _ => return Err("the policies have too many rules to check".into()),
     }
-    // The classification of `list` for a path matching the rules in
-    // `member`, with the position of the last rule applied.
-    let classify = |k: usize, list: &[(usize, &Rule)], member: &[bool], secret: bool, vcs: bool, scratch: bool, region: &str| {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct AbsClass {
+        tier: Tier,
+        allow_secrets: bool,
+        builtin_secret: bool,
+        builtin_vcs: bool,
+        builtin_artefact: bool,
+        sealable: bool,
+    }
+    impl AbsClass {
+        fn of(c: &Classification) -> Self {
+            Self {
+                tier: c.tier.clone(),
+                allow_secrets: c.allow_secrets,
+                builtin_secret: c.builtin_secret,
+                builtin_vcs: c.builtin_vcs,
+                builtin_artefact: c.builtin_artefact,
+                sealable: c.sealable,
+            }
+        }
+        fn inherit(&self, base: &Self) -> Self {
+            let mut out = self.clone();
+            out.sealable |= base.sealable;
+            let stronger = match (&out.tier, &base.tier) {
+                (_, Tier::Public) | (Tier::Isolated, _) => false,
+                (_, Tier::Isolated) => true,
+                (Tier::Ignored, _) => false,
+                (_, Tier::Ignored) => true,
+                (Tier::Public, Tier::Cloaked(_)) => true,
+                (Tier::Cloaked(own), Tier::Cloaked(theirs)) => own != theirs,
+            };
+            if base.tier == Tier::Ignored && (stronger || out.tier == Tier::Ignored) {
+                out.builtin_artefact |= base.builtin_secret || base.builtin_vcs || base.builtin_artefact;
+            }
+            if stronger {
+                out.tier = base.tier.clone();
+                out.allow_secrets = false;
+                out.builtin_secret = base.builtin_secret;
+            }
+            out
+        }
+        fn weakens_to(&self, current: &Self) -> bool {
+            match (&self.tier, &current.tier) {
+                (_, Tier::Isolated | Tier::Ignored) => false,
+                (Tier::Isolated, _) => true,
+                (Tier::Ignored, _) => self.builtin_secret || self.builtin_vcs || self.builtin_artefact,
+                (Tier::Cloaked(_), Tier::Public) => true,
+                (Tier::Cloaked(a), Tier::Cloaked(c)) => a != c,
+                (Tier::Public, Tier::Public) => current.allow_secrets && !self.allow_secrets,
+                (Tier::Public, Tier::Cloaked(_)) => false,
+            }
+        }
+    }
+    let classify = |k: usize, list: &[(usize, &Rule)], member: &[bool], secret: bool, vcs: bool, scratch: bool, sealable: bool, region: &str| {
         let mut c = Classification::unmatched();
         if secret {
             c.tier = Tier::Isolated;
@@ -1852,36 +1929,143 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
         if c.tier == Tier::Cloaked(RULE_SCOPE.to_string()) {
             c.tier = Tier::Cloaked(rule_scope(&policies[k].access, region));
         }
+        c.sealable = sealable && !c.builtin_vcs;
+        if matches!(c.tier, Tier::Cloaked(_)) && !c.sealable {
+            c.tier = Tier::Isolated;
+        }
         (last, c)
     };
+    let mut sample_rule: Vec<Option<&Rule>> = vec![None; universe.len()];
+    for l in &lists {
+        for &(i, r) in l {
+            sample_rule[i].get_or_insert(r);
+        }
+    }
+    let dir_bang_bits: usize = bangs
+        .iter()
+        .enumerate()
+        .filter(|(_, &i)| sample_rule[i].is_some_and(|r| r.dir_only))
+        .fold(0usize, |m, (bit, _)| m | (1usize << bit));
+    let mut implies_others: Vec<Vec<usize>> = vec![Vec::new(); universe.len()];
+    let mut implies_bangs: Vec<usize> = vec![0; universe.len()];
+    for i in 0..universe.len() {
+        let Some(ri) = sample_rule[i] else { continue };
+        let Some(vp) = exact_anchored_file(ri) else { continue };
+        let i_ci = ri.case_insensitive();
+        for &d in &others {
+            if d != i
+                && sample_rule[d].is_some_and(|r| r.dir_only && (!i_ci || r.case_insensitive()) && r.matches(&vp, false))
+            {
+                implies_others[i].push(d);
+            }
+        }
+        for (bit, &d) in bangs.iter().enumerate() {
+            if d != i
+                && sample_rule[d].is_some_and(|r| r.dir_only && (!i_ci || r.case_insensitive()) && r.matches(&vp, false))
+            {
+                implies_bangs[i] |= 1usize << bit;
+            }
+        }
+    }
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct ReachKey {
+        vcs: bool,
+        scratch: bool,
+        secret: bool,
+        sealable: bool,
+        dir_bangs: usize,
+        last: [Option<usize>; 3],
+        dir_any: [Option<usize>; 3],
+        dir_nonpub: [Option<usize>; 3],
+        dir_iso: [Option<usize>; 3],
+        classes: [AbsClass; 3],
+    }
+    impl ReachKey {
+        fn allows_same_dir(&self, other: &Self) -> bool {
+            if self.dir_bangs != other.dir_bangs {
+                return false;
+            }
+            for k in 0..3 {
+                let req_self = if self.vcs {
+                    None
+                } else if self.scratch {
+                    other.dir_iso[k]
+                } else if self.secret {
+                    other.dir_nonpub[k]
+                } else {
+                    other.dir_any[k]
+                };
+                if self.last[k] < req_self {
+                    return false;
+                }
+                let req_other = if other.vcs {
+                    None
+                } else if other.scratch {
+                    self.dir_iso[k]
+                } else if other.secret {
+                    self.dir_nonpub[k]
+                } else {
+                    self.dir_any[k]
+                };
+                if other.last[k] < req_other {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+    type DirPos = (Option<usize>, Option<usize>, Option<usize>);
+    let dir_pos_of: Vec<Vec<DirPos>> = lists
+        .iter()
+        .map(|l| {
+            let mut v = vec![(None, None, None); universe.len()];
+            for (pos, &(i, r)) in l.iter().enumerate() {
+                if r.dir_only {
+                    let e = &mut v[i];
+                    e.0 = e.0.max(Some(pos));
+                    if !(r.tier == Tier::Public && !r.force) {
+                        e.1 = e.1.max(Some(pos));
+                    }
+                    if r.tier == Tier::Isolated {
+                        e.2 = e.2.max(Some(pos));
+                    }
+                }
+            }
+            v
+        })
+        .collect();
     let mut member = vec![false; universe.len()];
     for &region in scope_regions {
-        for state in 0..8u8 {
-            let (secret, vcs, scratch) = (state & 1 != 0, state & 2 != 0, state & 4 != 0);
-            // The scratch rule only applies where the other two do not.
-            if scratch && (secret || vcs) {
-                continue;
-            }
+        let mut reachable: std::collections::HashSet<ReachKey> = Default::default();
+        for &(secret, vcs, scratch, sealable) in &STATES {
             for set in 0..sets.unwrap_or(0) {
+                if bangs.iter().enumerate().any(|(bit, &i)| (set & (1 << bit) != 0) && (implies_bangs[i] & !set) != 0) {
+                    continue;
+                }
+                let dir_mask = set & dir_bang_bits;
                 for (bit, &i) in bangs.iter().enumerate() {
                     member[i] = set & (1 << bit) != 0;
                 }
-                // single[policy][rule]: the classification with that one rule
-                // (other than `public!`) added; `none[policy]` with none.
                 let none: Vec<_> = lists
                     .iter()
                     .enumerate()
-                    .map(|(k, l)| classify(k, l, &member, secret, vcs, scratch, region))
+                    .map(|(k, l)| classify(k, l, &member, secret, vcs, scratch, sealable, region))
                     .collect();
                 let mut single: Vec<Vec<Option<Applied>>> = vec![vec![None; universe.len()]; 3];
                 for &e in &others {
                     member[e] = true;
+                    for &d in &implies_others[e] {
+                        member[d] = true;
+                    }
                     for (k, l) in lists.iter().enumerate() {
-                        single[k][e] = Some(classify(k, l, &member, secret, vcs, scratch, region));
+                        single[k][e] = Some(classify(k, l, &member, secret, vcs, scratch, sealable, region));
+                    }
+                    for &d in &implies_others[e] {
+                        member[d] = false;
                     }
                     member[e] = false;
                 }
-                let pick = |k: usize, rules: [Option<usize>; 3]| -> &Classification {
+                let pick = |k: usize, rules: [Option<usize>; 3]| -> &Applied {
                     let mut best = &none[k];
                     for e in rules.into_iter().flatten() {
                         let s = single[k][e].as_ref().expect("computed for every atom without public!");
@@ -1889,22 +2073,127 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
                             best = s;
                         }
                     }
-                    &best.1
+                    best
                 };
                 for &a in &candidates[0] {
                     for &c in &candidates[1] {
                         for &f in &candidates[2] {
                             let rules = [a, c, f];
-                            let x = pick(2, rules);
-                            if weakens(pick(0, rules), x) && weakens(pick(1, rules), x) {
-                                let rule = x.rule.as_deref().map_or_else(|| "no rule".to_string(), |r| format!("rule '{r}'"));
+                            if rules.into_iter().flatten().any(|e| (implies_bangs[e] & !set) != 0) {
+                                continue;
+                            }
+                            let (p0, p1, p2) = (pick(0, rules), pick(1, rules), pick(2, rules));
+                            let (c0, c1, c2) = (&p0.1, &p1.1, &p2.1);
+                            if weakens(c0, c2) && weakens(c1, c2) {
+                                let rule = c2.rule.as_deref().map_or_else(|| "no rule".to_string(), |r| format!("rule '{r}'"));
                                 return Err(format!(
                                     "next to the rules you accepted, your edit would leave {rule} deciding some paths more weakly \
                                      than both that policy and your own file do"
                                 ));
                             }
+                            let mut dir_any = [None; 3];
+                            let mut dir_nonpub = [None; 3];
+                            let mut dir_iso = [None; 3];
+                            for e in rules.into_iter().flatten() {
+                                for &idx in std::iter::once(&e).chain(&implies_others[e]) {
+                                    for k in 0..3 {
+                                        let (da, dn, di) = dir_pos_of[k][idx];
+                                        dir_any[k] = dir_any[k].max(da);
+                                        dir_nonpub[k] = dir_nonpub[k].max(dn);
+                                        dir_iso[k] = dir_iso[k].max(di);
+                                    }
+                                }
+                            }
+                            reachable.insert(ReachKey {
+                                vcs,
+                                scratch,
+                                secret,
+                                sealable,
+                                dir_bangs: dir_mask,
+                                last: [p0.0, p1.0, p2.0],
+                                dir_any,
+                                dir_nonpub,
+                                dir_iso,
+                                classes: [AbsClass::of(c0), AbsClass::of(c1), AbsClass::of(c2)],
+                            });
                         }
                     }
+                }
+            }
+        }
+        let mut by_bucket: std::collections::HashMap<usize, Vec<ReachKey>> = Default::default();
+        for item in &reachable {
+            by_bucket.entry(item.dir_bangs).or_default().push(item.clone());
+        }
+        let mut bases_by_bucket = by_bucket.clone();
+        let mut inherit_work = 0usize;
+        for _ in 0..ARTEFACT_DEPTH {
+            let mut next_added: Vec<ReachKey> = Vec::new();
+            for (&dir_b, own_list) in &by_bucket {
+                let Some(base_list) = bases_by_bucket.get(&dir_b) else { continue };
+                for own in own_list {
+                    for base in base_list {
+                        if (!own.sealable && base.sealable) || (own.vcs && !base.vcs) || !own.allows_same_dir(base) {
+                            continue;
+                        }
+                        inherit_work += 1;
+                        if inherit_work > FOLD_BUDGET {
+                            return Err("the policies have too many rules to check".into());
+                        }
+                        let derived = [
+                            own.classes[0].inherit(&base.classes[0]),
+                            own.classes[1].inherit(&base.classes[1]),
+                            own.classes[2].inherit(&base.classes[2]),
+                        ];
+                        if derived == own.classes {
+                            continue;
+                        }
+                        if derived[0].weakens_to(&derived[2]) && derived[1].weakens_to(&derived[2]) {
+                            return Err(
+                                "next to the rules you accepted, your edit would leave an editor or backup artefact protected more weakly \
+                                 than both that policy and your own file do"
+                                    .into(),
+                            );
+                        }
+                        let key = ReachKey {
+                            vcs: own.vcs,
+                            scratch: own.scratch,
+                            secret: own.secret,
+                            sealable: own.sealable | base.sealable,
+                            dir_bangs: own.dir_bangs,
+                            last: own.last,
+                            dir_any: [
+                                own.dir_any[0].max(base.dir_any[0]),
+                                own.dir_any[1].max(base.dir_any[1]),
+                                own.dir_any[2].max(base.dir_any[2]),
+                            ],
+                            dir_nonpub: [
+                                own.dir_nonpub[0].max(base.dir_nonpub[0]),
+                                own.dir_nonpub[1].max(base.dir_nonpub[1]),
+                                own.dir_nonpub[2].max(base.dir_nonpub[2]),
+                            ],
+                            dir_iso: [
+                                own.dir_iso[0].max(base.dir_iso[0]),
+                                own.dir_iso[1].max(base.dir_iso[1]),
+                                own.dir_iso[2].max(base.dir_iso[2]),
+                            ],
+                            classes: derived,
+                        };
+                        if !reachable.contains(&key) {
+                            next_added.push(key);
+                        }
+                    }
+                }
+            }
+            if next_added.is_empty() {
+                break;
+            }
+            bases_by_bucket.clear();
+            for item in next_added {
+                if reachable.insert(item.clone()) {
+                    let b = item.dir_bangs;
+                    by_bucket.entry(b).or_default().push(item.clone());
+                    bases_by_bucket.entry(b).or_default().push(item);
                 }
             }
         }
@@ -1912,35 +2201,22 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
     Ok(())
 }
 
-/// How an edit of `.veilpolicy` that a command made (in a `vl ws exec`
-/// sandbox or a mount, where the editor is not the member) relates to the
-/// recorded policy it started from (see [`command_edit`]).
+/// How an edit of `.veilpolicy` that a command made (in a `vl ws exec` sandbox or a mount, where the editor is not the member) relates to the recorded policy it started from (see [`command_edit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandEdit {
-    /// Classifies no path more weakly than the recorded policy (the rules
-    /// are the same, or only protect more, or the exhaustive check of
-    /// `verify_fold` proves it): recorded and applied.
+    /// Classifies no path more weakly than the recorded policy (the rules are the same, or only protect more, or the exhaustive check of `verify_fold` proves it): recorded and applied.
     Strengthens,
-    /// Only inserts `cloak`, `isolate` or `ignore` rules (and drops
-    /// `public!` ones). Such a rule weakens a path only where it overrides
-    /// an earlier, stronger rule for it (`secret/a cloak team` after
-    /// `secret/ isolate`, a cloak rule lifting `target/ ignore`), which
-    /// the paths of the snapshot show: recorded unless one of them is held
-    /// back.
+    /// Only inserts `cloak`, `isolate` or `ignore` rules (and drops `public!` ones). Such a rule weakens a path only where it overrides an earlier, stronger rule for it (`secret/a cloak team` after `secret/ isolate`, a cloak rule lifting `target/ ignore`), which the paths of the snapshot show: recorded unless one of them is held back.
     Adds,
-    /// Anything else (a rule removed, moved or changed, a `public` rule
-    /// added): it may weaken paths, existing or not, so it is held back.
+    /// Anything else (a rule removed, moved or changed, a `public` rule added): it may weaken paths, existing or not, so it is held back.
     Weakens,
 }
 
-/// Classify the edit `recorded` → `edited` of `.veilpolicy` made by a
-/// command (see [`CommandEdit`]).
+/// Classify the edit `recorded` → `edited` of `.veilpolicy` made by a command (see [`CommandEdit`]).
 pub fn command_edit(recorded: &Policy, edited: &Policy) -> CommandEdit {
     if edited.same_rules(recorded) || edited.only_adds_protection_to(recorded) {
         return CommandEdit::Strengthens;
     }
-    // `recorded`'s rules, in order, where only `public!` ones may be
-    // missing; every other rule of `edited` an inserted protective one.
     let rec: Vec<&Rule> = recorded.rules.iter().filter(|r| !r.builtin).collect();
     let mut i = 0;
     let mut only_inserts = true;
@@ -1966,18 +2242,7 @@ pub fn command_edit(recorded: &Policy, edited: &Policy) -> CommandEdit {
     }
 }
 
-/// The accepted policy (`accepted`) with the member's own edit of
-/// `.veilpolicy` (`parent` → `current`, where `parent` is the policy the
-/// working copy was checked out with) folded in, as the text of a
-/// `.veilpolicy`. Exactly their edit: what the pending change (`accepted`
-/// → `parent`) did is not accepted with it.
-///
-/// The edit is applied in place (`positional_edit`), then checked to
-/// mean, next to the accepted rules, nothing weaker than both the accepted
-/// policy and the member's file (`verify_fold`). Where its place is
-/// ambiguous, the member's rules are tried after the rules the pending
-/// change removed, then before them. `Err` (why) when nothing passes: the
-/// edit then waits for `vl policy accept`.
+/// The accepted policy (`accepted`) with the member's own edit of `.veilpolicy` (`parent` → `current`, where `parent` is the policy the working copy was checked out with) folded in, as the text of a `.veilpolicy`. Exactly their edit: what the pending change (`accepted` → `parent`) did is not accepted with it.
 pub fn fold_edit(accepted: &Policy, parent: &Policy, current: &Policy) -> std::result::Result<String, String> {
     let (acc, par, cur) = (accepted.rule_lines(), parent.rule_lines(), current.rule_lines());
     let mut why = String::new();
@@ -1997,10 +2262,6 @@ pub fn fold_edit(accepted: &Policy, parent: &Policy, current: &Policy) -> std::r
     Err(why)
 }
 
-/// The first line of an accepted policy into which [`working_copy_policy`]
-/// folded the member's edit `parent` → `current` (a comment, so the text
-/// stays a `.veilpolicy`): folding again would not be idempotent where
-/// identical rules repeat, so it is not done twice.
 fn edit_id(parent: &Policy, current: &Policy) -> String {
     let digest = |p: &Policy| {
         let h = blake3::hash(p.rule_lines().join("\n").as_bytes());
@@ -2009,20 +2270,12 @@ fn edit_id(parent: &Policy, current: &Policy) -> String {
     format!("# vl: your edit {}..{}", digest(parent), digest(current))
 }
 
-/// When [`fold_edit`] refuses: the accepted policy plus the `isolate` and
-/// `ignore` rules the member added, appended (an appended rule that keeps
-/// files on the device never weakens anything), so the protection they
-/// asked for holds while the rest of their edit waits for
-/// `vl policy accept`.
 fn fold_protection_only(accepted: &Policy, parent: &Policy, current: &Policy) -> String {
     let (acc, par, cur) = (accepted.rule_lines(), parent.rule_lines(), current.rule_lines());
-    // Too large to compare: take every protective rule of the member's file
-    // (appending more of them only adds protection).
     let kept: Vec<usize> = match (par.len() + 1) * (cur.len() + 1) > FOLD_BUDGET {
         true => Vec::new(),
         false => lcs(&par, &cur).into_iter().map(|(_, c)| c).collect(),
     };
-    // Normalised lines ([`Rule::to_line`]): the tier is the second field.
     let protective = |l: &String| matches!(fields(l).get(1).map(String::as_str), Some("isolate" | "ignore"));
     let tail: Vec<String> = cur
         .iter()
@@ -2037,10 +2290,7 @@ fn fold_protection_only(accepted: &Policy, parent: &Policy, current: &Policy) ->
     out.iter().map(|l| format!("{l}\n")).collect()
 }
 
-// ---- reading the policy file ------------------------------------------------------
-
-/// The largest policy file read through a symlink (a regular `.veilpolicy`
-/// is read whatever its size, like any file of the working copy).
+/// The largest policy file read through a symlink (a regular `.veilpolicy` is read whatever its size, like any file of the working copy).
 pub const MAX_LINKED_POLICY: u64 = 1 << 20;
 
 /// What is at `.veilpolicy` in a working copy.
@@ -2050,28 +2300,41 @@ pub enum PolicyFile {
     Absent,
     /// A regular file.
     File(Vec<u8>),
-    /// A symlink (a dotfiles manager, `stow`, a monorepo's shared policy),
-    /// followed to the regular file it leads to, inside or outside the
-    /// repository. Its rules apply, but a change in it is never taken as
-    /// the member's own edit (see [`working_copy_policy`]): the target can
-    /// change by routes Veil does not see.
+    /// A symlink (a dotfiles manager, `stow`, a monorepo's shared policy), followed to the regular file it leads to, inside or outside the repository. Its rules apply, but a change in it is never taken as the member's own edit (see [`working_copy_policy`]): the target can change by routes Veil does not see.
     Linked(Vec<u8>),
-    /// Something that cannot be read as a policy (why): an unreadable file,
-    /// a directory, a dangling or looping symlink, a FIFO. Never "no
-    /// policy": snapshots fall back to the accepted policy.
+    /// Something that cannot be read as a policy (why): an unreadable file, a directory, a dangling or looping symlink, a FIFO. Never "no policy": snapshots fall back to the accepted policy.
     Unavailable(String),
 }
 
-/// Read `.veilpolicy` at the root of `fs`. Errors reading it are reported
-/// as [`PolicyFile::Unavailable`], never propagated: nothing in the working
-/// copy may fail a snapshot.
+/// Read `.veilpolicy` at the root of `fs`. Errors reading it are reported as [`PolicyFile::Unavailable`], never propagated: nothing in the working copy may fail a snapshot.
 pub fn read_policy_file(fs: &dyn StorageBackend) -> Result<PolicyFile> {
-    let path = VPath::new(POLICY_FILE)?;
+    let folding = fs.name_folding();
+    let path = if !folding.folds() {
+        VPath::new(POLICY_FILE)?
+    } else {
+        let listing = match fs.list_dir_full(&VPath::root()) {
+            Ok(l) => l,
+            Err(e) if e.is_not_found() => return Ok(PolicyFile::Absent),
+            Err(e) => return Ok(PolicyFile::Unavailable(e.to_string())),
+        };
+        let mut found: Option<String> = None;
+        for name in listing.entries.iter().map(|e| e.name.as_str()).chain(listing.special.iter().map(String::as_str)) {
+            if is_policy_name(name, folding) {
+                if found.as_deref().is_some_and(|prev| prev != name) {
+                    return Ok(PolicyFile::Unavailable("multiple entries fold to .veilpolicy".to_string()));
+                }
+                found = Some(name.to_string());
+            }
+        }
+        let Some(name) = found else {
+            return Ok(PolicyFile::Absent);
+        };
+        match VPath::new(&name) {
+            Ok(p) => p,
+            Err(e) => return Ok(PolicyFile::Unavailable(e.to_string())),
+        }
+    };
     match fs.read_through_link(&path, MAX_LINKED_POLICY) {
-        // Only to a file whose name says it is a policy: a hostile
-        // checkout's `.veilpolicy -> /proc/self/environ` (or
-        // `~/.aws/credentials`) must not be parsed, and its lines echoed
-        // in warnings, by `vl init` in CI.
         Ok(Some((target, _)))
             if !std::path::Path::new(&target)
                 .file_name()
@@ -2087,20 +2350,15 @@ pub fn read_policy_file(fs: &dyn StorageBackend) -> Result<PolicyFile> {
         Err(e) => return Ok(PolicyFile::Unavailable(e.to_string())),
     }
     Ok(match fs.metadata(&path) {
-        // Nothing, or something the backend cannot show (a symlink in a
-        // tree): its `read` says which.
         Ok(None) => match fs.read_opt(&path) {
             Ok(None) => PolicyFile::Absent,
             Ok(Some(b)) => PolicyFile::File(b),
             Err(e) => PolicyFile::Unavailable(e.to_string()),
         },
         Ok(Some(m)) if m.kind == crate::vfs::NodeKind::Dir => PolicyFile::Unavailable("it is a directory".into()),
-        // A symlink entry (a hostile format-5 tree, or one swapped in since
-        // `read_through_link`): never "no policy" (BUG-121, threat 14).
         Ok(Some(m)) if m.kind == crate::vfs::NodeKind::Symlink => PolicyFile::Unavailable("it is a symlink entry".into()),
         Ok(Some(_)) => match fs.read(&path) {
             Ok(b) => PolicyFile::File(b),
-            // Gone since `metadata`: a concurrent `rm`.
             Err(e) if e.is_not_found() => PolicyFile::Absent,
             Err(e) => PolicyFile::Unavailable(e.to_string()),
         },
@@ -2108,10 +2366,7 @@ pub fn read_policy_file(fs: &dyn StorageBackend) -> Result<PolicyFile> {
     })
 }
 
-// ---- the accepted policy of a working copy -------------------------------------
-
-/// Device-local copy of the `.veilpolicy` the member of this working copy
-/// last accepted (in the repository's `.veil/`, never synced).
+/// Device-local copy of the `.veilpolicy` the member of this working copy last accepted (in the repository's `.veil/`, never synced).
 pub const ACCEPTED_POLICY: &str = ".veil/local/accepted-policy";
 
 /// The accepted policy's text, if one was ever recorded.
@@ -2124,57 +2379,16 @@ pub fn save_accepted(local: &dyn StorageBackend, text: &[u8]) -> Result<()> {
     local.write(&VPath::new(ACCEPTED_POLICY)?, text)
 }
 
-/// The policy a snapshot of a working copy applies, and what to record as
-/// accepted once it is taken.
+/// The policy a snapshot of a working copy applies, and what to record as accepted once it is taken.
 #[derive(Debug)]
 pub struct WorkingCopyPolicy {
-    /// The working copy's `.veilpolicy`, guarded by the accepted policy
-    /// when it would weaken it.
+    /// The working copy's `.veilpolicy`, guarded by the accepted policy when it would weaken it.
     pub policy: Policy,
     /// New accepted-policy text to record ([`save_accepted`]).
     pub accept: Option<Vec<u8>>,
 }
 
 /// The working copy's `.veilpolicy`, guarded by the accepted one.
-///
-/// The accepted policy moves forward to the working copy's when
-/// * none was recorded yet (a new repository, a fresh clone, or the first
-///   snapshot after upgrading: there is no change to protect against);
-/// * the rules are the same, or the new ones only append `isolate` /
-///   `ignore` rules and drop `public!` rules
-///   ([`Policy::only_adds_protection_to`]; comments and spacing never
-///   matter);
-/// * the member edited `.veilpolicy` themselves (by hand, or with
-///   `vl cloak`, `vl expose`, …): `parent_policy` is given (the text of
-///   `.veilpolicy` in the tree the working copy was checked out from,
-///   `None` inside for no file) and the working copy's differs from it.
-///   Their edit is accepted, and only their edit: the rules it removed and
-///   added are applied to the accepted policy in place ([`fold_edit`]), so
-///   editing a policy that arrived from someone else does not accept what
-///   that someone else changed. Where their edit cannot be applied on its
-///   own (it sits where the pending change removed rules, or next to the
-///   accepted rules it would mean something weaker than both policies),
-///   only the `isolate`/`ignore` rules it adds are accepted, the rest waits
-///   for `vl policy accept`, and the policy carries a warning saying so.
-///   Pass `None` when it is not known that the working copy's file can
-///   only differ from that tree by a local edit (a command wrote
-///   `.veilpolicy` from another revision, as `vl restore --from` does).
-///
-/// Otherwise, notably when the policy came from someone else by any route,
-/// it is guarded until the member runs `vl policy accept`.
-///
-/// What is at `.veilpolicy` never makes a snapshot less protected than the
-/// accepted policy says ([`read_policy_file`]):
-/// * a **missing** file is not taken as the member's edit (deleting every
-///   rule at once is an accident far more often than a decision): the
-///   accepted policy guards the built-in rules until `vl policy accept`;
-/// * a **symlink** is followed, but a change in the file it leads to is
-///   never taken as the member's edit (a dotfiles sync or a monorepo pull
-///   changes it by routes Veil does not see): what weakens the accepted
-///   policy waits for `vl policy accept`;
-/// * an **unreadable** file, a directory, a dangling or looping symlink:
-///   the accepted policy applies as it is, with a warning, and nothing is
-///   accepted.
 pub fn working_copy_policy(
     local: &dyn StorageBackend,
     fs: &dyn StorageBackend,
@@ -2220,9 +2434,6 @@ pub fn working_copy_policy(
     Ok(guarded_policy(acc, text, own_edit))
 }
 
-/// [`working_copy_policy`] for a readable `.veilpolicy` (`text`; empty for
-/// none), the accepted policy `acc` and, when the member may have edited
-/// the file, the policy of the tree it was checked out from.
 fn guarded_policy(acc: Option<Vec<u8>>, text: Vec<u8>, parent_policy: Option<Option<&[u8]>>) -> WorkingCopyPolicy {
     let current = Policy::parse(&String::from_utf8_lossy(&text));
     let Some(acc) = acc else {
@@ -2231,7 +2442,6 @@ fn guarded_policy(acc: Option<Vec<u8>>, text: Vec<u8>, parent_policy: Option<Opt
             accept: Some(text),
         };
     };
-    // Usually the same text: parsed once (parsing compiles the globs).
     let accepted = match acc == text {
         true => current.clone(),
         false => Policy::parse(&String::from_utf8_lossy(&acc)),
@@ -2248,8 +2458,6 @@ fn guarded_policy(acc: Option<Vec<u8>>, text: Vec<u8>, parent_policy: Option<Opt
         if parent.same_rules(&accepted) {
             return take_all();
         }
-        // Folded already (a snapshot that saved the accepted policy but was
-        // not recorded): the accepted policy says which edit it holds.
         let id = edit_id(&parent, &current);
         let done = String::from_utf8_lossy(&acc).lines().next().and_then(|l| l.strip_prefix(&id)).map(str::to_string);
         let (pin, notice) = match done {
@@ -2290,16 +2498,6 @@ mod tests {
         p.classify(&VPath::new(path).unwrap(), false).tier
     }
 
-    /// BUG-1567 review (s11r6): `scopes_within` gives every scope that seals
-    /// a secret at or below the narrowing, by `classify` itself, and none
-    /// that seals only outside: overrides (`public!`, `isolate`, `ignore`),
-    /// nested folders, globs and braces, and `cloak rule` scopes from an
-    /// access line above the narrowing or inside it.
-    /// BUG-1568 (fixed): `sample_glob` picked, for a negated class, the
-    /// first letter of `a`..=`z` not written in it, so `[!a-z]` gave `b`,
-    /// which the class excludes: the secret `src/api/.env.1` was sealed
-    /// under `neg`, but a session narrowed to `src/api` was not given
-    /// `neg`'s ring. Now the compiled class picks its sample.
     #[test]
     fn scopes_within_finds_a_scope_behind_a_negated_range_class() {
         let p = Policy::parse("src/ devs\nsrc/api/.env.[!a-z]  cloak neg\nsrc/api/.env.[!0-9a-z_]  cloak neg2\nsrc/api/.env.[b-d]  cloak pos\n");
@@ -2332,7 +2530,6 @@ mod tests {
         let p = Policy::parse(&text);
         let only = vec!["src/api".to_string()];
         let got = p.scopes_within(&only);
-        // What classification seals, path by path, at real paths inside.
         let inside = [
             "src/api/.env",
             "src/api/inner/.env",
@@ -2362,20 +2559,15 @@ mod tests {
         assert!(!got.contains("outside") && !got.contains("over") && !got.contains(&rule_scope_of("billing")));
     }
 
-    /// BUG-560: how a command's edit of `.veilpolicy` is judged.
     #[test]
     fn command_edits_are_judged_against_the_recorded_policy() {
         let rec = Policy::parse("target/ ignore\nsecret/ cloak team\ndocs/x.md public!\n");
         let kind = |text: &str| command_edit(&rec, &Policy::parse(text));
-        // Comments, appended ignores, a dropped `public!`: never weaker.
         assert_eq!(kind("# c\ntarget/ ignore\nsecret/ cloak team\ndocs/x.md public!\n"), CommandEdit::Strengthens);
         assert_eq!(kind("target/ ignore\nsecret/ cloak team\ndocs/x.md public!\nbuild/ ignore\n"), CommandEdit::Strengthens);
         assert_eq!(kind("target/ ignore\nsecret/ cloak team\n"), CommandEdit::Strengthens);
-        // Moving `ignore` last only protects more (the exhaustive check).
         assert_eq!(kind("secret/ cloak team\ntarget/ ignore\ndocs/x.md public!\n"), CommandEdit::Strengthens);
-        // An inserted cloak rule: up to the snapshot's paths.
         assert_eq!(kind("target/ ignore\nsecret/ cloak team\ndocs/x.md public!\nsrc/ cloak team\n"), CommandEdit::Adds);
-        // Every weakening shape.
         for text in [
             "",
             "target/ ignore\ndocs/x.md public!\n",
@@ -2432,7 +2624,6 @@ mod tests {
         assert_eq!(class(&p, "certs/server.pem"), Tier::Isolated);
         assert_eq!(class(&p, ".env.example"), Tier::Public);
         assert_eq!(class(&p, "src/main.rs"), Tier::Public);
-        // BUG-493: registry credentials, like .netrc and .pypirc.
         for f in [".npmrc", "web/.npmrc", ".netrc", ".pypirc"] {
             assert_eq!(class(&p, f), Tier::Isolated, "{f}");
         }
@@ -2444,8 +2635,6 @@ mod tests {
             "secrets/  cloak ops\n*.log ignore\n.env public\nconfig/.env cloak\nfixtures/ public!\ntarget/ ignore\n",
         );
         assert_eq!(class(&p, "secrets/.env.db"), Tier::Cloaked("ops".into()));
-        // Only secret files are sealed: a `cloak` line keeps anything else
-        // on the device, and says so.
         assert_eq!(class(&p, "secrets/db.yml"), Tier::Isolated);
         assert!(p.warnings.iter().any(|w| w.contains(".veilpolicy:1") && w.contains("seals secret files only")), "{:?}", p.warnings);
         assert!(!p.warnings.iter().any(|w| w.contains(".veilpolicy:4")), "config/.env is a secret file: {:?}", p.warnings);
@@ -2522,7 +2711,6 @@ mod tests {
         assert!(!p("fixtures/ public!\n").only_adds_protection_to(&acc), "a cloak rule removed");
         assert!(!p("fixtures/ public!\nsecrets/ cloak\nx/ cloak\n").only_adds_protection_to(&acc));
         assert!(!p("fixtures/ public!\nsecrets/ cloak\n.env public!\n").only_adds_protection_to(&acc));
-        // The member's edit on top of a policy from someone else.
         let theirs = p(".env public!\nsecrets/ cloak\n");
         let mine = p(".env public!\nsecrets/ cloak\nnotes/ public!\n");
         let edited = p(&fold_edit(&acc, &theirs, &mine).unwrap());
@@ -2530,9 +2718,6 @@ mod tests {
         let mine = p(".env public!\n");
         let edited = p(&fold_edit(&p("secrets/ cloak\n"), &theirs, &mine).unwrap());
         assert!(edited.same_rules(&p("")), "the removed rule goes: {:?}", edited.rule_lines());
-        // Not next to `fixtures/ public!`, which the member's file no longer
-        // has: there it would leave `fixtures/secrets/x` public and unscanned,
-        // weaker than both the accepted policy and the member's file.
         assert!(fold_edit(&acc, &theirs, &mine).is_err());
     }
 
@@ -2560,7 +2745,6 @@ mod tests {
         assert_eq!(c(".hg", false).tier, Tier::Public, "only a .git file counts, not a .hg file");
         assert_eq!(c("a.git/x", false).tier, Tier::Public);
         assert_eq!(c("src/main.rs", false).tier, Tier::Isolated, "a `cloak` line on what is not a secret");
-        // Only a `public!` naming the directory records it.
         let p = Policy::parse("fixtures/repo/.git/ public!\n**/.hg public!\n");
         let c = |path: &str| p.classify(&VPath::new(path).unwrap(), false);
         assert_eq!(c("fixtures/repo/.git/HEAD").tier, Tier::Public);
@@ -2568,7 +2752,6 @@ mod tests {
         assert_eq!(c("x/.hg/store").tier, Tier::Public);
         assert_eq!(c(".git/HEAD").tier, Tier::Ignored);
         assert!(names_vcs("a/\\.git/") && names_vcs("**/.JJ") && !names_vcs("x.git") && !names_vcs("*"));
-        // An incoming policy that records the member's `.git` weakens it.
         let w = |a: &str, b: &str, path: &str| {
             let v = VPath::new(path).unwrap();
             weakens(&Policy::parse(a).classify(&v, false), &Policy::parse(b).classify(&v, false))
@@ -2596,7 +2779,6 @@ mod tests {
         assert!(!k.blocked_exposure && k.allow_secrets && k.tier == Tier::Public);
         assert!(!c("t.pem public\nt.pem cloak\n").blocked_exposure);
         assert!(c("t.pem cloak\nt.pem public\n").blocked_exposure, "the ignored rule is the last one");
-        // BUG-839: an access line publishes nothing unless it names `public`.
         assert!(!c("t.pem finance\n").blocked_exposure);
         assert!(!c("t.pem public\nt.pem finance alice\n").blocked_exposure, "the access line decides");
         assert!(c("t.pem finance public\n").blocked_exposure);
@@ -2606,42 +2788,30 @@ mod tests {
     fn the_members_edit_is_folded_in_place() {
         let p = Policy::parse;
         let lines = |t: &str| p(t).rule_lines();
-        // BUG-073: a general rule written above the exception stays above it.
         let acc = p("notes/private.md isolate\n");
         let parent = p("notes/private.md isolate\n.env public!\n");
         let mine = p("notes/** public\nnotes/private.md isolate\n.env public!\n");
         let folded = fold_edit(&acc, &parent, &mine).unwrap();
         assert_eq!(p(&folded).rule_lines(), lines("notes/** public\nnotes/private.md isolate\n"));
         assert_eq!(p(&folded).classify(&VPath::new("notes/private.md").unwrap(), false).tier, Tier::Isolated);
-        // Idempotent: folding again onto the result changes nothing.
         assert_eq!(fold_edit(&p(&folded), &parent, &mine).unwrap(), folded);
-        // Next to rules the pending change added: kept in place.
         let parent = p("a/ cloak\n.env public!\nb/ cloak\n");
         let mine = p("a/ cloak\n.env public!\nb/x public\nb/ cloak\n");
         let folded = fold_edit(&p("a/ cloak\nb/ cloak\n"), &parent, &mine).unwrap();
         assert_eq!(p(&folded).rule_lines(), lines("a/ cloak\nb/x public\nb/ cloak\n"));
-        // Where the pending change removed a rule, the place is ambiguous:
-        // after it (the member's rule decides, as in their file) ...
         let acc = p("x/ cloak\ny/ public!\nz/ cloak\n");
         let folded = fold_edit(&acc, &p("x/ cloak\nz/ cloak\n"), &p("x/ cloak\nw/ isolate\nz/ cloak\n")).unwrap();
         assert_eq!(p(&folded).rule_lines(), lines("x/ cloak\ny/ public!\nw/ isolate\nz/ cloak\n"));
-        // ... unless that is weaker than both policies somewhere: then before.
-        // (Here `a/x public!` after `a/ isolate` would publish `a/x`, which
-        // the member's file cloaks by the pending change's `a/ cloak`.)
         let folded = fold_edit(&p("a/ isolate\n"), &p("a/ cloak\n"), &p("a/x public!\na/ cloak\n")).unwrap();
         assert_eq!(p(&folded).rule_lines(), lines("a/x public!\na/ isolate\n"));
-        // A rule of the pending change, moved by the member: not theirs.
         let err = fold_edit(&p("a/ isolate\n"), &p("a/ isolate\nb/ public!\nc/ cloak\n"), &p("a/ isolate\nc/ cloak\nb/ public!\n"))
             .unwrap_err();
         assert!(err.contains("moved"), "{err}");
-        // A removal that only meant something next to the pending change's
-        // rules: dropping it from the accepted policy would expose `a/x`.
         let acc = p("a/x isolate\n");
         let parent = p("a/x isolate\na/** isolate\n.env public!\n");
         let mine = p("a/** isolate\n.env public!\n");
         let err = fold_edit(&acc, &parent, &mine).unwrap_err();
         assert!(err.contains("more weakly"), "{err}");
-        // ... and then only the protective rules it added are accepted.
         let mine = p("a/x isolate\na/** isolate\n.env public!\nb/ public!\nlogs/ ignore\n");
         let only = fold_protection_only(&acc, &parent, &mine);
         assert_eq!(p(&only).rule_lines(), lines("a/x isolate\nlogs/ ignore\n"));
@@ -2683,8 +2853,6 @@ mod tests {
     #[test]
     fn editor_artefacts_take_their_bases_protection() {
         let p = Policy::parse("notes/** public\nnotes/private.md isolate\nsecrets/ cloak ops\nx/ cloak team\nbuild.log ignore\n");
-        // Only secret files are sealed, so the sealed bases here are keys
-        // (`*.pem`): `secrets/db.yml` itself is isolated.
         let c = |path: &str| p.classify(&VPath::new(path).unwrap(), false);
         for path in [
             "deploy/.id_ed25519.swp",
@@ -2712,8 +2880,6 @@ mod tests {
         }
         assert_eq!(c("notes/.private.md.swp").artefact_of, Some(VPath::new("notes/private.md").unwrap()));
         assert_eq!(c(".envrc.bak~").artefact_of, Some(VPath::new(".envrc").unwrap()), "unwrapped twice");
-        // Cloaked bases: backup copies get the same scope; scratch files stay
-        // ignored (they never leave the device) unless a rule lifts that.
         assert_eq!(c("secrets/db.pem").tier, Tier::Cloaked("ops".into()));
         assert_eq!(c("secrets/db.pem.bak").tier, Tier::Cloaked("ops".into()));
         assert_eq!(c("secrets/db.yml").tier, Tier::Isolated);
@@ -2727,21 +2893,17 @@ mod tests {
         assert_eq!(lifted.classify(&VPath::new("src/.main.rs.swp").unwrap(), false).tier, Tier::Public);
         let k = lifted.classify(&VPath::new("x/db.pem.bak").unwrap(), false);
         assert_eq!(k.tier, Tier::Cloaked("team".into()), "the base's scope, not the artefact's: {k:?}");
-        // Ignored bases.
         assert_eq!(c("build.log.old").tier, Tier::Ignored);
-        // Public bases: scratch files are ignored, backup copies are ordinary.
         assert_eq!(c("src/.main.rs.swp").tier, Tier::Ignored);
         assert!(c("src/.main.rs.swp").builtin_artefact);
         assert_eq!(c("src/main.rs~").tier, Tier::Ignored);
         assert_eq!(c("src/main.rs.orig").tier, Tier::Public);
         assert_eq!(c("notes/a.md.bak").tier, Tier::Public);
-        // Whatever the artefact's own rules say.
         let p = Policy::parse("** public!\n.env* public!\n*~ public!\nnotes/x isolate\n");
         let k = p.classify(&VPath::new("notes/x~").unwrap(), false);
         assert_eq!(k.tier, Tier::Isolated, "{k:?}");
         assert_eq!(p.classify(&VPath::new(".env~").unwrap(), false).tier, Tier::Public, ".env itself is public! here");
         assert_eq!(p.classify(&VPath::new("src/a~").unwrap(), false).tier, Tier::Public, "*~ public! names scratch files");
-        // Directories are not artefacts.
         assert_eq!(Policy::parse("").classify(&VPath::new("x~").unwrap(), true).tier, Tier::Public);
     }
 

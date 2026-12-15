@@ -1,51 +1,4 @@
-//! The viewer graph (milestone S13): the commit graph of one viewer's
-//! projected history (`docs/HUB.md` §13.4), as the viewer's own copy of the
-//! project would derive it.
-//!
-//! **Why not the real graph.** Real generations count hidden snapshots (a
-//! hidden change dated far ahead raises everything built on it), and a walk
-//! of real history between two visible snapshots costs one step per hidden
-//! one (phase-3 design §10, the two items S12 left to S13). So every query
-//! walks this graph instead: its rows are a function of the viewer's
-//! projected snapshots alone, its walks visit only snapshots the viewer
-//! sees, and its order is the order their copy has.
-//!
-//! **A row** per (project, view key, projected snapshot): the generation
-//! (the client's corrected commit date, timestamps clamped as in
-//! [`crate::derive::graph`]), the first-parent depth, the parents
-//! (projected ids), the embargo flags, the first-parent jump table (the
-//! first parent, then the ancestors at the multiple of 16, 256 and 4096 just
-//! below), `down` (the nearest snapshot below on the first-parent line that
-//! does not have exactly one parent: a merge, or the root) and `real`, one
-//! real snapshot of the viewer's history that it projects (where its trees
-//! come from). Admins have one too (view key `admin`, `real` = itself), so
-//! every viewer runs the same code.
-//!
-//! **Filled** from the projection memo, in two parts (BUG-1943, BUG-1949):
-//!
-//! * **the rows** ([`extend_rows`]): one read of each new snapshot and a
-//!   few statements, so their cost is what is new and nothing else. Every
-//!   query but the two that read file history needs only these, and waits
-//!   for them ([`ensure`]) until its deadline;
-//! * **the file history** of those rows ([`extend`], S14: a diff of every
-//!   new snapshot's trees), which marks each row `files` once its file
-//!   history and that of everything below it is written. Blame and the
-//!   history of a path wait for it ([`ensure_files`]); nothing else does.
-//!
-//! Both run eagerly: a landing queues the file history's fill, which
-//! writes the rows it finds missing with it (`derive::memo_tips`); a push
-//! of many snapshots queues the rows' fill at once, and that one the file
-//! history's (`derive::rows_of_tips`). And a query that names a tip not
-//! filled yet fills its rows: by one background fill of each part per view
-//! key. Rows are written parents
-//! first, each insert `ON CONFLICT DO NOTHING`: a row's presence means its
-//! ancestors' are present, and two servers extending at once write the same
-//! rows (`real` may name either of two real snapshots with one projection;
-//! both have the same projected trees).
-//!
-//! **Walks** ([`G`]) count the rows and objects they read
-//! ([`G::work`]): a function of the viewer's graph only, which the
-//! projection-equivalence test compares with the copy's.
+//! The viewer graph (milestone S13): the commit graph of one viewer's projected history (`docs/HUB.md` §13.4), as the viewer's own copy of the project would derive it.
 
 use std::{
     cell::{Cell, RefCell},
@@ -77,10 +30,8 @@ pub fn root() -> ObjectId {
     *ROOT.get_or_init(sync::root_snapshot_id)
 }
 
-/// The jump-table levels after the first parent (as the real graph's).
 const LEVELS: [i64; 3] = [16, 256, 4096];
 
-/// Rows per insert statement.
 const ROWS_PER_STATEMENT: usize = 500;
 
 /// One snapshot of a viewer's graph.
@@ -92,8 +43,7 @@ pub struct VRow {
     pub flags: i32,
     /// `[first parent, at multiple of 16, of 256, of 4096]`; empty for the root.
     pub skip: Vec<ObjectId>,
-    /// The nearest snapshot below on the first-parent line that does not
-    /// have exactly one parent (a merge, or the root).
+    /// The nearest snapshot below on the first-parent line that does not have exactly one parent (a merge, or the root).
     pub down: ObjectId,
     /// A real snapshot this one projects.
     pub real: ObjectId,
@@ -112,11 +62,8 @@ impl VRow {
         }
     }
 
-    /// The row of projected snapshot `s`, whose parents' rows are
-    /// `parents` (in order), projecting real snapshot `real`. The same
-    /// arithmetic as the real graph (`derive::graph::GraphRow::compute`).
+    /// The row of projected snapshot `s`, whose parents' rows are `parents` (in order), projecting real snapshot `real`. The same arithmetic as the real graph (`derive::graph::GraphRow::compute`).
     pub fn compute(s: &Snapshot, parents: &[(ObjectId, Arc<VRow>)], real: ObjectId) -> VRow {
-        // `veil_core`'s one arithmetic, the clients' too (BUG-1316).
         let generation = veil_core::graph_index::generation(s.timestamp, parents.iter().map(|(_, p)| p.generation as u64)) as i64;
         let mut flags = if s.embargo.is_some() { FLAG_EMBARGO | FLAG_EMBARGO_LINE } else { 0 };
         for (_, p) in parents {
@@ -145,8 +92,7 @@ impl VRow {
         }
     }
 
-    /// On an embargo line: withheld from every viewer until its release
-    /// (S22), as the derived data withholds it.
+    /// On an embargo line: withheld from every viewer until its release (S22), as the derived data withholds it.
     pub fn withheld(&self) -> bool {
         self.flags & FLAG_EMBARGO_LINE != 0
     }
@@ -156,9 +102,7 @@ fn bad(e: impl std::fmt::Display) -> Error {
     Error::Other(anyhow::anyhow!("viewer graph: {e}"))
 }
 
-/// A query that ran past its deadline: an error, never a shorter answer
-/// (a cut that depended on time would depend on the machine, and could
-/// depend on what the viewer cannot see).
+/// A query that ran past its deadline: an error, never a shorter answer (a cut that depended on time would depend on the machine, and could depend on what the viewer cannot see).
 pub fn too_slow() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -279,15 +223,12 @@ impl<'a> G<'a> {
         None
     }
 
-    /// Keep `row` of `id`, computed and not written yet (a fill's), for
-    /// the walks of this reader only (BUG-1714: `hub.query.rows` holds only
-    /// rows whose `view_file_history` and `view_graph` rows are written).
+    /// Keep `row` of `id`, computed and not written yet (a fill's), for the walks of this reader only (BUG-1714: `hub.query.rows` holds only rows whose `view_file_history` and `view_graph` rows are written).
     pub fn keep(&self, id: ObjectId, row: Arc<VRow>) {
         self.local.borrow_mut().insert(id, row);
     }
 
-    /// The row of `id`, which the viewer's graph must have (a parent of a
-    /// row, a step of the jump table).
+    /// The row of `id`, which the viewer's graph must have (a parent of a row, a step of the jump table).
     pub fn get(&self, id: &ObjectId) -> Result<Arc<VRow>> {
         self.row(id)?.ok_or_else(|| bad(format!("{} has no row", id.short())))
     }
@@ -298,9 +239,6 @@ impl<'a> G<'a> {
         Ok(self.cx.src.snapshot(id)?)
     }
 
-    /// Which of `ids` have rows (one statement, and none for the rows
-    /// this server holds); with `files`, which have rows marked as having
-    /// their file history.
     fn present(&self, ids: &[ObjectId], files: bool) -> Result<HashSet<ObjectId>> {
         let hub = self.cx.hub();
         let project = self.cx.project();
@@ -324,24 +262,12 @@ impl<'a> G<'a> {
         Ok(out)
     }
 
-    /// Is the file history of each of `ids` and of everything below them
-    /// written (the `files` mark of their rows)? What blame and the history
-    /// of a path read; every other query reads rows and trees only.
+    /// Is the file history of each of `ids` and of everything below them written (the `files` mark of their rows)? What blame and the history of a path read; every other query reads rows and trees only.
     pub fn have_files(&self, ids: &[ObjectId]) -> Result<bool> {
         Ok(self.present(ids, true)?.len() == ids.iter().collect::<HashSet<_>>().len())
     }
 
-    /// Write `rows` (parents before children, each with its projected
-    /// snapshot's change id). With `files`, they are marked as having
-    /// their file history (S14: written before them, in the same
-    /// transaction), whether they were there before or not; without, rows
-    /// already there are left as they are. Their change ids go first, to
-    /// `view_changes` (`q/resolve`'s change id prefixes from the viewer's
-    /// own rows, BUG-1317): a row of `view_graph` is never there without
-    /// its change id; one written only to `view_changes` is written again
-    /// by the next fill. A row without the `files` mark (the rows' own
-    /// fill's, or an S13 server's: BUG-1210) answers every query but blame
-    /// and the history of a path; the file history's fill marks it.
+    /// Write `rows` (parents before children, each with its projected snapshot's change id). With `files`, they are marked as having their file history (S14: written before them, in the same transaction), whether they were there before or not; without, rows already there are left as they are. Their change ids go first, to `view_changes` (`q/resolve`'s change id prefixes from the viewer's own rows, BUG-1317): a row of `view_graph` is never there without its change id; one written only to `view_changes` is written again by the next fill. A row without the `files` mark (the rows' own fill's, or an S13 server's: BUG-1210) answers every query but blame and the history of a path; the file history's fill marks it.
     pub(crate) async fn write_rows_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         project: i64,
@@ -399,10 +325,7 @@ impl<'a> G<'a> {
         Ok(())
     }
 
-    // ---- walks ---------------------------------------------------------------
-
-    /// The first-parent ancestor of `x` (or `x`) at depth `d`; `None` when
-    /// `d` is deeper than `x`.
+    /// The first-parent ancestor of `x` (or `x`) at depth `d`; `None` when `d` is deeper than `x`.
     pub fn at_depth(&self, x: ObjectId, d: i64) -> Result<Option<ObjectId>> {
         let mut x = x;
         let mut row = self.get(&x)?;
@@ -423,13 +346,7 @@ impl<'a> G<'a> {
         Ok(Some(x))
     }
 
-    /// Where a walk that may pass over one-parent snapshots of generation
-    /// above `floor` goes from `x`: `x` itself if it is a merge, the root,
-    /// or at or below `floor`; else the first snapshot down its first-parent
-    /// line that is. Every snapshot passed over has one parent and a
-    /// generation above `floor`. Jumps along a merge-free run (`down` says
-    /// where it ends) through the jump table: a long line costs tens of
-    /// rows, not one per snapshot.
+    /// Where a walk that may pass over one-parent snapshots of generation above `floor` goes from `x`: `x` itself if it is a merge, the root, or at or below `floor`; else the first snapshot down its first-parent line that is. Every snapshot passed over has one parent and a generation above `floor`. Jumps along a merge-free run (`down` says where it ends) through the jump table: a long line costs tens of rows, not one per snapshot.
     pub fn run_end(&self, x: ObjectId, floor: i64) -> Result<ObjectId> {
         let mut z = x;
         loop {
@@ -442,9 +359,6 @@ impl<'a> G<'a> {
                 z = r.down;
                 continue;
             }
-            // The run crosses `floor`: go as far as stays above it. A jump
-            // target above `floor` is above the run's end (which is not,
-            // and generations decrease down the line), so inside the run.
             let mut next = r.parents[0];
             for i in (1..r.skip.len()).rev() {
                 let t = r.skip[i];
@@ -457,10 +371,7 @@ impl<'a> G<'a> {
         }
     }
 
-    /// Is `a` an ancestor of `b`, or `b` itself? A walk from `b` that stops
-    /// below `a`'s generation and passes over merge-free runs above it
-    /// ([`G::run_end`]): `a` is never passed over (its generation is not
-    /// above its own).
+    /// Is `a` an ancestor of `b`, or `b` itself? A walk from `b` that stops below `a`'s generation and passes over merge-free runs above it ([`G::run_end`]): `a` is never passed over (its generation is not above its own).
     pub fn is_ancestor(&self, a: ObjectId, b: ObjectId) -> Result<bool> {
         if a == b {
             return Ok(true);
@@ -496,12 +407,7 @@ impl<'a> G<'a> {
         Ok(false)
     }
 
-    /// The best common ancestors of `a` and `b` (none an ancestor of
-    /// another), sorted by id: the client's paint-down by generation, where
-    /// a snapshot painted by one side only is passed over while its
-    /// generation is above everything the other side can reach (the other
-    /// tip's generation): such snapshots can never be common, and only push
-    /// their first parent.
+    /// The best common ancestors of `a` and `b` (none an ancestor of another), sorted by id: the client's paint-down by generation, where a snapshot painted by one side only is passed over while its generation is above everything the other side can reach (the other tip's generation): such snapshots can never be common, and only push their first parent.
     pub fn merge_bases(&self, a: ObjectId, b: ObjectId) -> Result<Vec<ObjectId>> {
         if self.is_ancestor(a, b)? {
             return Ok(vec![a]);
@@ -564,8 +470,6 @@ const A: u8 = 1;
 const B: u8 = 2;
 const STALE: u8 = 4;
 
-/// The paint-down queue: by generation, counting the queued snapshots
-/// that are not below a common ancestor yet (`live`).
 #[derive(Default)]
 struct Paint {
     heap: BinaryHeap<(i64, ObjectId)>,
@@ -610,8 +514,6 @@ impl Paint {
     }
 }
 
-// ---- filling ---------------------------------------------------------------------
-
 /// Run `f` on a blocking thread with `project`'s derived-data context.
 pub async fn blocking<T: Send + 'static>(hub: &Arc<Hub>, project: i64, f: impl FnOnce(&Cx) -> Result<T> + Send + 'static) -> Result<T> {
     let cx = Cx {
@@ -626,36 +528,17 @@ pub async fn blocking<T: Send + 'static>(hub: &Arc<Hub>, project: i64, f: impl F
     tokio::task::spawn_blocking(move || f(&cx)).await.map_err(|e| Error::Other(e.into()))?
 }
 
-/// Make `viewer`'s graph hold `tips` (real snapshots of committed history)
-/// and everything below them, **with their file history** (S14); answer
-/// each tip's id in the viewer's history. The projections come from the
-/// memo (`sync::projected`, which fills it first); hidden snapshots are
-/// walked here once per view key, never by a query that finds their rows.
-/// Blame and the history of a path call it through [`ensure_files`], a
-/// landing through [`prefill`]: once per view key, in the background.
-/// Rows a query's own fill wrote before it ([`extend_rows`]) are marked.
+/// Make `viewer`'s graph hold `tips` (real snapshots of committed history) and everything below them, **with their file history** (S14); answer each tip's id in the viewer's history. The projections come from the memo (`sync::projected`, which fills it first); hidden snapshots are walked here once per view key, never by a query that finds their rows. Blame and the history of a path call it through [`ensure_files`], a landing through [`prefill`]: once per view key, in the background. Rows a query's own fill wrote before it ([`extend_rows`]) are marked.
 pub async fn extend(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId]) -> Result<Vec<ObjectId>> {
     walk_tips(hub, project, viewer, tips, true, &Progress::default(), None).await
 }
 
-/// [`extend`] without the file history (BUG-1943): the rows of `tips` and
-/// of everything below them that has none, which is all that every query
-/// but blame and the history of a path reads. One read of each new
-/// snapshot (two for a viewer who is not an admin: the real one and its
-/// projection) and a few statements for all of them, so a fill costs what
-/// is new: a push of 10,000 snapshots is read at once, and a tip the
-/// server named a moment ago is a few rows away. The rows are the same
-/// ones [`extend`] writes, from the same projections: only their `files`
-/// mark is left for it.
+/// [`extend`] without the file history (BUG-1943): the rows of `tips` and of everything below them that has none, which is all that every query but blame and the history of a path reads. One read of each new snapshot (two for a viewer who is not an admin: the real one and its projection) and a few statements for all of them, so a fill costs what is new: a push of 10,000 snapshots is read at once, and a tip the server named a moment ago is a few rows away. The rows are the same ones [`extend`] writes, from the same projections: only their `files` mark is left for it.
 pub async fn extend_rows(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId]) -> Result<Vec<ObjectId>> {
     walk_tips(hub, project, viewer, tips, false, &Progress::default(), None).await
 }
 
-/// Read a push's new `snapshots` into the object cache, sixteen at a time,
-/// for the fills that will walk them one after another (BUG-1943: a fill
-/// learns each snapshot's id from the one above it, so by itself it reads
-/// them one round trip at a time: 11 s for 10,000 from an object store).
-/// Only a head start: a snapshot not read here is read by the walk.
+/// Read a push's new `snapshots` into the object cache, sixteen at a time, for the fills that will walk them one after another (BUG-1943: a fill learns each snapshot's id from the one above it, so by itself it reads them one round trip at a time: 11 s for 10,000 from an object store). Only a head start: a snapshot not read here is read by the walk.
 pub async fn read_ahead(hub: &Arc<Hub>, project: i64, snapshots: Vec<ObjectId>) {
     for chunk in snapshots.chunks(2048) {
         hub.objects.prefetch(project, chunk).await;
@@ -674,16 +557,7 @@ pub async fn read_ahead(hub: &Arc<Hub>, project: i64, snapshots: Vec<ObjectId>) 
     }
 }
 
-/// How far a fill is, for the queries that give up waiting for it (their
-/// `warming` answer says it, and a client waits on while it changes):
-///
-/// * `rows`: the rows it wrote, which are the viewer's own snapshots and
-///   nothing else;
-/// * `steps`: everything it did (the projections it memoised, the
-///   snapshots it read on its way down, the rows it wrote). **Never
-///   answered**: for a viewer who is not an admin it counts real
-///   snapshots, hidden ones among them. An answer carries only
-///   [`FillProgress::token`], which says that it changed.
+/// How far a fill is, for the queries that give up waiting for it (their `warming` answer says it, and a client waits on while it changes):
 #[derive(Debug)]
 pub struct FillProgress {
     rows: std::sync::atomic::AtomicU64,
@@ -719,9 +593,7 @@ impl FillProgress {
         self.rows.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Four hex digits that change when the fill has done anything since
-    /// they were last read (a keyed hash of `steps` under this fill's own
-    /// random key: how much it did cannot be read from them).
+    /// Four hex digits that change when the fill has done anything since they were last read (a keyed hash of `steps` under this fill's own random key: how much it did cannot be read from them).
     pub fn token(&self) -> String {
         let steps = self.steps.load(std::sync::atomic::Ordering::Relaxed);
         let mut key = [0u8; 32];
@@ -731,9 +603,7 @@ impl FillProgress {
 }
 
 tokio::task_local! {
-    /// The fill this task projects for (`sync::projected` counts each
-    /// projection it memoises here: a viewer's first fill of a long
-    /// history spends most of its time there).
+    /// The fill this task projects for (`sync::projected` counts each projection it memoises here: a viewer's first fill of a long history spends most of its time there).
     pub(crate) static FILLING: Progress;
 }
 
@@ -742,14 +612,11 @@ pub(crate) fn projected_one() {
     let _ = FILLING.try_with(|p| p.step());
 }
 
-/// Whether this task is a fill's (its projection memos are the fill's
-/// commits: `db::Commit::Fill`).
+/// Whether this task is a fill's (its projection memos are the fill's commits: `db::Commit::Fill`).
 pub(crate) fn filling() -> bool {
     FILLING.try_with(|_| ()).is_ok()
 }
 
-/// [`extend`] (`files`) or [`extend_rows`]; the walk runs in one of
-/// `slots` (the projections before it hold none).
 async fn walk_tips(
     hub: &Arc<Hub>,
     project: &Project,
@@ -790,8 +657,6 @@ async fn walk_tips(
             w.diff_pending()?;
             Ok(())
         })();
-        // What was computed is kept, also when the walk failed: the next
-        // one goes on from there, unless the server is stopping (BUG-2635).
         if !cx.hub().landing.stopping() {
             w.flush()?;
         }
@@ -801,15 +666,6 @@ async fn walk_tips(
     Ok(ps)
 }
 
-/// The projections of `tips` for `viewer`, as `sync::projected` answers
-/// them, the memo rows they need stored together: one transaction (one
-/// commit), a statement for every `ROWS_PER_STATEMENT` rows (BUG-2350:
-/// stored one at a time, each its own commit, a fill of 300 branches' tips
-/// cost 300). Should a row stored first (by another server) hold another
-/// projection, the whole batch is rolled back, since its rows below that
-/// one name the projection worked out here (BUG-2390), and the tips are
-/// projected again one memo at a time, each stored one taken as it is
-/// (`sync::projected`).
 async fn project_tips(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId], progress: &Progress) -> Result<Vec<ObjectId>> {
     stopping(hub)?;
     if let Ok(Some(ps)) = project_tips_together(hub, project, viewer, tips, progress).await {
@@ -824,18 +680,11 @@ async fn project_tips(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: 
     Ok(ps)
 }
 
-/// [`project_tips`] with the memo rows stored together; `None` if a row
-/// stored first holds another projection.
 async fn project_tips_together(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId], progress: &Progress) -> Result<Option<Vec<ObjectId>>> {
     let mut deferred = sync::Deferred::default();
     let mut ps = Vec::with_capacity(tips.len());
     for t in tips {
         stopping(hub)?;
-        // Each projection worked out is a step of the fill's progress
-        // (`projected_one`), as when they are stored one at a time: a
-        // viewer's first fill of a long history spends most of its time
-        // here, and a `warming` answer that does not change tells a client
-        // the server is not getting on (BUG-2627).
         ps.push(FILLING.scope(progress.clone(), crate::store::not_own(Box::pin(sync::projected_inner(hub, project, viewer, *t, Some(&mut deferred))))).await?);
     }
     stopping(hub)?;
@@ -862,8 +711,6 @@ async fn project_tips_together(hub: &Arc<Hub>, project: &Project, viewer: &Viewe
         .await?;
         wrote |= !inserted.is_empty();
         if inserted.len() < chunk.len() {
-            // Stored first by another request: the same projection, or
-            // what was worked out here is not used.
             let inserted: HashSet<(&str, &str)> = inserted.iter().map(|(k, r)| (k.as_str(), r.as_str())).collect();
             let ours: HashMap<(&str, &str), &str> = keys.iter().zip(&reals).zip(&projected).map(|((k, r), p)| ((*k, r.as_str()), p.as_str())).collect();
             let (k2, r2): (Vec<&str>, Vec<&str>) = ours.keys().filter(|kr| !inserted.contains(*kr)).copied().unzip();
@@ -892,32 +739,20 @@ async fn project_tips_together(hub: &Arc<Hub>, project: &Project, viewer: &Viewe
     Ok(Some(ps))
 }
 
-/// Most snapshots one [`Walk::learn`] asks about at once.
 const AHEAD: usize = 512;
-/// Snapshots batched together for parallel tree prefetching before diffing
-/// (BUG-1954), aligned with [`ROWS_PER_STATEMENT`].
 const DIFF_BATCH: usize = 500;
-/// Tree object ids passed per `Objects::prefetch` + decode chunk.
 const PREFETCH_CHUNK: usize = 2048;
-/// Concurrent decode tasks per prefetch chunk.
 const PREFETCH_CONCURRENCY: usize = 16;
-/// Cap on tree pairs queued per BFS level during batch prefetching.
 const MAX_PREFETCH_FRONTIER: usize = 16_384;
 
-/// One snapshot waiting for batched tree prefetch and diff:
-/// `(projected id, row, change id, real root tree, real first parent)`.
 type DiffItem = (ObjectId, Arc<VRow>, ChangeId, ObjectId, Option<ObjectId>);
 
-/// One extension of a viewer's graph: its rows, and with `files` its file
-/// history (S14: `files::Fill`, the rows of each snapshot's changed paths,
-/// written before the graph rows, which are then marked `files`).
 struct Walk<'w, 'g, 'a> {
     g: &'g G<'a>,
     t: &'w Trees<'g, 'a>,
     fill: FileFill,
     admin: bool,
-    /// The file history too: then only a row marked `files` is present
-    /// (one without the mark is computed again, and marked).
+    /// The file history too: then only a row marked `files` is present (one without the mark is computed again, and marked).
     files: bool,
     /// Real snapshot → its projection (the memo's).
     pmap: HashMap<ObjectId, ObjectId>,
@@ -928,17 +763,17 @@ struct Walk<'w, 'g, 'a> {
     rows: HashMap<ObjectId, Arc<VRow>>,
     /// Rows not written yet, parents first, with their change ids.
     pending: Vec<(ObjectId, Arc<VRow>, ChangeId)>,
-    /// Snapshots awaiting batched tree prefetch and diff (not in `pending`
-    /// until their file history is computed).
+    /// Snapshots awaiting batched tree prefetch and diff (not in `pending` until their file history is computed).
     to_diff: Vec<DiffItem>,
     inline_cap: bool,
-    /// How many snapshots the next [`Walk::learn`] asks about: one, then
-    /// four times as many each time, up to [`AHEAD`]. A landing's one new
-    /// snapshot costs one statement (none when this server holds its
-    /// parent's row), a push of thousands one per [`AHEAD`].
+    /// How many snapshots the next [`Walk::learn`] asks about: one, then four times as many each time, up to [`AHEAD`]. A landing's one new snapshot costs one statement (none when this server holds its parent's row), a push of thousands one per [`AHEAD`].
     ahead: usize,
     /// Snapshots [`Walk::learn`] read ahead, for the walk to take.
     read: HashMap<ObjectId, Arc<Snapshot>>,
+    /// Lazily loaded snapshots currently on active embargo lines for this project.
+    active_embargo_snaps: Option<HashSet<ObjectId>>,
+    /// Real snapshots already verified to have no embargo in their ancestry or attempts during this walk.
+    clean_real: HashSet<ObjectId>,
     progress: Option<Progress>,
 }
 
@@ -959,8 +794,28 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             inline_cap: false,
             ahead: 1,
             read: HashMap::new(),
+            active_embargo_snaps: None,
+            clean_real: HashSet::from([root()]),
             progress: None,
         }
+    }
+
+    fn is_active_embargo_snap(&mut self, id: &ObjectId) -> Result<bool> {
+        if self.active_embargo_snaps.is_none() {
+            let project = self.g.cx.project();
+            let rows: Vec<String> = self.g.cx.src.rt.block_on(
+                sqlx::query_scalar(
+                    "SELECT s.snapshot FROM embargo_snapshots s \
+                     JOIN embargo_lines l ON l.project_id = s.project_id AND l.embargo_id = s.embargo_id \
+                     WHERE s.project_id = $1 AND l.released_at IS NULL",
+                )
+                .bind(project)
+                .fetch_all(&self.g.cx.hub().db),
+            )?;
+            let set: HashSet<ObjectId> = rows.into_iter().filter_map(|h| ObjectId::from_hex(&h).ok()).collect();
+            self.active_embargo_snaps = Some(set);
+        }
+        Ok(self.active_embargo_snaps.as_ref().is_some_and(|s| s.contains(id)))
     }
 
     fn has(&mut self, p: &ObjectId) -> Result<bool> {
@@ -974,12 +829,10 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
         Ok(self.present.contains(p))
     }
 
-    /// Is it known whether projected snapshot `p` has a row?
     fn known(&self, p: &ObjectId) -> bool {
         self.rows.contains_key(p) || self.present.contains(p) || self.absent.contains(p)
     }
 
-    /// Real snapshot `x`, read ahead or now.
     fn snapshot(&mut self, x: &ObjectId) -> Result<Arc<Snapshot>> {
         match self.read.remove(x) {
             Some(s) => Ok(s),
@@ -997,10 +850,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
         self.g.snapshot(x)
     }
 
-    /// Does this server hold the row of real snapshot `x` (its projection
-    /// and its row are in memory)? Then nothing is asked about it, nor
-    /// read below it: a fill on top of what this server filled last reads
-    /// the new snapshots only. (Not with `files`: memory holds no marks.)
     fn held(&mut self, x: &ObjectId) -> bool {
         if self.files {
             return false;
@@ -1022,11 +871,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
         true
     }
 
-    /// The projections of `ids` (real), from the memo, and which of those
-    /// have rows: one statement each for all of them, **and for the
-    /// snapshots below them** that the walk will come to next, up to
-    /// [`Walk::ahead`] in all (BUG-1943: a statement per snapshot made a
-    /// fill of 10,000 take 10,000 round trips).
     fn learn(&mut self, ids: &[ObjectId]) -> Result<()> {
         let unknown = |w: &Self, i: &ObjectId| w.pmap.get(i).is_none_or(|p| !w.known(p));
         let mut queue: std::collections::VecDeque<ObjectId> = ids.iter().copied().filter(|i| unknown(self, i)).collect();
@@ -1041,8 +885,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             if ask.len() + queue.len() >= self.ahead {
                 continue;
             }
-            // Below what was asked for: whatever cannot be read ahead is
-            // left for the walk to ask about, if it gets there.
             let Ok(s) = self.reading(&x) else { continue };
             for p in &s.parents {
                 if *p != root() && unknown(self, p) && !self.held(p) && seen.insert(*p) {
@@ -1081,7 +923,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
         self.mark(&ps)
     }
 
-    /// Ask which of `ps` have rows.
     fn mark(&mut self, ps: &[ObjectId]) -> Result<()> {
         if ps.is_empty() {
             return Ok(());
@@ -1110,8 +951,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             let pps: Vec<ObjectId> = s.parents.iter().map(|p| self.pmap[p]).collect();
             if !expanded {
                 if pps.first() == Some(&px) {
-                    // Not in the viewer's history: it stands for its first
-                    // parent's projection.
                     stack.push((s.parents[0], false));
                     continue;
                 }
@@ -1142,7 +981,52 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
                 };
                 parents.push((*q, r));
             }
-            let row = Arc::new(VRow::compute(&ps, &parents, x));
+            let mut vrow = VRow::compute(&ps, &parents, x);
+            if vrow.flags & FLAG_EMBARGO_LINE == 0 {
+                if self.is_active_embargo_snap(&x)? || self.is_active_embargo_snap(&px)? {
+                    vrow.flags |= FLAG_EMBARGO_LINE;
+                } else if !s.attempts.is_empty() {
+                    let r0 = root();
+                    let mut seen: HashSet<ObjectId> = HashSet::new();
+                    let mut astack: Vec<ObjectId> = s.attempts.clone();
+                    while let Some(a) = astack.pop() {
+                        if a == r0 || !seen.insert(a) {
+                            continue;
+                        }
+                        if self.is_active_embargo_snap(&a)? {
+                            vrow.flags |= FLAG_EMBARGO_LINE;
+                            break;
+                        }
+                        if self.clean_real.contains(&a) {
+                            continue;
+                        }
+                        if let Some(r) = self.g.cx.stored_row(&a)? {
+                            if r.flags & FLAG_EMBARGO_LINE != 0 {
+                                vrow.flags |= FLAG_EMBARGO_LINE;
+                                break;
+                            }
+                            self.clean_real.insert(a);
+                            continue;
+                        }
+                        let asnap = self.g.snapshot(&a)?;
+                        if asnap.embargo.is_some() {
+                            vrow.flags |= FLAG_EMBARGO_LINE;
+                            break;
+                        }
+                        astack.extend(asnap.parents.iter().chain(&asnap.attempts).copied());
+                    }
+                    if vrow.flags & FLAG_EMBARGO_LINE == 0 {
+                        self.clean_real.extend(seen);
+                    }
+                }
+            }
+            if vrow.flags & FLAG_EMBARGO_LINE == 0
+                && s.embargo.is_none()
+                && s.parents.iter().all(|p| self.clean_real.contains(p))
+            {
+                self.clean_real.insert(x);
+            }
+            let row = Arc::new(vrow);
             self.g.keep(px, row.clone());
             self.rows.insert(px, row.clone());
             if self.files && !self.inline_cap {
@@ -1166,9 +1050,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
         Ok(())
     }
 
-    /// Prefetch all trees needed to diff [`Walk::to_diff`] in coalesced ranged
-    /// pack reads and parallel decode tasks (BUG-1954), then diff and queue
-    /// their file-history and graph rows in topological order.
     fn diff_pending(&mut self) -> Result<()> {
         use veil_core::{
             hub::project::{empty_tree_id, Change},
@@ -1185,7 +1066,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
         let rt = &self.g.cx.src.rt;
         let empty = empty_tree_id();
 
-        // 1. Collect real root trees of the batch and any external first parents.
         let mut batch_trees: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(batch.len());
         for (_, row, _, now_real, _) in &batch {
             if !row.withheld() {
@@ -1211,8 +1091,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             batch_trees.insert(p, self.g.snapshot(&p)?.tree);
         }
 
-        // 2. For restricted viewers with access rules, BFS-prefetch every
-        //    policy-rule directory that `Projector::root` will walk.
         if !self.admin && self.t.has_rules() {
             let view = self.t.view();
             let mut seen_rule: HashSet<(String, ObjectId)> = HashSet::new();
@@ -1269,7 +1147,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             }
         }
 
-        // 3. Project roots for every non-withheld snapshot in the batch.
         let mut projected_pairs: Vec<Option<(ObjectId, ObjectId)>> = Vec::with_capacity(batch.len());
         for (_, row, _, now_real, first_parent) in &batch {
             if row.withheld() {
@@ -1285,8 +1162,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             projected_pairs.push(Some((before_proj, now_proj)));
         }
 
-        // 4. Level-by-level BFS prefetch of all differing subtrees across the
-        //    batch so `changes::diff` hits `hub.trees` in memory.
         let mut seen_pairs: HashSet<(ObjectId, ObjectId)> = HashSet::new();
         let mut frontier: Vec<(ObjectId, ObjectId)> = Vec::new();
         for pair in projected_pairs.iter().flatten() {
@@ -1376,8 +1251,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             frontier = next;
         }
 
-        // 5. Diff in topological order, batch-prefetching stored history when
-        //    any parent needs it, and flush completed rows in order.
         let mut ready: Vec<(ObjectId, Arc<VRow>, ChangeId, Vec<Change>)> = Vec::with_capacity(batch.len());
         let mut ready_changes = 0usize;
         for ((px, row, cid, _, _), pair) in batch.into_iter().zip(projected_pairs) {
@@ -1441,8 +1314,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             self.fill.clear_stored();
         }
         self.fill.forget_if_large();
-        // File history first: a graph row's `files` mark means its file
-        // history is there.
         let marked = self.files;
         cx.db(|| async {
             let mut tx = hub.db.begin().await?;
@@ -1464,7 +1335,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
     }
 }
 
-/// About the memory decoded tree `t` holds in [`Hub::trees`].
 fn tree_weight(t: &veil_core::object::Tree) -> usize {
     let heap: usize = t
         .entries
@@ -1476,10 +1346,6 @@ fn tree_weight(t: &veil_core::object::Tree) -> usize {
         + heap
 }
 
-/// Prefetch and decode tree objects `ids` into [`Hub::trees`] using coalesced
-/// ranged pack reads (`Objects::prefetch`) and bounded parallel decoding.
-/// Best-effort: missing or corrupt objects are skipped so the diff pass
-/// reports them through its normal error path.
 async fn prefetch_trees_async(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>) {
     use veil_core::object::Object;
     for chunk in ids.chunks(PREFETCH_CHUNK) {
@@ -1514,8 +1380,7 @@ async fn prefetch_trees_async(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>) 
     }
 }
 
-/// Prepared projection memos and viewer-graph rows for a landing's
-/// background derive transaction (BUG-1593).
+/// Prepared projection memos and viewer-graph rows for a landing's background derive transaction (BUG-1593).
 pub(crate) struct PreparedViewKey {
     pub viewer: Viewer,
     pub vk: String,
@@ -1688,46 +1553,32 @@ pub(crate) fn cache_prepared_memo(hub: &Hub, project_id: i64, memo: &PreparedMem
         for (id, row, _) in &k.graph {
             hub.query
                 .rows
-                .insert(cache_key(project_id, &k.vk, id), row.clone(), 320);
+                .insert_scoped(cache_key(project_id, &k.vk, id), project_id, row.clone(), 320);
         }
     }
 }
 
-// ---- filling once ----------------------------------------------------------------
-
-/// The fills running in one server process, by project, view key and part.
 type Fills = HashMap<(i64, String, bool), (Fill, Progress)>;
 
 /// The query API's state in one server process.
 pub struct State {
     /// Rows of viewers' graphs, by project, view key and snapshot.
     pub rows: LruCache<Arc<VRow>>,
-    /// Fills running here, by project, view key and part (`true`: the file
-    /// history; `false`: the rows): their outcome once done, and how far
-    /// they are.
+    /// Fills running here, by project, view key and part (`true`: the file history; `false`: the rows): their outcome once done, and how far they are.
     fills: Mutex<Fills>,
-    /// Fills of rows, and of file history, started here, per project (the
-    /// tests count them).
+    /// Fills of rows, and of file history, started here, per project (the tests count them).
     started: Mutex<HashMap<i64, (u64, u64)>>,
-    /// One per fill of file history running here: at most [`MAX_FILLS`] at
-    /// once, scheduled fairly across projects so one project with many view
-    /// keys cannot starve neighbors.
+    /// One per fill of file history running here: at most [`MAX_FILLS`] at once, scheduled fairly across projects so one project with many view keys cannot starve neighbors.
     slots: Arc<crate::limits::fair::FairPool<i64>>,
-    /// One per fill of rows walking here: at most [`MAX_FILLS`] at once,
-    /// apart from the file history's (which take minutes on a long
-    /// history: no query's rows wait behind them).
+    /// One per fill of rows walking here: at most [`MAX_FILLS`] at once, apart from the file history's (which take minutes on a long history: no query's rows wait behind them).
     row_slots: Arc<crate::limits::fair::FairPool<i64>>,
-    /// Real snapshots the walks of the rows' fills read here: the tests
-    /// count them, to show a fill reads what is new and nothing else
-    /// (BUG-1943).
+    /// Real snapshots the walks of the rows' fills read here: the tests count them, to show a fill reads what is new and nothing else (BUG-1943).
     pub fill_reads: std::sync::atomic::AtomicU64,
     /// The blame jobs of this server (S14 cycle 3).
     pub jobs: super::files::Jobs,
-    /// Versions blamed (computed, not read kept) here: the tests count
-    /// them, to show no version is blamed twice.
+    /// Versions blamed (computed, not read kept) here: the tests count them, to show no version is blamed twice.
     pub blame_steps: std::sync::atomic::AtomicU64,
-    /// Background viewer-graph fill tasks currently running on this server
-    /// ([`stop`]).
+    /// Background viewer-graph fill tasks currently running on this server ([`stop`]).
     at_work: std::sync::atomic::AtomicUsize,
     /// Notified when `at_work` reaches zero.
     idle: tokio::sync::Notify,
@@ -1769,8 +1620,6 @@ impl Drop for AtWork {
     }
 }
 
-/// A stopping server (`landing::stop` has said so) starts no new background
-/// viewer-graph fill and cuts in-flight fills at their next step (BUG-2635).
 fn stopping(hub: &Hub) -> Result<()> {
     match hub.landing.stopping() {
         true => Err(Error::Other(anyhow::anyhow!("the server is stopping: viewer graph fill resumes at next start"))),
@@ -1778,11 +1627,9 @@ fn stopping(hub: &Hub) -> Result<()> {
     }
 }
 
-/// How long a clean stop waits for background viewer-graph fills to exit.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Wait for every active background viewer-graph fill task on `hub` to exit
-/// after `landing::stop` has flagged shutdown (BUG-2635).
+/// Wait for every active background viewer-graph fill task on `hub` to exit after `landing::stop` has flagged shutdown (BUG-2635).
 pub async fn stop(hub: &Arc<Hub>) {
     let until = tokio::time::Instant::now() + STOP_WAIT;
     loop {
@@ -1801,8 +1648,7 @@ pub async fn stop(hub: &Arc<Hub>) {
 }
 
 impl State {
-    /// How many fills of rows (the ones queries wait for) this process
-    /// started for `project`.
+    /// How many fills of rows (the ones queries wait for) this process started for `project`.
     pub fn fills_started(&self, project: i64) -> u64 {
         self.started.lock().unwrap().get(&project).map_or(0, |s| s.0)
     }
@@ -1812,10 +1658,7 @@ impl State {
         self.started.lock().unwrap().get(&project).map_or(0, |s| s.1)
     }
 
-    /// Take every slot of the rows' fills until the permits are dropped: no
-    /// such fill walks here meanwhile, as on a server whose fills are all
-    /// busy (the tests make a server answer `warming` this way: the rows'
-    /// fills take no lease another server could be shown to hold).
+    /// Take every slot of the rows' fills until the permits are dropped: no such fill walks here meanwhile, as on a server whose fills are all busy (the tests make a server answer `warming` this way: the rows' fills take no lease another server could be shown to hold).
     pub async fn hold_row_fills(&self) -> Vec<crate::limits::fair::FairPermit<i64>> {
         let mut held = Vec::with_capacity(MAX_FILLS);
         for i in 0..MAX_FILLS {
@@ -1825,8 +1668,7 @@ impl State {
     }
 }
 
-/// A query whose viewer's graph is being filled: the fill goes on in the
-/// background; the caller tries again.
+/// A query whose viewer's graph is being filled: the fill goes on in the background; the caller tries again.
 pub fn warming() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1835,11 +1677,6 @@ pub fn warming() -> Error {
     )
 }
 
-/// [`warming`], from a query that waited for a fill: with how many of the
-/// viewer's own snapshots the fill has written, and its token
-/// ([`FillProgress`]: nothing of what the viewer cannot see, not even how
-/// much of it there is). A client that asks again sees whether the server
-/// is getting on: `vl` waits on while the answer changes (BUG-1943).
 fn warming_at(progress: &FillProgress) -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1852,52 +1689,24 @@ fn warming_at(progress: &FillProgress) -> Error {
     )
 }
 
-/// How long a fill waits for another server's fill of the same view key
-/// before it goes ahead itself (it then finds that one's rows).
 const FILL_LOCK_WAIT: Duration = Duration::from_secs(600);
-/// Most fills of one part running at once on one server (BUG-1073). A fill
-/// runs its statements one at a time, so fills hold at most twice this
-/// many of the pool's connections, and only while a statement runs. Past
-/// it, a fill waits for a slot in its own task: a query waits for the fill
-/// until its deadline (then `warming`, and the fill stays queued), a
-/// landing until it is done.
+/// Most fills of one part running at once on one server (BUG-1073). A fill runs its statements one at a time, so fills hold at most twice this many of the pool's connections, and only while a statement runs. Past it, a fill waits for a slot in its own task: a query waits for the fill until its deadline (then `warming`, and the fill stays queued), a landing until it is done.
 pub const MAX_FILLS: usize = 4;
-/// How long a fill's lease lasts unless renewed, and how often it is.
 const LEASE: Duration = Duration::from_secs(120);
 const LEASE_RENEW: Duration = Duration::from_secs(30);
 
-/// The viewer's ids of real snapshots `tips`, once the viewer's graph holds
-/// their rows. A graph that does not hold them yet is filled by **one**
-/// task per project and view key on this server ([`extend_rows`]), at most
-/// [`MAX_FILLS`] walking at once on a server: every caller that needs it
-/// joins that task. It costs what is new (BUG-1943, BUG-1949): a tip the
-/// server named a moment ago is filled within the query that reads it.
-/// The task runs in the background to the end, whoever stops waiting;
-/// a caller with a `deadline` gets [`warming`] when it passes (a query's
-/// deadline never bounds, nor pays for, a first fill).
-///
-/// View keys come from the server's records only (the accepted policy and
-/// who is an admin, in which groups, or named on a line: `perm`), never
-/// from a request, so the fills anyone can cause are one per distinct way
-/// the project's people read it, plus anyone on Earth's and the admins';
-/// `derive::memo_tips` keeps each of those warm at every landing.
+/// The viewer's ids of real snapshots `tips`, once the viewer's graph holds their rows. A graph that does not hold them yet is filled by **one** task per project and view key on this server ([`extend_rows`]), at most [`MAX_FILLS`] walking at once on a server: every caller that needs it joins that task. It costs what is new (BUG-1943, BUG-1949): a tip the server named a moment ago is filled within the query that reads it. The task runs in the background to the end, whoever stops waiting; a caller with a `deadline` gets [`warming`] when it passes (a query's deadline never bounds, nor pays for, a first fill).
 pub async fn ensure(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId], deadline: Option<Instant>) -> Result<Vec<ObjectId>> {
     filled(hub, project, viewer, tips, deadline, false).await
 }
 
-/// [`ensure`], and the file history of `tips` and of everything below them
-/// (S14), which only blame and the history of a path read: filled by one
-/// task per project and view key too ([`extend`]: one server at a time, by
-/// a lease row in `view_fills`), which [`ensure`]'s fill and every landing
-/// queue, and which a query waits for until its deadline.
+/// [`ensure`], and the file history of `tips` and of everything below them (S14), which only blame and the history of a path read: filled by one task per project and view key too ([`extend`]: one server at a time, by a lease row in `view_fills`), which [`ensure`]'s fill and every landing queue, and which a query waits for until its deadline.
 pub async fn ensure_files(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId], deadline: Option<Instant>) -> Result<Vec<ObjectId>> {
     filled(hub, project, viewer, tips, deadline, true).await
 }
 
 async fn filled(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId], deadline: Option<Instant>, files: bool) -> Result<Vec<ObjectId>> {
     let vk = project.view(viewer).key();
-    // A fill this call started and saw finish: if its rows are still not
-    // there, something is wrong; never loop on it.
     let mut ours_done = false;
     loop {
         if let Some(ps) = warm(hub, project.id, &vk, viewer.admin, tips, files).await? {
@@ -1906,8 +1715,6 @@ async fn filled(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[Obje
         if ours_done {
             return Err(bad("a fill finished without the rows it was for"));
         }
-        // Another caller's fill may be for other tips: wait for it, then
-        // look again (and start ours).
         let (mut rx, progress, started) = start_or_join(hub, project, viewer, &vk, tips, files);
         let done = async { rx.wait_for(|d| d.is_some()).await.ok().and_then(|d| d.clone()) };
         let outcome = match deadline {
@@ -1923,14 +1730,7 @@ async fn filled(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[Obje
     }
 }
 
-/// Queue the fill of `viewer`'s graph up to `tips`, its rows with their
-/// file history, unless it holds them already, and return at once: what a
-/// landing does for each view key (`derive::memo_tips`). One fill and one
-/// transaction a batch for both, as a landing's fill always was (a query
-/// that needs a row sooner fills it itself, [`ensure`]). The deriver never
-/// waits for a fill, so a long first fill cannot hold up deriving this or
-/// any project, and waiting it holds no connection, lock or slot (the
-/// fill's own task waits for those).
+/// Queue the fill of `viewer`'s graph up to `tips`, its rows with their file history, unless it holds them already, and return at once: what a landing does for each view key (`derive::memo_tips`). One fill and one transaction a batch for both, as a landing's fill always was (a query that needs a row sooner fills it itself, [`ensure`]). The deriver never waits for a fill, so a long first fill cannot hold up deriving this or any project, and waiting it holds no connection, lock or slot (the fill's own task waits for those).
 pub async fn prefill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId]) -> Result<()> {
     if hub.landing.stopping() {
         return Ok(());
@@ -1942,10 +1742,7 @@ pub async fn prefill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &
     Ok(())
 }
 
-/// [`prefill`], the rows first: their fill, which queues the file
-/// history's when it is done. What a push of many snapshots does for each
-/// view key (`derive::rows_of_tips`, BUG-1943): its people read it within
-/// the second, and the history of its files some minutes later.
+/// [`prefill`], the rows first: their fill, which queues the file history's when it is done. What a push of many snapshots does for each view key (`derive::rows_of_tips`, BUG-1943): its people read it within the second, and the history of its files some minutes later.
 pub async fn prefill_rows(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tips: &[ObjectId]) -> Result<()> {
     if hub.landing.stopping() {
         return Ok(());
@@ -1958,8 +1755,6 @@ pub async fn prefill_rows(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, ti
     prefill(hub, project, viewer, tips).await
 }
 
-/// The viewer's ids of `tips` if their graph holds them all: their rows,
-/// and with `files` their file history too.
 async fn warm(hub: &Arc<Hub>, project: i64, vk: &str, admin: bool, tips: &[ObjectId], files: bool) -> Result<Option<Vec<ObjectId>>> {
     let mut out = Vec::with_capacity(tips.len());
     for t in tips {
@@ -1977,8 +1772,6 @@ async fn warm(hub: &Arc<Hub>, project: i64, vk: &str, admin: bool, tips: &[Objec
                 None => return Ok(None),
             }
         };
-        // A row this server holds is there; whether its file history is
-        // too, only the row's mark says.
         let cached = p == root() || (!files && hub.query.rows.get(&cache_key(project, vk, &p)).is_some());
         if !cached {
             let found: Option<String> = sqlx::query_scalar(
@@ -1999,14 +1792,6 @@ async fn warm(hub: &Arc<Hub>, project: i64, vk: &str, admin: bool, tips: &[Objec
     Ok(Some(out))
 }
 
-/// Join the fill (of rows, or with `files` of file history) running for
-/// (`project`, `vk`), or register one for `tips` and start its task at
-/// once (BUG-1074: a fill is queued the moment anyone needs it, whoever
-/// stops waiting); how far it is, and whether this call started it. The
-/// task of a file history's fill waits for the view key's lease, then for
-/// one of the server's [`MAX_FILLS`] slots ([`leased_fill`]); the task of
-/// the rows' fill projects, then walks in a slot of its own kind, and
-/// queues the file history's fill when it is done.
 fn start_or_join(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, tips: &[ObjectId], files: bool) -> (Fill, Progress, bool) {
     if hub.landing.stopping() {
         let (_, rx) = watch::channel(Some(Err(stopping(hub).unwrap_err().answer())));
@@ -2046,8 +1831,6 @@ fn start_or_join(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, t
         hub.query.fills.lock().unwrap().remove(&key);
         let rows_done = !files && out.is_ok();
         let _ = tx.send(Some(out));
-        // The rows are there: their file history next, in the background
-        // (nobody waits for it but blame and the history of a path).
         if rows_done && !hub.landing.stopping() {
             match warm(&hub, project.id, &key.1, viewer.admin, &tips, true).await {
                 Ok(None) => drop(start_or_join(&hub, &project, &viewer, &key.1, &tips, true)),
@@ -2059,15 +1842,6 @@ fn start_or_join(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, t
     (rx, progress, true)
 }
 
-/// [`extend`] under the lease of (`project`, `vk`) in `view_fills`, so that
-/// two servers do not fill one view key's file history at once, and in one
-/// of this server's [`MAX_FILLS`] slots. The lease comes first (BUG-1075):
-/// a fill that waits for another server's lease holds no slot meanwhile.
-/// Taking, renewing and giving back the lease are single statements: no
-/// connection is held while the fill runs (BUG-1073). A lease another
-/// server holds is waited for (one statement every 250 ms) up to
-/// [`FILL_LOCK_WAIT`]; a lease left by a server that stopped expires after
-/// [`LEASE`].
 async fn leased_fill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, tips: &[ObjectId], progress: &Progress) -> Result<()> {
     stopping(hub)?;
     let holder = hex::encode(veil_core::crypto::random_bytes::<16>());
@@ -2091,10 +1865,6 @@ async fn leased_fill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &st
         Ok::<bool, Error>(got.is_some())
     };
     let wait = tokio::time::Instant::now() + FILL_LOCK_WAIT;
-    // Acquire a local fair slot before taking the DB lease so a queued server
-    // never holds `view_fills` idle; if another server holds the DB lease,
-    // drop the local slot before sleeping so waiting for another server holds
-    // neither a local slot nor a DB lease.
     let (_slot, leased) = loop {
         stopping(hub)?;
         let slot = tokio::select! {

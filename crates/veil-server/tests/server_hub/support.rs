@@ -1,5 +1,3 @@
-//! Test support: a server per test (in process), people with their own
-//! `VEIL_HOME` driving the real `vl`, and a raw API client for attacks.
 
 use std::{
     path::{Path, PathBuf},
@@ -17,24 +15,10 @@ use veil_core::{
 };
 use veil_server::{tls::TlsSource, Config, Running, Storage};
 
-/// The prefix of databases a test makes: the run's (`VEIL_TEST_DB_PREFIX`,
-/// set by `scripts/verify-server.sh`), or else this process's own,
-/// `r<pid>x`, so the script's clean-up of dead runs finds them even when a
-/// test is run by hand (leftovers had filled the shared YugabyteDB).
 pub fn test_db_prefix() -> String {
     std::env::var("VEIL_TEST_DB_PREFIX").unwrap_or_else(|_| format!("r{}x", std::process::id()))
 }
 
-/// A new database of the test's own on the run's database server, made and
-/// migrated before any server starts on it (which then runs no DDL); its
-/// name starts with the run's prefix, so it is dropped with the run's.
-///
-/// **One at a time in a test process** (BUG-2582): migrations of several
-/// new databases at once on the shared YugabyteDB (about 80 online index
-/// builds each) stalled it for ten minutes, every test's statements with it.
-/// The lock is held while the database is made and migrated, never while a
-/// test runs. (`startup.rs`'s and `blame.rs`'s tests of migrating itself
-/// make theirs as they need.)
 pub fn own_database(tag: &str) -> String {
     static MIGRATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let admin = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)");
@@ -48,13 +32,6 @@ pub fn own_database(tag: &str) -> String {
         db.close().await;
         let db = veil_server::db::connect(&url, 1).await.unwrap();
         veil_server::db::migrate(&db).await.unwrap();
-        // Its projects are numbered from a start of its own (BUG-2620): a new
-        // database numbers them from 1, and the run's object store is one
-        // bucket keyed by project id, so its `p/1/` keys were also those of
-        // project 1 of the run's database and of every other such database:
-        // a GC pass of any of them deleted the others' objects as
-        // unreferenced (`pack_gc::guarantee_2` lost a projection memo to a
-        // pass of the run's project 1).
         let start = (1i64 << 32) + i64::from(u32::from_le_bytes(veil_core::crypto::random_bytes::<4>()));
         sqlx::query("SELECT setval(pg_get_serial_sequence('projects', 'id'), $1)").bind(start).execute(&db).await.unwrap();
         db.close().await;
@@ -62,10 +39,6 @@ pub fn own_database(tag: &str) -> String {
     url
 }
 
-/// `prefix` and a suffix no other call of this process returns (BUG-2211:
-/// every test of a run shares one database, and 4 random bytes alone gave
-/// two of a run's people one name). The count comes first; the random
-/// part, always 8 digits, keeps runs apart.
 pub fn unique(prefix: &str) -> String {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -83,7 +56,6 @@ pub struct TestHub {
     pub _dir: tempfile::TempDir,
 }
 
-/// Object layout for tests: `VEIL_TEST_OBJECT_LAYOUT`, defaulting to `objects`.
 pub fn env_object_layout() -> veil_server::ObjectLayout {
     match std::env::var("VEIL_TEST_OBJECT_LAYOUT") {
         Ok(v) if !v.is_empty() => v.parse().unwrap_or_else(|e| panic!("VEIL_TEST_OBJECT_LAYOUT={v:?}: {e}")),
@@ -96,52 +68,22 @@ impl TestHub {
         TestHub::start_with_ttl(Duration::from_secs(3600))
     }
 
-    /// A server pinned to [`veil_server::ObjectLayout::Objects`].
-    pub fn start_objects() -> TestHub {
-        TestHub::start_with_layout(veil_server::ObjectLayout::Objects)
-    }
-
-    pub fn start_with_layout(layout: veil_server::ObjectLayout) -> TestHub {
-        let url = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)");
-        TestHub::start_with_s3_and_layout(&url, Duration::from_secs(3600), std::env::var("VEIL_TEST_S3_ENDPOINT").ok(), layout)
-    }
-
-    /// A server on a new database of its own, for a test that changes the
-    /// schema (DDL, triggers): on YugabyteDB a table's change answers other
-    /// tests' statements on that table in the suite's shared database
-    /// `40001` "schema version mismatch" (BUG-2532), even one rolled back.
     pub fn start_own() -> TestHub {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        TestHub::start_on(&crate::grants::fresh_database(&rt), Duration::from_secs(3600))
-    }
-
-    /// [`TestHub::start_own`] pinned to [`veil_server::ObjectLayout::Objects`].
-    pub fn start_own_objects() -> TestHub {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        TestHub::start_with_s3_and_layout(
-            &crate::grants::fresh_database(&rt),
-            Duration::from_secs(3600),
-            std::env::var("VEIL_TEST_S3_ENDPOINT").ok(),
-            veil_server::ObjectLayout::Objects,
-        )
+        TestHub::start_on(&own_database("veil_epochs_"), Duration::from_secs(3600))
     }
 
     pub fn start_with_ttl(ttl: Duration) -> TestHub {
         TestHub::start_on(&std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)"), ttl)
     }
 
-    /// A server on the database at `database_url`.
     pub fn start_on(database_url: &str, ttl: Duration) -> TestHub {
         TestHub::start_with_s3(database_url, ttl, std::env::var("VEIL_TEST_S3_ENDPOINT").ok())
     }
 
-    /// A server whose objects are in the S3 store at `endpoint` (MinIO, or
-    /// something in front of it), or in a temporary directory.
     pub fn start_with_s3(database_url: &str, ttl: Duration, endpoint: Option<String>) -> TestHub {
         TestHub::start_with_s3_and_layout(database_url, ttl, endpoint, env_object_layout())
     }
 
-    /// [`TestHub::start_with_s3`] with an explicit [`veil_server::ObjectLayout`].
     pub fn start_with_s3_and_layout(
         database_url: &str,
         ttl: Duration,
@@ -151,13 +93,10 @@ impl TestHub {
         TestHub::start_with(database_url, ttl, endpoint, TestHub::limits(), "127.0.0.1:0".parse().unwrap(), layout)
     }
 
-    /// A server with `limits` (S24's tests).
     pub fn start_with_limits(limits: veil_server::limits::Settings) -> TestHub {
         TestHub::start_with_limits_on("127.0.0.1:0".parse().unwrap(), limits)
     }
 
-    /// A server with `limits`, listening on `listen` (S24 cycle 1's review:
-    /// an IPv6 address).
     pub fn start_with_limits_on(listen: std::net::SocketAddr, limits: veil_server::limits::Settings) -> TestHub {
         let url = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)");
         TestHub::start_with(&url, Duration::from_secs(3600), std::env::var("VEIL_TEST_S3_ENDPOINT").ok(), limits, listen, env_object_layout())
@@ -182,15 +121,6 @@ impl TestHub {
             },
             None => Storage::Dir(dir.path().join("objects")),
         };
-        // A server whose objects are in a directory of its own never shares
-        // the run's database while the run's objects are in S3 (BUG-2580):
-        // its background loops are the whole database's, and its embargo
-        // release loop tried the other tests' due embargoes, found their
-        // objects missing from its empty store, and recorded them `failed`
-        // (`embargo_prs::guarantee_3`, 4 in 459 runs beside the `prs::`
-        // module, whose `merge_check_past_underived_bound_answers_busy` starts
-        // such a server). It gets a database of its own, as BUG-2457's did
-        // ([`own_database`]: made and migrated one at a time).
         let shared = std::env::var("VEIL_TEST_DATABASE_URL").ok();
         let database_url = if matches!(storage, Storage::Dir(_)) && std::env::var("VEIL_TEST_S3_ENDPOINT").is_ok() && shared.as_deref() == Some(database_url) {
             own_database("veil_own_store_")
@@ -206,19 +136,12 @@ impl TestHub {
             data_dir: dir.path().join("data"),
             session_ttl: ttl,
             db_connections: 16,
-            // Tests count their own derive runs; `derived.rs` checks the
-            // start-up catch-up by calling it.
             catch_up_at_start: false,
             limits,
         };
         TestHub::run(config, dir)
     }
 
-    /// The limits of a test's server: the server's defaults, except that
-    /// every person, agent and anyone on Earth of a test comes from
-    /// 127.0.0.1 and many tests drive one device as fast as they can, so
-    /// rates and connections are not the defaults (`limits.rs` tests
-    /// those). Bodies, bulkheads and shedding are.
     pub fn limits() -> veil_server::limits::Settings {
         use veil_server::limits::bucket::Rate;
         veil_server::limits::Settings {
@@ -229,9 +152,6 @@ impl TestHub {
         }
     }
 
-    /// Another server beside `other`, as a deployment runs several: the
-    /// same database, data directory (identity, certificate, receipt key)
-    /// and object storage.
     pub fn beside(other: &TestHub) -> TestHub {
         let dir = tempfile::Builder::new().prefix("veil-hub-test").tempdir().unwrap();
         let config = Config {
@@ -241,22 +161,6 @@ impl TestHub {
         TestHub::run(config, dir)
     }
 
-    /// [`TestHub::beside`] over a custom `BlobStore` wrapper.
-    pub fn beside_with_store(
-        other: &TestHub,
-        store: Arc<dyn veil_server::store::BlobStore>,
-    ) -> TestHub {
-        let dir = tempfile::Builder::new().prefix("veil-hub-test").tempdir().unwrap();
-        let config = Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            ..other.config.clone()
-        };
-        TestHub::run_with_store(config, dir, Some(store))
-    }
-
-    /// This server stopped and started again on the same port, data
-    /// directory and storage, its memory empty (as after an upgrade);
-    /// `between` runs while it is down (a migration).
     pub fn restart(mut self, between: impl FnOnce(&str)) -> TestHub {
         if let Some(r) = self.running.take() {
             self.rt.block_on(r.stop());
@@ -301,34 +205,6 @@ impl TestHub {
         }
     }
 
-    /// This server gone as a killed process goes (BUG-1970): no clean
-    /// stop; its tasks dropped and every connection it had closed (a task
-    /// dropped as the runtime goes may print a panic: a killed process
-    /// runs none of that).
-    pub fn crash(mut self) {
-        let running = self.running.take();
-        let rt = std::mem::replace(&mut self.rt, tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
-        drop(running);
-        rt.shutdown_timeout(Duration::from_secs(5));
-        watchdog::leave(self.watch_id);
-    }
-
-    /// [`TestHub::crash`] followed by a fresh start on the same data
-    /// directory, database and object storage (`between` runs while down).
-    pub fn crash_and_restart(mut self, between: impl FnOnce(&str)) -> TestHub {
-        let running = self.running.take();
-        let rt = std::mem::replace(&mut self.rt, tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
-        drop(running);
-        rt.shutdown_timeout(Duration::from_secs(5));
-        between(&self.config.database_url);
-        let config = Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            ..self.config.clone()
-        };
-        let dir = std::mem::replace(&mut self._dir, tempfile::Builder::new().prefix("veil-hub-test").tempdir().unwrap());
-        TestHub::run(config, dir)
-    }
-
     pub fn authority(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
@@ -337,15 +213,12 @@ impl TestHub {
         format!("veil://{}/{project}", self.authority())
     }
 
-    /// A new person, signed up under a unique name starting with `prefix`.
     pub fn person(&self, prefix: &str) -> Person {
         let p = Person::new(self, &unique(prefix));
         p.ok(p.home.path(), &["login", &format!("veil://{}", self.authority()), "--name", &p.name, "--ca", self.ca.to_str().unwrap()]);
         p
     }
 
-    /// A new device of `of`'s: it signs in under their name and waits for
-    /// one of their devices to confirm it (pending; `vl login` fails).
     pub fn new_device_of(&self, of: &Person) -> Person {
         let p = Person::new(self, &of.name);
         let out = p.fails(p.home.path(), &["login", &format!("veil://{}", self.authority()), "--name", &p.name, "--ca", self.ca.to_str().unwrap()]);
@@ -353,13 +226,10 @@ impl TestHub {
         p
     }
 
-    /// Anyone on Earth: never signed in.
     pub fn anyone(&self) -> Person {
         Person::new(self, "anyone")
     }
 
-    /// Someone new, not signed in yet, under a unique name starting with
-    /// `prefix` (an invite's recipient).
     pub fn newcomer(&self, prefix: &str) -> Person {
         Person::new(self, &unique(prefix))
     }
@@ -376,33 +246,18 @@ impl TestHub {
         &self.config.database_url
     }
 
-    /// Stop the serving instance, keeping the database, data directory, and
-    /// storage intact.
     pub fn stop_serving(&mut self) {
         if let Some(r) = self.running.take() {
             self.rt.block_on(r.stop());
         }
     }
 
-    /// The server's object storage, opened anew (what another server on it
-    /// reads).
-    pub fn blob_store(&self) -> Arc<dyn veil_server::store::BlobStore> {
-        match &self.config.storage {
-            Storage::Dir(d) => Arc::new(veil_server::store::FsStore::new(d)),
-            Storage::S3 { endpoint, bucket, region, key, secret } => {
-                Arc::new(veil_server::store::S3Store::new(endpoint, bucket, region, key, secret).unwrap())
-            }
-        }
-    }
 }
 
 impl Drop for TestHub {
     fn drop(&mut self) {
         if let Some(r) = self.running.take() {
             self.rt.block_on(r.stop());
-            // Never let a wedged `spawn_blocking` worker hold `Runtime::drop`
-            // until `STEP_LIMIT` kills the binary and hides the test's output
-            // (BUG-2720).
             let rt = std::mem::replace(&mut self.rt, tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
             rt.shutdown_timeout(Duration::from_secs(15));
         }
@@ -410,10 +265,6 @@ impl Drop for TestHub {
     }
 }
 
-/// BUG-2720: records live `TestHub`s and `vl` commands and writes any running
-/// past `VEIL_TEST_WATCHDOG_SECS` (default 300 s) straight to fd 2 (libtest
-/// captures `eprintln!` until a test ends, so a step killed at `STEP_LIMIT`
-/// otherwise leaves nothing of what hung).
 mod watchdog {
     use std::{
         collections::BTreeMap,
@@ -543,10 +394,6 @@ pub struct Person {
     pub name: String,
     pub home: tempfile::TempDir,
     ca: PathBuf,
-    /// This person's `vl` never moves a clone to their current view by
-    /// itself (`VEIL_TEST_NO_VIEW_MOVE`, debug builds): for the tests of
-    /// what each command does in a view that changed (BUG-1508), which the
-    /// move otherwise leaves after the first (BUG-1509).
     stale: std::sync::atomic::AtomicBool,
 }
 
@@ -564,12 +411,6 @@ impl Person {
         }
     }
 
-    /// See [`Person::stale`].
-    pub fn stay_in_stale_views(&self) {
-        self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// `vl args` in `dir` as this person.
     pub fn command(&self, dir: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(vl_bin());
         c.args(args)
@@ -585,8 +426,6 @@ impl Person {
     }
 
     pub fn run(&self, dir: &Path, args: &[&str]) -> Output {
-        // `timeout --kill-after=10` ends a `vl` that never returns even if it
-        // ignores SIGTERM: the test then fails instead of hanging the step.
         let _watch = watchdog::Guard::new(format!("{} vl {args:?} in {}", self.name, dir.display()));
         let c = self.command(dir, args);
         Command::new("timeout")
@@ -614,7 +453,6 @@ impl Person {
         all
     }
 
-    /// A directory of this person's (for clones and projects).
     pub fn dir(&self, name: &str) -> PathBuf {
         self.home.path().join(name)
     }
@@ -623,8 +461,6 @@ impl Person {
         Identity::from_json(&std::fs::read_to_string(self.home.path().join("veil/identity.json")).unwrap()).unwrap()
     }
 
-    /// This device's fingerprint, as `vl identity show` prints it: what
-    /// the person reads to an admin.
     pub fn fingerprint(&self) -> String {
         let out = self.ok(self.home.path(), &["identity", "show"]);
         let line = out.lines().find(|l| l.starts_with("device ")).expect("vl identity show prints the device fingerprint");
@@ -638,8 +474,6 @@ impl Person {
         servers.values().next().unwrap()["token"].as_str().unwrap().to_string()
     }
 
-    /// The project fingerprint this person's clone `dir` trusts, as `vl
-    /// identity show` prints it there (what an admin reads to a person).
     pub fn project_fingerprint(&self, dir: &Path) -> String {
         let out = self.ok(dir, &["identity", "show"]);
         let line = out.lines().find(|l| l.starts_with("project ")).unwrap_or_else(|| panic!("no project line in:\n{out}"));
@@ -648,30 +482,22 @@ impl Person {
         fp
     }
 
-    /// Clone `url` into `dir` and confirm the project's fingerprint `fp`
-    /// (compared with an admin out of band): the clone trusts its keys.
     pub fn clone_trusting(&self, url: &str, dir: &Path, fp: &str) {
-        // A full clone, as the tests written before thin clones (S3)
-        // expect; `thin.rs` tests thin ones.
         self.ok(self.home.path(), &["clone", "--full", url, dir.to_str().unwrap()]);
         self.ok(dir, &["identity", "confirm", fp]);
     }
 
-    /// Confirm the fingerprint `fp` of `project` on this device (in a clone
-    /// made for it): every later clone of the project here trusts its keys.
     pub fn trust_project(&self, hub: &TestHub, project: &str, fp: &str) {
         let d = self.dir(&format!("trust-{}", unique("c")));
         self.clone_trusting(&hub.url(project), &d, fp);
     }
 
-    /// Commit everything in `dir` and move tag `main` to it.
     pub fn commit_main(&self, dir: &Path, msg: &str) {
         self.ok(dir, &["commit", "-m", msg]);
         self.ok(dir, &["tag", "set", "main", "-r", "@-", "--force"]);
     }
 }
 
-/// Write `files` (path, content) under `root`.
 pub fn write_files(root: &Path, files: &[(&str, &str)]) {
     for (p, c) in files {
         let path = root.join(p);
@@ -680,7 +506,6 @@ pub fn write_files(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// A raw client of the server's API.
 pub struct Api {
     agent: ureq::Agent,
     base: String,
@@ -697,17 +522,11 @@ impl Reply {
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
     }
-    /// The objects of an answer of frames, plain or encoded (decoded).
     pub fn frames(&self) -> Vec<(ObjectId, Vec<u8>)> {
         assert_eq!(self.status, 200, "{}", String::from_utf8_lossy(&self.body));
         encoding::read_frames(&self.body, 1 << 32).unwrap().into_iter().map(|(i, r)| (i, r.into_owned())).collect()
     }
 
-    /// The frames of the answer as sent: ids and encodings.
-    pub fn raw_frames(&self) -> Vec<(ObjectId, Vec<u8>)> {
-        assert_eq!(self.status, 200, "{}", String::from_utf8_lossy(&self.body));
-        encoding::split_frames(&self.body).unwrap().into_iter().map(|(i, e)| (i, e.to_vec())).collect()
-    }
 }
 
 impl Api {
@@ -715,8 +534,6 @@ impl Api {
         Api::at(&hub.authority(), &hub.cert_pem)
     }
 
-    /// A client of the HTTPS server at `authority` (a regional cache, say)
-    /// whose certificate is `cert_pem`.
     pub fn at(authority: &str, cert_pem: &str) -> Api {
         let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(cert_pem.as_bytes())
             .filter_map(|i| match i {
@@ -731,7 +548,6 @@ impl Api {
         let agent = ureq::Agent::config_builder()
             .tls_config(tls)
             .http_status_as_error(false)
-            // A request that never answers fails the test instead of hanging it.
             .timeout_global(Some(std::time::Duration::from_secs(120)))
             .build()
             .new_agent();
@@ -742,9 +558,6 @@ impl Api {
         }
     }
 
-    /// A request that fails (a connection cut, say) panics at the test's own
-    /// line, which names the request: every method that ends here, and the
-    /// tests' wrappers of them, are `#[track_caller]` (BUG-2531).
     #[track_caller]
     fn finish(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Reply {
         let r = r.unwrap();
@@ -762,21 +575,11 @@ impl Api {
         Self::finish(r.call())
     }
 
-    /// GET with extra headers (the object routes' `Veil-Grant`, …).
     #[track_caller]
     pub fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
         let mut r = self.agent.get(format!("{}{path}", self.base));
         for (k, v) in headers {
             r = r.header(*k, *v);
-        }
-        Self::finish(r.call())
-    }
-
-    #[track_caller]
-    pub fn delete(&self, token: Option<&str>, path: &str) -> Reply {
-        let mut r = self.agent.delete(format!("{}{path}", self.base));
-        if let Some(t) = token {
-            r = r.header("authorization", &format!("Bearer {t}"));
         }
         Self::finish(r.call())
     }
@@ -805,7 +608,6 @@ impl Api {
         Self::finish(r.send(&serde_json::to_vec(v).unwrap()))
     }
 
-    /// POST JSON with extra headers (a cache's token, …).
     #[track_caller]
     pub fn post_with(&self, path: &str, body: &[u8], headers: &[(&str, &str)]) -> Reply {
         let mut r = self.agent.post(format!("{}{path}", self.base)).header("content-type", "application/json");
@@ -815,8 +617,6 @@ impl Api {
         Self::finish(r.send(body))
     }
 
-    /// `POST …/history` as this release's `vl` asks it: saying which
-    /// repository format it reads (BUG-1379).
     #[track_caller]
     pub fn history(&self, token: &str, project: &str, tips: &[ObjectId]) -> Reply {
         let body = serde_json::to_vec(&serde_json::json!({"tips": tips.iter().map(|t| t.hex()).collect::<Vec<_>>()})).unwrap();
@@ -834,98 +634,6 @@ impl Api {
         self.post(token, path, &serde_json::to_vec(v).unwrap(), true)
     }
 
-    /// POST JSON, failing the test only after `limit` (instead of the
-    /// agent's 120 s): for requests whose duration a test scales from a
-    /// baseline measured in the same run.
-    #[track_caller]
-    pub fn post_json_within(&self, token: &str, path: &str, v: &serde_json::Value, limit: std::time::Duration) -> Reply {
-        let r = self.agent.post(format!("{}{path}", self.base)).header("authorization", &format!("Bearer {token}")).header("content-type", "application/json");
-        Self::finish(r.config().timeout_global(Some(limit)).build().send(&serde_json::to_vec(v).unwrap()[..]))
-    }
-
-    /// POST JSON, leaving the answer's body unread (a client that stalls).
-    pub fn post_unread(&self, path: &str, body: &[u8]) -> ureq::http::Response<ureq::Body> {
-        self.agent.post(format!("{}{path}", self.base)).header("content-type", "application/json").send(body).unwrap()
-    }
-
-    /// POST a body read from `body` as it is sent (chunked): a client that
-    /// sends slowly, or stops.
-    pub fn post_reader(&self, path: &str, body: impl std::io::Read + Send + 'static) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        self.agent.post(format!("{}{path}", self.base)).header("content-type", "application/json").send(ureq::SendBody::from_owned_reader(body))
-    }
-
-    /// POST a body read from `body` as it is sent (chunked), as `token`'s
-    /// session or anyone on Earth.
-    pub fn post_reader_as(&self, token: Option<&str>, path: &str, body: impl std::io::Read + Send + 'static) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let mut r = self.agent.post(format!("{}{path}", self.base)).header("content-type", "application/octet-stream");
-        if let Some(t) = token {
-            r = r.header("authorization", &format!("Bearer {t}"));
-        }
-        r.send(ureq::SendBody::from_owned_reader(body))
-    }
-
-    /// GET as anyone on Earth, the connection's failure an error instead of
-    /// a panic.
-    pub fn try_get(&self, path: &str) -> Result<Reply, ureq::Error> {
-        let r = self.agent.get(format!("{}{path}", self.base)).call()?;
-        let status = r.status().as_u16();
-        let body = r.into_body().with_config().limit(1 << 32).read_to_vec()?;
-        Ok(Reply { status, body })
-    }
-
-    /// GET with extra headers, leaving the answer's body unread (a client
-    /// that stalls).
-    pub fn get_unread(&self, path: &str, headers: &[(&str, &str)]) -> ureq::http::Response<ureq::Body> {
-        let mut r = self.agent.get(format!("{}{path}", self.base));
-        for (k, v) in headers {
-            r = r.header(*k, *v);
-        }
-        r.call().unwrap()
-    }
-
-    /// POST JSON as a `vl` that reads encoded frames (compressed objects).
-    #[track_caller]
-    pub fn post_json_encoded(&self, token: Option<&str>, path: &str, v: &serde_json::Value) -> (Reply, Option<String>) {
-        let mut r = self.agent.post(format!("{}{path}", self.base)).header("content-type", "application/json").header("accept", encoding::FRAMES);
-        if let Some(t) = token {
-            r = r.header("authorization", &format!("Bearer {t}"));
-        }
-        let resp = r.send(&serde_json::to_vec(v).unwrap()[..]).unwrap();
-        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).map(str::to_string);
-        (Self::finish(Ok(resp)), ct)
-    }
-
-    /// POST object frames as they are (encoded or not, well formed or not).
-    #[track_caller]
-    pub fn upload_body(&self, token: &str, project: &str, body: &[u8]) -> Reply {
-        self.post(Some(token), &format!("/v1/projects/{project}/objects"), body, false)
-    }
-
-    /// POST encoded object frames (S27), under the encoded frames' media
-    /// type (which the server does not need: it reads every upload as
-    /// encoded frames).
-    #[track_caller]
-    pub fn upload_encoded_body(&self, token: &str, project: &str, body: &[u8]) -> Reply {
-        let r = self
-            .agent
-            .post(format!("{}/v1/projects/{project}/objects", self.base))
-            .header("authorization", &format!("Bearer {token}"))
-            .header("content-type", encoding::FRAMES);
-        Self::finish(r.send(body))
-    }
-
-    /// POST JSON with the `Host` header a relaying server would send.
-    #[track_caller]
-    pub fn post_json_host(&self, path: &str, v: &serde_json::Value, host: &str) -> Reply {
-        let r = self
-            .agent
-            .post(format!("{}{path}", self.base))
-            .header("host", host)
-            .header("content-type", "application/json");
-        Self::finish(r.send(&serde_json::to_vec(v).unwrap()[..]))
-    }
-
-    /// Sign in as `id` (registering `name` if given); the session token.
     pub fn login(&self, id: &Identity, name: Option<&str>) -> Result<String, Reply> {
         let ch = self.post_json(None, "/v1/auth/challenge", &serde_json::json!({"key": id.verifying_hex()}));
         assert_eq!(ch.status, 200);
@@ -965,9 +673,6 @@ impl Api {
     }
 }
 
-/// Every byte someone could obtain through `vl` and the API: the raw
-/// objects in their clone's store (packs decoded), every other file of the
-/// clone, and `extra` (API answers).
 pub fn everything_in(clone: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     if clone.join(".veil").exists() {
@@ -977,7 +682,6 @@ pub fn everything_in(clone: &Path) -> Vec<(String, Vec<u8>)> {
                 out.push((format!("object {}", id.short()), raw));
             }
         }
-        // A thin clone's cache area (S3): its packs are compressed.
         if let Some(cache) = repo.store().cache() {
             for id in cache.list_objects().unwrap() {
                 if let Ok(raw) = cache.get_raw(&id) {
@@ -988,8 +692,6 @@ pub fn everything_in(clone: &Path) -> Vec<(String, Vec<u8>)> {
     }
     let mut stack = vec![clone.to_path_buf()];
     while let Some(d) = stack.pop() {
-        // A directory removed between being listed and being read (a
-        // command's temporary directory, BUG-2343) holds nothing to obtain.
         let entries = match std::fs::read_dir(&d) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1008,10 +710,6 @@ pub fn everything_in(clone: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// The bytes of a file in the server's data directory, an object's decoded
-/// (S27: objects are stored compressed, so a scan of the raw files would
-/// miss what they hold). Object files are `…/ab/cdef…` under their id; a
-/// pack (S28) is every object in it, decoded, one after another.
 pub fn stored_bytes(path: &Path) -> Vec<u8> {
     let b = std::fs::read(path).unwrap_or_default();
     if b.starts_with(veil_server::pack::MAGIC) {
@@ -1031,7 +729,6 @@ pub fn stored_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// Assert no item contains any of `markers` (whole markers only).
 pub fn assert_no_marker(items: &[(String, Vec<u8>)], markers: &[&str], who: &str) {
     for (what, bytes) in items {
         for m in markers {
@@ -1047,23 +744,14 @@ pub fn has_marker(items: &[(String, Vec<u8>)], marker: &str) -> bool {
     items.iter().any(|(_, b)| b.windows(marker.len()).any(|w| w == marker.as_bytes()))
 }
 
-/// The standard project: one folder per rule kind, each with a unique
-/// marker in its content and in a name.
 pub struct Project {
     pub name: String,
     pub admin: Person,
     pub dir: PathBuf,
-    /// The project's fingerprint (its `team` key ring's), as the admin's
-    /// clone trusts it: what a person confirms before their device trusts
-    /// the project's keys (BUG-845).
     pub fp: String,
-    /// In `devs` (src/ is `public devs`: read for all, write for devs).
     pub dev: Person,
-    /// In `finance` (billing).
     pub fin: Person,
-    /// Named directly on a rule.
     pub carol: Person,
-    /// In `security` (src/sec…/, nested inside the public src/).
     pub sec: Person,
 }
 
@@ -1079,7 +767,6 @@ pub const ENV_MARK: &str = "MARKER-SECRET-ENV-e51a55f3";
 pub const DESC_MARK: &str = "MARKER-DESC-HIDDEN-ONLY-0b77ee42";
 pub const PUBLIC_MARK: &str = "MARKER-PUBLIC-CONTENT-90ab12cd";
 
-/// Everything only finance, carol, security or admins may see.
 pub fn restricted_markers() -> Vec<&'static str> {
     vec![ROOT_FILE, ROOT_MARK, BILL_DIR, BILL_MARK, NESTED_DIR, NESTED_MARK, PERSON_DIR, PERSON_MARK, ENV_MARK, DESC_MARK]
 }
@@ -1112,7 +799,6 @@ pub fn setup_project(hub: &TestHub) -> Project {
     for g in ["devs", "finance", "security"] {
         admin.ok(&dir, &["group", "create", g]);
     }
-    // The admin confirms each person's first device (docs/HUB.md §13.11).
     admin.ok(&dir, &["group", "add", "devs", &dev.name, "--confirm", &dev.fingerprint()]);
     admin.ok(&dir, &["group", "add", "finance", &fin.name, "--confirm", &fin.fingerprint()]);
     admin.ok(&dir, &["group", "add", "security", &sec.name, "--confirm", &sec.fingerprint()]);
@@ -1122,12 +808,9 @@ pub fn setup_project(hub: &TestHub) -> Project {
     admin.ok(&dir, &["access", &format!("{PERSON_DIR}/"), &carol.name]);
     admin.commit_main(&dir, "access rules");
     admin.ok(&dir, &["push"]);
-    // A change of billing only: not in anyone else's history.
     write_files(&dir, &[(&format!("{BILL_DIR}/acme/invoice.txt"), &format!("{BILL_MARK}\nsecond"))]);
     admin.commit_main(&dir, DESC_MARK);
     admin.ok(&dir, &["push"]);
-    // Each of them also compared the project's fingerprint with the admin
-    // (BUG-845): their devices trust its keys.
     let fp = admin.project_fingerprint(&dir);
     for who in [&dev, &fin, &carol, &sec] {
         who.trust_project(hub, &name, &fp);
@@ -1144,7 +827,6 @@ pub fn setup_project(hub: &TestHub) -> Project {
     }
 }
 
-/// The real (admin's) tree of the `main` tag in `dir`: every path and id.
 pub fn real_paths(dir: &Path) -> Vec<(String, ObjectId)> {
     let repo = veil_core::Repo::open(Arc::new(veil_core::DiskBackend::new(dir)), None, "test").unwrap();
     let tip = repo.view().tags["main"].target;
@@ -1164,7 +846,6 @@ pub fn real_paths(dir: &Path) -> Vec<(String, ObjectId)> {
     out
 }
 
-/// Every real snapshot id in `dir`'s history.
 pub fn real_snapshots(dir: &Path) -> Vec<ObjectId> {
     let repo = veil_core::Repo::open(Arc::new(veil_core::DiskBackend::new(dir)), None, "test").unwrap();
     let mut out = Vec::new();
@@ -1181,13 +862,11 @@ pub fn real_snapshots(dir: &Path) -> Vec<ObjectId> {
     out
 }
 
-/// A hand-made push through the API, as a hostile client would send it.
 pub struct Craft<'a> {
     pub api: &'a Api,
     pub token: String,
     pub identity: Identity,
     pub project: String,
-    /// The tip the crafter builds on (as the server showed it to them).
     pub tip: ObjectId,
     pub root: ObjectId,
     pub objects: Vec<(ObjectId, Vec<u8>)>,
@@ -1240,16 +919,11 @@ impl<'a> Craft<'a> {
         id
     }
 
-    /// Set `path` to an object (`raw`) with `vis`: plain, or sealed under a
-    /// scope label.
     pub fn set(&mut self, path: &str, object: O, vis: Visibility) {
         self.set_kind(path, object, K::File, vis)
     }
 
-    /// [`Craft::set`] with an entry of `kind` (a conflict, say).
     pub fn set_kind(&mut self, path: &str, object: O, kind: K, vis: Visibility) {
-        // What `vl` records: a file's content length (the server refuses an
-        // entry recording less than its object holds, BUG-1087).
         let size = match &object {
             O::Blob(b) => b.len() as u64,
             o => o.encode().len() as u64,
@@ -1260,7 +934,6 @@ impl<'a> Craft<'a> {
             name: parts.last().unwrap().to_string(),
             kind,
             id,
-            // A conflict entry carries no size (its terms do).
             size: if kind == K::Conflict { 0 } else { size },
             executable: false,
             visibility: vis,
@@ -1290,7 +963,6 @@ impl<'a> Craft<'a> {
         self.set(path, O::Blob(content.as_bytes().to_vec()), Visibility::Public);
     }
 
-    /// Commit and push to `branch`; the push's reply.
     pub fn push(mut self, branch: &str, msg: &str) -> Reply {
         let mut s = Snapshot {
             parents: vec![self.tip],
@@ -1314,34 +986,6 @@ impl<'a> Craft<'a> {
 }
 
 impl Craft<'_> {
-    /// Commit a merge of the tip and `others` (as the crafter was given
-    /// them) and push it to `branch`.
-    pub fn push_merge(mut self, branch: &str, others: &[ObjectId]) -> Reply {
-        let mut parents = vec![self.tip];
-        parents.extend_from_slice(others);
-        let mut s = Snapshot {
-            parents,
-            change_id: veil_core::ChangeId::random(),
-            tree: self.root,
-            description: Text::Plain("merge".into()),
-            author: "crafter".into(),
-            timestamp: veil_core::now_millis(),
-            predecessors: vec![],
-            conflicts: vec![],
-            embargo: None,
-            agent: None,
-            abandoned: None,
-            attempts: vec![],
-            signature: None,
-        };
-        s.sign(&self.identity);
-        let id = self.put(O::Snapshot(s));
-        self.send(serde_json::json!({"updates": [{"branch": branch, "expected": self.tip.hex(), "new": id.hex()}]}))
-    }
-
-    /// Commit and push to `branch` (expected at `expected`), letting `edit`
-    /// change the snapshot before it is signed; the snapshot's id and the
-    /// push's reply.
     pub fn push_edited(mut self, branch: &str, expected: Option<ObjectId>, edit: impl FnOnce(&mut Snapshot)) -> (ObjectId, Reply) {
         let mut s = Snapshot {
             parents: vec![self.tip],
@@ -1365,16 +1009,12 @@ impl Craft<'_> {
         (id, r)
     }
 
-    /// Upload what the crafter made, then push `body` with the receipts
-    /// the server gave for it, as `vl` does.
     fn send(&self, body: serde_json::Value) -> Reply {
         let r = self.try_send(body);
         assert!(!r.1, "{}", String::from_utf8_lossy(&r.0.body));
         r.0
     }
 
-    /// Upload, then push `body`: the push's reply, or the upload's if it was
-    /// refused (then `true`).
     fn try_send(&self, mut body: serde_json::Value) -> (Reply, bool) {
         let up = self.api.upload(&self.token, &self.project, &self.objects);
         if up.status != 200 {
@@ -1387,144 +1027,20 @@ impl Craft<'_> {
         (self.api.post_json(Some(&self.token), &format!("/v1/projects/{}/push", self.project), &body), false)
     }
 
-    /// Point `path` at a copy of object `id` (fetched where the crafter
-    /// can read it, at `from` in snapshot `snap`), uploaded like any write.
-    pub fn copy(&mut self, path: &str, snap: ObjectId, from: &str, id: ObjectId, size: u64) {
-        let r = self.api.post_json(
-            Some(&self.token),
-            &format!("/v1/projects/{}/fetch", self.project),
-            &serde_json::json!({"snapshot": snap.hex(), "objects": [{"path": from, "id": id.hex()}]}),
-        );
-        let (got, raw) = r.frames().into_iter().next().unwrap();
-        assert_eq!(got, id);
-        self.objects.push((id, raw));
-        self.refer(path, id, size);
-    }
-
-    /// Upload `o` with the push and return its id.
-    pub fn put_object(&mut self, o: O) -> ObjectId {
-        self.put(o)
-    }
-
-    /// Set `path` to `entry` as given (its object is not uploaded).
-    pub fn set_entry(&mut self, path: &str, mut entry: TreeEntry) {
-        let parts: Vec<&str> = path.split('/').collect();
-        entry.name = parts.last().unwrap().to_string();
-        self.root = self.set_at("", Some(self.root), &parts, entry);
-    }
-
-    /// Point `path` at directory tree `id` without uploading it.
     pub fn refer_dir(&mut self, path: &str, id: ObjectId) {
         let parts: Vec<&str> = path.split('/').collect();
         let entry = TreeEntry::dir(parts.last().unwrap(), id);
         self.root = self.set_at("", Some(self.root), &parts, entry);
     }
 
-    /// Point `path` at object `id` without uploading it.
-    pub fn refer(&mut self, path: &str, id: ObjectId, size: u64) {
-        let parts: Vec<&str> = path.split('/').collect();
-        let entry = TreeEntry {
-            name: parts.last().unwrap().to_string(),
-            kind: K::File,
-            id,
-            size,
-            executable: false,
-            visibility: Visibility::Public,
-        };
-        self.root = self.set_at("", Some(self.root), &parts, entry);
-    }
-
-    /// The entry at `path` in the crafter's tree, if any.
-    pub fn entry(&self, path: &str) -> Option<TreeEntry> {
-        let parts: Vec<&str> = path.split('/').collect();
-        let (mut dir, mut id) = (String::new(), self.root);
-        for (i, part) in parts.iter().enumerate() {
-            let e = self.tree(&dir, id).get(part).cloned()?;
-            if i + 1 == parts.len() {
-                return Some(e);
-            }
-            dir = if dir.is_empty() { part.to_string() } else { format!("{dir}/{part}") };
-            id = e.id;
-        }
-        None
-    }
-
-    /// Remove the entry at `path` (a file or a folder) from the crafter's tree.
-    pub fn remove(&mut self, path: &str) {
-        let parts: Vec<&str> = path.split('/').collect();
-        self.root = self.remove_at("", self.root, &parts);
-    }
-
-    fn remove_at(&mut self, dir: &str, tree: ObjectId, parts: &[&str]) -> ObjectId {
-        let mut t = self.tree(dir, tree);
-        if parts.len() > 1 {
-            let child = t.get(parts[0]).filter(|e| e.kind == K::Dir).map(|e| e.id).expect("a folder on the way");
-            let sub = if dir.is_empty() { parts[0].to_string() } else { format!("{dir}/{}", parts[0]) };
-            let id = self.remove_at(&sub, child, &parts[1..]);
-            t.remove(parts[0]);
-            t.insert(TreeEntry::dir(parts[0], id));
-        } else {
-            assert!(t.remove(parts[0]).is_some(), "nothing at {dir}/{}", parts[0]);
-        }
-        self.put(O::Tree(t))
-    }
-
-    /// The root tree of snapshot `id` (one the crafter was given).
-    pub fn tree_of(&self, id: ObjectId) -> ObjectId {
-        let h = self.api.post_json(Some(&self.token), &format!("/v1/projects/{}/history", self.project), &serde_json::json!({"tips": [id.hex()]}));
-        let (_, raw) = h.frames().into_iter().find(|(i, _)| *i == id).unwrap();
-        match O::decode(&raw).unwrap() {
-            O::Snapshot(s) => s.tree,
-            _ => panic!(),
-        }
-    }
-
-    /// Commit and push to `branch`, expecting it at `expected` (`None`: a
-    /// new branch).
-    pub fn push_to(self, branch: &str, expected: Option<ObjectId>) -> Reply {
-        let r = self.try_push_to(branch, expected);
-        assert!(!r.1, "{}", String::from_utf8_lossy(&r.0.body));
-        r.0
-    }
-
-    /// [`Craft::push_to`]: the push's reply, or the upload's if the server
-    /// refused it (then `true`).
-    pub fn try_push_to(mut self, branch: &str, expected: Option<ObjectId>) -> (Reply, bool) {
-        let mut s = Snapshot {
-            parents: vec![self.tip],
-            change_id: veil_core::ChangeId::random(),
-            tree: self.root,
-            description: Text::Plain(format!("to {branch}")),
-            author: "crafter".into(),
-            timestamp: veil_core::now_millis(),
-            predecessors: vec![],
-            conflicts: vec![],
-            embargo: None,
-            agent: None,
-            abandoned: None,
-            attempts: vec![],
-            signature: None,
-        };
-        s.sign(&self.identity);
-        let id = self.put(O::Snapshot(s));
-        self.try_send(serde_json::json!({"updates": [{"branch": branch, "expected": expected.map(|e| e.hex()), "new": id.hex()}]}))
-    }
 }
 
-/// What a web test's client got back.
 pub struct WebAnswer {
     pub status: u16,
-    /// Lowercase names; a header sent twice (`set-cookie`) keeps both values.
     pub headers: std::collections::BTreeMap<String, Vec<String>>,
     pub body: Vec<u8>,
 }
 
-/// How the web tests' clients (`web::WebClient`, `web_secrets::BrowserClient`)
-/// reach the server. **HTTP/2 by default, as every browser speaks to it**
-/// (its TLS offers `h2` first): the request carries `:authority` and no
-/// `Host` header, which is what S25's same-origin check never saw while its
-/// tests spoke HTTP/1.1 only (BUG-1906). [`WebTransport::http1`] is the
-/// HTTP/1.1 client those tests had, for the tests that prove both.
 pub struct WebTransport {
     base: String,
     http1: ureq::Agent,
@@ -1552,7 +1068,6 @@ where
 }
 
 impl WebTransport {
-    /// Over HTTP/2, as a browser.
     pub fn new(authority: &str, cert_pem: &str) -> Self {
         let mut t = Self::http1(authority, cert_pem);
         let mut roots = rustls::RootCertStore::empty();
@@ -1564,7 +1079,6 @@ impl WebTransport {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        // A browser offers both and takes the server's first choice.
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         t.http2 = Some(Http2 {
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap(),
@@ -1575,7 +1089,6 @@ impl WebTransport {
         t
     }
 
-    /// Over HTTP/1.1 (`Host`, no `:authority`).
     pub fn http1(authority: &str, cert_pem: &str) -> Self {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
@@ -1600,8 +1113,6 @@ impl WebTransport {
             .collect()
     }
 
-    /// One request, no redirect followed. `body` is `None` for a request
-    /// without one (`GET`, `DELETE`).
     pub fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> WebAnswer {
         let url = format!("{}{path}", self.base);
         let mut req = ureq::http::Request::builder().method(method).uri(&url);
@@ -1631,12 +1142,6 @@ impl WebTransport {
 }
 
 impl Http2 {
-    /// A socket bound to a loopback address of this test server's own
-    /// (`127.x.y.1`, from its port): every test's servers share one database
-    /// and, without this, one client address, so what the server bounds per
-    /// address across a deployment (pending passkey sign-ins, BUG-1902)
-    /// would be bounded across all the tests running at once. `None` where
-    /// the machine has only `127.0.0.1` (the tests then share it).
     fn own_address(to: std::net::SocketAddr) -> Option<tokio::net::TcpSocket> {
         let std::net::IpAddr::V4(v4) = to.ip() else { return None };
         if !v4.is_loopback() {
@@ -1650,8 +1155,6 @@ impl Http2 {
 
     fn send(&self, req: ureq::http::Request<axum::body::Body>) -> (ureq::http::StatusCode, ureq::http::HeaderMap, Vec<u8>) {
         self.rt.block_on(async {
-            // One connection for the client's life, as a browser keeps; a new
-            // one when the server closed it.
             let kept = self.conn.lock().unwrap().take();
             let mut sender = match kept {
                 Some(s) if !s.is_closed() => s,

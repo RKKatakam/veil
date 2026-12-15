@@ -1,43 +1,4 @@
-//! Per-path attributes from `.veilattributes` (line endings, binary, diff
-//! and merge drivers) and the conversions they imply.
-//!
-//! Feature 7 of the Git-parity round
-//! (`docs/design/git-parity/7-attributes-line-endings.md`).
-//!
-//! **Source.** Veil reads `.veilattributes` itself, at the root and in every
-//! directory, with Git's rules: a pattern without a `/` matches a file name
-//! at any depth below its file's directory, one with a `/` is matched
-//! against the path relative to that directory (Git's `wildmatch`, with
-//! `*` never crossing a `/` and `**/` matching any number of directories);
-//! a deeper file wins over a shallower one, a later line over an earlier
-//! one, and the device-local `.veil/local/attributes` (as Git's
-//! `.git/info/attributes`) over everything. Macros (`[attr]name …`) are
-//! defined only at the root and in the local file; `binary` is built in
-//! (`-diff -merge -text`). No `core.autocrlf` or `core.eol` equivalent
-//! exists: what is recorded never depends on device configuration, and the
-//! native line ending is LF (Linux and macOS).
-//!
-//! **Limits.** A `.veilattributes` larger than [`MAX_FILE`] is ignored as a
-//! whole (with a warning), and so is a line of [`MAX_LINE`] bytes or more
-//! (as Git does). A symlinked `.veilattributes` is never followed, and one
-//! this reader cannot open (sealed for a scope it is not in) counts as
-//! absent, with a warning: attributes never block a command.
-//!
-//! **Line endings** ([`Conversion`]). Recording normalises CRLF to LF
-//! ([`to_odb`]) for paths with `text`, `text=auto` (when the content looks
-//! like text) or `eol`; checkout writes CRLF ([`to_worktree`]) for
-//! `eol=crlf`. The rules are those of Git's `convert.c` with
-//! `core.autocrlf=false`, except that Veil never converts unless the
-//! conversion is lossless: a file whose line endings are mixed (CRLF and
-//! lone LF), or that holds a lone CR, is recorded exactly as it is, with a
-//! warning ([`ToOdb::Lossy`]; Git's `core.safecrlf=warn` converts it
-//! anyway).
-//!
-//! **Drivers.** `diff=<name>` and `merge=<name>` only *name* a driver. A
-//! name means something only if this device defines it ([`DeviceDrivers`],
-//! registered on the [`ObjectStore`] by the CLI from its own configuration
-//! files); nothing in a tree, `.veilattributes` included, can ever define a
-//! command. An unknown name falls back to the built-in behaviour.
+//! Per-path attributes from `.veilattributes` (line endings, binary, diff and merge drivers) and the conversions they imply.
 
 use std::{
     collections::HashMap,
@@ -54,20 +15,17 @@ use crate::{
 
 /// The name of an attributes file (read in every directory).
 pub const ATTRIBUTES_FILE: &str = ".veilattributes";
-/// The device-local attributes file (as `.git/info/attributes`): highest
-/// priority, never synced.
+/// The device-local attributes file (as `.git/info/attributes`): highest priority, never synced.
 pub const LOCAL_ATTRIBUTES: &str = ".veil/local/attributes";
 /// An attributes file larger than this is ignored as a whole.
 pub const MAX_FILE: usize = 1 << 20;
-/// A line of this many bytes or more is ignored (Git's
-/// `ATTR_MAX_LINE_LENGTH`).
+/// A line of this many bytes or more is ignored (Git's `ATTR_MAX_LINE_LENGTH`).
 pub const MAX_LINE: usize = 2048;
 
 /// Attributes Veil acts on.
 pub const SUPPORTED: &[&str] = &["text", "eol", "binary", "diff", "merge", "crlf"];
 
-/// Attributes Veil knows of but does not implement: `vl attr check` lists
-/// them as "not supported by Veil".
+/// Attributes Veil knows of but does not implement: `vl attr check` lists them as "not supported by Veil".
 pub fn unsupported_note(name: &str) -> Option<&'static str> {
     Some(match name {
         "filter" => "not supported by Veil: Veil records the file's bytes as they are on disk, unfiltered",
@@ -79,10 +37,7 @@ pub fn unsupported_note(name: &str) -> Option<&'static str> {
     })
 }
 
-// ---- values -------------------------------------------------------------------------------
-
-/// The state of one attribute for a path (Git's set / unset / value;
-/// "unspecified" is the absence of a state).
+/// The state of one attribute for a path (Git's set / unset / value; "unspecified" is the absence of a state).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum State {
     /// `name`
@@ -107,8 +62,6 @@ impl State {
     }
 }
 
-// ---- wildmatch (Git's wildmatch.c, without case folding) ------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wm {
     Match,
@@ -121,7 +74,6 @@ fn is_glob_special(c: u8) -> bool {
     matches!(c, b'*' | b'?' | b'[' | b'\\')
 }
 
-/// Byte `i` of `s`, or NUL past the end (wildmatch walks C strings).
 #[inline]
 fn at(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
@@ -129,7 +81,6 @@ fn at(s: &[u8], i: usize) -> u8 {
 
 /// Git's `wildmatch(pattern, text, pathname ? WM_PATHNAME : 0)`.
 pub fn wildmatch(pattern: &[u8], text: &[u8], pathname: bool) -> bool {
-    // A NUL inside either ends it, as in C.
     let cut = |s: &[u8]| -> usize { memchr::memchr(0, s).unwrap_or(s.len()) };
     let p = &pattern[..cut(pattern)];
     let t = &text[..cut(text)];
@@ -170,8 +121,12 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool) -
                     if (prev_p < start as isize || at(pat, prev_p as usize) == b'/')
                         && (after == 0 || after == b'/' || (after == b'\\' && at(pat, p + 1) == b'/'))
                     {
-                        if after == b'/' && dowild(pat, p + 1, text, t, pathname) == Wm::Match {
-                            return Wm::Match;
+                        if after == b'/' {
+                            match dowild(pat, p + 1, text, t, pathname) {
+                                Wm::Match => return Wm::Match,
+                                Wm::AbortAll => return Wm::AbortAll,
+                                Wm::NoMatch | Wm::AbortToStarStar => {}
+                            }
                         }
                         match_slash = true;
                     } else {
@@ -190,7 +145,6 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool) -
                         None => return Wm::NoMatch,
                         Some(i) => t += i,
                     }
-                    // The slash is consumed by the loop.
                     p += 1;
                     t += 1;
                     continue;
@@ -279,7 +233,6 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool) -
                         }
                         let i = p as isize - s as isize - 1;
                         if i < 0 || at(pat, p - 1) != b':' {
-                            // Not `[:class:]`: a plain `[` in the set.
                             p = s - 2;
                             p_ch = b'[';
                             if t_ch == p_ch {
@@ -344,8 +297,6 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool) -
     }
 }
 
-// ---- patterns (Git's dir.c parse_path_pattern, attr.c path_matches) -------------------------
-
 #[derive(Clone, Debug)]
 struct Pattern {
     /// Without the trailing `/` (and the `!` of a negative pattern).
@@ -365,7 +316,6 @@ fn simple_length(p: &[u8]) -> usize {
 }
 
 impl Pattern {
-    /// `None` for a negative pattern (ignored by Git, with a warning).
     fn parse(raw: &[u8]) -> Option<Pattern> {
         if raw.first() == Some(&b'!') {
             return None;
@@ -388,8 +338,6 @@ impl Pattern {
         })
     }
 
-    /// Does the pattern, from a file in directory `base` (`""` = root),
-    /// match file `path` (whose name starts at `name_at`)?
     fn matches(&self, path: &[u8], name_at: usize, base: &[u8]) -> bool {
         if self.mustbedir {
             return false;
@@ -417,8 +365,6 @@ impl Pattern {
         }
         let name = if baselen > 0 { &path[baselen + 1..] } else { path };
         if prefix > 0 {
-            // A quick rejection only: the whole pattern is matched below
-            // (a `**` right after the literal prefix is no boundary).
             if prefix > name.len() || name[..prefix] != pat[..prefix] {
                 return false;
             }
@@ -429,20 +375,15 @@ impl Pattern {
         wildmatch(pat, name, true)
     }
 
-    /// The literal file name this pattern can only match, if any.
     fn exact_name(&self) -> Option<&[u8]> {
         (self.nodir && !self.mustbedir && self.nowild == self.pat.len()).then_some(self.pat.as_slice())
     }
 
-    /// The literal suffix of a `*literal` file-name pattern.
     fn suffix(&self) -> Option<&[u8]> {
         (self.nodir && !self.mustbedir && self.endswith && self.nowild != self.pat.len()).then(|| &self.pat[1..])
     }
 }
 
-// ---- files --------------------------------------------------------------------------------
-
-/// The states one line (or macro) assigns, in order.
 type States = Vec<(Arc<str>, State)>;
 
 #[derive(Clone, Debug)]
@@ -459,8 +400,7 @@ pub struct AttrFile {
     macros: Vec<(Arc<str>, States)>,
     /// Line indices of patterns matching only one exact file name.
     by_name: HashMap<Vec<u8>, Vec<u32>>,
-    /// Line indices of `*suffix` patterns, by suffix, with every suffix
-    /// length that occurs.
+    /// Line indices of `*suffix` patterns, by suffix, with every suffix length that occurs.
     by_suffix: HashMap<Vec<u8>, Vec<u32>>,
     suffix_lens: Vec<usize>,
     /// Every other line index, in order.
@@ -488,9 +428,6 @@ fn attr_name_valid(n: &[u8]) -> bool {
     !n.is_empty() && n[0] != b'-' && n.iter().all(|&c| c == b'-' || c == b'.' || c == b'_' || c.is_ascii_alphanumeric())
 }
 
-/// Git's `unquote_c_style`: the unquoted pattern and the rest of the line
-/// after the closing quote, or `None` if `s` is not a well-formed quoted
-/// string.
 fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut out = Vec::new();
     let mut i = 1;
@@ -528,8 +465,6 @@ fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     }
 }
 
-/// Parse the states of a line (Git's `parse_attr`); `None` if one is
-/// invalid (Git then ignores the whole line).
 fn parse_states(mut s: &[u8]) -> Option<States> {
     let mut out = Vec::new();
     s = skip_blank(s);
@@ -561,16 +496,13 @@ fn parse_states(mut s: &[u8]) -> Option<States> {
 }
 
 impl AttrFile {
-    /// Parse `data`, the content of attributes file `src` (named in
-    /// warnings). `macros_ok`: `[attr]` lines define macros (the root file
-    /// and the local file); elsewhere they are ignored, as Git does.
+    /// Parse `data`, the content of attributes file `src` (named in warnings). `macros_ok`: `[attr]` lines define macros (the root file and the local file); elsewhere they are ignored, as Git does.
     pub fn parse(data: &[u8], src: &str, macros_ok: bool) -> AttrFile {
         let mut f = AttrFile::default();
         if data.len() > MAX_FILE {
             f.warnings.push(format!("{src} is larger than {} KiB; ignored (no attributes from it apply)", MAX_FILE >> 10));
             return f;
         }
-        // Git stops at a NUL byte.
         let data = &data[..memchr::memchr(0, data).unwrap_or(data.len())];
         let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
         for (n, line) in data.split(|&c| c == b'\n').enumerate() {
@@ -605,8 +537,6 @@ impl AttrFile {
                     f.warnings.push(format!("{src}:{lineno}: {} is not a valid attribute name; line ignored", String::from_utf8_lossy(mname)));
                     continue;
                 }
-                // The states follow the pattern token (anything after the
-                // name inside a quoted token is dropped, as Git does).
                 let Some(states) = parse_states(rest) else {
                     f.warnings.push(format!("{src}:{lineno}: invalid attribute name; line ignored"));
                     continue;
@@ -641,8 +571,6 @@ impl AttrFile {
         f
     }
 
-    /// Indices of the lines matching `path` (relative to the repository),
-    /// for a file in directory `base`, in no particular order.
     fn matching(&self, path: &[u8], name_at: usize, base: &[u8], out: &mut Vec<u32>) {
         let name = &path[name_at..];
         if let Some(v) = self.by_name.get(name) {
@@ -667,17 +595,11 @@ impl AttrFile {
     }
 }
 
-// ---- where attributes files come from -------------------------------------------------------
-
 /// Where the attributes files of a working copy or tree are read from.
 pub trait AttrSource {
-    /// The content of `dir/.veilattributes` if it is a regular file (never
-    /// through or at a symlink); `Err` with the reason when it exists but
-    /// cannot be read (sealed for a scope this reader is not in).
     fn read_attributes(&self, dir: &VPath) -> std::result::Result<Option<Vec<u8>>, String>;
 }
 
-/// No attributes anywhere.
 struct NoSource;
 
 impl AttrSource for NoSource {
@@ -693,7 +615,6 @@ impl AttrSource for BackendSource<'_> {
     fn read_attributes(&self, dir: &VPath) -> std::result::Result<Option<Vec<u8>>, String> {
         let path = dir.join(ATTRIBUTES_FILE);
         match self.0.metadata(&path) {
-            // Never read a huge file only to drop it.
             Ok(Some(m)) if m.kind == NodeKind::File && m.len > MAX_FILE as u64 => return Err(too_large()),
             Ok(Some(m)) if m.kind == NodeKind::File => {}
             Ok(_) => return Ok(None),
@@ -738,12 +659,7 @@ impl AttrSource for TreeSource<'_> {
     }
 }
 
-/// The `.veilattributes` files of a recorded tree as one **audience** reads
-/// them (BUG-705): a file whose content is public, or sealed exactly for
-/// `audience`, is read as it is; a file sealed for anyone else gives
-/// nothing. Attributes that shape a merged result therefore come only from
-/// what the result's readers can read: a sealed `merge=union` never decides
-/// a public merge (the rule public patches already follow).
+/// The `.veilattributes` files of a recorded tree as one **audience** reads them (BUG-705): a file whose content is public, or sealed exactly for `audience`, is read as it is; a file sealed for anyone else gives nothing. Attributes that shape a merged result therefore come only from what the result's readers can read: a sealed `merge=union` never decides a public merge (the rule public patches already follow).
 pub struct AudienceTreeSource<'a> {
     pub store: &'a ObjectStore,
     pub tree: ObjectId,
@@ -766,14 +682,11 @@ impl AttrSource for AudienceTreeSource<'_> {
         if e.size > MAX_FILE as u64 {
             return Err(too_large());
         }
-        // In a thin clone, asked for at this path (BUG-1506).
         crate::tree::prefetch_files(self.store, &self.tree, [(&path, &e)]).map_err(|e| e.to_string())?;
         let shown = |v: &crate::object::Visibility| match v {
             crate::object::Visibility::Public => true,
             v => *v == self.audience,
         };
-        // What it really is sealed for (the visibility the opened object
-        // proves, never the entry's label).
         let data = match readable_version(self.store, &e, Reader::Me).map_err(|e| e.to_string())? {
             Readable::Plain { data, visibility, .. } if shown(&visibility) => Some(data),
             _ => match readable_version(self.store, &e, Reader::Public).map_err(|e| e.to_string())? {
@@ -788,22 +701,16 @@ impl AttrSource for AudienceTreeSource<'_> {
     }
 }
 
-// ---- the attributes of a working copy or tree -----------------------------------------------
-
-/// One directory's attributes file, read once, parsed on first need.
 struct DirFile {
     /// The bytes, or why they cannot be read; `None` when there is no file.
     data: Option<std::result::Result<Vec<u8>, String>>,
     parsed: std::sync::OnceLock<Option<Arc<AttrFile>>>,
 }
 
-/// A fingerprint of the attributes files a path is under (see
-/// [`Attrs::fingerprint`]).
+/// A fingerprint of the attributes files a path is under (see [`Attrs::fingerprint`]).
 pub type Fingerprint = [u8; 16];
 
-/// The attributes in force for every path of one working copy or tree,
-/// read lazily (only the directories of paths asked about), each file once
-/// and parsed only when an attribute is asked for.
+/// The attributes in force for every path of one working copy or tree, read lazily (only the directories of paths asked about), each file once and parsed only when an attribute is asked for.
 pub struct Attrs<'a> {
     source: Box<dyn AttrSource + Send + Sync + 'a>,
     local: Option<Arc<AttrFile>>,
@@ -835,14 +742,12 @@ impl std::fmt::Debug for Attrs<'_> {
 pub type Assigned = Vec<(Arc<str>, State)>;
 
 impl<'a> Attrs<'a> {
-    /// No attributes at all: no conversion, built-in diff and merge (Git
-    /// imports, patches applied to recorded bytes).
+    /// No attributes at all: no conversion, built-in diff and merge (Git imports, patches applied to recorded bytes).
     pub fn none() -> Attrs<'static> {
         Attrs::with_source(Box::new(NoSource), None)
     }
 
-    /// Attributes read through `source`, under `local` (the device-local
-    /// file's content, highest priority).
+    /// Attributes read through `source`, under `local` (the device-local file's content, highest priority).
     pub fn with_source(source: Box<dyn AttrSource + Send + Sync + 'a>, local: Option<&[u8]>) -> Attrs<'a> {
         Attrs {
             source,
@@ -854,8 +759,7 @@ impl<'a> Attrs<'a> {
         }
     }
 
-    /// The attributes of working copy `fs`, with the device-local file of
-    /// the repository `store` belongs to.
+    /// The attributes of working copy `fs`, with the device-local file of the repository `store` belongs to.
     pub fn for_backend(store: &ObjectStore, fs: &'a dyn StorageBackend) -> Attrs<'a> {
         Attrs::with_source(Box::new(BackendSource(fs)), store.local_attributes().as_deref())
     }
@@ -865,21 +769,18 @@ impl<'a> Attrs<'a> {
         Attrs::with_source(Box::new(TreeSource { store, tree }), store.local_attributes().as_deref())
     }
 
-    /// The attributes of recorded tree `tree` as `audience` reads them
-    /// ([`AudienceTreeSource`]), with the device-local file.
+    /// The attributes of recorded tree `tree` as `audience` reads them ([`AudienceTreeSource`]), with the device-local file.
     pub fn for_audience(store: &'a ObjectStore, tree: ObjectId, audience: crate::object::Visibility) -> Attrs<'a> {
         Attrs::with_source(Box::new(AudienceTreeSource { store, tree, audience }), store.local_attributes().as_deref())
     }
 
-    /// Warnings so far (files unreadable or too large, ignored lines), each
-    /// once.
+    /// Warnings so far (files unreadable or too large, ignored lines), each once.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = self.local.as_ref().map(|l| l.warnings.clone()).unwrap_or_default();
         w.extend(self.warnings.lock().expect("attrs warnings").iter().cloned());
         w
     }
 
-    /// The attributes file of `dir`, read (not parsed) once.
     fn raw(&self, dir: &VPath) -> Arc<DirFile> {
         if let Some(f) = self.files.lock().expect("attrs files").get(dir) {
             return f.clone();
@@ -920,10 +821,7 @@ impl<'a> Attrs<'a> {
             .clone()
     }
 
-    /// A fingerprint of every attributes file `path` (a file) is under, and
-    /// of the local file: equal fingerprints mean equal attributes, and
-    /// nothing is parsed to compute one (the stat cache keys line-ending
-    /// facts on it).
+    /// A fingerprint of every attributes file `path` (a file) is under, and of the local file: equal fingerprints mean equal attributes, and nothing is parsed to compute one (the stat cache keys line-ending facts on it).
     pub fn fingerprint(&self, path: &VPath) -> Fingerprint {
         let dir = path.parent().unwrap_or_default();
         self.chain(&dir)
@@ -933,7 +831,6 @@ impl<'a> Attrs<'a> {
         if let Some(c) = self.chains.lock().expect("attrs chains").get(dir) {
             return *c;
         }
-        // From the root down (iteratively: paths can be deep).
         let mut dirs = vec![VPath::root()];
         dirs.extend(dir.ancestors());
         if !dir.is_root() {
@@ -957,16 +854,11 @@ impl<'a> Attrs<'a> {
         up
     }
 
-    /// Every attribute assigned to `path` (a file), in the order Git's
-    /// `check-attr -a` lists them is not kept: sorted by name. Explicitly
-    /// unspecified attributes (`!name`) are included as
-    /// [`State::Unspecified`].
+    /// Every attribute assigned to `path` (a file), in the order Git's `check-attr -a` lists them is not kept: sorted by name. Explicitly unspecified attributes (`!name`) are included as [`State::Unspecified`].
     pub fn assigned(&self, path: &VPath) -> Assigned {
         if path.is_root() {
             return Vec::new();
         }
-        // Files from the highest priority to the lowest: local, the
-        // deepest directory, …, the root.
         let mut dirs = vec![VPath::root()];
         dirs.extend(path.ancestors());
         let mut stack: Vec<(Arc<AttrFile>, VPath)> = Vec::new();
@@ -978,8 +870,6 @@ impl<'a> Attrs<'a> {
         if stack.is_empty() && self.local.is_none() {
             return Vec::new();
         }
-        // Macros: the highest-priority definition wins (root and local
-        // only), the built-in `binary` lowest.
         let mut macros: HashMap<Arc<str>, States> = HashMap::new();
         let mut define = |f: &AttrFile| {
             for (name, states) in f.macros.iter().rev() {
@@ -1022,8 +912,6 @@ impl<'a> Attrs<'a> {
     }
 }
 
-/// Git's `fill_one` + `macroexpand_one`, iteratively: each attribute takes
-/// the first state met, a macro set to true expands in place.
 fn fill(
     states: &States,
     macros: &HashMap<Arc<str>, States>,
@@ -1051,8 +939,6 @@ fn fill(
     }
 }
 
-// ---- what Veil does with a path -------------------------------------------------------------
-
 /// How a file's content is diffed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffAttr {
@@ -1073,19 +959,16 @@ pub enum MergeAttr {
     Binary,
     /// `merge=union`: both sides' lines of a conflicting hunk, ours first.
     Union,
-    /// `merge=<name>`: a device-local merge driver if this device defines
-    /// one (else the built-in text merge).
+    /// `merge=<name>`: a device-local merge driver if this device defines one (else the built-in text merge).
     Driver(String),
 }
 
-/// Git's resolved `crlf_action`, with `core.autocrlf=false` and LF as the
-/// native line ending.
+/// Git's resolved `crlf_action`, with `core.autocrlf=false` and LF as the native line ending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Conversion {
     /// No line-ending conversion.
     None,
-    /// `text` (or `eol`): CRLF → LF when recording; LF → CRLF at checkout
-    /// when `crlf`.
+    /// `text` (or `eol`): CRLF → LF when recording; LF → CRLF at checkout when `crlf`.
     Text { crlf: bool },
     /// `text=auto`: as `Text`, for content that looks like text only.
     Auto { crlf: bool },
@@ -1181,8 +1064,6 @@ impl PathAttrs {
     }
 }
 
-// ---- line-ending conversion (Git's convert.c) -----------------------------------------------
-
 /// Git's `text_stat`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextStat {
@@ -1248,17 +1129,11 @@ pub enum ToOdb {
     Unchanged,
     /// Recorded as these bytes (CRLF → LF).
     Converted(Vec<u8>),
-    /// The conversion would lose information (mixed line endings, a lone
-    /// CR): recorded as they are, and the user is told why.
+    /// The conversion would lose information (mixed line endings, a lone CR): recorded as they are, and the user is told why.
     Lossy(&'static str),
 }
 
-/// The bytes recorded for working-copy content `data` under `conv`: CRLF
-/// normalised to LF where the attributes ask for it and the conversion is
-/// lossless (every line ending CRLF, no lone CR), as Git's `crlf_to_git`.
-/// `recorded_has_cr` says whether the recorded version of the path (the
-/// parent entry) holds a CR; under `text=auto` such a file is never
-/// normalised (Git's "safer autocrlf"). It is only called when needed.
+/// The bytes recorded for working-copy content `data` under `conv`: CRLF normalised to LF where the attributes ask for it and the conversion is lossless (every line ending CRLF, no lone CR), as Git's `crlf_to_git`. `recorded_has_cr` says whether the recorded version of the path (the parent entry) holds a CR; under `text=auto` such a file is never normalised (Git's "safer autocrlf"). It is only called when needed.
 pub fn to_odb(data: &[u8], conv: Conversion, recorded_has_cr: impl FnOnce() -> bool) -> ToOdb {
     if conv.is_none() || data.is_empty() || memchr::memchr(b'\r', data).is_none() {
         return ToOdb::Unchanged;
@@ -1295,8 +1170,7 @@ fn strip_cr_before_lf(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The bytes checkout writes for recorded content `data` under `conv`
-/// (Git's `crlf_to_worktree`), or `None` when they are `data` itself.
+/// The bytes checkout writes for recorded content `data` under `conv` (Git's `crlf_to_worktree`), or `None` when they are `data` itself.
 pub fn to_worktree(data: &[u8], conv: Conversion) -> Option<Vec<u8>> {
     if !conv.writes_crlf() || data.is_empty() {
         return None;
@@ -1325,8 +1199,6 @@ pub fn lf_to_crlf(data: &[u8]) -> Vec<u8> {
     out
 }
 
-// ---- device-local drivers -------------------------------------------------------------------
-
 /// What a merge driver produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriverMerge {
@@ -1336,8 +1208,7 @@ pub enum DriverMerge {
     Conflict,
 }
 
-/// The inputs of a merge driver. `base` is empty when the base's audience
-/// is not the result's (it must never reach a result it could leak into).
+/// The inputs of a merge driver. `base` is empty when the base's audience is not the result's (it must never reach a result it could leak into).
 pub struct DriverInput<'x> {
     pub path: &'x VPath,
     pub base: &'x [u8],
@@ -1345,26 +1216,16 @@ pub struct DriverInput<'x> {
     pub theirs: &'x [u8],
 }
 
-/// Driver definitions of this device (never of a repository): the CLI
-/// reads them from `.veil/local/config.toml` and `$VEIL_HOME/config.toml`
-/// and registers them with [`ObjectStore::set_device_drivers`].
+/// Driver definitions of this device (never of a repository): the CLI reads them from `.veil/local/config.toml` and `$VEIL_HOME/config.toml` and registers them with [`ObjectStore::set_device_drivers`].
 pub trait DeviceDrivers: Send + Sync {
-    /// Is a merge driver called `name` defined on this device?
     fn has_merge(&self, name: &str) -> bool;
-    /// Run merge driver `name`. Never called for a name `has_merge` denies.
     fn merge(&self, name: &str, input: &DriverInput<'_>) -> DriverMerge;
-    /// Is a diff driver with a `textconv` called `name` defined here?
     fn has_textconv(&self, name: &str) -> bool;
-    /// Run textconv `name` on `data`; `None` if it failed.
     fn textconv(&self, name: &str, path: &VPath, data: &[u8]) -> Option<Vec<u8>>;
-    /// A path's attributes name a driver this device does not define (said
-    /// once per name and kind by the implementation).
     fn undefined(&self, kind: &str, name: &str, path: &VPath);
 }
 
-/// How the built-in merge treats `path` under `attrs`, resolving a named
-/// driver against this device's definitions: an undefined name is the
-/// built-in text merge (with a warning).
+/// How the built-in merge treats `path` under `attrs`, resolving a named driver against this device's definitions: an undefined name is the built-in text merge (with a warning).
 pub fn merge_strategy(store: &ObjectStore, attrs: &Attrs<'_>, path: &VPath) -> MergeAttr {
     match attrs.for_path(path).merge {
         MergeAttr::Driver(name) => match store.device_drivers() {
@@ -1379,9 +1240,7 @@ pub fn merge_strategy(store: &ObjectStore, attrs: &Attrs<'_>, path: &VPath) -> M
     }
 }
 
-/// How `path` is diffed under `attrs`, resolving a named driver against
-/// this device's textconv definitions: an undefined name is the built-in
-/// diff (with a warning).
+/// How `path` is diffed under `attrs`, resolving a named driver against this device's textconv definitions: an undefined name is the built-in diff (with a warning).
 pub fn diff_strategy(store: &ObjectStore, attrs: &Attrs<'_>, path: &VPath) -> DiffAttr {
     match attrs.for_path(path).diff {
         DiffAttr::Driver(name) => match store.device_drivers() {
@@ -1396,9 +1255,7 @@ pub fn diff_strategy(store: &ObjectStore, attrs: &Attrs<'_>, path: &VPath) -> Di
     }
 }
 
-/// The union merge of `ours` and `theirs` over `base`: every clean hunk of
-/// the line merge, and for a conflicting one ours' lines then theirs'
-/// (Git's `merge=union`). Lines only the base holds never appear.
+/// The union merge of `ours` and `theirs` over `base`: every clean hunk of the line merge, and for a conflicting one ours' lines then theirs' (Git's `merge=union`). Lines only the base holds never appear.
 pub fn union_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
     crate::textmerge::merge_union(base, ours, theirs)
 }
@@ -1465,12 +1322,10 @@ mod tests {
             check(&a, "i.png"),
             vec![("binary".into(), "set".into()), ("diff".into(), "unset".into()), ("merge".into(), "unset".into()), ("text".into(), "unset".into())]
         );
-        // The deeper file wins for `text`, the macro's other states stay.
         let s = check(&a, "sub/i.png");
         assert!(s.contains(&("text".into(), "set".into())));
         assert!(s.contains(&("diff".into(), "unset".into())));
         assert_eq!(a.for_path(&VPath::new("run.bat").unwrap()).conversion, Conversion::Text { crlf: true });
-        // Macros are not defined in subdirectories.
         let b = attrs(&[("sub", "[attr]m text\n*.x m\n")]);
         assert_eq!(check(&b, "sub/a.x"), vec![("m".into(), "set".into())]);
         assert!(!b.warnings().is_empty());
@@ -1485,7 +1340,6 @@ mod tests {
         assert_eq!(to_odb(b"a\nb\n", crlf, || false), ToOdb::Unchanged);
         assert_eq!(to_worktree(b"a\nb\n", crlf), Some(b"a\r\nb\r\n".to_vec()));
         assert_eq!(to_worktree(b"a\nb\n", Conversion::Text { crlf: false }), None);
-        // auto: binary content and a recorded CR are left alone.
         let auto = Conversion::Auto { crlf: false };
         assert_eq!(to_odb(b"a\0\r\n", auto, || false), ToOdb::Unchanged);
         assert_eq!(to_odb(b"a\r\n", auto, || true), ToOdb::Unchanged);

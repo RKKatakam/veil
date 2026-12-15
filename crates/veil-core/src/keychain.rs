@@ -1,52 +1,4 @@
 //! Scope keys and signed key rings (for secret files), and embargo records.
-//!
-//! Shared, publishable metadata lives under `.veil/meta/`:
-//!
-//! * `keyrings/<scope>.json` — the scope's **ring log**: an append-only,
-//!   hash-chained list of membership changes, each signed with the Ed25519
-//!   key of an admin who was authorised at that point of the log. The
-//!   current membership and the key *generations* are derived by replaying
-//!   the log; nothing in the file is trusted unless the replay verifies.
-//! * `embargoes/<id>.json`   — an embargo's plain record: who may see the
-//!   embargoed work (`scope`), its deadline and its release. Nothing in it
-//!   is encrypted or signed: the server enforces embargoes as permissions.
-//! * `vault/<scope>/<id>.json` — team-vault records (`crate::team_vault`):
-//!   secrets sealed for a scope's members, each signed by its writer.
-//!
-//! Every write of these files, and the read that decides it, runs under the
-//! repository lock (reentrantly, so also inside transactions): two
-//! concurrent `grant`s, or a `grant` racing a `pull`, can never lose an
-//! update.
-//!
-//! ## Key generations
-//!
-//! A scope starts at generation 0. Every revocation (and `vl scope rotate`)
-//! starts a new generation with a fresh random key that is wrapped only to
-//! the remaining members. Each new generation also carries the previous
-//! generation's key sealed under the new one, so anyone holding the newest
-//! key can walk back through the whole history, while a revoked member holds
-//! at most the keys up to their revocation.
-//!
-//! Sealed objects name their generation in the envelope label:
-//! `<scope>#<key-id>`, where `key-id` is the key fingerprint. A bare
-//! `<scope>` label (every envelope written before generations existed) means
-//! generation 0. The label is the AEAD associated data, so the generation is
-//! authenticated, and the binary envelope format is unchanged.
-//!
-//! The special scope `local` is derived from the identity secret and the
-//! repository id; it never exists anywhere on disk and therefore cannot be
-//! synchronised.
-//!
-//! ## Constructions by repository format
-//!
-//! Scope keys are wrapped to members with HPKE in repository format 3 and
-//! with the legacy sealed box in formats 1–2 (see `identity`); the keychain
-//! learns the format from its store ([`Keychain::set_format`]). A ring that
-//! holds any HPKE-wrapped key is ring format 3, which older vl refuse (no
-//! keys) instead of misreading, and which a format-1/2 repository refuses to
-//! store ("run `vl upgrade`"). Older generation keys (`prev-key:`) are
-//! sealed with XChaCha20-Poly1305 under a random nonce in every format. Every domain-separation string is in
-//! [`crate::crypto::domains`]; `docs/CRYPTO.md` reviews them.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -75,12 +27,9 @@ use crate::{
 pub const LOCAL_SCOPE: &str = domains::LOCAL_LABEL;
 /// Ring file format with a signed change log (legacy sealed-box wraps only).
 pub const RING_FORMAT_SIGNED: u32 = 2;
-/// Ring file format whose log may hold HPKE-wrapped keys (repository format
-/// 3).
+/// Ring file format whose log may hold HPKE-wrapped keys (repository format 3).
 pub const RING_FORMAT_HPKE: u32 = 3;
-/// Ring file format whose log may hold invites, shares by members and a
-/// member's revocation of their own device (repository format 7,
-/// `docs/HUB.md` §13.12); the newest this build reads.
+/// Ring file format whose log may hold invites, shares by members and a member's revocation of their own device (repository format 7, `docs/HUB.md` §13.12); the newest this build reads.
 pub const RING_FORMAT_SHARES: u32 = 4;
 /// The newest ring format this build reads.
 pub const RING_FORMAT: u32 = RING_FORMAT_SHARES;
@@ -100,11 +49,7 @@ pub fn max_ring_format(repo_format: u32) -> u32 {
     }
 }
 
-/// Embargo record format: 2, the plain record. Format-1 records (no
-/// `format` field) held an embargo key, removed with every encryption of
-/// non-secret content: `vl upgrade` converts them, this build refuses them,
-/// as it refuses a newer format (see `docs/FORMAT.md`) instead of reading,
-/// and re-writing, half of it.
+/// Embargo record format: 2, the plain record. Format-1 records (no `format` field) held an embargo key, removed with every encryption of non-secret content: `vl upgrade` converts them, this build refuses them, as it refuses a newer format (see `docs/FORMAT.md`) instead of reading, and re-writing, half of it.
 pub const EMBARGO_FORMAT: u32 = 2;
 
 /// Refuse an embargo record not written in [`EMBARGO_FORMAT`].
@@ -143,8 +88,6 @@ pub fn split_label(label: &str) -> (&str, Option<&str>) {
     }
 }
 
-// ---- ring format ---------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -160,14 +103,10 @@ pub struct MemberGrant {
     /// Member id, `veil1<x25519-hex>`.
     pub id: String,
     pub name: String,
-    /// Ed25519 verifying key (hex). Members without one cannot sign ring
-    /// changes or have their signatures attributed.
+    /// Ed25519 verifying key (hex). Members without one cannot sign ring changes or have their signatures attributed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key: Option<String>,
-    /// The member's binding: `signing_key`'s signature (context
-    /// `member-binding`) over the X25519 key of `id`, proving the holder of
-    /// the signing key chose this member id (BUG-069). Ring format 3 only;
-    /// grants recorded earlier (and in format-1/2 repositories) have none.
+    /// The member's binding: `signing_key`'s signature (context `member-binding`) over the X25519 key of `id`, proving the holder of the signing key chose this member id (BUG-069). Ring format 3 only; grants recorded earlier (and in format-1/2 repositories) have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
     pub role: Role,
@@ -201,15 +140,9 @@ pub enum RingOp {
     Genesis {
         key_id: String,
         members: Vec<MemberGrant>,
-        /// MAC under the generation-0 key binding this genesis to someone who
-        /// knew the key. Checked by every reader who holds that key.
+        /// MAC under the generation-0 key binding this genesis to someone who knew the key. Checked by every reader who holds that key.
         proof: String,
-        /// Ring format 4: the id of the project the ring belongs to (the
-        /// hash of the project's `team` ring's genesis change, 32 hex
-        /// digits). Every ring but `team` carries it from repository format
-        /// 7 on; a ring for another project is refused (BUG-845,
-        /// [`Keychain::bound`]). `team` itself never carries one: its
-        /// genesis *is* the project's id.
+        /// Ring format 4: the id of the project the ring belongs to (the hash of the project's `team` ring's genesis change, 32 hex digits). Every ring but `team` carries it from repository format 7 on; a ring for another project is refused (BUG-845, [`Keychain::bound`]). `team` itself never carries one: its genesis *is* the project's id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
@@ -219,39 +152,27 @@ pub enum RingOp {
     Revoke { member: String, rotation: Rotation },
     /// Start a new key generation for the same members.
     Rotate { rotation: Rotation },
-    /// Ring format 4, signed by an admin: whoever signs a join under `key`
-    /// (the public half of an invite's secret, `hub::wire::InviteKey`) may
-    /// have one device shared to them as `person`, until `expires_at`
-    /// (`docs/HUB.md` §13.12).
+    /// Ring format 4, signed by an admin: whoever signs a join under `key` (the public half of an invite's secret, `hub::wire::InviteKey`) may have one device shared to them as `person`, until `expires_at` (`docs/HUB.md` §13.12).
     Invite { person: String, key: String, expires_at: i64 },
-    /// Ring format 4, signed by an admin: the invite under `key` can no
-    /// longer be used.
+    /// Ring format 4, signed by an admin: the invite under `key` can no longer be used.
     Uninvite { key: String },
-    /// Ring format 4, signed by **any current member**: add a device of a
-    /// person the ring already trusts, at the current generation, with a
-    /// proof the server cannot forge ([`ShareProof`]).
+    /// Ring format 4, signed by **any current member**: add a device of a person the ring already trusts, at the current generation, with a proof the server cannot forge ([`ShareProof`]).
     Share { member: MemberGrant, proof: ShareProof },
     /// Ring format 4, signed by a current member: remove another device of
-    /// **their own** (same name) and start a new key generation.
     RevokeOwn { member: String, rotation: Rotation },
 }
 
-/// Why a member may add a device to a ring ([`RingOp::Share`]). Both are
-/// signatures over the new device's keys that only someone outside the
-/// server can make.
+/// Why a member may add a device to a ring ([`RingOp::Share`]). Both are signatures over the new device's keys that only someone outside the server can make.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ShareProof {
-    /// A join signed (context `hub-invite`) under the key of an unused,
-    /// unexpired invite for the person (`hub::wire::join_message`).
+    /// A join signed (context `hub-invite`) under the key of an unused, unexpired invite for the person (`hub::wire::join_message`).
     Invite { key: String, signature: String },
-    /// A vouch signed (context `hub-device`) by the signing key `by` of a
-    /// current member with the same name (`hub::wire::vouch_message`).
+    /// A vouch signed (context `hub-device`) by the signing key `by` of a current member with the same name (`hub::wire::vouch_message`).
     Vouch { by: String, signature: String },
 }
 
 impl RingOp {
-    /// Is this an operation only ring format 4 may hold?
     fn needs_shares_format(&self) -> bool {
         matches!(self, RingOp::Invite { .. } | RingOp::Uninvite { .. } | RingOp::Share { .. } | RingOp::RevokeOwn { .. })
             || matches!(self, RingOp::Genesis { project: Some(_), .. })
@@ -353,9 +274,7 @@ pub struct RingMember {
     pub wrapped: WrappedKey,
 }
 
-/// The on-disk key ring. Format 2 rings carry only `log`; legacy rings
-/// (format 0/1, written before signed rings existed) carry `key_id` and an
-/// unauthenticated `members` map and are still readable.
+/// The on-disk key ring. Format 2 rings carry only `log`; legacy rings (format 0/1, written before signed rings existed) carry `key_id` and an unauthenticated `members` map and are still readable.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRing {
     pub scope: String,
@@ -390,11 +309,9 @@ pub struct RingState {
     /// Key id per generation (index = generation).
     pub generations: Vec<String>,
     pub members: BTreeMap<String, MemberInfo>,
-    /// Every signing key that ever belonged to a member: key → (id, name).
-    /// A key belongs to one member id only (replay refuses a second).
+    /// Every signing key that ever belonged to a member: key → (id, name). A key belongs to one member id only (replay refuses a second).
     pub ever_signers: BTreeMap<String, (String, String)>,
-    /// The keys of `ever_signers` whose binding to their member was proved
-    /// in the ring (the others were granted before bindings existed).
+    /// The keys of `ever_signers` whose binding to their member was proved in the ring (the others were granted before bindings existed).
     pub bound_signers: BTreeSet<String>,
     /// Hash of the last change (empty for legacy rings).
     pub head: String,
@@ -403,9 +320,7 @@ pub struct RingState {
     pub ever_members: BTreeSet<String>,
     /// Invites by key (ring format 4).
     pub invites: BTreeMap<String, InviteState>,
-    /// The project the ring belongs to (its genesis's `project`; for
-    /// `team`, which carries none, the hash of its own genesis). `None`:
-    /// a ring bound to no project (legacy, or made before ring format 4).
+    /// The project the ring belongs to (its genesis's `project`; for `team`, which carries none, the hash of its own genesis). `None`: a ring bound to no project (legacy, or made before ring format 4).
     pub project: Option<String>,
 }
 
@@ -437,22 +352,18 @@ impl RingState {
         self.members.values().filter(|m| m.role == Role::Admin).count()
     }
 
-    /// Is `member` a current member whose registered signing key is
-    /// `signing_key` (any role)?
+    /// Is `member` a current member whose registered signing key is `signing_key` (any role)?
     pub fn is_member_with_key(&self, member: &str, signing_key: &str) -> bool {
         self.members.get(member).is_some_and(|m| m.signing_key.as_deref() == Some(signing_key))
     }
 
-    /// Does the ring trust `person` (`docs/HUB.md` §13.12): one of their
-    /// devices is a current member, or a live invite names them?
+    /// Does the ring trust `person` (`docs/HUB.md` §13.12): one of their devices is a current member, or a live invite names them?
     pub fn trusts(&self, person: &str, now: i64) -> bool {
         self.members.values().any(|m| m.name == person)
             || self.invites.values().any(|i| i.person == person && !i.used && now <= i.expires_at)
     }
 
-    /// Current members whose member id is a low-order X25519 point: no key
-    /// can be wrapped to them (a wrap would be readable by anyone), so
-    /// rotations leave them out (BUG-070). Revoke them.
+    /// Current members whose member id is a low-order X25519 point: no key can be wrapped to them (a wrap would be readable by anyone), so rotations leave them out (BUG-070). Revoke them.
     pub fn unreachable_members(&self) -> Vec<(String, String)> {
         self.members
             .iter()
@@ -462,10 +373,7 @@ impl RingState {
     }
 }
 
-/// Is `member` (a member id) a key no scope key may be wrapped to? Low-order
-/// X25519 points make the shared secret all zeros (BUG-010). Granting such a
-/// key is refused, but rings granted before that fix, or by a hostile
-/// admin, may hold one.
+/// Is `member` (a member id) a key no scope key may be wrapped to? Low-order X25519 points make the shared secret all zeros (BUG-010). Granting such a key is refused, but rings granted before that fix, or by a hostile admin, may hold one.
 pub fn member_is_unreachable(member: &str) -> bool {
     parse_public_key(member).is_ok_and(|pk| is_low_order_public_key(&pk))
 }
@@ -480,9 +388,6 @@ fn check_rotation(state: &RingState, r: &Rotation, members: &BTreeSet<&String>) 
     if state.generations.contains(&r.key_id) {
         return Err(format!("rotation reuses key id {}", r.key_id));
     }
-    // Exactly the remaining members, except that a member no key can be
-    // wrapped to (a low-order point) may be left out: they receive nothing,
-    // and refusing the rotation would stop every revocation (BUG-070).
     let wrapped: BTreeSet<&String> = r.wrapped.keys().collect();
     if !wrapped.is_subset(members) || members.difference(&wrapped).any(|m| !member_is_unreachable(m)) {
         return Err("rotation must wrap the new key to exactly the remaining members".into());
@@ -498,7 +403,78 @@ impl KeyRing {
         self.format < RING_FORMAT_SIGNED
     }
 
-    /// Every wrapped key in the ring (legacy members and the whole log).
+    /// Derive all generation keys reachable by `me` from this verified ring and its `state`, returning `(genesis_key_id, keys_by_key_id)`.
+    pub fn derive_keys(&self, state: &RingState, me: &Identity) -> (String, BTreeMap<String, Zeroizing<Key>>) {
+        let mut keys = BTreeMap::new();
+        let my_id = me.public_hex();
+        let scope = self.scope.as_str();
+        if self.is_legacy() {
+            if let Some(m) = self.members.get(&my_id) {
+                if let Ok(k) = me.unwrap_key(&m.wrapped, scope) {
+                    let fp = key_fingerprint(&k);
+                    if self.key_id.is_empty() || self.key_id == fp {
+                        keys.insert(fp.clone(), Zeroizing::new(k));
+                        return (fp, keys);
+                    }
+                }
+            }
+            return (state.genesis_key_id().to_string(), keys);
+        }
+        let mut candidates: Vec<(u32, &WrappedKey)> = Vec::new();
+        let mut rotations: BTreeMap<u32, &Rotation> = BTreeMap::new();
+        for c in &self.log {
+            match &c.op {
+                RingOp::Genesis { members, .. } => candidates.extend(members.iter().filter(|m| m.id == my_id).map(|m| (0, &m.wrapped))),
+                RingOp::Grant { member } | RingOp::Share { member, .. } if member.id == my_id => {
+                    candidates.push((member.generation, &member.wrapped))
+                }
+                RingOp::Grant { .. } | RingOp::Share { .. } | RingOp::Invite { .. } | RingOp::Uninvite { .. } => {}
+                RingOp::Revoke { rotation, .. } | RingOp::Rotate { rotation } | RingOp::RevokeOwn { rotation, .. } => {
+                    rotations.insert(rotation.generation, rotation);
+                    if let Some(w) = rotation.wrapped.get(&my_id) {
+                        candidates.push((rotation.generation, w));
+                    }
+                }
+            }
+        }
+        candidates.sort_by_key(|(g, _)| std::cmp::Reverse(*g));
+        let mut newest = None;
+        for (g, w) in candidates {
+            let Some(kid) = state.generations.get(g as usize) else { continue };
+            if let Ok(k) = me.unwrap_key(w, scope) {
+                if key_fingerprint(&k) == *kid {
+                    newest = Some((g, Zeroizing::new(k)));
+                    break;
+                }
+            }
+        }
+        let genesis_kid = state.genesis_key_id().to_string();
+        let Some((mut g, mut key)) = newest else { return (genesis_kid, keys) };
+        keys.insert(state.generations[g as usize].clone(), key.clone());
+        while g > 0 {
+            let Some(rot) = rotations.get(&g) else { break };
+            let want = &state.generations[g as usize - 1];
+            let mut next = None;
+            for p in &rot.previous {
+                let Ok(raw) = p.sealed.open(&key).map(Zeroizing::new) else { continue };
+                let Ok(k) = <Key>::try_from(raw.as_slice()) else { continue };
+                if key_fingerprint(&k) != p.key_id {
+                    continue;
+                }
+                if p.key_id == *want {
+                    next = Some(Zeroizing::new(k));
+                }
+                keys.insert(p.key_id.clone(), Zeroizing::new(k));
+            }
+            match next {
+                Some(k) => key = k,
+                None => break,
+            }
+            g -= 1;
+        }
+        (genesis_kid, keys)
+    }
+
     fn wrapped_keys(&self) -> impl Iterator<Item = &WrappedKey> {
         let legacy = self.members.values().map(|m| &m.wrapped);
         let logged = self.log.iter().flat_map(|c| -> Box<dyn Iterator<Item = &WrappedKey> + '_> {
@@ -546,8 +522,7 @@ impl KeyRing {
         }
     }
 
-    /// Replay and verify the ring: chain links, signatures, and that every
-    /// change was signed by an admin authorised at that point of the log.
+    /// Replay and verify the ring: chain links, signatures, and that every change was signed by an admin authorised at that point of the log.
     pub fn verify(&self) -> std::result::Result<RingState, String> {
         validate_scope_name(&self.scope).map_err(|e| e.to_string())?;
         if self.format > RING_FORMAT {
@@ -557,24 +532,18 @@ impl KeyRing {
                 env!("CARGO_PKG_VERSION")
             ));
         }
-        // An HPKE-wrapped key in a ring labelled older than format 3 would
-        // reach vl releases that cannot read it (and a repository that
-        // must not hold it).
         if self.format < RING_FORMAT_HPKE && self.has_hpke_keys() {
             return Err(format!(
                 "ring format {} cannot hold HPKE-wrapped keys (needs ring format {RING_FORMAT_HPKE})",
                 self.format
             ));
         }
-        // Older readers would drop a binding and then fail the signature.
         if self.format < RING_FORMAT_HPKE && self.has_bindings() {
             return Err(format!(
                 "ring format {} cannot hold member bindings (needs ring format {RING_FORMAT_HPKE})",
                 self.format
             ));
         }
-        // Older readers refuse these operations (a member's signature where
-        // they expect an admin's): the ring must say so first.
         if self.format < RING_FORMAT_SHARES && self.has_shares() {
             return Err(format!(
                 "ring format {} cannot hold invites or shares (needs ring format {RING_FORMAT_SHARES})",
@@ -662,8 +631,6 @@ impl KeyRing {
                 (None, _) => return Err(at("the first change must be a genesis")),
                 (Some(_), RingOp::Genesis { .. }) => return Err(at("a second genesis is not allowed")),
                 (Some(st), op) => {
-                    // A share or a member's revocation of their own device is
-                    // signed by any current member; everything else by an admin.
                     let by_member = matches!(op, RingOp::Share { .. } | RingOp::RevokeOwn { .. });
                     if by_member {
                         if !st.is_member_with_key(&c.signer, &c.signing_key) {
@@ -769,11 +736,6 @@ impl KeyRing {
     }
 }
 
-/// Apply a genesis member or a grant to the replayed state. A signing key
-/// must be a valid Ed25519 key, a binding must prove it chose this member id,
-/// and a signing key can never move to another member (BUG-069: otherwise a
-/// grant of Alice's public signing key to Mallory re-attributes everything
-/// Alice signed).
 fn add_member(st: &mut RingState, m: &MemberGrant) -> std::result::Result<(), String> {
     let pk = parse_public_key(&m.id).map_err(|e| e.to_string())?;
     match (&m.signing_key, &m.binding) {
@@ -825,24 +787,16 @@ pub fn valid_project_id(p: &str) -> bool {
     p.len() == 32 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A project's fingerprint (`4F2A-9C1E-77B0-D3E5-A1C2`): the first 80 bits
-/// of BLAKE3 `derive_key` ([`domains::HUB_PROJECT_FINGERPRINT`]) over its
-/// id. What an invite link carries and what people compare before a device
-/// trusts a project's key rings (`docs/HUB.md` §13.12, BUG-845).
+/// A project's fingerprint (`4F2A-9C1E-77B0-D3E5-A1C2`): the first 80 bits of BLAKE3 `derive_key` ([`domains::HUB_PROJECT_FINGERPRINT`]) over its id. What an invite link carries and what people compare before a device trusts a project's key rings (`docs/HUB.md` §13.12, BUG-845).
 pub fn project_fingerprint(project: &str) -> String {
     let h = blake3::derive_key(domains::HUB_PROJECT_FINGERPRINT, project.as_bytes());
     let hex = hex::encode_upper(&h[..10]);
     hex.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-")
 }
 
-/// Where a repository records the project fingerprint its device confirmed
-/// (device-local; [`Keychain::bound`]).
+/// Where a repository records the project fingerprint its device confirmed (device-local; [`Keychain::bound`]).
 pub const ANCHOR_FILE: &str = ".veil/local/project-anchor";
 
-/// The replay's rules for a member's share (`docs/HUB.md` §13.12): a new,
-/// bound device of a person the ring trusts, at the current generation,
-/// proved by an invite join or by a vouch of that person's own device.
-/// `at` is the share's signed time. Marks an invite used.
 fn check_share(st: &mut RingState, m: &MemberGrant, proof: &ShareProof, at: i64) -> std::result::Result<(), String> {
     if m.role != Role::Member {
         return Err("a share adds a member, never an admin".into());
@@ -904,10 +858,7 @@ fn genesis_proof(key: &Key, scope: &str, key_id: &str, signer: &str, signing_key
     h.finalize().to_hex().to_string()
 }
 
-// ---- embargo records -----------------------------------------------------
-
-/// An embargo, in plain text: the server keeps the embargoed work from
-/// everyone outside `scope` until it is released (`docs/VISIBILITY.md`).
+/// An embargo, in plain text: the server keeps the embargoed work from everyone outside `scope` until it is released (`docs/VISIBILITY.md`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbargoRecord {
     /// Always [`EMBARGO_FORMAT`].
@@ -944,8 +895,6 @@ impl EmbargoRecord {
             .collect()
     }
 
-    /// The fields fixed at creation (a record received with other ones is
-    /// another embargo under the same id, and is refused).
     fn body(&self) -> (&str, &str, Option<i64>, i64) {
         (&self.id, &self.scope, self.until, self.created)
     }
@@ -957,8 +906,7 @@ pub enum SignatureStatus {
     Unsigned,
     /// Signature does not verify (tampered or transplanted).
     Bad,
-    /// Valid signature by a key no ring knows (or by a key whose claimed
-    /// identity does not match).
+    /// Valid signature by a key no ring knows (or by a key whose claimed identity does not match).
     Unknown { key: String },
     /// Valid signature by a known member's key.
     Good { member: String, name: String },
@@ -995,7 +943,6 @@ pub fn validate_scope_name(s: &str) -> Result<()> {
     }
 }
 
-/// What this identity can do with one scope.
 #[derive(Default)]
 struct ScopeAccess {
     /// Every generation key this identity can derive, by key id.
@@ -1032,8 +979,7 @@ pub enum HpkeMigration {
 /// Result of [`Keychain::recover_admin`] for one scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminRecovery {
-    /// The retired identity granted this one admin rights (and, if asked,
-    /// was then revoked).
+    /// The retired identity granted this one admin rights (and, if asked, was then revoked).
     HandedOver { revoked: bool },
     /// This identity already is an admin.
     AlreadyAdmin,
@@ -1043,8 +989,7 @@ pub enum AdminRecovery {
     Unverifiable,
 }
 
-/// Was the current generation's key ever wrapped with the legacy sealed box
-/// (to anyone, at any point of the log)?
+/// Was the current generation's key ever wrapped with the legacy sealed box (to anyone, at any point of the log)?
 pub fn current_key_has_legacy_wraps(ring: &KeyRing, state: &RingState) -> bool {
     if ring.is_legacy() {
         return true;
@@ -1065,8 +1010,7 @@ pub struct Keychain {
     identity: Option<Identity>,
     repo_id: String,
     access: RwLock<HashMap<String, Arc<ScopeAccess>>>,
-    /// Repository format: decides how keys are wrapped and which ring
-    /// formats may be stored.
+    /// Repository format: decides how keys are wrapped and which ring formats may be stored.
     format: AtomicU32,
 }
 
@@ -1087,8 +1031,7 @@ impl Keychain {
         }
     }
 
-    /// Set the repository format (default: the newest). The object store
-    /// forwards its own ([`crate::store::ObjectStore::set_format`]).
+    /// Set the repository format (default: the newest). The object store forwards its own ([`crate::store::ObjectStore::set_format`]).
     pub fn set_format(&self, repo_format: u32) {
         self.format.store(repo_format, Ordering::SeqCst);
     }
@@ -1098,8 +1041,7 @@ impl Keychain {
         self.format.load(Ordering::Relaxed)
     }
 
-    /// Wrap a scope key to a member with the construction of this
-    /// repository's format: HPKE from format 3, the legacy sealed box before.
+    /// Wrap a scope key to a member with the construction of this repository's format: HPKE from format 3, the legacy sealed box before.
     pub fn wrap_for(&self, recipient: &[u8; 32], key: &Key, scope: &str) -> Result<WrappedKey> {
         if self.format() >= HPKE_REPO_FORMAT {
             wrap_key(recipient, key, scope)
@@ -1108,9 +1050,6 @@ impl Keychain {
         }
     }
 
-    /// The binding to record in a grant: from ring format 3 (repository
-    /// format 3) only, because older readers cannot verify a grant that
-    /// carries one.
     fn binding_to_record(&self, binding: Option<String>) -> Option<String> {
         binding.filter(|_| self.format() >= HPKE_REPO_FORMAT)
     }
@@ -1129,8 +1068,7 @@ impl Keychain {
         self.access.write().unwrap().clear();
     }
 
-    /// The key for an envelope label, if this identity can obtain it:
-    /// `local`, `<scope>#<key-id>` or a bare `<scope>` (= generation 0).
+    /// The key for an envelope label, if this identity can obtain it: `local`, `<scope>#<key-id>` or a bare `<scope>` (= generation 0).
     pub fn key(&self, label: &str) -> Option<Key> {
         if label == LOCAL_SCOPE {
             return self.identity.as_ref().map(|i| i.local_key(&self.repo_id));
@@ -1151,9 +1089,7 @@ impl Keychain {
         })
     }
 
-    /// Label and key to seal *new* content for `scope`: the current
-    /// generation. Labels that already name a generation (and `local`)
-    /// are used as they are.
+    /// Label and key to seal *new* content for `scope`: the current generation. Labels that already name a generation (and `local`) are used as they are.
     pub fn sealing_key(&self, scope: &str) -> Result<(String, Key)> {
         if scope == LOCAL_SCOPE || scope.contains(domains::GENERATION_SEPARATOR) {
             return Ok((scope.to_string(), self.require(scope)?));
@@ -1183,14 +1119,10 @@ impl Keychain {
         a
     }
 
-    /// Every key of `ring` this identity can derive. A ring that does not
-    /// verify yields nothing.
     fn derive_access(&self, ring: &KeyRing) -> ScopeAccess {
         let Ok(state) = ring.verify() else {
             return ScopeAccess::default();
         };
-        // A ring of another project, or one this device has not anchored,
-        // neither seals nor opens anything here (BUG-845).
         if self.bound(&state).is_err() {
             return ScopeAccess::default();
         }
@@ -1201,91 +1133,21 @@ impl Keychain {
             ..Default::default()
         };
         let Some(me) = &self.identity else { return access };
-        let my_id = me.public_hex();
-        let scope = ring.scope.as_str();
-        if ring.is_legacy() {
-            if let Some(m) = ring.members.get(&my_id) {
-                if let Ok(k) = me.unwrap_key(&m.wrapped, scope) {
-                    let fp = key_fingerprint(&k);
-                    if ring.key_id.is_empty() || ring.key_id == fp {
-                        access.genesis = fp.clone();
-                        access.current = fp.clone();
-                        access.keys.insert(fp, Zeroizing::new(k));
-                    }
-                }
-            }
-            return access;
+        let (genesis, keys) = ring.derive_keys(&state, me);
+        if ring.is_legacy() && !keys.is_empty() {
+            access.genesis = genesis.clone();
+            access.current = genesis;
         }
-        // Wrapped keys addressed to me, with their generation.
-        let mut candidates: Vec<(u32, &WrappedKey)> = Vec::new();
-        let mut rotations: BTreeMap<u32, &Rotation> = BTreeMap::new();
-        for c in &ring.log {
-            match &c.op {
-                RingOp::Genesis { members, .. } => candidates.extend(members.iter().filter(|m| m.id == my_id).map(|m| (0, &m.wrapped))),
-                RingOp::Grant { member } | RingOp::Share { member, .. } if member.id == my_id => {
-                    candidates.push((member.generation, &member.wrapped))
-                }
-                RingOp::Grant { .. } | RingOp::Share { .. } | RingOp::Invite { .. } | RingOp::Uninvite { .. } => {}
-                RingOp::Revoke { rotation, .. } | RingOp::Rotate { rotation } | RingOp::RevokeOwn { rotation, .. } => {
-                    rotations.insert(rotation.generation, rotation);
-                    if let Some(w) = rotation.wrapped.get(&my_id) {
-                        candidates.push((rotation.generation, w));
-                    }
-                }
-            }
-        }
-        candidates.sort_by_key(|(g, _)| std::cmp::Reverse(*g));
-        let mut newest = None;
-        for (g, w) in candidates {
-            let Some(kid) = state.generations.get(g as usize) else { continue };
-            if let Ok(k) = me.unwrap_key(w, scope) {
-                if key_fingerprint(&k) == *kid {
-                    newest = Some((g, Zeroizing::new(k)));
-                    break;
-                }
-            }
-        }
-        let Some((mut g, mut key)) = newest else { return access };
-        access.keys.insert(state.generations[g as usize].clone(), key.clone());
-        // Walk back through the generations.
-        while g > 0 {
-            let Some(rot) = rotations.get(&g) else { break };
-            let want = &state.generations[g as usize - 1];
-            let mut next = None;
-            for p in &rot.previous {
-                let Ok(raw) = p.sealed.open(&key).map(Zeroizing::new) else { continue };
-                let Ok(k) = <Key>::try_from(raw.as_slice()) else { continue };
-                if key_fingerprint(&k) != p.key_id {
-                    continue;
-                }
-                if p.key_id == *want {
-                    next = Some(Zeroizing::new(k));
-                }
-                access.keys.insert(p.key_id.clone(), Zeroizing::new(k));
-            }
-            match next {
-                Some(k) => key = k,
-                None => break,
-            }
-            g -= 1;
-        }
+        access.keys = keys.into_iter().collect();
         access
     }
 
-    // ---- locking -----------------------------------------------------------
-
-    /// Take the repository lock for a read-modify-write of shared metadata
-    /// (key rings, embargo records). Reentrant, so it also works inside a
-    /// transaction on this thread (push and pull merge metadata there).
-    /// Cached keys are dropped: another process may have changed the rings
-    /// since they were derived.
+    /// Take the repository lock for a read-modify-write of shared metadata (key rings, embargo records). Reentrant, so it also works inside a transaction on this thread (push and pull merge metadata there). Cached keys are dropped: another process may have changed the rings since they were derived.
     pub(crate) fn lock_meta(&self) -> Result<RepoLock> {
         let lock = RepoLock::acquire_reentrant(self.backend.clone())?;
         self.invalidate();
         Ok(lock)
     }
-
-    // ---- key rings -------------------------------------------------------
 
     fn ring_path(scope: &str) -> VPath {
         VPath::new(&format!(".veil/meta/keyrings/{scope}.json")).unwrap()
@@ -1332,9 +1194,7 @@ impl Keychain {
         Ok(())
     }
 
-    /// Every ring that parses (malformed files are skipped), `team` first:
-    /// it names the project the others must belong to ([`Keychain::bound`]),
-    /// so whoever merges them in this order takes it first.
+    /// Every ring that parses (malformed files are skipped), `team` first: it names the project the others must belong to ([`Keychain::bound`]), so whoever merges them in this order takes it first.
     pub fn rings(&self) -> Result<Vec<KeyRing>> {
         let dir = VPath::new(".veil/meta/keyrings")?;
         if !self.backend.exists(&dir)? {
@@ -1357,34 +1217,28 @@ impl Keychain {
         Ok(self.load_ring(scope)?.map(|r| self.trusted_state(&r)))
     }
 
-    /// Replay `ring` and check that it is bound to this repository's
-    /// project ([`Keychain::bound`]): what every decision about keys uses.
+    /// Replay `ring` and check that it is bound to this repository's project ([`Keychain::bound`]): what every decision about keys uses.
     pub fn trusted_state(&self, ring: &KeyRing) -> std::result::Result<RingState, String> {
         let st = ring.verify()?;
         self.bound(&st)?;
         Ok(st)
     }
 
-    /// The project fingerprint this device confirmed for this repository
-    /// ([`ANCHOR_FILE`]): `None` if the repository records none (it is not
-    /// a clone of a server project); `Some("")` if it records that nothing
-    /// is confirmed yet, so no key ring is trusted.
+    /// The project fingerprint this device confirmed for this repository ([`ANCHOR_FILE`]): `None` if the repository records none (it is not a clone of a server project); `Some("")` if it records that nothing is confirmed yet, so no key ring is trusted.
     pub fn anchor(&self) -> Option<String> {
         let raw = self.backend.read_opt(&VPath::new(ANCHOR_FILE).unwrap()).ok()??;
         let text = String::from_utf8_lossy(&raw);
         Some(crate::hub::wire::normalize_fingerprint(text.trim()).unwrap_or_default())
     }
 
-    /// Record the project fingerprint this device confirmed (`""`: none
-    /// yet, trust no ring). Device-local, never synced.
+    /// Record the project fingerprint this device confirmed (`""`: none yet, trust no ring). Device-local, never synced.
     pub fn set_anchor(&self, fingerprint: &str) -> Result<()> {
         self.backend.write(&VPath::new(ANCHOR_FILE)?, fingerprint.as_bytes())?;
         self.invalidate();
         Ok(())
     }
 
-    /// The id of this repository's project: its `team` ring's genesis
-    /// hash, if that ring verifies and is the one this device anchored.
+    /// The id of this repository's project: its `team` ring's genesis hash, if that ring verifies and is the one this device anchored.
     pub fn project_id(&self) -> Option<String> {
         let team = self.load_ring(crate::policy::DEFAULT_SCOPE).ok()??;
         let st = team.verify().ok()?;
@@ -1392,12 +1246,7 @@ impl Keychain {
         st.project
     }
 
-    /// Is a verified ring this repository's (BUG-845)? `team` must be the
-    /// ring whose fingerprint this device anchored (when it records one,
-    /// [`Keychain::anchor`]); every other ring must name this repository's
-    /// project ([`Keychain::project_id`]) in its signed genesis. A ring
-    /// bound to no project is accepted only where nothing is anchored (a
-    /// repository that is not a clone of a server project).
+    /// Is a verified ring this repository's (BUG-845)? `team` must be the ring whose fingerprint this device anchored (when it records one, [`Keychain::anchor`]); every other ring must name this repository's project ([`Keychain::project_id`]) in its signed genesis. A ring bound to no project is accepted only where nothing is anchored (a repository that is not a clone of a server project).
     pub fn bound(&self, st: &RingState) -> std::result::Result<(), String> {
         let anchor = self.anchor();
         if st.scope == crate::policy::DEFAULT_SCOPE {
@@ -1463,7 +1312,6 @@ impl Keychain {
             format: RING_FORMAT_SIGNED,
             ..Default::default()
         };
-        // Every ring but `team` names its project, from format 7 on (BUG-845).
         let project = (scope != crate::policy::DEFAULT_SCOPE && self.format() >= SHARES_REPO_FORMAT)
             .then(|| self.project_id())
             .flatten();
@@ -1492,9 +1340,6 @@ impl Keychain {
         Ok(())
     }
 
-    /// Load a ring for modification by this identity: upgrades a legacy
-    /// ring (this identity becomes its first admin) and checks that this
-    /// identity is an admin.
     fn ring_for_admin(&self, scope: &str, action: &str) -> Result<(KeyRing, RingState)> {
         let ring = self
             .load_ring(scope)?
@@ -1510,8 +1355,6 @@ impl Keychain {
         Ok((ring, state))
     }
 
-    /// Convert a legacy ring into a signed one. Every legacy member keeps
-    /// their wrapped key (generation 0); this identity becomes the admin.
     fn upgrade_legacy(&self, ring: KeyRing) -> Result<KeyRing> {
         let me = self.me()?;
         let scope = ring.scope.clone();
@@ -1536,12 +1379,7 @@ impl Keychain {
         self.genesis(&scope, &key, members)
     }
 
-    /// Give an identity access to the scope's current key generation (or
-    /// update an existing member's name, role or signing key). `public_key`
-    /// is the full public identity (`vl identity show`); the short member
-    /// id also works but leaves the member without a signing key. The
-    /// earlier unbound full form (`veil1<x25519><ed25519>`) is refused:
-    /// nothing proves its signing key belongs to that member (BUG-069).
+    /// Give an identity access to the scope's current key generation (or update an existing member's name, role or signing key). `public_key` is the full public identity (`vl identity show`); the short member id also works but leaves the member without a signing key. The earlier unbound full form (`veil1<x25519><ed25519>`) is refused: nothing proves its signing key belongs to that member (BUG-069).
     pub fn grant(&self, scope: &str, public_key: &str, name: &str) -> Result<()> {
         self.grant_role(scope, public_key, name, Role::Member)
     }
@@ -1590,9 +1428,7 @@ impl Keychain {
         Ok(())
     }
 
-    /// Add an invite to `scope` (ring format 4; an admin): a device whose
-    /// join verifies under `key` may be shared to as `person` until
-    /// `expires_at` (`docs/HUB.md` §13.12).
+    /// Add an invite to `scope` (ring format 4; an admin): a device whose join verifies under `key` may be shared to as `person` until `expires_at` (`docs/HUB.md` §13.12).
     pub fn invite(&self, scope: &str, person: &str, key: &str, expires_at: i64) -> Result<()> {
         let _lock = self.lock_meta()?;
         let (ring, _) = self.ring_for_admin(scope, "invite people")?;
@@ -1607,8 +1443,7 @@ impl Keychain {
         Ok(())
     }
 
-    /// Cancel the invite under `key` (an admin); `false` if `scope` holds
-    /// no usable invite under it.
+    /// Cancel the invite under `key` (an admin); `false` if `scope` holds no usable invite under it.
     pub fn uninvite(&self, scope: &str, key: &str) -> Result<bool> {
         let _lock = self.lock_meta()?;
         let (ring, state) = self.ring_for_admin(scope, "cancel invites")?;
@@ -1619,9 +1454,7 @@ impl Keychain {
         Ok(true)
     }
 
-    /// Share the current key of `scope` with the device `public_identity`
-    /// (full form) as `name` (any current member, ring format 4). The
-    /// replay refuses it unless `proof` holds (`docs/HUB.md` §13.12).
+    /// Share the current key of `scope` with the device `public_identity` (full form) as `name` (any current member, ring format 4). The replay refuses it unless `proof` holds (`docs/HUB.md` §13.12).
     pub fn share(&self, scope: &str, public_identity: &str, name: &str, proof: ShareProof) -> Result<()> {
         let _lock = self.lock_meta()?;
         let pk = parse_public_identity(public_identity)?;
@@ -1643,9 +1476,7 @@ impl Keychain {
         Ok(())
     }
 
-    /// Remove the device `member` (a member id) from `scope` and rotate: as
-    /// an admin, any device; as a member, only one of their own (same
-    /// name). `false` if it is not a member.
+    /// Remove the device `member` (a member id) from `scope` and rotate: as an admin, any device; as a member, only one of their own (same name). `false` if it is not a member.
     pub fn revoke_device(&self, scope: &str, member: &str) -> Result<bool> {
         let _lock = self.lock_meta()?;
         let id = format_public_key(&parse_public_key(member)?);
@@ -1669,8 +1500,6 @@ impl Keychain {
         Ok(true)
     }
 
-    /// Load a ring for a change by this identity as a current member (any
-    /// role).
     fn ring_for_member(&self, scope: &str) -> Result<(KeyRing, RingState)> {
         let ring = self
             .load_ring(scope)?
@@ -1685,9 +1514,7 @@ impl Keychain {
         Ok((ring, state))
     }
 
-    /// Current members of `scope` that no key can be wrapped to (low-order
-    /// member ids, see [`RingState::unreachable_members`]): rotations leave
-    /// them out. `(member id, name)`.
+    /// Current members of `scope` that no key can be wrapped to (low-order member ids, see [`RingState::unreachable_members`]): rotations leave them out. `(member id, name)`.
     pub fn unreachable_members(&self, scope: &str) -> Vec<(String, String)> {
         match self.ring_state(scope) {
             Ok(Some(Ok(st))) => st.unreachable_members(),
@@ -1701,8 +1528,6 @@ impl Keychain {
         let new_id = key_fingerprint(&new);
         let mut wrapped = BTreeMap::new();
         for m in members {
-            // A low-order member id gets nothing (a wrap to it would publish
-            // the key); replay allows exactly this omission (BUG-070).
             if member_is_unreachable(m) {
                 continue;
             }
@@ -1729,9 +1554,7 @@ impl Keychain {
         })
     }
 
-    /// Remove a member and rotate the scope key: content sealed from now on
-    /// uses a new generation the revoked member never receives. They keep
-    /// whatever they could already decrypt.
+    /// Remove a member and rotate the scope key: content sealed from now on uses a new generation the revoked member never receives. They keep whatever they could already decrypt.
     pub fn revoke(&self, scope: &str, public_key: &str) -> Result<bool> {
         let _lock = self.lock_meta()?;
         let id = format_public_key(&parse_public_key(public_key)?);
@@ -1756,16 +1579,7 @@ impl Keychain {
         Ok(g)
     }
 
-    /// Move a scope's key wrapping to HPKE (`vl upgrade` to format 3): if
-    /// the current key generation was ever wrapped with the legacy sealed
-    /// box, start a new generation whose key is HPKE-wrapped to every
-    /// current member (a signed `Rotate` change; the previous key stays
-    /// reachable through the rotation, so history stays readable).
-    ///
-    /// The legacy wraps already in the log stay there: the log is
-    /// append-only and signed, and removing them would not un-publish them.
-    /// Content sealed under generations up to now therefore keeps depending
-    /// on the legacy construction; content sealed from now on does not.
+    /// Move a scope's key wrapping to HPKE (`vl upgrade` to format 3): if the current key generation was ever wrapped with the legacy sealed box, start a new generation whose key is HPKE-wrapped to every current member (a signed `Rotate` change; the previous key stays reachable through the rotation, so history stays readable).
     pub fn migrate_to_hpke(&self, scope: &str) -> Result<HpkeMigration> {
         let _lock = self.lock_meta()?;
         if self.format() < HPKE_REPO_FORMAT {
@@ -1796,9 +1610,7 @@ impl Keychain {
         Ok(HpkeMigration::Rotated(self.rotate(scope)?))
     }
 
-    /// Scopes whose current key still has legacy wraps (the `3:hpke-ring-keys`
-    /// step is pending for them), with whether this identity may move them
-    /// to HPKE (an admin; for a legacy ring, a member).
+    /// Scopes whose current key still has legacy wraps (the `3:hpke-ring-keys` step is pending for them), with whether this identity may move them to HPKE (an admin; for a legacy ring, a member).
     pub fn hpke_migration_pending(&self) -> Result<Vec<(String, bool)>> {
         let mut out = Vec::new();
         let me = self.identity.as_ref();
@@ -1817,13 +1629,7 @@ impl Keychain {
         Ok(out)
     }
 
-    /// Hand the admin rights of `retired` (an identity this device used
-    /// before `vl identity new --force`) over to this identity, in every
-    /// scope (BUG-089): the retired identity signs a grant that makes this
-    /// identity an admin, with its full public identity. With
-    /// `revoke_retired`, this identity then revokes the retired one (which
-    /// rotates the key). Scopes where this identity is already an admin, or
-    /// where the retired one is not, are reported and left alone.
+    /// Hand the admin rights of `retired` (an identity this device used before `vl identity new --force`) over to this identity, in every scope (BUG-089): the retired identity signs a grant that makes this identity an admin, with its full public identity. With `revoke_retired`, this identity then revokes the retired one (which rotates the key). Scopes where this identity is already an admin, or where the retired one is not, are reported and left alone.
     pub fn recover_admin(&self, retired: &Identity, revoke_retired: bool) -> Result<Vec<(String, AdminRecovery)>> {
         let _lock = self.lock_meta()?;
         let me = self.me()?.clone();
@@ -1868,8 +1674,6 @@ impl Keychain {
         Ok(out)
     }
 
-    /// Checks only key holders can make: the genesis proof, and that every
-    /// rotation's `previous` keys decrypt to the generation they claim.
     fn check_with_keys(&self, ring: &KeyRing, state: &RingState) -> std::result::Result<(), String> {
         if ring.is_legacy() {
             return Ok(());
@@ -1900,12 +1704,6 @@ impl Keychain {
     }
 
     /// Merge a ring received from another repository into this one.
-    ///
-    /// Rules (see ARCHITECTURE §3): an incoming ring must verify; a signed
-    /// ring replaces the local one only if the local log is a prefix of it
-    /// (fast-forward). An older prefix (a replayed ring) is ignored, and a
-    /// diverged log keeps the local ring and reports it. Unsigned legacy
-    /// rings never override a signed ring and are never merged as a union.
     pub fn merge_ring(&self, incoming: &KeyRing) -> Result<RingMerge> {
         let _lock = self.lock_meta()?;
         let scope = incoming.scope.as_str();
@@ -1981,14 +1779,7 @@ impl Keychain {
     }
 
     /// Every signing key known from any ring: key → (member id, name).
-    ///
-    /// Within a ring a key belongs to one member. Across rings, a key that
-    /// two rings give to different members is resolved in favour of the
-    /// rings where the binding was proved; if that still leaves more than
-    /// one member (or none was proved), the key is left out, so its
-    /// signatures show as unknown rather than as someone else's (BUG-069).
     pub fn known_signers(&self) -> BTreeMap<String, (String, String)> {
-        // key → [(member, name, bound)]
         let mut claims: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
         for r in self.rings().unwrap_or_default() {
             if let Ok(st) = self.trusted_state(&r) {
@@ -2030,16 +1821,13 @@ impl Keychain {
         self.snapshot_status_with(s, &self.known_signers())
     }
 
-    /// Like [`Keychain::snapshot_status`] with a precomputed signer table
-    /// (for rendering many snapshots).
+    /// Like [`Keychain::snapshot_status`] with a precomputed signer table (for rendering many snapshots).
     pub fn snapshot_status_with(&self, s: &Snapshot, signers: &BTreeMap<String, (String, String)>) -> SignatureStatus {
         match (&s.signature, s.signature_valid()) {
             (Some(sig), Some(valid)) => self.judge(sig, valid, signers),
             _ => SignatureStatus::Unsigned,
         }
     }
-
-    // ---- embargoes -------------------------------------------------------
 
     fn embargo_path(id: &str) -> Result<VPath> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -2083,15 +1871,12 @@ impl Keychain {
         Ok(out)
     }
 
-    /// Is embargo `id` released *here*: its record is released
-    /// ([`EmbargoRecord::is_released`]), or this identity staged a release
-    /// that has not been pushed yet ([`Keychain::stage_release`]).
+    /// Is embargo `id` released *here*: its record is released ([`EmbargoRecord::is_released`]), or this identity staged a release that has not been pushed yet ([`Keychain::stage_release`]).
     pub fn embargo_released(&self, id: &str) -> bool {
         self.effective_embargo(id).is_some_and(|r| r.is_released())
     }
 
-    /// The record as this repository acts on it: with a release this
-    /// identity staged applied.
+    /// The record as this repository acts on it: with a release this identity staged applied.
     pub fn effective_embargo(&self, id: &str) -> Option<EmbargoRecord> {
         let rec = self.load_embargo(id).ok()??;
         if rec.is_released() {
@@ -2109,8 +1894,7 @@ impl Keychain {
         }
     }
 
-    /// A new embargo for the group(s) `scope`, released at `until` (or by
-    /// hand). Plain text: who may see the work is a permission.
+    /// A new embargo for the group(s) `scope`, released at `until` (or by hand). Plain text: who may see the work is a permission.
     pub fn create_embargo(&self, scope: &str, until: Option<i64>) -> Result<String> {
         let groups: Vec<&str> = scope.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
         if groups.is_empty() {
@@ -2135,9 +1919,7 @@ impl Keychain {
         Ok(id)
     }
 
-    /// Release embargo `id` in its (synced) record now. Irreversible as soon
-    /// as the record leaves this repository; `Repo::release_embargo` stages
-    /// instead ([`Keychain::stage_release`]).
+    /// Release embargo `id` in its (synced) record now. Irreversible as soon as the record leaves this repository; `Repo::release_embargo` stages instead ([`Keychain::stage_release`]).
     pub fn release_embargo(&self, id: &str) -> Result<()> {
         let _lock = self.lock_meta()?;
         let mut rec = self
@@ -2145,15 +1927,14 @@ impl Keychain {
             .ok_or_else(|| VeilError::NotFound(format!("embargo '{id}'")))?;
         if rec.released_at.is_none() {
             rec.released_at = Some(crate::now_millis());
+            rec.state = None;
+            rec.reason = None;
             self.save_embargo(&rec)?;
         }
         self.remove_staged(id)
     }
 
-    /// The server holds the release of embargo `id` that this repository
-    /// pushed, until it is approved (BUG-1861): the embargo is not released,
-    /// so its record is unreleased again and says why, as the server's own
-    /// record does (BUG-1894). Whether a release was recorded here.
+    /// The server holds the release of embargo `id` that this repository pushed, until it is approved (BUG-1861): the embargo is not released, so its record is unreleased again and says why, as the server's own record does (BUG-1894). Whether a release was recorded here.
     pub fn hold_release(&self, id: &str, why: &str) -> Result<bool> {
         let _lock = self.lock_meta()?;
         if Self::embargo_path(id).is_err() {
@@ -2183,22 +1964,17 @@ impl Keychain {
         Ok(())
     }
 
-    /// The record with the release this identity staged applied, if there is
-    /// one.
     fn staged_release(&self, rec: &EmbargoRecord) -> Option<EmbargoRecord> {
         let raw = self.backend.read_opt(&Self::staged_path(&rec.id).ok()?).ok()??;
         let st: StagedRelease = serde_json::from_slice(&raw).ok()?;
         let mut r = rec.clone();
         r.released_at = Some(st.released_at);
+        r.state = None;
+        r.reason = None;
         Some(r)
     }
 
-    /// Release embargo `id` **in this repository only**: from now on this
-    /// repository treats it as released (checkouts, snapshots, `vl log`),
-    /// but the release is kept in device-local state (`.veil/local/releases/`,
-    /// which no sync reads) and reaches the synced record only when this
-    /// repository next pushes ([`Keychain::publish_staged_releases`]). Until then
-    /// [`Keychain::take_back_release`] undoes it completely (BUG-109).
+    /// Release embargo `id` **in this repository only**: from now on this repository treats it as released (checkouts, snapshots, `vl log`), but the release is kept in device-local state (`.veil/local/releases/`, which no sync reads) and reaches the synced record only when this repository next pushes ([`Keychain::publish_staged_releases`]). Until then [`Keychain::take_back_release`] undoes it completely (BUG-109).
     pub fn stage_release(&self, id: &str) -> Result<StageOutcome> {
         let _lock = self.lock_meta()?;
         if self.load_embargo(id)?.is_none() {
@@ -2238,9 +2014,7 @@ impl Keychain {
         Ok(out)
     }
 
-    /// Write every staged release into its (synced) record. Called before
-    /// anything leaves the repository: a push. From then on
-    /// the release cannot be taken back. Returns the published ids.
+    /// Write every staged release into its (synced) record. Called before anything leaves the repository: a push. From then on the release cannot be taken back. Returns the published ids.
     pub fn publish_staged_releases(&self) -> Result<Vec<String>> {
         let dir = VPath::new(STAGED_RELEASES)?;
         if !self.backend.exists(&dir)? {
@@ -2264,8 +2038,7 @@ impl Keychain {
         Ok(published)
     }
 
-    /// Undo a release of embargo `id` if it is only staged (never pushed or
-    /// exported). A published release cannot be taken back.
+    /// Undo a release of embargo `id` if it is only staged (never pushed or exported). A published release cannot be taken back.
     pub fn take_back_release(&self, id: &str) -> Result<TakeBack> {
         let _lock = self.lock_meta()?;
         Ok(match self.release_state(id) {
@@ -2281,10 +2054,7 @@ impl Keychain {
         })
     }
 
-    /// Merge an embargo record received from another repository. Returns a
-    /// warning when it was refused: a record whose fixed fields (scope,
-    /// deadline, creation) differ from the local one's is another embargo
-    /// under the same id. A release it carries is taken.
+    /// Merge an embargo record received from another repository. Returns a warning when it was refused: a record whose fixed fields (scope, deadline, creation) differ from the local one's is another embargo under the same id. A release it carries is taken.
     pub fn merge_embargo(&self, incoming: &EmbargoRecord) -> Result<Option<String>> {
         let _lock = self.lock_meta()?;
         let id = &incoming.id;
@@ -2293,7 +2063,12 @@ impl Keychain {
             return Ok(Some(format!("embargo record with invalid id or scope '{id}' rejected")));
         }
         let Some(mut local) = self.load_embargo(id)? else {
-            self.save_embargo(incoming)?;
+            let mut rec = incoming.clone();
+            if rec.released_at.is_some() {
+                rec.state = None;
+                rec.reason = None;
+            }
+            self.save_embargo(&rec)?;
             return Ok(None);
         };
         if local.body() != incoming.body() {
@@ -2317,11 +2092,8 @@ impl Keychain {
     }
 }
 
-/// Device-local directory of releases staged by this identity
-/// ([`Keychain::stage_release`]). `.veil/local/` is never synced.
 const STAGED_RELEASES: &str = ".veil/local/releases";
 
-/// A staged release: the time that publishing writes into the record.
 #[derive(Serialize, Deserialize)]
 struct StagedRelease {
     released_at: i64,
@@ -2331,8 +2103,7 @@ struct StagedRelease {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseState {
     Unreleased,
-    /// Released by this identity, not yet pushed or exported: `vl undo`
-    /// can still take it back.
+    /// Released by this identity, not yet pushed or exported: `vl undo` can still take it back.
     Staged,
     /// The record is released (published, or past its deadline).
     Released,
@@ -2351,8 +2122,7 @@ pub enum StageOutcome {
 pub enum TakeBack {
     /// The staged release was removed; the embargo is unreleased again.
     TakenBack,
-    /// The release is in the record (pushed, exported or received): it
-    /// cannot be taken back.
+    /// The release is in the record (pushed, exported or received): it cannot be taken back.
     Published,
     /// It was not released.
     NotReleased,
@@ -2391,8 +2161,6 @@ mod tests {
         assert!(!bobs.is_member("team"));
     }
 
-    /// Pinned: where `binding` sits in a signed grant body (ring format 3).
-    /// Grants without one keep the body they always had.
     #[test]
     fn grant_signing_body_with_and_without_a_binding() {
         let member = |binding: Option<&str>| MemberGrant {

@@ -1,6 +1,4 @@
-//! Tree utilities and [`TreeView`], a read-only `StorageBackend` over a
-//! snapshot tree. A `TreeView` is lazy: it only loads (and decrypts) the
-//! trees and blobs that are actually read.
+//! Tree utilities and [`TreeView`], a read-only `StorageBackend` over a snapshot tree. A `TreeView` is lazy: it only loads (and decrypts) the trees and blobs that are actually read.
 
 use std::sync::Arc;
 
@@ -34,16 +32,9 @@ pub fn lookup(store: &ObjectStore, root: &ObjectId, path: &VPath) -> Result<Opti
     unreachable!()
 }
 
-/// Files a reader by path asks for together (each at its own path).
 const PREFETCH_CHUNK: usize = 4096;
 
-/// In a thin clone, have the content of `files` (paths below `root`) that
-/// is not held, each asked for at its own path, a batch a request. A reader
-/// that walks a tree and then reads its files by id calls this first: the
-/// server decides by path, and the store keeps one place an object, so
-/// content refused at the path met first is fetched where it is readable
-/// (BUG-1506). What the server refuses stays unfetched, for the read to
-/// meet as hidden. Nothing happens in a full clone or while fetching is off.
+/// In a thin clone, have the content of `files` (paths below `root`) that is not held, each asked for at its own path, a batch a request. A reader that walks a tree and then reads its files by id calls this first: the server decides by path, and the store keeps one place an object, so content refused at the path met first is fetched where it is readable (BUG-1506). What the server refuses stays unfetched, for the read to meet as hidden. Nothing happens in a full clone or while fetching is off.
 pub fn prefetch_files<'a>(store: &ObjectStore, root: &ObjectId, files: impl IntoIterator<Item = (&'a VPath, &'a TreeEntry)>) -> Result<()> {
     if !store.may_fetch() {
         return Ok(());
@@ -63,9 +54,7 @@ pub fn prefetch_files<'a>(store: &ObjectStore, root: &ObjectId, files: impl Into
     }
 }
 
-/// [`prefetch_files`] for both sides of `changes` (from [`diff_trees`]
-/// between `from` and `to`): each old side at its path in `from`, each
-/// new side at its path in `to`.
+/// [`prefetch_files`] for both sides of `changes` (from [`diff_trees`] between `from` and `to`): each old side at its path in `from`, each new side at its path in `to`.
 pub fn prefetch_changes<'a>(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&ObjectId>, changes: impl IntoIterator<Item = &'a TreeChange> + Clone) -> Result<()> {
     if !store.may_fetch() {
         return Ok(());
@@ -79,8 +68,7 @@ pub fn prefetch_changes<'a>(store: &ObjectStore, from: Option<&ObjectId>, to: Op
     Ok(())
 }
 
-/// [`lookup`] for a reader about to read the entry's content: in a thin
-/// clone, content not held is asked for at `path` first (BUG-1506).
+/// [`lookup`] for a reader about to read the entry's content: in a thin clone, content not held is asked for at `path` first (BUG-1506).
 pub fn lookup_to_read(store: &ObjectStore, root: &ObjectId, path: &VPath) -> Result<Option<TreeEntry>> {
     let e = lookup(store, root, path)?;
     if let Some(e) = &e {
@@ -89,17 +77,10 @@ pub fn lookup_to_read(store: &ObjectStore, root: &ObjectId, path: &VPath) -> Res
     Ok(e)
 }
 
-/// Deepest directory nesting accepted from a remote (see
-/// `remote::Transfer`). Every walk in this module is iterative and copes
-/// with any depth; the bound protects the remaining recursive algorithms
-/// (merge, embargo normalisation, the builder) and keeps paths well below
-/// the host's `PATH_MAX`. Git's `core.maxTreeDepth` serves the same purpose.
+/// Deepest directory nesting accepted from a remote (see `remote::Transfer`). Every walk in this module is iterative and copes with any depth; the bound protects the remaining recursive algorithms (merge, embargo normalisation, the builder) and keeps paths well below the host's `PATH_MAX`. Git's `core.maxTreeDepth` serves the same purpose.
 pub const MAX_TREE_DEPTH: usize = 1024;
 
-/// All leaf entries below `root` (files and conflicts, and in format 5
-/// symlinks), in tree order (depth first, entries sorted by name within a
-/// directory). Callers that read content check the kind: a symlink's blob
-/// is not file content.
+/// All leaf entries below `root` (files and conflicts, and in format 5 symlinks), in tree order (depth first, entries sorted by name within a directory). Callers that read content check the kind: a symlink's blob is not file content.
 pub fn walk_files(store: &ObjectStore, root: &ObjectId) -> Result<Vec<(VPath, TreeEntry)>> {
     walk_files_in(store, root, None)
 }
@@ -107,9 +88,7 @@ pub fn walk_files(store: &ObjectStore, root: &ObjectId) -> Result<Vec<(VPath, Tr
 /// The leaf entries a walk found, and the folders it could not walk.
 pub type WalkHiding = (Vec<(VPath, TreeEntry)>, Vec<VPath>);
 
-/// [`walk_files`] for a reader: a folder whose tree the server refuses (a
-/// thin clone whose person lost access to it) is not walked, listed
-/// instead (BUG-1508), the root included.
+/// [`walk_files`] for a reader: a folder whose tree the server refuses (a thin clone whose person lost access to it) is not walked, listed instead (BUG-1508), the root included.
 pub fn walk_files_hiding(store: &ObjectStore, root: &ObjectId) -> Result<WalkHiding> {
     let mut hidden = Vec::new();
     let files = walk_files_in(store, root, Some(&mut hidden))?;
@@ -132,7 +111,6 @@ fn walk_files_in(store: &ObjectStore, root: &ObjectId, mut hidden: Option<&mut V
         }
     };
     let Some(top) = open(root, &VPath::root())? else { return Ok(out) };
-    // Explicit stack: tree depth is attacker-controlled.
     let mut stack: Vec<(VPath, Arc<Tree>, usize)> = vec![(VPath::root(), top, 0)];
     while let Some((dir, tree, i)) = stack.last_mut() {
         let Some(e) = tree.entries.get(*i) else {
@@ -170,12 +148,7 @@ impl TreeChange {
     }
 }
 
-/// Leaf-level differences between two trees (files, conflicts, and in
-/// format 5 symlinks). Identical subtrees are skipped
-/// by id without being loaded. For a writer: a folder whose tree the
-/// server refuses (a thin clone whose person lost access to it) is a clear
-/// refusal naming it ([`no_access`]), never "not present"; readers use
-/// [`diff_trees_hiding`].
+/// Leaf-level differences between two trees (files, conflicts, and in format 5 symlinks). Identical subtrees are skipped by id without being loaded. For a writer: a folder whose tree the server refuses (a thin clone whose person lost access to it) is a clear refusal naming it ([`no_access`]), never "not present"; readers use [`diff_trees_hiding`].
 pub fn diff_trees(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&ObjectId>) -> Result<Vec<TreeChange>> {
     let mut out = Vec::new();
     match diff_trees_in(store, from, to, &mut out, None) {
@@ -185,9 +158,7 @@ pub fn diff_trees(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&Obje
     }
 }
 
-/// A folder [`diff_trees_hiding`] did not compare: the server refused the
-/// tree of one side (`old` in `from`, `new` in `to`; the directory entries,
-/// whose names the person could already see).
+/// A folder [`diff_trees_hiding`] did not compare: the server refused the tree of one side (`old` in `from`, `new` in `to`; the directory entries, whose names the person could already see).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HiddenDir {
     pub path: VPath,
@@ -195,11 +166,7 @@ pub struct HiddenDir {
     pub new: Option<TreeEntry>,
 }
 
-/// [`diff_trees`] for a reader: a folder whose tree the server refuses is
-/// not compared, listed instead (BUG-1508); nothing inside it is read or
-/// shown. The root itself can be refused (a thin clone made before its
-/// person's access changed, whose root it never fetched): then it is the
-/// one hidden folder.
+/// [`diff_trees`] for a reader: a folder whose tree the server refuses is not compared, listed instead (BUG-1508); nothing inside it is read or shown. The root itself can be refused (a thin clone made before its person's access changed, whose root it never fetched): then it is the one hidden folder.
 pub fn diff_trees_hiding(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&ObjectId>) -> Result<(Vec<TreeChange>, Vec<HiddenDir>)> {
     let (mut out, mut hidden) = (Vec::new(), Vec::new());
     match diff_trees_in(store, from, to, &mut out, Some(&mut hidden)) {
@@ -209,26 +176,19 @@ pub fn diff_trees_hiding(store: &ObjectStore, from: Option<&ObjectId>, to: Optio
     }
 }
 
-/// Did the server refuse this tree to this thin clone? `Missing` while
-/// fetching is the server's own "nothing there for you" (its person lost
-/// access to that folder since its name was met); with fetching off, or in
-/// a full clone, `Missing` is a gap and stays an error.
+/// Did the server refuse this tree to this thin clone? `Missing` while fetching is the server's own "nothing there for you" (its person lost access to that folder since its name was met); with fetching off, or in a full clone, `Missing` is a gap and stays an error.
 pub fn refused_tree(store: &ObjectStore, err: &VeilError) -> bool {
     matches!(err, VeilError::Missing(_)) && store.may_fetch()
 }
 
-/// Is `e` what a view change makes a command fail with (a refusal, or a
-/// writer's [`no_access`])? Only such a failure is run again after the
-/// clone moved to its person's current view (BUG-1509).
+/// Is `e` what a view change makes a command fail with (a refusal, or a writer's [`no_access`])? Only such a failure is run again after the clone moved to its person's current view (BUG-1509).
 pub fn is_view_error(e: &VeilError) -> bool {
     e.is_unreadable() || matches!(e, VeilError::Policy(m) if m.contains(NO_ACCESS))
 }
 
 const NO_ACCESS: &str = "is a folder you no longer have access to";
 
-/// The refusal of a writer that needs the content of a folder whose tree
-/// the server refuses (BUG-1508): it names the folder, says why, and that
-/// nothing was changed.
+/// The refusal of a writer that needs the content of a folder whose tree the server refuses (BUG-1508): it names the folder, says why, and that nothing was changed.
 pub fn no_access(path: &VPath, why: &str) -> VeilError {
     let shown = if path.is_root() { "/".to_string() } else { format!("{path}/") };
     VeilError::Policy(format!(
@@ -280,17 +240,13 @@ fn load_dir(store: &ObjectStore, e: Option<&TreeEntry>) -> Result<Option<Arc<Tre
     }
 }
 
-/// One directory being compared: both sides, and a merge-join cursor into
-/// each (entries are sorted, see [`Tree::validate`]).
 struct DiffFrame {
     dir: VPath,
     a: Option<Arc<Tree>>,
     b: Option<Arc<Tree>>,
     ia: usize,
     ib: usize,
-    /// File change for the entry whose directory side is being walked on
-    /// top of this frame; emitted once that walk is done, so the output
-    /// order matches a depth-first recursion.
+    /// File change for the entry whose directory side is being walked on top of this frame; emitted once that walk is done, so the output order matches a depth-first recursion.
     pending: Option<TreeChange>,
 }
 
@@ -305,7 +261,6 @@ fn diff_dir(
     out: &mut Vec<TreeChange>,
     mut hidden: Option<&mut Vec<HiddenDir>>,
 ) -> std::result::Result<(), Hit> {
-    // Explicit stack: tree depth is attacker-controlled.
     let mut stack = vec![DiffFrame {
         dir: VPath::root(),
         a,
@@ -339,7 +294,6 @@ fn diff_dir(
         let path = f.dir.join(name);
         let (da, db) = match (load_dir(store, ea.as_ref()), load_dir(store, eb.as_ref())) {
             (Ok(da), Ok(db)) => (da, db),
-            // A folder the server refuses: neither side of it is walked.
             (Err(e), _) | (_, Err(e)) if refused_tree(store, &e) => {
                 let Some(h) = hidden.as_deref_mut() else { return Err(Hit::Refused(path)) };
                 let dir = |e: &Option<TreeEntry>| e.clone().filter(|e| e.kind == EntryKind::Dir);
@@ -348,7 +302,6 @@ fn diff_dir(
             }
             (Err(e), _) | (_, Err(e)) => return Err(Hit::Error(e)),
         };
-        // Every leaf: files, conflicts, and (format 5) symlinks.
         let fa = ea.filter(|e| e.kind != EntryKind::Dir);
         let fb = eb.filter(|e| e.kind != EntryKind::Dir);
         let file_change = (fa.is_some() || fb.is_some()).then(|| TreeChange {
@@ -393,9 +346,7 @@ impl TreeView {
         lookup(&self.store, &self.root, path)
     }
 
-    /// What entry `e` is materialised as: a conflict with a symlink side
-    /// (format 5) as its shown side, as it is
-    /// ([`crate::conflict::shown_side`]); anything else as itself.
+    /// What entry `e` is materialised as: a conflict with a symlink side (format 5) as its shown side, as it is ([`crate::conflict::shown_side`]); anything else as itself.
     pub(crate) fn shown(&self, e: TreeEntry) -> TreeEntry {
         if e.kind != EntryKind::Conflict {
             return e;
@@ -427,7 +378,6 @@ impl StorageBackend for TreeView {
     fn read(&self, path: &VPath) -> Result<Vec<u8>> {
         match self.entry(path)?.map(|e| self.shown(e)) {
             Some(e) if e.kind.is_file_like() => crate::conflict::read_file_like(&self.store, &e),
-            // A link is never read through, as on disk.
             Some(e) if e.kind == EntryKind::Symlink => Err(VeilError::NotFound(path.to_string())),
             Some(_) => Err(VeilError::InvalidPath(format!("{path} is a directory"))),
             None => Err(VeilError::NotFound(path.to_string())),
@@ -472,8 +422,7 @@ impl StorageBackend for TreeView {
                 .tree(&e.id)?
                 .entries
                 .iter()
-                // unreadable entries are invisible in a materialised view
-                .filter(|c| self.store.entry_readable(&self.shown((*c).clone())))
+                .filter(|c| self.store.entry_shown(&self.shown((*c).clone())))
                 .map(|c| DirEntry {
                     name: c.name.clone(),
                     kind: self.node_kind(c),
@@ -485,12 +434,10 @@ impl StorageBackend for TreeView {
     }
 
     fn metadata(&self, path: &VPath) -> Result<Option<Metadata>> {
-        // Immutable content is identified by `known_id`, not by stamps.
         let Some(e) = self.entry(path)?.map(|e| self.shown(e)) else { return Ok(None) };
         Ok(Some(match e.kind {
             EntryKind::Dir => Metadata::unstamped(NodeKind::Dir, 0, false),
             EntryKind::File => Metadata::unstamped(NodeKind::File, e.size, e.executable),
-            // What a reader of the view gets is the materialised conflict.
             EntryKind::Conflict => {
                 let m = crate::conflict::materialize_entry(&self.store, &e, crate::conflict::Audience::Reader)?;
                 Metadata::unstamped(NodeKind::File, m.content.len() as u64, m.executable)

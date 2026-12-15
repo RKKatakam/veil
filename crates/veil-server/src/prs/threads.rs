@@ -1,17 +1,4 @@
 //! Threads anchored to lines across revisions (`docs/HUB.md` §7.3).
-//!
-//! * An anchor names, on one revision, a change of the stack (by change
-//!   id), a file that change changed, a side (`old`: the change's parent,
-//!   `new`: the change), lines `start..=end` (1-based), and the BLAKE3 hash
-//!   of those lines (`context`).
-//! * **On each new revision** an open anchor moves to the same change id's
-//!   new snapshot: as it is when the file on that side is the same object;
-//!   otherwise through the diff of the two versions (lines inside a changed
-//!   block do not map), and only if the hash of the lines it lands on is
-//!   still `context`. Otherwise the thread is **outdated** (shown, with no
-//!   position, from then on).
-//! * Anchors name only change ids, paths the change changed and line
-//!   numbers: everything a viewer of the PR may read, never a snapshot id.
 
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +49,6 @@ fn context_of(lines: &[&str]) -> String {
     hex::encode(&h.finalize().as_bytes()[..16])
 }
 
-/// The text a side of a change holds at `path`, if it is text.
 fn side_text(cx: &Cx, c: &StackChange, side: &str, path: &str) -> Result<Option<(veil_core::ObjectId, String)>> {
     let snap = if side == "old" { c.parent_id() } else { c.snapshot_id() };
     let tree = cx.src.snapshot(&snap)?.tree;
@@ -70,13 +56,11 @@ fn side_text(cx: &Cx, c: &StackChange, side: &str, path: &str) -> Result<Option<
     Ok(text_of(cx, &e)?.map(|t| (e.id, t)))
 }
 
-/// Check an anchor a viewer of the PR asked for, on revision `revision`
-/// whose stack is `stack`.
+/// Check an anchor a viewer of the PR asked for, on revision `revision` whose stack is `stack`.
 pub fn anchor(cx: &Cx, revision: u32, stack: &[StackChange], a: &AnchorRequest) -> Result<Anchor> {
     let bad = |m: &str| Error::bad_request(m.to_string());
     let c = match &a.change {
         Some(id) => stack.iter().find(|c| c.change == *id).ok_or_else(|| bad("no such change in this revision of the PR"))?,
-        // The top change that changed the file.
         None => {
             let mut found = None;
             for c in stack.iter().rev() {
@@ -115,15 +99,9 @@ pub fn anchor(cx: &Cx, revision: u32, stack: &[StackChange], a: &AnchorRequest) 
     })
 }
 
-/// The most bytes of file text one new revision reads to carry its
-/// threads (both sides of each file, once): past it, the remaining files'
-/// threads are outdated, in a fixed order (BUG-1255).
+/// The most bytes of file text one new revision reads to carry its threads (both sides of each file, once): past it, the remaining files' threads are outdated, in a fixed order (BUG-1255).
 pub const CARRY_BUDGET: u64 = 64 << 20;
 
-/// One file side's two versions, as carrying needs them (BUG-1258): the
-/// diff's block positions only, and the new text with where each line
-/// starts. About 4 bytes a line beside the text; one file is held at a
-/// time.
 struct Versions {
     same: bool,
     blocks: Vec<(usize, usize, usize, usize)>,
@@ -132,7 +110,6 @@ struct Versions {
 }
 
 impl Versions {
-    /// New lines `s..=e` (0-based), with their line breaks.
     fn lines(&self, s: usize, e: usize) -> Vec<&str> {
         (s..=e)
             .map(|i| {
@@ -144,12 +121,7 @@ impl Versions {
     }
 }
 
-/// Where each anchor (thread id, anchor, its place now on stack `old`) is
-/// on the next revision's stack `new` (numbered `revision`); `None`:
-/// outdated. Each (change, side, path) is read and diffed once (BUG-1255),
-/// one at a time (BUG-1258), within [`CARRY_BUDGET`] bytes read, in the
-/// order of each file's first thread; the deadline is checked between
-/// files.
+/// Where each anchor (thread id, anchor, its place now on stack `old`) is on the next revision's stack `new` (numbered `revision`); `None`: outdated. Each (change, side, path) is read and diffed once (BUG-1255), one at a time (BUG-1258), within [`CARRY_BUDGET`] bytes read, in the order of each file's first thread; the deadline is checked between files.
 pub fn carry_all(
     cx: &Cx,
     anchors: Vec<(String, Anchor, At)>,
@@ -186,13 +158,10 @@ pub fn carry_all(
             };
             out.push((tid, at));
         }
-        // `v` (this file's text and positions) is dropped here.
     }
     Ok(out)
 }
 
-/// The two versions of a file side, within `budget`; `None` if either is
-/// absent or not text, or the budget is spent.
 fn versions(cx: &Cx, oc: &StackChange, nc: &StackChange, side: &str, path: &str, budget: &mut u64) -> Result<Option<Versions>> {
     let side_entry = |c: &StackChange| -> Result<Option<veil_core::object::TreeEntry>> {
         let snap = if side == "old" { c.parent_id() } else { c.snapshot_id() };
@@ -218,8 +187,6 @@ fn versions(cx: &Cx, oc: &StackChange, nc: &StackChange, side: &str, path: &str,
     Ok(Some(Versions { same: false, blocks, text: nt, starts }))
 }
 
-/// 0-based old line `l` through `blocks`, if it is not inside a changed
-/// block.
 fn map_line(blocks: &[(usize, usize, usize, usize)], l: usize) -> Option<usize> {
     let mut delta: isize = 0;
     for &(old_at, old_len, new_at, new_len) in blocks {
@@ -234,8 +201,6 @@ fn map_line(blocks: &[(usize, usize, usize, usize)], l: usize) -> Option<usize> 
     Some((l as isize + delta) as usize)
 }
 
-/// Anchor `a` at `now` through `v`, if its lines map whole and still hash
-/// to its context.
 fn moved(v: &Versions, a: &Anchor, now: At, revision: u32) -> Option<At> {
     let (s, e) = (now.start as usize - 1, now.end as usize - 1);
     let (ns, ne) = (map_line(&v.blocks, s)?, map_line(&v.blocks, e)?);
@@ -260,21 +225,17 @@ mod tests {
     #[test]
     fn lines_map_through_edits() {
         let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
-        // Two lines inserted at the top: everything moves down by two.
         let new = format!("x\ny\n{old}");
         for l in 0..12 {
             assert_eq!(mapped(old, &new, l), Some(l + 2));
         }
-        // A line changed in the middle: it does not map; the rest does.
         let new = old.replace("f\n", "F\n");
         assert_eq!(mapped(old, &new, 5), None);
         assert_eq!(mapped(old, &new, 4), Some(4));
         assert_eq!(mapped(old, &new, 6), Some(6));
-        // Lines deleted above: moved up.
         let new = old.replacen("a\nb\nc\n", "", 1);
         assert_eq!(mapped(old, &new, 10), Some(7));
         assert_eq!(mapped(old, &new, 1), None);
-        // Inserted below: unchanged.
         let new = format!("{old}m\n");
         assert_eq!(mapped(old, &new, 3), Some(3));
     }

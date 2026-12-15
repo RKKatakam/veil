@@ -1,43 +1,4 @@
-//! Fetch on demand for a thin clone (milestone S3, `docs/HUB.md` §13.21;
-//! the client design of `docs/design/scale/6-partial-clone.md` as amended by
-//! `docs/design/server/phase-2-thin-clients.md` §4.2).
-//!
-//! A thin clone (repository format [`crate::repo::PARTIAL_FORMAT`], the
-//! `partial` marker in `repo.json`) holds the snapshots it has fetched and
-//! the objects it has read. Everything else is on the Veil server.
-//!
-//! **Two areas.** The main store (`.veil/objects/`) holds what this
-//! repository created and every snapshot it fetched; it is never evicted.
-//! The cache store (`.veil/cache/`, an [`ObjectStore`] of its own) holds the
-//! trees and files fetched from the server, and is the only area ever
-//! evicted ([`ObjectStore::trim_cache`]). Local writes never go to the
-//! cache: [`ObjectStore::put_raw`] always writes the main store.
-//!
-//! **The read path.** When neither area holds an object:
-//! 1. its *location* is looked up: the snapshot and path where this process
-//!    met it, recorded when the tree naming it was decoded (the locator).
-//!    The server checks every request against that path in the person's
-//!    projection of that snapshot, so the client never asks for anything
-//!    it did not meet in a tree the server gave it;
-//! 2. the [`Promisor`] asks the server. What arrives is checked against its
-//!    BLAKE3 id, decoded, checked storable, then written to the cache;
-//! 3. the server's answer "no such object there that you can see" is
-//!    [`VeilError::Missing`] (a real redaction). A server that cannot be
-//!    reached, or a command with no connection to it, is
-//!    [`VeilError::Unavailable`], which no caller takes for a redaction
-//!    (threat 1 of the partial-clone design).
-//!
-//! **Snapshots are never fetched by the read path.** The history index
-//! computes a snapshot's generation from all its ancestors, so a snapshot
-//! fetched on a miss would make the first graph query fetch the whole
-//! history, one request at a time. A snapshot this clone does not hold is
-//! beyond its *boundary*: the read is `Missing`, as for every snapshot a
-//! replica lacks, and the id is recorded ([`ObjectStore::take_boundary_hits`]).
-//! The graph queries whose answer can depend on what lies beyond
-//! (`Repo::is_ancestor`, `merge_bases`, `common_ancestor`, `vl log`) run
-//! through [`crate::repo::Exact::run`], which fetches the next page of history
-//! from the server when a walk reached the boundary and runs the query
-//! again.
+//! Fetch on demand for a thin clone (milestone S3, `docs/HUB.md` §13.21; the client design of `docs/design/scale/6-partial-clone.md` as amended by `docs/design/server/phase-2-thin-clients.md` §4.2).
 
 use std::{
     cell::Cell,
@@ -60,111 +21,56 @@ use crate::{
 /// Where the cache store lives.
 pub const CACHE_DIR: &str = ".veil/cache";
 
-/// Snapshots per page of history a graph query fetches when it reaches
-/// the boundary.
+/// Snapshots per page of history a graph query fetches when it reaches the boundary.
 pub const HISTORY_PAGE: usize = 2_000;
 
-/// Objects per request when a checkout fetches ahead, and about the most
-/// bytes (by the sizes tree entries carry).
 const PREFETCH_BATCH: usize = 1_000;
 const PREFETCH_BYTES: u64 = 8 << 20;
 
-/// Most places and parents the locator holds together (BUG-1149). Measured
-/// with a counting allocator (`core_security` `thin_locator_memory`): about
-/// 70 MiB held and 100 MiB at the peak of a rehash, whatever the entries per
-/// tree. Every tree met is recorded (a location is the chain of trees
-/// above an object); a file is not when the main store's packs hold it
-/// (never evicted, BUG-1147). Past the bound, objects met later have no
-/// location, and reading one that is not held fails with
-/// [`VeilError::Unavailable`], never as hidden.
+/// Most places and parents the locator holds together (BUG-1149). Measured with a counting allocator (`core_security` `thin_locator_memory`): about 70 MiB held and 100 MiB at the peak of a rehash, whatever the entries per tree. Every tree met is recorded (a location is the chain of trees above an object); a file is not when the main store's packs hold it (never evicted, BUG-1147). Past the bound, objects met later have no location, and reading one that is not held fails with [`VeilError::Unavailable`], never as hidden.
 pub(crate) const LOCATOR_CAP: usize = 1_500_000;
 
-/// Nearest ancestors on the server an object met under a local commit is
-/// asked for under.
 const SERVER_ANCESTORS: usize = 8;
 
-/// Entry index of a root tree (its parent is a snapshot).
 const ROOT: u32 = u32::MAX;
-/// Entry index of a conflict's term (its parent is the conflict object,
-/// and the term is served at the conflict's path).
 const TERM: u32 = u32::MAX - 1;
 
-/// One object to fetch: its id, and where the client met it (a snapshot as
-/// the person sees it, and the path in that snapshot's tree).
+/// One object to fetch: its id, and where the client met it (a snapshot as the person sees it, and the path in that snapshot's tree).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub id: ObjectId,
     pub snapshot: ObjectId,
     pub path: String,
-    /// The same place as a chain of tree ids (S6, the Veil daemon): from
-    /// the snapshot's root tree down to the tree (or conflict) naming `id`,
-    /// empty for the root tree itself (`hub::grant::Chains`). `None` where
-    /// the place was not met in trees (an ancestor's or a tip's path).
+    /// The same place as a chain of tree ids (S6, the Veil daemon): from the snapshot's root tree down to the tree (or conflict) naming `id`, empty for the root tree itself (`hub::grant::Chains`). `None` where the place was not met in trees (an ancestor's or a tip's path).
     pub chain: Option<Vec<ObjectId>>,
 }
 
-/// The connection of a thin clone to its server (`vl` implements it over
-/// S1's `fetch` and `history` routes).
+/// The connection of a thin clone to its server (`vl` implements it over S1's `fetch` and `history` routes).
 pub trait Promisor: Send + Sync {
-    /// The objects of `wants`, in order: `Some(bytes)` as received (the
-    /// store checks them), `None` where the server answers that it has no
-    /// such object at that place that this person may see. An error
-    /// ([`VeilError::Unavailable`]) when the server cannot be reached.
     fn fetch(&self, wants: &[Located]) -> Result<Vec<Option<Vec<u8>>>>;
 
-    /// One page of this person's projected history: `tips` and their
-    /// ancestors, newest first, at most `limit` snapshots (and every tip).
-    /// Tips the server has no snapshot of for this person are left out.
     fn history(&self, tips: &[ObjectId], limit: usize) -> Result<Vec<(ObjectId, Vec<u8>)>>;
 
-    /// Snapshots known to be on the server: the remote's tips as last
-    /// pulled. An object met only under a snapshot of this repository's own
-    /// (a local commit) is asked for at the same path under these.
     fn server_tips(&self) -> Vec<ObjectId>;
 
-    /// The snapshots of this person's history whose id, or change id,
-    /// starts with `prefix` (S3 cycle 3: names held history cannot decide),
-    /// as the server's branches reach it, and the snapshots `from` (this
-    /// clone's own refs on the server, BUG-1319). `None`: the server cannot
-    /// answer (older than protocol revision 5).
     fn resolve(&self, _prefix: &str, _from: &[ObjectId]) -> Result<Option<crate::hub::wire::Resolved>> {
         Ok(None)
     }
 
-    /// The generations of `snapshots` in this person's history, as the
-    /// server's viewer graph computes them (the history index's own
-    /// arithmetic), each `None` where its history has no such snapshot.
-    /// `None`: the server cannot answer (older than protocol revision 6).
     fn generations(&self, _snapshots: &[ObjectId]) -> Result<Option<Vec<Option<u64>>>> {
         Ok(None)
     }
 
-    /// A query route (`/v1/projects/{p}/q/{route}`, S16, `docs/HUB.md`
-    /// §13.34): its JSON answer (`Ok(Ok(v))`), the server's API error code
-    /// and message (`Ok(Err((code, message)))`), or `Unavailable` when the
-    /// server cannot be reached or keeps answering `warming` / `deadline`.
     fn query(&self, _route: &str, _params: &[(&str, String)]) -> Result<std::result::Result<serde_json::Value, (String, String)>> {
         Err(VeilError::Unavailable("this promisor does not serve queries".into()))
     }
 
-    /// Fetch `wants` on demand from the server (`POST …/fetch`) without
-    /// paging history (`POST …/history`).
     fn fetch_objects(&self, wants: &[Located]) -> Result<Vec<Option<Vec<u8>>>> {
         self.fetch(wants)
     }
 }
 
-/// The location of every object met in a decoded tree, compactly (16 bytes
-/// a place): the first 8 bytes of the object's id → the parent (a tree, a
-/// snapshot for a root tree, a conflict for its terms) and the entry's index
-/// in it. Ids are BLAKE3 hashes, so 8 bytes tell them apart; a collision is
-/// harmless: `ObjectStore::locate` checks that the parent names the object
-/// there, and treats a mismatch as no place.
-///
-/// One place an object (the first met, or the one a reader by path set,
-/// [`ObjectStore::place_along`]): a reader that knows an entry's path asks
-/// at that path itself (`prefetch_diff`, `read_at`), never through here
-/// (BUG-1460, BUG-1462, BUG-1463).
+/// The location of every object met in a decoded tree, compactly (16 bytes a place): the first 8 bytes of the object's id → the parent (a tree, a snapshot for a root tree, a conflict for its terms) and the entry's index in it. Ids are BLAKE3 hashes, so 8 bytes tell them apart; a collision is harmless: `ObjectStore::locate` checks that the parent names the object there, and treats a mismatch as no place.
 #[derive(Default)]
 pub(crate) struct Locator {
     parents: Vec<ObjectId>,
@@ -199,7 +105,6 @@ impl Locator {
         self.at.insert(key, place);
     }
 
-    /// Make `(parent, index)` `child`'s place (a reader by path).
     fn place(&mut self, child: ObjectId, parent: ObjectId, index: u32) {
         let key = short_key(&child);
         if !self.at.contains_key(&key) && self.full() {
@@ -218,8 +123,7 @@ impl Locator {
     }
 }
 
-/// A locator filled to its bound with `per_tree` entries a tree, for the
-/// memory test (`core_security` `thin_locator_memory`).
+/// A locator filled to its bound with `per_tree` entries a tree, for the memory test (`core_security` `thin_locator_memory`).
 #[doc(hidden)]
 pub struct LocatorProbe(#[allow(dead_code)] Locator);
 
@@ -258,16 +162,11 @@ pub(crate) struct Partial {
     no_fetch: AtomicUsize,
     /// Bytes in the cache area, once measured.
     bytes: Mutex<Option<u64>>,
-    /// Snapshots whose trees are pinned: each workspace's working copy
-    /// (set by the repository from its view).
+    /// Snapshots whose trees are pinned: each workspace's working copy (set by the repository from its view).
     anchors: RwLock<Vec<ObjectId>>,
-    /// The view's heads and tags, and the remotes' tips: the server-side
-    /// bases of the snapshots only this clone holds have their *trees*
-    /// pinned, so that gc and fsck can always tell a gap of the server's
-    /// from lost work (BUG-1148).
+    /// The view's heads and tags, and the remotes' tips: the server-side bases of the snapshots only this clone holds have their *trees* pinned, so that gc and fsck can always tell a gap of the server's from lost work (BUG-1148).
     local: RwLock<(Vec<ObjectId>, Vec<ObjectId>)>,
-    /// Snapshots found to be on the server (memo of `on_server`), and
-    /// whether that set is whole for the snapshots held now.
+    /// Snapshots found to be on the server (memo of `on_server`), and whether that set is whole for the snapshots held now.
     server: Mutex<HashSet<ObjectId>>,
     server_walked: std::sync::atomic::AtomicBool,
     /// Objects fetched on demand by this process.
@@ -276,21 +175,15 @@ pub(crate) struct Partial {
     in_flight: AtomicU64,
     /// Snapshots the server has no page of history for (no further asks).
     refused: Mutex<HashSet<ObjectId>>,
-    /// The id the server's history gives each snapshot asked for: its
-    /// projection in the person's current view (BUG-1509).
+    /// The id the server's history gives each snapshot asked for: its projection in the person's current view (BUG-1509).
     projections: Mutex<HashMap<ObjectId, ObjectId>>,
-    /// The server named a snapshot of this clone under another id: the
-    /// person's view changed since the clone met it (BUG-1509).
+    /// The server named a snapshot of this clone under another id: the person's view changed since the clone met it (BUG-1509).
     view_changed: std::sync::atomic::AtomicBool,
-    /// Parents of the held snapshots this process decoded that the main
-    /// store did not hold then: history *below* what the clone holds, which
-    /// a page may always bring (BUG-1319). Any other snapshot read is a
-    /// name ([`crate::Repo::deepen`]).
+    /// Parents of the held snapshots this process decoded that the main store did not hold then: history *below* what the clone holds, which a page may always bring (BUG-1319). Any other snapshot read is a name ([`crate::Repo::deepen`]).
     below: Mutex<HashSet<ObjectId>>,
 }
 
 thread_local! {
-    /// Per-thread "never fetch" (the anchor walk of an eviction).
     static NO_FETCH: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -315,16 +208,13 @@ pub struct Trim {
     pub full: bool,
 }
 
-/// One file of the cache area.
 enum Unit {
     Loose(ObjectId),
     Pack(String),
 }
 
 impl ObjectStore {
-    /// Make this (main) store a thin clone's: objects it lacks are read
-    /// from the cache store at `cache_root`, then fetched through the
-    /// promisor once one is attached ([`ObjectStore::set_promisor`]).
+    /// Make this (main) store a thin clone's: objects it lacks are read from the cache store at `cache_root`, then fetched through the promisor once one is attached ([`ObjectStore::set_promisor`]).
     pub fn set_partial(&self, cache_root: VPath, limit: u64) {
         let cache = Arc::new(ObjectStore::new(self.backend().clone(), cache_root, self.keys.clone()));
         cache.set_format(self.format());
@@ -359,8 +249,7 @@ impl ObjectStore {
         self.partial.get().map(|p| &p.cache)
     }
 
-    /// Attach the connection to the server. Without one, a read that needs
-    /// the server fails with [`VeilError::Unavailable`].
+    /// Attach the connection to the server. Without one, a read that needs the server fails with [`VeilError::Unavailable`].
     pub fn set_promisor(&self, promisor: Arc<dyn Promisor>) {
         if let Some(p) = self.partial.get() {
             *p.promisor.write().unwrap_or_else(|e| e.into_inner()) = Some(promisor);
@@ -388,14 +277,7 @@ impl ObjectStore {
         self.partial.get().map_or(0, |p| p.fetched.load(Ordering::Relaxed))
     }
 
-    /// Run `f` with fetching off on this thread: its reads of what neither
-    /// area holds are `Missing` (gc and maintenance, for which an unfetched
-    /// object is on the server, never local work; a look at what the clone
-    /// holds). **This thread only** (BUG-1366): another thread reading the
-    /// same store meanwhile fetches as ever, and never takes a file the
-    /// server serves for hidden. Every caller reads the store on the thread
-    /// that called it (gc's packing threads only encode what they are
-    /// handed).
+    /// Run `f` with fetching off on this thread: its reads of what neither area holds are `Missing` (gc and maintenance, for which an unfetched object is on the server, never local work; a look at what the clone holds). **This thread only** (BUG-1366): another thread reading the same store meanwhile fetches as ever, and never takes a file the server serves for hidden. Every caller reads the store on the thread that called it (gc's packing threads only encode what they are handed).
     pub fn without_fetching<R>(&self, f: impl FnOnce() -> R) -> R {
         NO_FETCH.with(|c| c.set(c.get() + 1));
         struct Undo;
@@ -408,8 +290,7 @@ impl ObjectStore {
         f()
     }
 
-    /// Never fetch from this store, on any thread: only for a store no one
-    /// else reads (`fsck`'s own, opened for the check).
+    /// Never fetch from this store, on any thread: only for a store no one else reads (`fsck`'s own, opened for the check).
     pub fn never_fetch(&self) {
         if let Some(p) = self.partial.get() {
             p.no_fetch.fetch_add(1, Ordering::SeqCst);
@@ -420,21 +301,17 @@ impl ObjectStore {
         p.no_fetch.load(Ordering::SeqCst) == 0 && NO_FETCH.with(|c| c.get() == 0)
     }
 
-    /// Is fetching allowed on this thread (neither inside [`Self::without_fetching`]
-    /// nor after [`Self::never_fetch`])? Unlike [`Self::may_fetch`], this is
-    /// `true` on full clones as well unless fetching was turned off.
+    /// Is fetching allowed on this thread (neither inside [`Self::without_fetching`] nor after [`Self::never_fetch`])? Unlike [`Self::may_fetch`], this is `true` on full clones as well unless fetching was turned off.
     pub fn fetching_enabled(&self) -> bool {
         NO_FETCH.with(|c| c.get() == 0) && self.partial.get().is_none_or(|p| p.no_fetch.load(Ordering::SeqCst) == 0)
     }
 
-    /// May a read of this thin clone's store fetch now (not in gc, fsck,
-    /// maintenance or an eviction's walk)? `false` for any other store.
+    /// May a read of this thin clone's store fetch now (not in gc, fsck, maintenance or an eviction's walk)? `false` for any other store.
     pub fn may_fetch(&self) -> bool {
         self.partial.get().is_some_and(|p| self.fetching(p))
     }
 
-    /// Has the server said it has no history for snapshot `id` (so a read
-    /// of it is not asked again)? Records the answer with `refused`.
+    /// Has the server said it has no history for snapshot `id` (so a read of it is not asked again)? Records the answer with `refused`.
     pub(crate) fn history_refused(&self, id: &ObjectId, refused: bool) -> bool {
         let Some(p) = self.partial.get() else { return false };
         let mut r = p.refused.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,8 +321,7 @@ impl ObjectStore {
         r.contains(id)
     }
 
-    /// A held snapshot was decoded: its parents the main store lacks are
-    /// below what the clone holds.
+    /// A held snapshot was decoded: its parents the main store lacks are below what the clone holds.
     pub(crate) fn note_held_snapshot(&self, s: &crate::object::Snapshot) {
         let Some(p) = self.partial.get() else { return };
         let lacking: Vec<ObjectId> = s.parents.iter().filter(|x| !self.has_main(x)).copied().collect();
@@ -454,8 +330,7 @@ impl ObjectStore {
         }
     }
 
-    /// Is `id` a parent of a held snapshot (history below what the clone
-    /// holds, [`ObjectStore::note_held_snapshot`])?
+    /// Is `id` a parent of a held snapshot (history below what the clone holds, [`ObjectStore::note_held_snapshot`])?
     pub(crate) fn is_below_held(&self, id: &ObjectId) -> bool {
         self.partial.get().is_some_and(|p| p.below.lock().unwrap_or_else(|e| e.into_inner()).contains(id))
     }
@@ -467,8 +342,7 @@ impl ObjectStore {
         }
     }
 
-    /// The snapshots reads missed since the last call: the boundary a graph
-    /// walk reached ([`crate::repo::Exact::run`]).
+    /// The snapshots reads missed since the last call: the boundary a graph walk reached ([`crate::repo::Exact::run`]).
     pub fn take_boundary_hits(&self) -> Vec<ObjectId> {
         let Some(p) = self.partial.get() else { return Vec::new() };
         let mut h = p.hits.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,8 +358,7 @@ impl ObjectStore {
         }
     }
 
-    /// The view's heads and tags (`heads`) and the remotes' tips
-    /// (`server`), for the trees eviction pins (BUG-1148).
+    /// The view's heads and tags (`heads`) and the remotes' tips (`server`), for the trees eviction pins (BUG-1148).
     pub fn set_local_heads(&self, heads: Vec<ObjectId>, server: Vec<ObjectId>) {
         if let Some(p) = self.partial.get() {
             let changed = p.local.read().unwrap_or_else(|e| e.into_inner()).1 != server;
@@ -496,8 +369,7 @@ impl ObjectStore {
         }
     }
 
-    /// The heads, working copies and tags of every operation's view (gc's
-    /// roots; read here, at an eviction, which is rare).
+    /// The heads, working copies and tags of every operation's view (gc's roots; read here, at an eviction, which is rare).
     pub(crate) fn op_log_heads(&self) -> Vec<ObjectId> {
         let ops = crate::oplog::OpStore::new(self.backend().clone());
         ops.set_format(self.format());
@@ -514,8 +386,6 @@ impl ObjectStore {
         out
     }
 
-    /// The snapshots on the server that this clone's own snapshots (those
-    /// `heads` reach outside `server`'s history) build on.
     fn server_bases(&self, heads: &[ObjectId], server: &HashSet<ObjectId>) -> Vec<ObjectId> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -547,11 +417,7 @@ impl ObjectStore {
         match obj {
             Object::Tree(t) => {
                 for (i, e) in t.entries.iter().enumerate() {
-                    // A file the main store's packs hold (never evicted)
-                    // needs no place; one in the cache may be evicted and
-                    // read again (BUG-1147); a tree always needs one (it is
-                    // on the way to what is below it).
-                    if e.kind != EntryKind::Dir && self.in_loaded_packs(&e.id) {
+                    if !matches!(e.kind, EntryKind::Dir | EntryKind::Conflict) && self.in_loaded_packs(&e.id) {
                         continue;
                     }
                     l.note(e.id, *id, i as u32);
@@ -567,8 +433,6 @@ impl ObjectStore {
         }
     }
 
-    /// Where `id` was met: a snapshot, the path in its tree, and the chain
-    /// of trees from its root ([`Located::chain`]).
     fn locate(&self, p: &Partial, id: &ObjectId) -> Result<Option<(ObjectId, String, Vec<ObjectId>)>> {
         let first = p.locator.lock().unwrap_or_else(|e| e.into_inner()).get(id);
         match first {
@@ -577,8 +441,6 @@ impl ObjectStore {
         }
     }
 
-    /// The `(snapshot, path, chain)` of `id` met at `first`: up through its
-    /// parents' first places.
     fn climb(&self, p: &Partial, id: ObjectId, first: (ObjectId, u32)) -> Result<Option<(ObjectId, String, Vec<ObjectId>)>> {
         let mut names: Vec<String> = Vec::new();
         let mut chain: Vec<ObjectId> = Vec::new();
@@ -592,8 +454,6 @@ impl ObjectStore {
             let Some((parent, index)) = found else { return Ok(None) };
             match index {
                 ROOT => {
-                    // The snapshot names this root tree (an 8-byte key may
-                    // name another object).
                     if self.snapshot(&parent).map_or(true, |s| s.tree != cur) {
                         return Ok(None);
                     }
@@ -609,9 +469,6 @@ impl ObjectStore {
                     cur = parent
                 }
                 i => {
-                    // The parent tree was decoded here; it may have been
-                    // evicted since, and is fetched again from its own
-                    // location.
                     let t = self.tree_object(&parent)?;
                     let Some(e) = t.entries.get(i as usize).filter(|e| e.id == cur) else { return Ok(None) };
                     names.push(e.name.clone());
@@ -623,19 +480,14 @@ impl ObjectStore {
         Ok(None)
     }
 
-    /// Is snapshot `s` on the server: one of its tips as last pulled, or
-    /// an ancestor of one that this clone holds?
     fn on_server(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> bool {
         self.tips_reach(p, promisor, s) || self.server_knows(p, promisor, s)
     }
 
-    /// Do the remotes' tips (as the view has them) reach `s`, through what
-    /// this clone holds? No request.
     fn tips_reach(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> bool {
         if p.server.lock().unwrap_or_else(|e| e.into_inner()).contains(s) {
             return true;
         }
-        // Walked since the last snapshots arrived: the set is whole.
         if p.server_walked.load(Ordering::SeqCst) {
             return false;
         }
@@ -651,41 +503,17 @@ impl ObjectStore {
                 stack.extend(snap.parents.iter().copied());
             }
         }
-        // The walk read only snapshots this clone holds: no boundary hits
-        // for the queries that are running.
         let _ = self.take_boundary_hits_of(&seen);
         p.server.lock().unwrap_or_else(|e| e.into_inner()).extend(seen);
         p.server_walked.store(true, Ordering::SeqCst);
         found
     }
 
-    /// Does the server know snapshot `s` for this person, whatever the view
-    /// this clone met it in? The tips reach only the current view's history:
-    /// after an access change (and a pull), snapshots of the view before it
-    /// are reached by no tip, yet the server resolves them through the real
-    /// snapshot and answers for them, so an empty answer under one is its
-    /// refusal there, never "the server has no copy" (BUG-1530). Its history
-    /// answers for a snapshot it knows; nothing for a commit only this clone
-    /// holds. One request a snapshot, remembered for the process.
     fn server_knows(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> bool {
-        // (Remembered with the projection; never in the tips' set, which
-        // holds only what the tips reach.)
-        match self.projection_in(p, promisor, s) {
-            Ok(Some(_)) => true,
-            // Not reached: not known, and the read that asked says so.
-            _ => false,
-        }
+        matches!(self.projection_in(p, promisor, s), Ok(Some(_)))
     }
 
-    /// The id of snapshot `s` in its person's current view, as the server's
-    /// history gives it (the server resolves a snapshot of an older view
-    /// through the real one and projects that for the view the person has
-    /// now): `s` itself when the view is the one the clone met it in,
-    /// another id when the person's access changed since (BUG-1509), `None`
-    /// for a snapshot the server does not know (a commit only this clone
-    /// holds). The projection is kept (it is the person's to read). One
-    /// request a snapshot, remembered for the process. `None` in a full
-    /// clone.
+    /// The id of snapshot `s` in its person's current view, as the server's history gives it (the server resolves a snapshot of an older view through the real one and projects that for the view the person has now): `s` itself when the view is the one the clone met it in, another id when the person's access changed since (BUG-1509), `None` for a snapshot the server does not know (a commit only this clone holds). The projection is kept (it is the person's to read). One request a snapshot, remembered for the process. `None` in a full clone.
     pub fn current_projection(&self, s: &ObjectId) -> Result<Option<ObjectId>> {
         let Some(p) = self.partial.get() else { return Ok(None) };
         let Some(promisor) = self.promisor() else {
@@ -715,8 +543,7 @@ impl ObjectStore {
         Ok(Some(id))
     }
 
-    /// The server gave snapshot `asked` as `got` (a page of its history):
-    /// another id is a view change (BUG-1509).
+    /// The server gave snapshot `asked` as `got` (a page of its history): another id is a view change (BUG-1509).
     pub(crate) fn note_projection(&self, asked: ObjectId, got: ObjectId) {
         let Some(p) = self.partial.get() else { return };
         p.projections.lock().unwrap_or_else(|e| e.into_inner()).insert(asked, got);
@@ -725,17 +552,12 @@ impl ObjectStore {
         }
     }
 
-    /// Did the server name a snapshot of this clone under another id in
-    /// this process: has its person's view changed since (BUG-1509)?
+    /// Did the server name a snapshot of this clone under another id in this process: has its person's view changed since (BUG-1509)?
     pub fn view_changed(&self) -> bool {
         self.partial.get().is_some_and(|p| p.view_changed.load(Ordering::SeqCst))
     }
 
-    /// Is `s` on the server (not a commit only this clone holds)? Always
-    /// `false` in a full clone.
-    /// "Could not ask" is never "not the server's" (BUG-1564): a request
-    /// that fails is an error, and the move it decides stops with nothing
-    /// changed. `false` in a full clone.
+    /// Is `s` on the server (not a commit only this clone holds)? Always `false` in a full clone. "Could not ask" is never "not the server's" (BUG-1564): a request that fails is an error, and the move it decides stops with nothing changed. `false` in a full clone.
     pub fn is_servers(&self, s: &ObjectId) -> Result<bool> {
         let Some(p) = self.partial.get() else { return Ok(false) };
         let Some(promisor) = self.promisor() else {
@@ -747,9 +569,106 @@ impl ObjectStore {
         Ok(self.projection_in(p, &*promisor, s)?.is_some())
     }
 
-    /// The snapshots `tips` reach through what this clone holds (no request,
-    /// nothing fetched): the server's current tips' history, which needs no
-    /// question about its view (BUG-1565).
+    /// Batched version of [`ObjectStore::is_servers`]: returns the subset of `ids` on the server using
+    /// batched `generations` RPCs instead of one `/history` request per local snapshot.
+    pub fn filter_servers(&self, ids: &[ObjectId]) -> Result<HashSet<ObjectId>> {
+        let mut out = HashSet::new();
+        let Some(p) = self.partial.get() else { return Ok(out) };
+        let Some(promisor) = self.promisor() else {
+            return Err(VeilError::Unavailable("this thin clone has no connection to its server".into()));
+        };
+        let mut ask = Vec::new();
+        let mut seen = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            if self.tips_reach(p, &*promisor, id) {
+                out.insert(*id);
+                continue;
+            }
+            if p.projections.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+                out.insert(*id);
+                continue;
+            }
+            if p.refused.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+                continue;
+            }
+            ask.push(*id);
+        }
+        let mut unanswered: Vec<ObjectId> = Vec::new();
+        for chunk in ask.chunks(crate::hub::wire::MAX_GENERATIONS) {
+            match promisor.generations(chunk)? {
+                Some(gens) => {
+                    if gens.len() != chunk.len() {
+                        return Err(VeilError::Unavailable("the server answered other generations than asked".into()));
+                    }
+                    for (id, g) in chunk.iter().zip(gens) {
+                        if g.is_some() {
+                            self.note_projection(*id, *id);
+                            out.insert(*id);
+                        } else {
+                            unanswered.push(*id);
+                        }
+                    }
+                }
+                None => {
+                    unanswered.extend_from_slice(chunk);
+                }
+            }
+        }
+        if !unanswered.is_empty() {
+            // Evaluate unanswered snapshots parents-first so any local commit whose parent is
+            // already known refused (not on server) is pruned without an extra `/history` RPC.
+            let unanswered_set: HashSet<ObjectId> = unanswered.iter().copied().collect();
+            let mut ordered: Vec<ObjectId> = Vec::with_capacity(unanswered.len());
+            let mut visited: HashSet<ObjectId> = HashSet::with_capacity(unanswered.len());
+            let mut parents_of: HashMap<ObjectId, (Vec<ObjectId>, bool)> = HashMap::with_capacity(unanswered.len());
+            for &root in &unanswered {
+                if visited.contains(&root) {
+                    continue;
+                }
+                let mut stack: Vec<(ObjectId, bool)> = vec![(root, false)];
+                while let Some((cur, expanded)) = stack.pop() {
+                    if expanded {
+                        ordered.push(cur);
+                        continue;
+                    }
+                    if !visited.insert(cur) {
+                        continue;
+                    }
+                    stack.push((cur, true));
+                    if let Ok(s) = self.without_fetching(|| self.snapshot(&cur)) {
+                        for &par in &s.parents {
+                            if unanswered_set.contains(&par) && !visited.contains(&par) {
+                                stack.push((par, false));
+                            }
+                        }
+                        parents_of.insert(cur, (s.parents.clone(), s.embargo.is_some()));
+                    }
+                }
+            }
+            for id in ordered {
+                let has_refused_parent = parents_of.get(&id).is_some_and(|(pars, is_embargo)| {
+                    if *is_embargo {
+                        return false;
+                    }
+                    let refused = p.refused.lock().unwrap_or_else(|e| e.into_inner());
+                    pars.iter().any(|par| refused.contains(par))
+                });
+                if has_refused_parent {
+                    p.refused.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+                    continue;
+                }
+                if self.projection_in(p, &*promisor, &id)?.is_some() {
+                    out.insert(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The snapshots `tips` reach through what this clone holds (no request, nothing fetched): the server's current tips' history, which needs no question about its view (BUG-1565).
     pub fn reached_by(&self, tips: &[ObjectId]) -> HashSet<ObjectId> {
         self.without_fetching(|| {
             let mut seen = HashSet::new();
@@ -766,9 +685,6 @@ impl ObjectStore {
         })
     }
 
-    /// The server refused something met under `snapshot`: in a clone whose
-    /// ids are its person's, only a view change does that, so its
-    /// projection is asked for (BUG-1509). Best effort.
     fn refusal_under(&self, p: &Partial, promisor: &dyn Promisor, snapshot: &ObjectId) {
         let at = match self.on_server(p, promisor, snapshot) {
             true => Some(*snapshot),
@@ -779,9 +695,6 @@ impl ObjectStore {
         }
     }
 
-    /// The remotes' tips as the view has them now (every view change sets
-    /// them: a pull in a long-lived process is seen at once), else the
-    /// promisor's.
     fn server_tips_now(&self, p: &Partial, promisor: &dyn Promisor) -> Vec<ObjectId> {
         let tips = p.local.read().unwrap_or_else(|e| e.into_inner()).1.clone();
         match tips.is_empty() {
@@ -794,11 +707,10 @@ impl ObjectStore {
     pub fn forget_server_walk(&self) {
         if let Some(p) = self.partial.get() {
             p.server_walked.store(false, Ordering::SeqCst);
+            p.refused.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 
-    /// The nearest ancestors of local snapshot `s` (this clone's own
-    /// commits) that are on the server, from what this clone holds.
     fn server_ancestors(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> Vec<ObjectId> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -833,23 +745,12 @@ impl ObjectStore {
         before - h.len()
     }
 
-    /// A read neither area of a thin clone's store could answer.
-    /// `snapshot`: the reader asked for a snapshot.
-    ///
-    /// **Where `Missing` comes from** (BUG-1142): only (1) the server's own
-    /// answer that it has nothing at the object's place that this person may
-    /// see, under a snapshot that is on the server, and (2) a snapshot this
-    /// clone does not hold (its boundary, recorded for [`crate::repo::Exact::run`];
-    /// [`crate::repo::Exact::snapshot`] fetches history there). A tree or file
-    /// whose place this process does not know is `Unavailable`.
+    /// A read neither area of a thin clone's store could answer. `snapshot`: the reader asked for a snapshot.
     pub(crate) fn read_partial(&self, id: &ObjectId, snapshot: bool) -> Result<Vec<u8>> {
         let p = self.partial.get().expect("a thin clone's store");
         match p.cache.read_raw(id) {
             Ok(raw) => return Ok(raw),
             Err(VeilError::Missing(_)) => {}
-            // A damaged cached copy (a torn write, a flipped byte) is
-            // dropped and fetched again: the cache holds only what the
-            // server has.
             Err(VeilError::Corrupt(..)) => {
                 let _ = p.cache.backend().remove_file(&p.cache.loose_path(id));
             }
@@ -861,11 +762,9 @@ impl ObjectStore {
         let wanted_snapshot = snapshot;
         let Some((snapshot, path, chain)) = self.locate(p, id)? else {
             if wanted_snapshot {
-                // A snapshot beyond the boundary: recorded for `Repo::exact`.
                 p.hits.lock().unwrap_or_else(|e| e.into_inner()).insert(*id);
                 return Err(VeilError::Missing(*id));
             }
-            // Never hidden for want of a place: the server may well serve it.
             return Err(VeilError::Unavailable(
                 "an object this thin clone has not fetched, met where this command did not record its place; run the command again"
                     .into(),
@@ -878,15 +777,8 @@ impl ObjectStore {
             )));
         };
         let mut got = promisor.fetch(&[Located { id: *id, snapshot, path: path.clone(), chain: Some(chain) }])?.pop().flatten();
-        // Refused at a place on the server whose own tree (as this clone
-        // holds it) names this very object there: the server's "not yours"
-        // for it, as much as under a snapshot on the server (milestone S8:
-        // access removed while a workspace on a local change was mounted).
         let mut refused_there = false;
         if got.is_none() && !self.on_server(p, &*promisor, &snapshot) {
-            // Met under a snapshot the server does not have (a local
-            // commit): ask at the same path under its nearest ancestors on
-            // the server (BUG-1144), then under the server's tips.
             let mut places = self.server_ancestors(p, &*promisor, &snapshot);
             for t in self.server_tips_now(p, &*promisor) {
                 if !places.contains(&t) {
@@ -903,8 +795,6 @@ impl ObjectStore {
         }
         let Some(raw) = got else {
             if refused_there || self.on_server(p, &*promisor, &snapshot) {
-                // The server's own answer: nothing there that this person
-                // may see.
                 self.refusal_under(p, &*promisor, &snapshot);
                 return Err(VeilError::Missing(*id));
             }
@@ -917,9 +807,6 @@ impl ObjectStore {
         Ok(raw)
     }
 
-    /// The chain of trees from snapshot `snap`'s root to the tree naming
-    /// `id` at `path` ([`Located::chain`]), as far as this clone holds its
-    /// trees (nothing is fetched to tell); `None` if they do not name it.
     fn chain_held(&self, snap: &ObjectId, path: &str, id: &ObjectId) -> Option<Vec<ObjectId>> {
         self.without_fetching(|| {
             let s = self.snapshot(snap).ok()?;
@@ -936,8 +823,6 @@ impl ObjectStore {
             if cur == *id {
                 return Some(chain);
             }
-            // A conflict's term, served at the conflict's path: the chain
-            // ends with the conflict object.
             let c = self.conflict(&cur).ok()?;
             c.referenced_ids().contains(id).then(|| {
                 chain.push(cur);
@@ -946,8 +831,6 @@ impl ObjectStore {
         })
     }
 
-    /// Does snapshot `snap`'s tree name `id` at `path`, as far as this clone
-    /// holds its trees (nothing is fetched to tell)?
     fn names_held(&self, snap: &ObjectId, path: &str, id: &ObjectId) -> bool {
         self.without_fetching(|| {
             let Ok(s) = self.snapshot(snap) else { return false };
@@ -959,11 +842,7 @@ impl ObjectStore {
         })
     }
 
-    /// Before a thin clone's working copy moves from tree `from` to `to`:
-    /// fetch what the move reads (the trees and files that differ, by
-    /// path, a level at a time, in batches), so that a server that cannot
-    /// be reached fails the move before it writes anything, even its
-    /// journal (threat 12). Nothing for any other store.
+    /// Before a thin clone's working copy moves from tree `from` to `to`: fetch what the move reads (the trees and files that differ, by path, a level at a time, in batches), so that a server that cannot be reached fails the move before it writes anything, even its journal (threat 12). Nothing for any other store.
     pub fn prefetch_diff(&self, from: Option<&ObjectId>, to: &ObjectId) -> Result<()> {
         let Some(p) = self.partial.get() else { return Ok(()) };
         if !self.fetching(p) {
@@ -973,10 +852,7 @@ impl ObjectStore {
         self.prefetch_diff_from(p, from, to, at, &|_| false)
     }
 
-    /// [`ObjectStore::prefetch_diff`] for a move of a working copy that
-    /// `materialised` describes: what it never wrote (a `--only` clone's,
-    /// [`crate::checkout::Materialised::left_out`]) is never fetched, as
-    /// the checkout never writes it (BUG-1945).
+    /// [`ObjectStore::prefetch_diff`] for a move of a working copy that `materialised` describes: what it never wrote (a `--only` clone's, [`crate::checkout::Materialised::left_out`]) is never fetched, as the checkout never writes it (BUG-1945).
     pub fn prefetch_move(&self, from: Option<&ObjectId>, to: &ObjectId, materialised: &crate::checkout::Materialised) -> Result<()> {
         let Some(p) = self.partial.get() else { return Ok(()) };
         if !self.fetching(p) {
@@ -987,9 +863,7 @@ impl ObjectStore {
         self.prefetch_diff_from(p, from, to, at, &hidden)
     }
 
-    /// [`ObjectStore::prefetch_diff`] of `to`, the folder at `path` below
-    /// `root` (a snapshot's tree): asked for at that path, wherever the
-    /// locator met the same folder first (a sparse sandbox's `--only`).
+    /// [`ObjectStore::prefetch_diff`] of `to`, the folder at `path` below `root` (a snapshot's tree): asked for at that path, wherever the locator met the same folder first (a sparse sandbox's `--only`).
     pub fn prefetch_diff_below(&self, from: Option<&ObjectId>, to: &ObjectId, root: &ObjectId, path: &VPath) -> Result<()> {
         let Some(p) = self.partial.get() else { return Ok(()) };
         if !self.fetching(p) {
@@ -1001,11 +875,6 @@ impl ObjectStore {
         self.prefetch_diff_from(p, from, to, at, &|_| false)
     }
 
-    /// The walk knows every entry's path below `to`'s place `at`: each
-    /// object is asked for at its own paths, never at the place the locator
-    /// met it first (BUG-1460, BUG-1462, BUG-1463). Without a place for
-    /// `to`, by id, through the locator.
-    /// Nothing at a path `skip` names is fetched.
     fn prefetch_diff_from(
         &self,
         p: &Partial,
@@ -1026,13 +895,13 @@ impl ObjectStore {
             ensure(level.iter().map(|(_, t, path)| (*t, 0, path.clone())).collect())?;
             let mut next = Vec::new();
             let mut files = Vec::new();
+            let mut conflicts = Vec::new();
             for (f, t, path) in level {
                 if Some(t) == f {
                     continue;
                 }
                 let tt = match self.tree_object(&t) {
                     Ok(tt) => tt,
-                    // Not there for this person: the checkout leaves it out.
                     Err(VeilError::Missing(_)) => continue,
                     Err(e) => return Err(e),
                 };
@@ -1047,17 +916,24 @@ impl ObjectStore {
                     }
                     match e.kind {
                         EntryKind::Dir => next.push((old.filter(|o| o.kind == EntryKind::Dir).map(|o| o.id), e.id, join(&path, &e.name))),
+                        EntryKind::Conflict => {
+                            files.push((e.id, e.size, join(&path, &e.name)));
+                            conflicts.push(e.id);
+                        }
                         _ => files.push((e.id, e.size, join(&path, &e.name))),
                     }
                 }
             }
-            ensure(files.clone())?;
-            // A conflict's terms are read too.
+            ensure(files)?;
             let mut terms = Vec::new();
-            for (id, _, _) in files {
-                if let Ok(Object::Conflict(c)) = self.get(&id) {
-                    terms.extend(c.referenced_ids().into_iter().map(|t| (t, 0)));
-                }
+            if !conflicts.is_empty() {
+                self.without_fetching(|| {
+                    for id in conflicts {
+                        if let Ok(Object::Conflict(c)) = self.get(&id) {
+                            terms.extend(c.referenced_ids().into_iter().map(|t| (t, 0)));
+                        }
+                    }
+                });
             }
             self.ensure_held(p, terms)?;
             level = next;
@@ -1065,11 +941,6 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Fetch `items` (`(id, size, path)`, all under `snapshot`) that neither
-    /// area holds, each at its own path: the same object at several paths
-    /// is asked for at the first of them, and, refused there, at the next,
-    /// round after round, in batches. One refused at every path is left for
-    /// its reader, who finds it hidden.
     fn ensure_at_paths(&self, p: &Partial, snapshot: ObjectId, items: Vec<(ObjectId, u64, String)>) -> Result<()> {
         let _ = (self.ensure_packs(), p.cache.ensure_packs());
         let mut by_id: Vec<(ObjectId, u64, Vec<String>)> = Vec::new();
@@ -1110,19 +981,11 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Can this reader materialise entry `e`? As
-    /// [`ObjectStore::entry_readable`], except that in a thin clone a folder,
-    /// or a file not labelled secret, that is not fetched yet counts as
-    /// shown, without fetching it to decide: the tree is the server's
-    /// projection for this person, and the object decides when something
-    /// reads it (a secret this reader cannot open is refused then). A file
-    /// labelled secret is decided by its object, as everywhere. Mounts,
-    /// sparse sandboxes and the builder's carrying of what a working copy
-    /// does not show use this one rule (milestone S8).
+    /// Can this reader materialise entry `e`? As [`ObjectStore::entry_readable`], except that in a thin clone a folder, or a file not labelled secret, that is not fetched yet counts as shown, without fetching it to decide: the tree is the server's projection for this person, and the object decides when something reads it (a secret this reader cannot open is refused then). A file labelled secret is decided by its object, as everywhere. Mounts, sparse sandboxes and the builder's carrying of what a working copy does not show use this one rule (milestone S8).
     pub fn entry_shown(&self, e: &crate::object::TreeEntry) -> bool {
         if self.is_partial() && !self.has(&e.id) {
             match e.kind {
-                EntryKind::Dir => return true,
+                EntryKind::Dir | EntryKind::Conflict => return true,
                 EntryKind::File | EntryKind::Symlink if e.visibility.key_scope().is_none() => return true,
                 _ => {}
             }
@@ -1130,13 +993,7 @@ impl ObjectStore {
         self.entry_readable(e)
     }
 
-    /// Read what is at `path` below `root` (a tree of this clone) at that
-    /// place: record each tree on the way, and the entry at its end, at
-    /// this path, replacing where they were met first. The same object
-    /// can be at several paths (an empty `__init__.py`, a copied folder),
-    /// and the server decides by path: one refused at the place it was met
-    /// first is asked for where it is read (BUG-1367). Trees on the way are
-    /// read as held (nothing is fetched to tell).
+    /// Read what is at `path` below `root` (a tree of this clone) at that place: record each tree on the way, and the entry at its end, at this path, replacing where they were met first. The same object can be at several paths (an empty `__init__.py`, a copied folder), and the server decides by path: one refused at the place it was met first is asked for where it is read (BUG-1367). Trees on the way are read as held (nothing is fetched to tell).
     pub fn place_along(&self, root: &ObjectId, path: &VPath) {
         let Some(p) = self.partial.get() else { return };
         let mut tree = *root;
@@ -1151,11 +1008,7 @@ impl ObjectStore {
         }
     }
 
-    /// Fetch the entries at `paths` below `root` (a tree of this clone)
-    /// that neither area holds, in batches, each asked for at its own path
-    /// (a mounted workspace's folder, when one of its files is first read;
-    /// a sparse sandbox's paths). One the server refuses there is left for
-    /// its reader, who finds it hidden. Nothing for any other store.
+    /// Fetch the entries at `paths` below `root` (a tree of this clone) that neither area holds, in batches, each asked for at its own path (a mounted workspace's folder, when one of its files is first read; a sparse sandbox's paths). One the server refuses there is left for its reader, who finds it hidden. Nothing for any other store.
     pub fn prefetch_at(&self, root: &ObjectId, paths: &[(VPath, ObjectId, u64)]) -> Result<()> {
         let Some(p) = self.partial.get() else { return Ok(()) };
         if !self.fetching(p) {
@@ -1175,10 +1028,6 @@ impl ObjectStore {
         }
     }
 
-    /// `id` asked for at `(snapshot, path)` only: under the snapshot, or, if
-    /// it is a local change, at the same path under its nearest ancestors
-    /// on the server (BUG-1144). The object, or whether the server refused
-    /// it there.
     fn fetch_here(&self, p: &Partial, promisor: &dyn Promisor, id: &ObjectId, snapshot: ObjectId, path: &str) -> Result<(Option<Vec<u8>>, bool)> {
         let mut got = promisor.fetch(&[Located { id: *id, snapshot, path: path.to_string(), chain: self.chain_held(&snapshot, path, id) }])?.pop().flatten();
         let mut refused = got.is_none() && self.on_server(p, promisor, &snapshot);
@@ -1197,11 +1046,7 @@ impl ObjectStore {
         Ok((got, refused))
     }
 
-    /// The object at `path` below `root` (a tree of this clone): held, as
-    /// it is (content already on this machine reads at every path naming
-    /// it, BUG-1464); else asked of the server at that place and nowhere
-    /// else (the mount's read: the server decides by path, BUG-1460). The
-    /// server's refusal there is `Missing`; no answer is `Unavailable`.
+    /// The object at `path` below `root` (a tree of this clone): held, as it is (content already on this machine reads at every path naming it, BUG-1464); else asked of the server at that place and nowhere else (the mount's read: the server decides by path, BUG-1460). The server's refusal there is `Missing`; no answer is `Unavailable`.
     pub fn read_at(&self, id: &ObjectId, root: &ObjectId, path: &VPath) -> Result<Vec<u8>> {
         let Some(p) = self.partial.get() else { return self.read_raw(id) };
         if self.has(id) {
@@ -1233,10 +1078,6 @@ impl ObjectStore {
         }
     }
 
-    /// Fetch those of `ids` neither area holds, in batches of their
-    /// locations; one the server refuses is left for its reader (who finds
-    /// it hidden), one without a location is read the ordinary way.
-    /// `ids` with the sizes tree entries give them (0 where unknown).
     fn ensure_held(&self, p: &Partial, ids: Vec<(ObjectId, u64)>) -> Result<()> {
         let _ = (self.ensure_packs(), p.cache.ensure_packs());
         let missing: Vec<(ObjectId, u64)> = ids
@@ -1255,15 +1096,11 @@ impl ObjectStore {
         for (id, size) in missing {
             match self.locate(p, &id)? {
                 Some((snapshot, path, chain)) => wants.push((Located { id, snapshot, path, chain: Some(chain) }, size)),
-                // Read the ordinary way: `Unavailable` (never hidden).
                 None => {
                     self.read_raw(&id)?;
                 }
             }
         }
-        // Asked again the ordinary way (under a local commit's other
-        // ancestors and the server's tips), then `Missing` (hidden) or
-        // `Unavailable`.
         for w in self.fetch_batches(p, &*promisor, wants)? {
             match self.read_raw(&w.id) {
                 Ok(_) | Err(VeilError::Missing(_)) => {}
@@ -1273,11 +1110,6 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Fetch `wants` (each at its place, with the size its tree entry
-    /// gives) in batches: what the server refused there. A place under a
-    /// local change (a workspace's own `@`) is asked for under its nearest
-    /// ancestor on the server whose held tree names the same object there:
-    /// the server answers the batch at once instead of refusing it.
     fn fetch_batches(&self, p: &Partial, promisor: &dyn Promisor, wants: Vec<(Located, u64)>) -> Result<Vec<Located>> {
         let mut on_server: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
         let mut wants: Vec<(Located, u64)> = wants
@@ -1288,8 +1120,6 @@ impl ObjectStore {
                     false => self.server_ancestors(p, promisor, &w.snapshot),
                 });
                 let snapshot = ancestors.iter().copied().find(|a| *a == w.snapshot || self.names_held(a, &w.path, &w.id)).unwrap_or(w.snapshot);
-                // The chain the Veil daemon checks (S6), from the snapshot
-                // asked under, as this clone holds its trees.
                 let chain = match (&w.chain, snapshot == w.snapshot) {
                     (Some(c), true) => Some(c.clone()),
                     _ => self.chain_held(&snapshot, &w.path, &w.id),
@@ -1298,27 +1128,29 @@ impl ObjectStore {
             })
             .collect();
         wants.sort_by_key(|(w, _)| w.snapshot);
-        // Batches of at most PREFETCH_BATCH objects and about
-        // PREFETCH_BYTES (BUG-1145: a batch is held in memory and counted
-        // in the bound until its pack is on disk).
         let mut batches: Vec<(Vec<Located>, u64)> = Vec::new();
         for (w, size) in wants {
             match batches.last_mut() {
-                Some((b, bytes)) if b.len() < PREFETCH_BATCH && (b.is_empty() || *bytes + size <= PREFETCH_BYTES) => {
+                Some((b, bytes)) if b.len() < PREFETCH_BATCH && (b.is_empty() || bytes.saturating_add(size) <= PREFETCH_BYTES) => {
                     b.push(w);
-                    *bytes += size;
+                    *bytes = bytes.saturating_add(size);
                 }
                 _ => batches.push((vec![w], size)),
             }
         }
         let mut refused = Vec::new();
         for (batch, bytes) in batches {
-            // Room first: a batch that cannot fit fails before it is asked.
             self.room_for(p, bytes)?;
             let flight = InFlight { p, bytes: AtomicU64::new(0) };
-            // One pack per batch (one barrier), not a durable file each.
             let mut incoming = crate::remote::Incoming::new(&p.cache);
             let answers = promisor.fetch(&batch)?;
+            if answers.len() != batch.len() {
+                return Err(VeilError::Unavailable(format!(
+                    "the server answered {} of {} fetched objects",
+                    answers.len(),
+                    batch.len()
+                )));
+            }
             for (w, got) in batch.into_iter().zip(answers) {
                 match got {
                     Some(raw) => {
@@ -1338,9 +1170,6 @@ impl ObjectStore {
         Ok(refused)
     }
 
-    /// Check an object fetched from the server and write it to the cache:
-    /// its BLAKE3 id, a canonical decoding, storable in this format, and
-    /// room under the cache's bound.
     fn keep_fetched(&self, p: &Partial, id: &ObjectId, raw: &[u8]) -> Result<()> {
         self.check_object(id, raw)?;
         self.charge(p, raw.len() as u64, false)?;
@@ -1348,7 +1177,6 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// The checks of [`ObjectStore::keep_fetched`].
     fn check_object(&self, id: &ObjectId, raw: &[u8]) -> Result<()> {
         if ObjectId::hash(raw) != *id {
             return Err(VeilError::Corrupt(id.hex(), "the server sent an object that does not match its id".into()));
@@ -1360,24 +1188,19 @@ impl ObjectStore {
         self.check_storable(raw)
     }
 
-    /// Make room for `need` more bytes in the cache, evicting if needed:
-    /// what is on disk, what batches hold in flight, and `need` together
-    /// stay under the bound. Fails cleanly when what is left is all pinned
-    /// (threat 11: never an eviction loop).
     fn room_for(&self, p: &Partial, need: u64) -> Result<()> {
         let limit = p.limit.load(Ordering::Relaxed);
         let flying = p.in_flight.load(Ordering::SeqCst);
-        if self.cache_bytes(p)? + flying + need > limit {
-            let t = self.trim_cache_to(p, need + flying)?;
-            if t.after + flying + need > limit {
-                return Err(cache_full(limit, t.after + flying));
+        let needed = need.saturating_add(flying);
+        if self.cache_bytes(p)?.saturating_add(needed) > limit {
+            let t = self.trim_cache_to(p, needed)?;
+            if t.after.saturating_add(needed) > limit {
+                return Err(cache_full(limit, t.after.saturating_add(flying)));
             }
         }
         Ok(())
     }
 
-    /// [`ObjectStore::room_for`] `need` bytes, and count them: on disk now,
-    /// or (`batch`) in flight until the batch's pack lands.
     fn charge(&self, p: &Partial, need: u64, batch: bool) -> Result<()> {
         self.room_for(p, need)?;
         match batch {
@@ -1409,8 +1232,6 @@ impl ObjectStore {
         }
     }
 
-    /// The cache area's files: what they hold, their size and modification
-    /// stamp.
     fn cache_files(&self, p: &Partial) -> Result<Vec<(Unit, u64, i64)>> {
         let c = &p.cache;
         let mut out = Vec::new();
@@ -1440,22 +1261,20 @@ impl ObjectStore {
         Ok(out)
     }
 
-    /// Every object the working copies pin: the trees of each workspace's
-    /// working-copy snapshot and of the project directory's checkout record
-    /// (and the target of an unfinished move), as far as either area holds
-    /// them. Nothing is fetched.
     fn pinned(&self, p: &Partial) -> Result<HashSet<ObjectId>> {
         let mut roots: Vec<ObjectId> = p.anchors.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut extra_trees: Vec<ObjectId> = Vec::new();
         if let Some(st) = crate::working_copy::CheckoutState::load(&**self.backend())? {
             roots.push(st.snapshot);
             roots.extend(st.pending.map(|x| x.snapshot));
+            extra_trees.extend(st.materialised.tree_refs());
         }
-        self.without_fetching(|| self.pinned_from(p, roots))
+        self.without_fetching(|| self.pinned_from(p, roots, extra_trees))
     }
 
-    fn pinned_from(&self, p: &Partial, roots: Vec<ObjectId>) -> Result<HashSet<ObjectId>> {
+    fn pinned_from(&self, p: &Partial, roots: Vec<ObjectId>, extra_trees: Vec<ObjectId>) -> Result<HashSet<ObjectId>> {
         let mut out = HashSet::new();
-        let mut stack = Vec::new();
+        let mut stack = extra_trees;
         for r in roots {
             if let Ok(s) = self.snapshot(&r) {
                 stack.push(s.tree);
@@ -1485,12 +1304,7 @@ impl ObjectStore {
                 }
             }
         }
-        // The trees (not the files) of the server-side bases of this
-        // clone's own snapshots (BUG-1148).
         let (mut heads, tips) = p.local.read().unwrap_or_else(|e| e.into_inner()).clone();
-        // gc's roots are every operation the op log keeps, not the view
-        // alone: a local commit's earlier version on an old server tip, a
-        // working copy an operation remembers (BUG-1264).
         heads.extend(self.op_log_heads());
         if !heads.is_empty() {
             let server = self.server_history(&tips);
@@ -1510,17 +1324,12 @@ impl ObjectStore {
                 trees.extend(tree.entries.iter().filter(|e| e.kind == EntryKind::Dir).map(|e| e.id));
             }
         }
-        // Only the anchors' own snapshots were read as snapshots.
         let roots: HashSet<ObjectId> = p.anchors.read().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
         self.take_boundary_hits_of(&roots);
         Ok(out)
     }
 
-    /// Evict the cache down to 80 % of its bound (least recently written
-    /// first). Never evicted: anything in the main store, and what the
-    /// working copies pin. A pack holding pinned objects is rewritten with
-    /// them first, then removed (write, then switch, then delete: a reader
-    /// whose pack vanished finds the objects again, or fetches them).
+    /// Evict the cache down to 80 % of its bound (least recently written first). Never evicted: anything in the main store, and what the working copies pin. A pack holding pinned objects is rewritten with them first, then removed (write, then switch, then delete: a reader whose pack vanished finds the objects again, or fetches them).
     pub fn trim_cache(&self) -> Result<Trim> {
         let Some(p) = self.partial.get() else { return Ok(Trim::default()) };
         self.trim_cache_to(p, 0)
@@ -1579,8 +1388,6 @@ impl ObjectStore {
                         }
                         incoming.finish()?;
                     }
-                    // Index first (readers find a pack by it); another
-                    // process may have removed either already.
                     for f in [crate::pack::index_file(&dir, &name), crate::pack::pack_file(&dir, &name)] {
                         match c.backend().remove_file(&f) {
                             Ok(()) => {}
@@ -1630,9 +1437,7 @@ impl ObjectStore {
     }
 }
 
-/// The tips of remote `remote` in `remote_tags` (`<remote>/<branch>`): what
-/// a thin clone takes for its server's (its own remote's, never another's:
-/// BUG-1265).
+/// The tips of remote `remote` in `remote_tags` (`<remote>/<branch>`): what a thin clone takes for its server's (its own remote's, never another's: BUG-1265).
 pub fn own_tips<'a>(remote_tags: &'a std::collections::BTreeMap<String, ObjectId>, remote: &'a str) -> impl Iterator<Item = ObjectId> + 'a {
     remote_tags
         .iter()
@@ -1652,9 +1457,7 @@ pub enum Gap {
 }
 
 impl ObjectStore {
-    /// The snapshots on the server as this clone holds them: those
-    /// reachable from `tips` (the remote's tips), and the parents beyond its
-    /// boundary that they name. Never fetches.
+    /// The snapshots on the server as this clone holds them: those reachable from `tips` (the remote's tips), and the parents beyond its boundary that they name. Never fetches.
     pub fn server_history(&self, tips: &[ObjectId]) -> HashSet<ObjectId> {
         let mut seen = HashSet::new();
         let mut stack = tips.to_vec();
@@ -1670,11 +1473,7 @@ impl ObjectStore {
         seen
     }
 
-    /// fsck and gc in a thin clone (BUG-1143): object `id`, missing at
-    /// `path` of snapshot `snap`'s tree. It is the server's when `snap` is
-    /// in `server` (its history), or when a parent, through this clone's own
-    /// snapshots down to one in `server`, names the same object at the same
-    /// path. It is lost when no parent does. Reads only what is held.
+    /// fsck and gc in a thin clone (BUG-1143): object `id`, missing at `path` of snapshot `snap`'s tree. It is the server's when `snap` is in `server` (its history), or when a parent, through this clone's own snapshots down to one in `server`, names the same object at the same path. It is lost when no parent does. Reads only what is held.
     pub fn classify_gap(&self, server: &HashSet<ObjectId>, snap: &ObjectId, path: &str, id: &ObjectId) -> Gap {
         if server.contains(snap) {
             return Gap::Server;
@@ -1683,7 +1482,11 @@ impl ObjectStore {
         let mut seen = HashSet::new();
         let mut stack = vec![*snap];
         while let Some(s) = stack.pop() {
-            if !seen.insert(s) || seen.len() > 256 {
+            if !seen.insert(s) {
+                continue;
+            }
+            if seen.len() > 256 {
+                unknown = true;
                 continue;
             }
             let Ok(snapshot) = self.snapshot(&s) else {
@@ -1692,7 +1495,6 @@ impl ObjectStore {
             };
             for parent in &snapshot.parents {
                 let Ok(ps) = self.snapshot(parent) else {
-                    // Beyond the boundary: on the server if its child is.
                     unknown |= server.contains(parent);
                     continue;
                 };
@@ -1714,8 +1516,6 @@ impl ObjectStore {
         }
     }
 
-    /// The id at `path` in tree `root`, from what is held: `Some(None)` if
-    /// nothing is there, `None` if a tree on the way is not held.
     fn entry_held(&self, root: &ObjectId, path: &str) -> Option<Option<ObjectId>> {
         if path.is_empty() {
             return Some(Some(*root));
@@ -1740,14 +1540,12 @@ impl ObjectStore {
     }
 }
 
-/// A batch's bytes in flight: on disk once it lands, dropped if it fails.
 struct InFlight<'a> {
     p: &'a Partial,
     bytes: AtomicU64,
 }
 
 impl InFlight<'_> {
-    /// The batch's pack is on disk: its bytes count there now.
     fn landed(self) {
         let n = self.bytes.swap(0, Ordering::SeqCst);
         self.p.in_flight.fetch_sub(n, Ordering::SeqCst);
@@ -1782,8 +1580,7 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
-/// A size as `vl clone --cache-size` takes it: bytes, or with a `K`, `M`
-/// or `G` suffix (powers of 1024).
+/// A size as `vl clone --cache-size` takes it: bytes, or with a `K`, `M` or `G` suffix (powers of 1024).
 pub fn parse_size(s: &str) -> Result<u64> {
     let t = s.trim();
     let (num, shift) = match t.char_indices().last() {
@@ -1800,13 +1597,6 @@ pub fn parse_size(s: &str) -> Result<u64> {
 mod s3r2_tests {
     use super::*;
 
-    /// BUG-1149: the locator at its bound. `LOCATOR_CAP` says "about 46
-    /// bytes each: at most about 90 MiB" (and `docs/HUB.md` "under the
-    /// 512 MiB client gate"); the maps' own capacity at the bound is more
-    /// than half again (a hash map grows by doubling, to 7/8 full at most),
-    /// before the parents' map and vector. A scratch run with a counting
-    /// allocator held 166 to 376 MiB at the bound (peak 248 to 458 MiB),
-    /// for 100 to 1 entries per tree.
     #[test]
     fn s3r2_the_locator_at_its_bound_is_about_90_mib() {
         let id = |i: u64, tag: u8| {
@@ -1821,8 +1611,6 @@ mod s3r2_tests {
                 l.note(id(i, 0), id(i / per_tree + (1 << 40), 1), (i % per_tree) as u32);
             }
             assert_eq!(l.at.len() + l.parents.len(), LOCATOR_CAP);
-            // Capacity, not length: a map's room (and one control byte a
-            // bucket), the parents' map and vector.
             let bytes = l.at.capacity() * (std::mem::size_of::<(u64, u64)>() + 1)
                 + l.handles.capacity() * (std::mem::size_of::<(u64, u32)>() + 1)
                 + l.parents.capacity() * std::mem::size_of::<ObjectId>();

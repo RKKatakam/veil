@@ -1,10 +1,4 @@
-//! The FUSE side of `vl ws mount` (the `fuse` feature on Linux, `macfuse`
-//! on macOS): translates kernel requests for [`MountFs`], nothing more.
-//!
-//! The mount is private to its owner: no `allow_other` (the kernel lets no
-//! other user, not even root, into it), `default_permissions` (the kernel
-//! checks the modes below), and modes `0700`/`0600` (`0700` for
-//! executables), so a copy out of the mount is private too.
+//! The FUSE side of `vl ws mount` (the `fuse` feature on Linux, `macfuse` on macOS): translates kernel requests for [`MountFs`], nothing more.
 
 use std::{
     ffi::OsStr,
@@ -25,16 +19,13 @@ use veil_core::vfs::NodeKind;
 
 use super::fs::{Attr, MountFs};
 
-/// How long the kernel may cache names and attributes. Changes made by
-/// other commands (the workspace moving) show within about this long.
 const TTL: Duration = Duration::from_secs(1);
 
 pub struct Adapter {
     fs: Arc<MountFs>,
     uid: u32,
     gid: u32,
-    /// For `statfs`: a directory on the file system holding the overlay
-    /// (never the mountpoint, which would ask this very server).
+    /// For `statfs`: a directory on the file system holding the overlay (never the mountpoint, which would ask this very server).
     upper: std::path::PathBuf,
 }
 
@@ -42,9 +33,6 @@ fn err(e: i32) -> Errno {
     Errno::from_i32(e)
 }
 
-/// Run one request of [`MountFs`]. A panic in it (a bug) fails that request
-/// with `EIO` and leaves the mount serving: every other open file keeps
-/// what was written to it (BUG-536).
 fn guard<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(libc::EIO))
 }
@@ -77,8 +65,7 @@ impl Adapter {
     }
 }
 
-/// Mount `fs` at `dir` (the handshake with the kernel included). Run the
-/// returned session until the file system is unmounted.
+/// Mount `fs` at `dir` (the handshake with the kernel included). Run the returned session until the file system is unmounted.
 pub fn mount(fs: Arc<MountFs>, dir: &Path, ws: &str, upper: &Path) -> std::io::Result<fuser::Session<Adapter>> {
     let upper = upper.to_path_buf();
     let adapter = Adapter {
@@ -90,8 +77,6 @@ pub fn mount(fs: Arc<MountFs>, dir: &Path, ws: &str, upper: &Path) -> std::io::R
     };
     let mut config = Config::default();
     config.mount_options = vec![
-        // Mount options are comma-separated: keep the name to characters
-        // that cannot start another option (workspace names are already).
         MountOption::FSName(format!(
             "veil:{}",
             ws.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect::<String>()
@@ -157,7 +142,6 @@ impl Filesystem for Adapter {
     }
 
     fn mknod(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
-        // Only regular files (`mknod` of one is how some tools create).
         let _ = mode;
         reply.error(err(libc::EPERM));
     }
@@ -183,8 +167,6 @@ impl Filesystem for Adapter {
         }
     }
 
-    /// Format 5 records symlinks; below it this is `EPERM` (see
-    /// [`MountFs::symlink`]). The target is stored as it is.
     fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
         use std::os::unix::ffi::OsStrExt;
         match guard(|| self.fs.symlink(parent.0, link_name, target.as_os_str().as_bytes())) {
@@ -308,8 +290,6 @@ impl Filesystem for Adapter {
         }
     }
 
-    /// From the listing `opendir` took: offsets stay put while entries are
-    /// deleted (BUG-537).
     fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let entries = match guard(|| self.fs.readdir_at(fh.0, ino.0, offset)) {
             Ok(e) => e,
@@ -341,7 +321,6 @@ impl Filesystem for Adapter {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        // The space of the file system the overlay is written to.
         let c = std::ffi::CString::new(self.upper.as_os_str().as_encoded_bytes()).unwrap_or_default();
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `c` is a valid C string and `s` a writable statvfs.
@@ -367,6 +346,11 @@ impl Filesystem for Adapter {
             Ok((a, fh)) => {
                 if flags & libc::O_TRUNC != 0 && a.size > 0 {
                     if let Err(e) = guard(|| self.fs.setattr(a.ino, Some(0), None, None)) {
+                        let _ = guard(|| self.fs.release(fh));
+                        let _ = guard(|| {
+                            self.fs.forget(a.ino, 1);
+                            Ok(())
+                        });
                         return reply.error(err(e));
                     }
                 }

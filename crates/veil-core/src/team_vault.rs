@@ -1,89 +1,4 @@
-//! The team vault: secrets shared with the members of a scope
-//! (`vl secret set|get|list|rm --scope S`), synced to team remotes.
-//!
-//! # Records
-//!
-//! Every write is one immutable **record**, a file
-//! `.veil/meta/vault/<scope>/<id>.json` holding compact JSON
-//! [`VaultRecord`]:
-//!
-//! * `sealed`: the entry's **name and value** (or, for a deletion, the name
-//!   and no value) as JSON, padded with spaces to a multiple of
-//!   [`PAD`] bytes, sealed with XChaCha20-Poly1305 under a random nonce
-//!   (CRYPTO.md C2/C12) with the scope's *current* generation key at the
-//!   time of the write. The label `vault:<scope>#<key-id>` names the
-//!   generation and is authenticated. Names are sealed too: a team remote's
-//!   operator sees opaque ids, sizes in [`PAD`]-byte steps, write times and
-//!   who wrote.
-//! * `timestamp`, `signature`: an Ed25519 signature (context `vault-entry`)
-//!   by the writer over [`RecordBody`] (format, scope, the sealed envelope,
-//!   timestamp, the writer's member id).
-//! * The id is `BLAKE3` of the file's bytes, which must be exactly the
-//!   compact JSON of the record (so a record has one id).
-//!
-//! # Who counts, and which write wins
-//!
-//! The vault's content is a pure function of the set of records and the
-//! scope's verified ring, so replicas that hold the same records and ring
-//! agree, whatever order they received them in:
-//!
-//! * A record **counts** if its signature verifies, it names a generation of
-//!   the scope's ring, it opens with that generation's key, and its signer
-//!   is a **current** member whose registered signing key made the
-//!   signature. Writes of non-members, of revoked members (from the moment
-//!   the revocation is in the ring, whenever they were written) and of
-//!   members granted without a signing key never count.
-//! * Per name, the counting record with the greatest `(timestamp, signing
-//!   key, id)` wins. A winning deletion (no value) hides the name. A writer
-//!   stamps `max(now, winner + 1)`, so a write always beats what its writer
-//!   had seen, whatever the clocks say.
-//!
-//! **Compaction** deletes a record only when a newer record by the *same
-//! signer* for the same name exists (both opened, both well signed).
-//! Whatever any future ring says about that signer, the newer record
-//! decides both or neither, so compaction never changes the vault's
-//! content and replicas still converge. Records per name are bounded by
-//! the number of members who ever wrote it.
-//!
-//! # Revocation
-//!
-//! [`Keychain::revoke_with_vault`] revokes a member and reports the entries
-//! they could read (every live entry sealed under a generation they held:
-//! the keys to rotate). The entries whose current version they wrote would
-//! otherwise vanish (their writes stop counting); the revoking admin re-signs
-//! those values under the new generation (they are in the report too).
-//!
-//! # Rotation
-//!
-//! After `vl scope rotate` (or a revocation) new writes are sealed under the
-//! new generation; existing records keep their generation (members read
-//! them through the ring's key chain) and are re-sealed when next written.
-//!
-//! # Sync
-//!
-//! Team remotes only ([`crate::remote`]): a record crosses if the receiver
-//! lacks it and it passes the checks above against the receiver's ring
-//! (merged first), except that records of *former* members are kept (they
-//! count again if the member is granted again) with a warning on pull.
-//! Push and pull both report the records they refuse (BUG-522).
-//! Public remotes never receive the vault.
-//!
-//! # Stale rings, clocks and exposure (round 8)
-//!
-//! * A writer whose ring has not caught up with a revocation seals under a
-//!   generation the revoked member holds (BUG-524). Push re-seals the
-//!   pusher's own such records under the destination ring's current
-//!   generation (on push, in `sync`); other records sealed under a generation after
-//!   the scope had moved past it are flagged ([`Entry::stale_generation`]).
-//! * A write replaces its writer's own records of the name stamped more than
-//!   [`MAX_CLOCK_SKEW_MS`] ahead instead of being stamped after them
-//!   (BUG-522).
-//! * Each device remembers keyed hashes of the values it saw ([`HISTORY_DIR`]),
-//!   so setting a name back to a value a revoked member read keeps its
-//!   first generation as `since` (BUG-521).
-//! * Names are shell identifiers, and a scope's live entries are capped at
-//!   [`MAX_SCOPE_ENV_BYTES`] (BUG-520, BUG-523); `vl run` never sets
-//!   [`is_execution_variable`] names from a team vault.
+//! The team vault: secrets shared with the members of a scope (`vl secret set|get|list|rm --scope S`), synced to team remotes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -101,8 +16,7 @@ use crate::{
 
 /// Where team-vault records live (one directory per scope).
 pub const TEAM_VAULT_DIR: &str = ".veil/meta/vault";
-/// Record format this build writes and reads; a newer one is skipped with a
-/// warning (never rewritten: records are immutable).
+/// Record format this build writes and reads; a newer one is skipped with a warning (never rewritten: records are immutable).
 pub const RECORD_FORMAT: u32 = 1;
 /// Sealed payloads are padded to a multiple of this many bytes.
 pub const PAD: usize = 128;
@@ -110,7 +24,6 @@ pub const PAD: usize = 128;
 pub const MAX_NAME_LEN: usize = 128;
 /// Largest entry value.
 pub const MAX_VALUE_LEN: usize = 64 * 1024;
-/// Record files larger than this are not read.
 const MAX_RECORD_FILE: u64 = 4 * MAX_VALUE_LEN as u64;
 /// Records stamped further than this in the future are refused on sync.
 pub const MAX_CLOCK_SKEW_MS: i64 = 24 * 3600 * 1000;
@@ -163,10 +76,7 @@ impl VaultRecord {
         blake3::hash(&self.to_bytes()).to_hex().to_string()
     }
 
-    /// Build a record: `name` = `value` (`None`: a deletion), sealed with
-    /// `keys`' current generation key of `scope` and signed by `signer`.
-    /// Nothing is checked or written; [`Keychain::team_secret_write`] is the
-    /// way to write one (tests use this to forge records).
+    /// Build a record: `name` = `value` (`None`: a deletion), sealed with `keys`' current generation key of `scope` and signed by `signer`. Nothing is checked or written; [`Keychain::team_secret_write`] is the way to write one (tests use this to forge records).
     pub fn seal(
         keys: &Keychain,
         signer: &crate::identity::Identity,
@@ -218,8 +128,6 @@ impl VaultRecord {
         self.signature.verify(SIG_CONTEXT, &self.signing_body())
     }
 
-    /// The generation key id the label names, if the label is
-    /// `vault:<this scope>#<key-id>`.
     fn key_id(&self) -> Option<&str> {
         let label = self.sealed.scope.strip_prefix(domains::VAULT_LABEL_PREFIX)?;
         match split_label(label) {
@@ -229,23 +137,17 @@ impl VaultRecord {
     }
 }
 
-/// The sealed plaintext.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
     name: String,
     /// `None`: the entry was deleted.
     value: Option<String>,
-    /// The generation under which this exact value was first sealed: kept
-    /// when the same value is written again (re-signed after a revocation,
-    /// re-sealed after a rotation), so the revocation report still knows
-    /// who could read it. At most the record's own generation.
+    /// The generation under which this exact value was first sealed: kept when the same value is written again (re-signed after a revocation, re-sealed after a rotation), so the revocation report still knows who could read it. At most the record's own generation.
     since: u32,
 }
 
-/// Is `name` a shell identifier, `[A-Za-z_][A-Za-z0-9_]*`, of at most
-/// [`MAX_NAME_LEN`] bytes? Only such names are written, and only they reach
-/// `vl run`'s environment (BUG-520).
+/// Is `name` a shell identifier, `[A-Za-z_][A-Za-z0-9_]*`, of at most [`MAX_NAME_LEN`] bytes? Only such names are written, and only they reach `vl run`'s environment (BUG-520).
 pub fn is_identifier(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
@@ -253,9 +155,6 @@ pub fn is_identifier(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// The names records written before BUG-520 may hold (`.` and `-` were
-/// allowed too). They are still read, so those records keep counting and
-/// replicas keep agreeing, but `vl run` skips them.
 fn readable_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
@@ -263,9 +162,7 @@ fn readable_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Check the name of a new write: a shell identifier ([`is_identifier`]),
-/// so it is a usable environment variable name (no `=`, no NUL) and safe to
-/// print.
+/// Check the name of a new write: a shell identifier ([`is_identifier`]), so it is a usable environment variable name (no `=`, no NUL) and safe to print.
 pub fn validate_name(name: &str) -> Result<()> {
     if is_identifier(name) {
         Ok(())
@@ -277,26 +174,14 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
 }
 
-/// Environment variables (compared in upper case) that decide which code a
-/// command runs, which libraries or modules it loads, which configuration
-/// files it reads, or where its traffic and credentials go. `vl run` never
-/// takes them from a team vault (BUG-520): otherwise any member of any
-/// loaded scope would run code of their choosing, on every teammate's
-/// machine, with the secrets of every other loaded scope in its
-/// environment. Sources: the loader (`ld.so(8)`, `dyld(1)`), glibc's
-/// unsecure-environment list, the shells' startup and prompt variables,
-/// language runtimes' option and path variables, and the configuration,
-/// proxy and CA overrides of common tools.
+/// Environment variables (compared in upper case) that decide which code a command runs, which libraries or modules it loads, which configuration files it reads, or where its traffic and credentials go. `vl run` never takes them from a team vault (BUG-520): otherwise any member of any loaded scope would run code of their choosing, on every teammate's machine, with the secrets of every other loaded scope in its environment. Sources: the loader (`ld.so(8)`, `dyld(1)`), glibc's unsecure-environment list, the shells' startup and prompt variables, language runtimes' option and path variables, and the configuration, proxy and CA overrides of common tools.
 pub const EXECUTION_VARIABLES: &[&str] = &[
-    // shells and the system
     "PATH", "CDPATH", "ENV", "BASH_ENV", "SHELL", "SHELLOPTS", "BASHOPTS", "IFS", "PS1", "PS2", "PS3", "PS4",
     "PROMPT_COMMAND", "BASH_XTRACEFD", "BASH_LOADABLES_PATH", "ZDOTDIR", "FPATH", "GLOBIGNORE", "INPUTRC",
     "HISTFILE", "HOME", "TMPDIR", "TMP", "TEMP", "EDITOR", "VISUAL", "PAGER", "MANPAGER", "BROWSER",
     "LESSOPEN", "LESSCLOSE", "SUDO_ASKPASS", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "SSH_AUTH_SOCK", "GNUPGHOME",
-    // the loader and libc
     "LIBPATH", "SHLIB_PATH", "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "NLSPATH", "HOSTALIASES", "RES_OPTIONS",
     "LOCALDOMAIN", "MALLOC_TRACE",
-    // language runtimes and build tools
     "NODE_OPTIONS", "NODE_PATH", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_REPL_EXTERNAL_MODULE",
     "GEM_HOME", "GEM_PATH", "BUNDLE_GEMFILE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS",
     "JAVA_HOME", "CLASSPATH", "MAVEN_OPTS", "GRADLE_OPTS", "GRADLE_USER_HOME", "PHPRC", "PHP_INI_SCAN_DIR",
@@ -306,45 +191,32 @@ pub const EXECUTION_VARIABLES: &[&str] = &[
     "CXX", "CPP", "LD", "AR", "AS", "MAKE", "MAKEFLAGS", "MFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
     "PKG_CONFIG_PATH", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_CONFIG_FILE", "UV_INDEX_URL",
     "UV_EXTRA_INDEX_URL", "UV_CONFIG_FILE",
-    // where traffic goes, which certificates are trusted, which config is read
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "CURL_HOME", "WGETRC", "KUBECONFIG", "DOCKER_HOST", "DOCKER_CONFIG",
     "DOCKER_CONTEXT", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "CLOUDSDK_CONFIG", "AZURE_CONFIG_DIR",
 ];
 
-/// Prefixes of [`EXECUTION_VARIABLES`] families (compared in upper case):
-/// the dynamic loaders, Git (`GIT_SSH_COMMAND`, `GIT_EXEC_PATH`,
-/// `GIT_CONFIG_*`), exported Bash functions, Python, Perl and Ruby options
-/// and paths, npm configuration, the XDG configuration directories, Cargo's
-/// build and runner settings, and vl's own (`VEIL_HOME` names the identity).
+/// Prefixes of [`EXECUTION_VARIABLES`] families (compared in upper case): the dynamic loaders, Git (`GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_CONFIG_*`), exported Bash functions, Python, Perl and Ruby options and paths, npm configuration, the XDG configuration directories, Cargo's build and runner settings, and vl's own (`VEIL_HOME` names the identity).
 pub const EXECUTION_PREFIXES: &[&str] = &[
     "LD_", "DYLD_", "GIT_", "BASH_FUNC_", "PYTHON", "PERL", "RUBY", "NPM_CONFIG_", "XDG_", "CARGO_BUILD_",
     "CARGO_TARGET_", "VEIL_",
 ];
 
-/// Does `name` decide what a command executes or loads (see
-/// [`EXECUTION_VARIABLES`])? Such names may be stored in a team vault, but
-/// `vl run` never sets them from one.
+/// Does `name` decide what a command executes or loads (see [`EXECUTION_VARIABLES`])? Such names may be stored in a team vault, but `vl run` never sets them from one.
 pub fn is_execution_variable(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     EXECUTION_VARIABLES.contains(&up.as_str()) || EXECUTION_PREFIXES.iter().any(|p| up.starts_with(p))
 }
 
-/// Largest total [`env_cost`] of a scope's live entries. `vl run` hands
-/// them to a command in its environment, and `execve` refuses arguments and
-/// environment over `ARG_MAX` together (2 MiB on a default Linux, 1 MiB on
-/// macOS) with `E2BIG` (BUG-523). A write that would take the scope over
-/// this is refused (one that shrinks it is not).
+/// Largest total [`env_cost`] of a scope's live entries. `vl run` hands them to a command in its environment, and `execve` refuses arguments and environment over `ARG_MAX` together (2 MiB on a default Linux, 1 MiB on macOS) with `E2BIG` (BUG-523). A write that would take the scope over this is refused (one that shrinks it is not).
 pub const MAX_SCOPE_ENV_BYTES: usize = 256 * 1024;
 
-/// What an entry costs in a command's environment, as `execve` counts it:
-/// `NAME=VALUE` and its NUL, plus the pointer to it.
+/// What an entry costs in a command's environment, as `execve` counts it: `NAME=VALUE` and its NUL, plus the pointer to it.
 pub fn env_cost(name: &str, value: &str) -> usize {
     name.len() + 1 + value.len() + 1 + std::mem::size_of::<usize>()
 }
 
-/// Check an entry value: no NUL (it becomes an environment variable), at
-/// most [`MAX_VALUE_LEN`] bytes.
+/// Check an entry value: no NUL (it becomes an environment variable), at most [`MAX_VALUE_LEN`] bytes.
 pub fn validate_value(value: &str) -> Result<()> {
     if value.len() > MAX_VALUE_LEN {
         return Err(VeilError::repo(format!(
@@ -370,7 +242,6 @@ fn record_path(scope: &str, id: &str) -> Result<VPath> {
     VPath::new(&format!("{TEAM_VAULT_DIR}/{scope}/{id}.json"))
 }
 
-/// Read and decode one record file. `Err` describes what is wrong.
 fn parse_record(scope: &str, id: &str, raw: &[u8]) -> std::result::Result<VaultRecord, String> {
     if raw.len() as u64 > MAX_RECORD_FILE {
         return Err(format!("{} bytes, more than a record can hold", raw.len()));
@@ -398,8 +269,6 @@ fn parse_record(scope: &str, id: &str, raw: &[u8]) -> std::result::Result<VaultR
     Ok(rec)
 }
 
-/// The ids of the records of `scope` on `backend` (file names only, nothing
-/// is read).
 fn list_ids(backend: &dyn StorageBackend, scope: &str) -> Result<BTreeSet<String>> {
     let dir = scope_dir(scope)?;
     if !backend.exists(&dir)? {
@@ -414,8 +283,6 @@ fn list_ids(backend: &dyn StorageBackend, scope: &str) -> Result<BTreeSet<String
         .collect())
 }
 
-/// Read one record by id: `Ok(None)` if absent, `Err` text if it is not a
-/// readable record.
 fn read_record(backend: &dyn StorageBackend, scope: &str, id: &str) -> Result<Option<std::result::Result<VaultRecord, String>>> {
     let path = record_path(scope, id)?;
     if backend.metadata(&path)?.is_some_and(|m| m.len > MAX_RECORD_FILE) {
@@ -426,8 +293,7 @@ fn read_record(backend: &dyn StorageBackend, scope: &str, id: &str) -> Result<Op
         .map(|raw| parse_record(scope, id, &raw).map_err(|why| format!("vault record {path}: {why}"))))
 }
 
-/// Every record of `scope` on `backend`, by id, plus a description of each
-/// file that is not a readable record.
+/// Every record of `scope` on `backend`, by id, plus a description of each file that is not a readable record.
 pub fn load_records(backend: &dyn StorageBackend, scope: &str) -> Result<(BTreeMap<String, VaultRecord>, Vec<String>)> {
     let dir = scope_dir(scope)?;
     let mut out = BTreeMap::new();
@@ -472,8 +338,7 @@ pub fn vault_scopes(backend: &dyn StorageBackend) -> Result<Vec<String>> {
         .collect())
 }
 
-/// How many records `backend` holds, over all scopes (for warnings about
-/// public remotes).
+/// How many records `backend` holds, over all scopes (for warnings about public remotes).
 pub fn record_count(backend: &dyn StorageBackend) -> Result<usize> {
     let mut n = 0;
     for s in vault_scopes(backend)? {
@@ -496,17 +361,11 @@ pub struct Entry {
     /// Generation the value is sealed under, and its key id.
     pub generation: u32,
     pub key_id: String,
-    /// The generation under which this value was first sealed (see
-    /// [`last_generation_held`]): it was readable to everyone who held that
-    /// generation or a later one before the value changed.
+    /// The generation under which this value was first sealed (see [`last_generation_held`]): it was readable to everyone who held that generation or a later one before the value changed.
     pub since: u32,
     /// The record's id.
     pub record: String,
-    /// Sealed under a generation the scope had already moved on from when
-    /// it was written (by its timestamp), by a writer whose key ring was
-    /// stale, so a member revoked in between can read it (BUG-524). Set it
-    /// again to re-seal it under the current generation (and rotate it at
-    /// its source).
+    /// Sealed under a generation the scope had already moved on from when it was written (by its timestamp), by a writer whose key ring was stale, so a member revoked in between can read it (BUG-524). Set it again to re-seal it under the current generation (and rotate it at its source).
     pub stale_generation: bool,
 }
 
@@ -519,8 +378,7 @@ pub struct Ignored {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IgnoredReason {
-    /// Signed by someone who was a member of the scope and no longer is (or
-    /// whose registered signing key changed): name from the ring.
+    /// Signed by someone who was a member of the scope and no longer is (or whose registered signing key changed): name from the ring.
     FormerMember(String),
     /// Signed by a key the scope's ring never registered.
     NotAMember,
@@ -565,9 +423,6 @@ impl TeamVault {
     }
 }
 
-/// Checks that need no key: signature, generation, signer. `Ok` gives the
-/// generation; `Err(FormerMember)` is a well-formed record of a former
-/// member.
 fn check_record(rec: &VaultRecord, state: &RingState) -> std::result::Result<u32, IgnoredReason> {
     if !rec.signature_valid() {
         return Err(IgnoredReason::BadSignature);
@@ -584,9 +439,6 @@ fn check_record(rec: &VaultRecord, state: &RingState) -> std::result::Result<u32
         .get(&sig.signer)
         .is_some_and(|m| m.signing_key.as_deref() == Some(sig.key.as_str()));
     if !current {
-        // A former member: the ring once registered this key for this
-        // signer. Anything else (an unknown key, or a key claiming someone
-        // else's member id) was never a member's write.
         return Err(match state.ever_signers.get(&sig.key) {
             Some((member, name)) if *member == sig.signer => IgnoredReason::FormerMember(name.clone()),
             _ => IgnoredReason::NotAMember,
@@ -595,10 +447,6 @@ fn check_record(rec: &VaultRecord, state: &RingState) -> std::result::Result<u32
     Ok(generation as u32)
 }
 
-/// Open a record with `keys` (any generation it can derive). `None` if it
-/// has no key for the generation; `Some(Err)` if the record does not open
-/// or holds an invalid entry.
-/// An opened entry: name, value (`None`: deleted), first generation.
 type Opened = (String, Option<String>, u32);
 
 fn open_record(keys: &Keychain, rec: &VaultRecord) -> Option<std::result::Result<Opened, ()>> {
@@ -614,7 +462,6 @@ fn open_record(keys: &Keychain, rec: &VaultRecord) -> Option<std::result::Result
     Some(parsed.map(|p| (p.name, p.value, p.since)).ok_or(()))
 }
 
-/// Sort key of a write: greater wins.
 fn rank<'a>(rec: &'a VaultRecord, id: &'a str) -> (i64, &'a str, &'a str) {
     (rec.timestamp, rec.signature.key.as_str(), id)
 }
@@ -635,8 +482,6 @@ fn verified_state(keys: &Keychain, scope: &str) -> Result<(KeyRing, RingState)> 
     Ok((ring, state))
 }
 
-/// When each generation of `ring` started: the timestamp of the change that
-/// introduced it (index = generation; the genesis change for 0).
 fn generation_starts(ring: &KeyRing) -> BTreeMap<u32, i64> {
     let mut out = BTreeMap::new();
     for c in &ring.log {
@@ -650,7 +495,6 @@ fn generation_starts(ring: &KeyRing) -> BTreeMap<u32, i64> {
     out
 }
 
-/// Every member id `ring` ever listed (genesis and grants).
 fn ever_members(ring: &KeyRing) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for c in &ring.log {
@@ -665,8 +509,7 @@ fn ever_members(ring: &KeyRing) -> BTreeSet<String> {
     out
 }
 
-/// What decides whether a record was sealed under a stale generation
-/// ([`Entry::stale_generation`]).
+/// What decides whether a record was sealed under a stale generation ([`Entry::stale_generation`]).
 pub(crate) struct Staleness {
     current: u32,
     starts: BTreeMap<u32, i64>,
@@ -688,15 +531,7 @@ impl Staleness {
         }
     }
 
-    /// Was a record sealed under `generation` at `timestamp` written after
-    /// the scope had moved past `generation`, and is it readable by a
-    /// former member who could not have read a record sealed at that time
-    /// under the generation then current? Timestamps are self-asserted:
-    /// this flags an honest writer whose ring was stale, not a member who
-    /// backdates a record on purpose (they could hand the value over
-    /// directly anyway).
-    /// Was a record sealed under `generation` stamped after the next
-    /// generation started (written with a ring that had not caught up)?
+    /// Was a record sealed under `generation` at `timestamp` written after the scope had moved past `generation`, and is it readable by a former member who could not have read a record sealed at that time under the generation then current? Timestamps are self-asserted: this flags an honest writer whose ring was stale, not a member who backdates a record on purpose (they could hand the value over directly anyway). Was a record sealed under `generation` stamped after the next generation started (written with a ring that had not caught up)?
     pub(crate) fn written_late(&self, generation: u32, timestamp: i64) -> bool {
         self.starts.get(&(generation + 1)).is_some_and(|start| timestamp > *start)
     }
@@ -705,7 +540,6 @@ impl Staleness {
         if generation >= self.current {
             return false;
         }
-        // The generation current when the record says it was written.
         let then = self
             .starts
             .iter()
@@ -717,7 +551,6 @@ impl Staleness {
     }
 }
 
-/// The vault of `scope` read from `backend` with `keys` (rings and keys).
 fn read_vault(keys: &Keychain, backend: &dyn StorageBackend, scope: &str, ring: &KeyRing, state: &RingState) -> Result<TeamVault> {
     let staleness = Staleness::new(ring, state);
     let (records, bad) = load_records(backend, scope)?;
@@ -760,8 +593,6 @@ fn read_vault(keys: &Keychain, backend: &dyn StorageBackend, scope: &str, ring: 
             best.insert(name, (id.as_str(), rec, generation, value, since.min(generation)));
         }
     }
-    // A former member's write is worth reporting only where it would have
-    // won: one that a counting write outranks changed nothing.
     for (id, rec, reason) in former {
         let outranked = match open_record(keys, rec) {
             Some(Ok((name, ..))) => best.get(&name).is_some_and(|(bid, brec, ..)| rank(brec, bid) > rank(rec, id)),
@@ -798,13 +629,9 @@ fn read_vault(keys: &Keychain, backend: &dyn StorageBackend, scope: &str, ring: 
     Ok(out)
 }
 
-/// Delete, on `backend`, every record superseded by a newer record of the
-/// same signer for the same name (both well signed and opened with
-/// `keys`). Never changes what the vault holds (module documentation).
-/// Returns how many records were deleted.
+/// Delete, on `backend`, every record superseded by a newer record of the same signer for the same name (both well signed and opened with `keys`). Never changes what the vault holds (module documentation). Returns how many records were deleted.
 pub(crate) fn compact(keys: &Keychain, backend: &dyn StorageBackend, scope: &str) -> Result<usize> {
     let (records, _) = load_records(backend, scope)?;
-    // (name, signer id, signing key) → newest (rank, id)
     type Newest<'a> = BTreeMap<(String, &'a str, &'a str), ((i64, &'a str, &'a str), &'a str)>;
     let mut newest: Newest = BTreeMap::new();
     let mut opened = Vec::new();
@@ -830,10 +657,7 @@ pub(crate) fn compact(keys: &Keychain, backend: &dyn StorageBackend, scope: &str
     Ok(removed)
 }
 
-/// The last key generation `member` (a member id) received in `ring`:
-/// the current one while they are a member. `None` if they never were.
-/// Every generation up to it is readable to them (each rotation carries
-/// the previous key).
+/// The last key generation `member` (a member id) received in `ring`: the current one while they are a member. `None` if they never were. Every generation up to it is readable to them (each rotation carries the previous key).
 pub fn last_generation_held(ring: &KeyRing, state: &RingState, member: &str) -> Option<u32> {
     if state.members.contains_key(member) {
         return Some(state.generation);
@@ -855,8 +679,7 @@ pub fn last_generation_held(ring: &KeyRing, state: &RingState, member: &str) -> 
     last
 }
 
-/// Find a member (current or former) of `ring` by public key, member id or
-/// name. Returns `(member id, name)`.
+/// Find a member (current or former) of `ring` by public key, member id or name. Returns `(member id, name)`.
 pub fn resolve_member(ring: &KeyRing, state: &RingState, who: &str) -> Result<(String, String)> {
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     for c in &ring.log {
@@ -897,8 +720,7 @@ pub struct WriteOutcome {
     pub previous: Option<Entry>,
     /// The new record's id.
     pub record: String,
-    /// What the writer should be told: earlier writes of theirs this one
-    /// replaced (stamped too far ahead), a value revoked members could read.
+    /// What the writer should be told: earlier writes of theirs this one replaced (stamped too far ahead), a value revoked members could read.
     pub notes: Vec<String>,
 }
 
@@ -907,37 +729,23 @@ pub struct WriteOutcome {
 pub struct RevokeReport {
     /// Live entries the revoked member could read: rotate them.
     pub exposed: Vec<String>,
-    /// Entries whose current version the revoked member wrote, re-signed by
-    /// this identity under the new generation so they do not vanish.
+    /// Entries whose current version the revoked member wrote, re-signed by this identity under the new generation so they do not vanish.
     pub adopted: Vec<String>,
-    /// Set when the vault could not be read or adopted (the revocation
-    /// itself happened).
+    /// Set when the vault could not be read or adopted (the revocation itself happened).
     pub warning: Option<String>,
 }
 
-// ---- the value history (device-local) ---------------------------------------
-
-/// Where this device remembers, per scope, a keyed hash of every value each
-/// name held and the first generation it was sealed under (BUG-521):
-/// `<dir>/<scope>.json`. Compaction deletes superseded records, so without
-/// it a name set back to a value a revoked member read (after a rotation,
-/// or a deletion) would no longer count as exposed. Never synced; what it
-/// learns travels in the `since` of the records this device writes.
+/// Where this device remembers, per scope, a keyed hash of every value each name held and the first generation it was sealed under (BUG-521): `<dir>/<scope>.json`. Compaction deletes superseded records, so without it a name set back to a value a revoked member read (after a rotation, or a deletion) would no longer count as exposed. Never synced; what it learns travels in the `since` of the records this device writes.
 pub const HISTORY_DIR: &str = ".veil/local/vault-history";
-/// Values remembered per name; beyond it, those first sealed under the
-/// latest generations are forgotten first.
 const HISTORY_PER_NAME: usize = 256;
 
 #[derive(Default, Serialize, Deserialize)]
 struct HistoryFile {
-    /// Keyed hash of a name → keyed hash of a value → the first generation
-    /// it was sealed under. Names are hashed too: like the records, the
-    /// file holds neither names nor values.
+    /// Keyed hash of a name → keyed hash of a value → the first generation it was sealed under. Names are hashed too: like the records, the file holds neither names nor values.
     #[serde(default)]
     names: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
-/// The value history of one scope, open for reading and noting.
 struct History {
     key: [u8; 32],
     scope: String,
@@ -946,7 +754,6 @@ struct History {
 }
 
 impl History {
-    /// `None` without an identity (nothing to key the hashes with).
     fn open(keys: &Keychain, scope: &str) -> Result<Option<History>> {
         let Some(local) = keys.key(domains::LOCAL_LABEL).map(Zeroizing::new) else {
             return Ok(None);
@@ -975,8 +782,6 @@ impl History {
         h.finalize().to_hex()[..32].to_string()
     }
 
-    /// The first generation `value` of `name` is known to have been sealed
-    /// under.
     fn since(&self, name: &str, value: &str) -> Option<u32> {
         self.data.names.get(&self.mac(name, None))?.get(&self.mac(name, Some(value))).copied()
     }
@@ -995,8 +800,6 @@ impl History {
         }
     }
 
-    /// Note every value of the opened, well-signed records of `records`
-    /// that names a generation of `state`.
     fn note_records<'a>(&mut self, keys: &Keychain, state: &RingState, records: impl Iterator<Item = &'a VaultRecord>) {
         for rec in records {
             let Some(generation) = record_generation(rec, state).filter(|_| rec.signature_valid()) else { continue };
@@ -1020,13 +823,11 @@ fn history_path(scope: &str) -> Result<VPath> {
     VPath::new(&format!("{HISTORY_DIR}/{scope}.json"))
 }
 
-/// The generation a record's label names in `state`.
 fn record_generation(rec: &VaultRecord, state: &RingState) -> Option<u32> {
     let kid = rec.key_id()?;
     state.generations.iter().position(|g| g == kid).map(|g| g as u32)
 }
 
-/// `ms` as a short duration ("2 days", "5 hours").
 fn human_ms(ms: i64) -> String {
     let h = ms / 3_600_000;
     if h >= 48 {
@@ -1065,8 +866,7 @@ impl Keychain {
         vault_scopes(&**self.backend())
     }
 
-    /// Scopes this identity is a current member of (whether or not their
-    /// vault holds anything).
+    /// Scopes this identity is a current member of (whether or not their vault holds anything).
     pub fn member_scopes(&self) -> Result<Vec<String>> {
         Ok(self
             .rings()?
@@ -1076,18 +876,7 @@ impl Keychain {
             .collect())
     }
 
-    /// Set (`Some`) or delete (`None`) the entry `name` of `scope`'s team
-    /// vault: a new record sealed under the current generation and signed
-    /// by this identity, which must be a current member with its signing
-    /// key registered. Deleting a name that holds no value is `NotFound`.
-    ///
-    /// The name must be a shell identifier, and the scope's live entries
-    /// must stay within [`MAX_SCOPE_ENV_BYTES`]. Earlier writes of the same
-    /// name by this identity stamped more than [`MAX_CLOCK_SKEW_MS`] ahead
-    /// (a clock that was wrong) are deleted and replaced by this one, which
-    /// is stamped by the clock (BUG-522); a winning write of someone else's
-    /// that far ahead is an error. A value this device saw before keeps the
-    /// generation it was first sealed under (`since`, BUG-521).
+    /// Set (`Some`) or delete (`None`) the entry `name` of `scope`'s team vault: a new record sealed under the current generation and signed by this identity, which must be a current member with its signing key registered. Deleting a name that holds no value is `NotFound`.
     pub fn team_secret_write(&self, scope: &str, name: &str, value: Option<&str>) -> Result<WriteOutcome> {
         let _lock = self.lock_meta()?;
         validate_name(name)?;
@@ -1124,9 +913,6 @@ impl Keychain {
         if let Some(h) = history.as_mut() {
             h.note_records(self, &state, records.values());
         }
-        // BUG-522: this identity's own writes of `name` stamped beyond the
-        // skew window. Teammates refuse them, and they would pin every
-        // later write (stamped after them) out of the window too.
         let mut replaced = Vec::new();
         for (id, rec) in &records {
             if rec.timestamp > ahead && rec.signature.signer == my_id && rec.signature.key == my_key && rec.signature_valid() {
@@ -1179,8 +965,6 @@ impl Keychain {
             }
         }
         let floor = previous.as_ref().map_or(i64::MIN, |p| p.timestamp.saturating_add(1));
-        // The same value written again keeps its first generation, whether
-        // it is the current one or one this device saw earlier.
         let mut since = state.generation;
         if let Some(v) = value {
             if let Some(p) = previous.as_ref().filter(|p| p.value.as_deref() == Some(v)) {
@@ -1219,11 +1003,7 @@ impl Keychain {
         Ok(id)
     }
 
-    /// Live entries of `scope` that `member` (public key, member id or
-    /// name; current or former) could read: those whose value was sealed
-    /// under a generation they held, by the record's `since` or by what
-    /// this device remembers of the value (BUG-521). For a current member,
-    /// all of them.
+    /// Live entries of `scope` that `member` (public key, member id or name; current or former) could read: those whose value was sealed under a generation they held, by the record's `since` or by what this device remembers of the value (BUG-521). For a current member, all of them.
     pub fn team_vault_exposed_to(&self, scope: &str, member: &str) -> Result<(String, String, Vec<Entry>)> {
         let (ring, state) = verified_state(self, scope)?;
         let (id, name) = resolve_member(&ring, &state, member)?;
@@ -1241,11 +1021,7 @@ impl Keychain {
         Ok((id, name, exposed))
     }
 
-    /// Revoke `public_key` from `scope` ([`Keychain::revoke`]) and report
-    /// the team-vault entries they could read. Entries whose current version
-    /// they wrote are re-signed by this identity (sealed under the new
-    /// generation), so they do not vanish when the revoked member's writes
-    /// stop counting. `Ok(None)`: not a member, nothing changed.
+    /// Revoke `public_key` from `scope` ([`Keychain::revoke`]) and report the team-vault entries they could read. Entries whose current version they wrote are re-signed by this identity (sealed under the new generation), so they do not vanish when the revoked member's writes stop counting. `Ok(None)`: not a member, nothing changed.
     pub fn revoke_with_vault(&self, scope: &str, public_key: &str) -> Result<Option<RevokeReport>> {
         let _lock = self.lock_meta()?;
         let member = format_public_key(&parse_public_key(public_key)?);
@@ -1285,8 +1061,6 @@ impl Keychain {
         compact(self, &**self.backend(), scope)?;
         let (ring, state) = verified_state(self, scope)?;
         let last = last_generation_held(&ring, &state, &member);
-        // Their pre-revocation view: every live entry sealed under a
-        // generation they held (all of them, before the revocation).
         report.exposed = before
             .live()
             .filter(|e| last.is_some_and(|g| e.since <= g))
@@ -1296,31 +1070,7 @@ impl Keychain {
     }
 }
 
-/// Copy the team-vault records of `src` that `dst` lacks into `dst`, for
-/// every scope (team remotes only; `crate::remote::sync_meta`). Each
-/// record is checked against `dst`'s ring (already merged): a record with a
-/// bad signature, an unknown generation, a signer who was never a member,
-/// a timestamp more than [`MAX_CLOCK_SKEW_MS`] ahead, or (where `local`
-/// can open it) content that does not decrypt to a valid entry, is not
-/// copied, and both push and pull say so (BUG-522). Records of former
-/// members are copied but do not count (reported on pull). Then `dst` is
-/// compacted with `local`'s keys. `local` is the keychain with this
-/// identity (the source on push, the destination on pull).
-///
-/// Stale key generations (BUG-524): on push, a record of this identity's
-/// sealed under a generation older than the current one of `dst`'s ring,
-/// and stamped after the next generation started (written before this
-/// device had pulled a rotation), is not sent as it is. This device's ring is fast-forwarded to `dst`'s, the entry is
-/// re-sealed under the current generation (same name, value and `since`,
-/// stamped one millisecond later, so it replaces the old record), and the
-/// push says so. Any other record that was sealed under a generation after
-/// the scope had moved on, readable by a member revoked in between
-/// ([`Staleness`]), is copied and reported by name, to be set again.
-///
-/// On push, this identity's own records on `dst` stamped beyond the skew
-/// window that this device no longer holds (replaced by a later write,
-/// [`Keychain::team_secret_write`]) are deleted from `dst`, so they cannot
-/// win over later writes once their time comes.
+/// Copy the team-vault records of `src` that `dst` lacks into `dst`, for every scope (team remotes only; `crate::remote::sync_meta`). Each record is checked against `dst`'s ring (already merged): a record with a bad signature, an unknown generation, a signer who was never a member, a timestamp more than [`MAX_CLOCK_SKEW_MS`] ahead, or (where `local` can open it) content that does not decrypt to a valid entry, is not copied, and both push and pull say so (BUG-522). Records of former members are copied but do not count (reported on pull). Then `dst` is compacted with `local`'s keys. `local` is the keychain with this identity (the source on push, the destination on pull).
 pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bool, warnings: &mut Vec<String>) -> Result<()> {
     let now = crate::now_millis();
     let ahead = now.saturating_add(MAX_CLOCK_SKEW_MS);
@@ -1402,8 +1152,6 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
                 }
             };
             let generation = record_generation(rec, &state).unwrap_or_default();
-            // Records written before the scope moved on (pushed to a new
-            // remote, say) are sent as they are.
             if !pulling && checked.is_ok() && mine(rec) && generation < state.generation && staleness.written_late(generation, rec.timestamp) {
                 reseal.push(rec.clone());
                 continue;
@@ -1456,10 +1204,6 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
     Ok(())
 }
 
-/// BUG-524, on push: re-seal `stale` (records of this identity sealed
-/// under a generation older than `current`) under the current generation of
-/// `ring` (the destination's), on this device and on `dst`. Returns how many
-/// records were written to `dst`.
 fn reseal_for_push(
     local: &Keychain,
     dst: &dyn StorageBackend,
@@ -1470,8 +1214,6 @@ fn reseal_for_push(
     warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let Some(me) = local.identity() else { return Ok(0) };
-    // As a pull would: fast-forward this device's ring, so the current
-    // generation's key is at hand (and later writes use it).
     if let crate::keychain::RingMerge::Rejected(w) = local.merge_ring(ring)? {
         warnings.push(format!(
             "team vault of scope '{scope}': {} record(s) you wrote under an old key generation not pushed: {w}",
@@ -1507,10 +1249,6 @@ fn reseal_for_push(
     Ok(names.len())
 }
 
-/// BUG-522, on push: delete from `dst` this identity's records stamped
-/// beyond `ahead` that `src` no longer holds, for names `src` holds a later
-/// write of this identity's for (it replaced them,
-/// [`Keychain::team_secret_write`]).
 #[allow(clippy::too_many_arguments)]
 fn defuse_future_records(
     local: &Keychain,
@@ -1583,8 +1321,6 @@ mod tests {
         }
     }
 
-    /// The signed body and the file encoding are fixed (FORMAT.md §2):
-    /// changing either breaks every record already written.
     #[test]
     fn signing_body_and_encoding_never_change() {
         let r = fixed_record();
@@ -1628,8 +1364,6 @@ mod tests {
         for ok in ["A", "_x", "STRIPE_LIVE_KEY", "a_b_9"] {
             assert!(validate_name(ok).is_ok(), "{ok}");
         }
-        // New writes take shell identifiers only (BUG-520); records written
-        // before with '.' or '-' are still read.
         for bad in ["", "9A", "-a", "a b", "a=b", "a/b", "é", "a.b-c_9", "A\0B"] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }

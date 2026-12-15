@@ -1,15 +1,4 @@
-//! The Veil daemon's numbers (S6, `docs/HUB.md` §13.29; the design's §4.8
-//! table): a fresh agent workspace with no daemon, a cold one and a warm
-//! one, on projects of 4 KiB files in folders of 100 (as `openscion`).
-//!
-//! | case | what is timed |
-//! |---|---|
-//! | workspace ready | the steps before an agent can `ls` a mounted workspace (§4.8 rows 1–2): the tips and their grant from the server, then the root tree and every top-level tree, through the daemon or straight from the server's object routes |
-//! | thin clone | `vl clone` (thin, the default), a separate process: every tree and file the checkout writes |
-//!
-//! "Warm" is the daemon after one clone of the project read it; "cold" a
-//! daemon just started with an empty store; "no daemon" `vl daemon stop`.
-//! The FUSE mount (10–50 ms in §4.8) is S8's and not in these numbers.
+//! The Veil daemon's numbers (S6, `docs/HUB.md` §13.29; the design's §4.8 table): a fresh agent workspace with no daemon, a cold one and a warm one, on projects of 4 KiB files in folders of 100 (as `openscion`).
 
 use std::{
     io::{Read, Write},
@@ -40,17 +29,14 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// The bench person's session token and identity, from their Veil home.
 fn credentials(home: &Path) -> Result<(String, Identity)> {
     let hub: serde_json::Value = serde_json::from_slice(&std::fs::read(home.join("hub.json"))?)?;
     let token = hub["servers"].as_object().and_then(|s| s.values().next()).and_then(|e| e["token"].as_str()).ok_or_else(|| anyhow!("no session"))?.to_string();
     Ok((token, Identity::from_json(&std::fs::read_to_string(home.join("identity.json"))?)?))
 }
 
-/// One batch through the daemon's socket: the objects that arrived.
 fn via_daemon(socket: &Path, authority: &str, project: &str, batch: &BatchRequest) -> Result<Vec<(ObjectId, Vec<u8>)>> {
     let mut s = UnixStream::connect(socket).with_context(|| format!("the daemon at {}", socket.display()))?;
-    // The protocol version (1), then the request.
     let mut body = vec![1u8];
     body.extend_from_slice(&serde_json::to_vec(&json!({"op": "batch", "upstream": authority, "project": project, "batch": batch}))?);
     let mut msg = vec![b'Q'];
@@ -72,9 +58,6 @@ fn via_daemon(socket: &Path, authority: &str, project: &str, batch: &BatchReques
     }
 }
 
-/// The steps before an agent can `ls` a mounted workspace: tips and grant
-/// (always the server), the root tree, then every top-level tree (the
-/// daemon, or the server's object routes when `socket` is `None`).
 fn ready(agent: &ureq::Agent, authority: &str, project: &str, token: &str, id: &Identity, socket: Option<&Path>) -> Result<usize> {
     let mut r = agent.get(format!("https://{authority}/v1/projects/{project}/tips")).header("authorization", &format!("Bearer {token}")).call()?;
     let tips: veil_core::hub::wire::Tips = serde_json::from_slice(&r.body_mut().read_to_vec()?)?;
@@ -162,7 +145,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         };
         let mut ready_ms: Vec<(&str, f64)> = Vec::new();
         let mut clone_ms: Vec<(&str, f64)> = Vec::new();
-        // No daemon.
         run(vl(&a.dir).args(["daemon", "stop"]))?;
         for _ in 0..a.runs {
             let t = Instant::now();
@@ -170,7 +152,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             ready_ms.push(("no daemon", t.elapsed().as_secs_f64() * 1000.0));
             clone_ms.push(("no daemon", clone("off")?));
         }
-        // Cold: a daemon just started, with an empty store.
         for _ in 0..a.runs {
             run(vl(&a.dir).args(["daemon", "stop"]))?;
             let store = home.join("daemon/store");
@@ -191,7 +172,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             ready(&agent, &server.authority, &name, &token, &id, Some(&socket))?;
             ready_ms.push(("cold daemon", t.elapsed().as_secs_f64() * 1000.0));
         }
-        // Warm: the store holds the project (the last cold clone read it).
         clone("prime")?;
         for _ in 0..a.runs {
             let t = Instant::now();

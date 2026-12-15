@@ -1,42 +1,12 @@
 //! Line diffs and three-way merges of text with a bounded cost (BUG-484).
-//!
-//! `diffy`'s Myers diff costs `O((N + M) · D)` for `D` differing lines and
-//! has no limit: two rewritten 10,000-line versions of a file took 25 s
-//! to render as a conflict, on every command that looked at it, and a
-//! hostile remote could push one. Every diff and three-way merge of the
-//! engine goes through here instead:
-//!
-//! * First the cost is measured: [`fits`] runs diffy's own algorithm (the
-//!   same divide-and-conquer middle-snake search, step for step) with a
-//!   work counter, and gives up past [`work_limit`] steps, which is linear
-//!   in the input ([`WORK_PER_LINE`] per line plus [`WORK_BASE`]).
-//! * Within the limit, diffy does the diff or merge: the output is exactly
-//!   what it always was.
-//! * Past it, the text is not compared line by line: a merge becomes one
-//!   conflict holding both sides (and the base) whole, between the lines
-//!   all three versions share at the start and the end; a two-way diff
-//!   becomes one hunk replacing everything between the lines both share
-//!   at the start and the end. Both are correct (a conflict is never
-//!   wrong, and the hunk applies); they are only coarser.
-//!
-//! The whole cost is therefore linear in the size of the input, whatever
-//! the input: the measurement is bounded by the limit, diffy then does the
-//! same steps again, and the fallbacks are single passes.
 
 use std::collections::HashMap;
 
-/// Work allowed for one diff, independent of its size: small files are
-/// always compared line by line (two fully rewritten 1,000-line files are
-/// about 1.1 million steps).
+/// Work allowed for one diff, independent of its size: small files are always compared line by line (two fully rewritten 1,000-line files are about 1.1 million steps).
 pub const WORK_BASE: u64 = 4 << 20;
-/// Work allowed per line of the two texts compared, on top of
-/// [`WORK_BASE`]. Myers's search spends about `D² / 2` steps on `D`
-/// differences, so a file of `L` lines may differ in about
-/// `√(2 · WORK_PER_LINE · L)` lines before the fallback: some 2,500 for a
-/// 10,000-line file, 5,000 for 40,000 lines.
+/// Work allowed per line of the two texts compared, on top of [`WORK_BASE`]. Myers's search spends about `D² / 2` steps on `D` differences, so a file of `L` lines may differ in about `√(2 · WORK_PER_LINE · L)` lines before the fallback: some 2,500 for a 10,000-line file, 5,000 for 40,000 lines.
 pub const WORK_PER_LINE: u64 = 128;
-/// Most separate edits a diff may have: diffy's compaction moves edits
-/// within one vector, which costs up to the square of their number.
+/// Most separate edits a diff may have: diffy's compaction moves edits within one vector, which costs up to the square of their number.
 pub const MAX_EDITS: usize = 8192;
 
 /// The work limit for comparing texts of `lines` lines in all.
@@ -44,13 +14,10 @@ pub fn work_limit(lines: usize) -> u64 {
     WORK_BASE.saturating_add(WORK_PER_LINE.saturating_mul(lines as u64))
 }
 
-/// Lines as diffy splits them: each with its `\n`; a last line without
-/// one is a line too.
 fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     text.split_inclusive(|b| *b == b'\n')
 }
 
-/// Each text's lines as ids, equal lines getting equal ids.
 fn classify<'a, const N: usize>(texts: [&'a [u8]; N]) -> [Vec<u32>; N] {
     let mut ids: HashMap<&'a [u8], u32> = HashMap::new();
     texts.map(|t| {
@@ -63,7 +30,6 @@ fn classify<'a, const N: usize>(texts: [&'a [u8]; N]) -> [Vec<u32>; N] {
     })
 }
 
-/// A work counter: `false` once the limit is passed.
 struct Work {
     left: u64,
     edits: usize,
@@ -89,7 +55,6 @@ fn common_suffix(a: &[u32], b: &[u32]) -> usize {
     a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
 }
 
-/// Furthest-reaching x per diagonal `k` (`-max..=max`).
 struct V {
     offset: isize,
     v: Vec<usize>,
@@ -111,9 +76,6 @@ fn max_d(n: usize, m: usize) -> usize {
     (n + m).div_ceil(2) + 1
 }
 
-/// diffy's middle snake (`diffy::diff::myers::find_middle_snake`), with
-/// every diagonal step and every line compared counted: the start of the
-/// middle snake of an optimal path, `None` past the limit.
 fn middle_snake(a: &[u32], b: &[u32], vf: &mut V, vb: &mut V, work: &mut Work) -> Option<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
     let delta = n as isize - m as isize;
@@ -156,11 +118,9 @@ fn middle_snake(a: &[u32], b: &[u32], vf: &mut V, vb: &mut V, work: &mut Work) -
             }
         }
     }
-    // Unreachable for a correct search; treat as "too costly".
     None
 }
 
-/// diffy's divide and conquer (`diffy::diff::myers::conquer`), counted.
 fn conquer(a: &[u32], b: &[u32], vf: &mut V, vb: &mut V, work: &mut Work) -> bool {
     let mut stack = vec![(a, b)];
     while let Some((a, b)) = stack.pop() {
@@ -187,7 +147,6 @@ fn conquer(a: &[u32], b: &[u32], vf: &mut V, vb: &mut V, work: &mut Work) -> boo
     true
 }
 
-/// Can diffy diff these line sequences within the work limit?
 fn ids_fit(a: &[u32], b: &[u32], limit: u64) -> bool {
     let p = common_prefix(a, b);
     let (a, b) = (&a[p..], &b[p..]);
@@ -196,10 +155,6 @@ fn ids_fit(a: &[u32], b: &[u32], limit: u64) -> bool {
     if a.is_empty() || b.is_empty() {
         return true;
     }
-    // A line kept by an edit script is in both texts, so at least the
-    // difference of the two texts' line counts, line by line, is deleted
-    // or inserted. The search spends about `D² / 4` steps finding the
-    // middle of a script of `D` edits: past the limit, no need to try.
     let mut count = vec![0i64; a.iter().chain(b).max().map_or(0, |m| *m as usize + 1)];
     for x in a {
         count[*x as usize] += 1;
@@ -217,18 +172,12 @@ fn ids_fit(a: &[u32], b: &[u32], limit: u64) -> bool {
     conquer(a, b, &mut vf, &mut vb, &mut work)
 }
 
-/// Does a line diff of `old` and `new` fit in the work limit (so diffy may
-/// compute it)?
+/// Does a line diff of `old` and `new` fit in the work limit (so diffy may compute it)?
 pub fn fits(old: &[u8], new: &[u8]) -> bool {
     fits_within(old, new, None)
 }
 
-/// [`fits`] of two texts that share `lines - lines(old_mid) -
-/// lines(new_mid)` lines at their start and end, given only what lies
-/// between (`old_mid`, `new_mid`) and the texts' line count in all
-/// (`lines`): the search skips shared lines anyway, and its limit counts
-/// them. The same answer, without reading the shared lines (blame's
-/// `map_lines`).
+/// [`fits`] of two texts that share `lines - lines(old_mid) - lines(new_mid)` lines at their start and end, given only what lies between (`old_mid`, `new_mid`) and the texts' line count in all (`lines`): the search skips shared lines anyway, and its limit counts them. The same answer, without reading the shared lines (blame's `map_lines`).
 pub fn fits_middle(old_mid: &[u8], new_mid: &[u8], lines: usize) -> bool {
     if old_mid == new_mid {
         return true;
@@ -254,10 +203,7 @@ pub enum Style {
     Merge,
 }
 
-/// The three-way merge of `ours` and `theirs` from `base`: `Ok` with the
-/// clean result, or `Err` with the result holding conflict markers of
-/// `marker_len` characters (diffy's `MergeOptions::merge_bytes`, in
-/// bounded time: see the module documentation).
+/// The three-way merge of `ours` and `theirs` from `base`: `Ok` with the clean result, or `Err` with the result holding conflict markers of `marker_len` characters (diffy's `MergeOptions::merge_bytes`, in bounded time: see the module documentation).
 pub fn merge(base: &[u8], ours: &[u8], theirs: &[u8], marker_len: usize, style: Style) -> Result<Vec<u8>, Vec<u8>> {
     merge_within(base, ours, theirs, marker_len, style, None)
 }
@@ -272,8 +218,6 @@ fn merge_within(base: &[u8], ours: &[u8], theirs: &[u8], marker_len: usize, styl
         };
         return diffy::MergeOptions::new().set_conflict_marker_length(marker_len).set_conflict_style(diffy_style).merge_bytes(base, ours, theirs);
     }
-    // Too costly to compare: what diffy's cleanup would conclude for one
-    // conflict spanning everything.
     if ours == theirs || base == theirs {
         return Ok(ours.to_vec());
     }
@@ -283,8 +227,6 @@ fn merge_within(base: &[u8], ours: &[u8], theirs: &[u8], marker_len: usize, styl
     Err(whole_conflict(base, ours, theirs, [&b, &o, &t], marker_len, style))
 }
 
-/// One conflict between the lines all three versions share at the start
-/// and at the end, laid out as diffy lays out a conflict.
 fn whole_conflict(base: &[u8], ours: &[u8], theirs: &[u8], ids: [&[u32]; 3], marker_len: usize, style: Style) -> Vec<u8> {
     let [b, o, t] = ids;
     let shortest = b.len().min(o.len()).min(t.len());
@@ -295,7 +237,6 @@ fn whole_conflict(base: &[u8], ours: &[u8], theirs: &[u8], ids: [&[u32]; 3], mar
             x == y && x == z
         })
         .count();
-    // Byte ranges of lines `p .. len - s` of each text.
     let middle = |text: &'_ [u8], n: usize| -> (usize, usize) {
         let mut start = 0;
         let mut end = text.len();
@@ -335,10 +276,7 @@ fn whole_conflict(base: &[u8], ours: &[u8], theirs: &[u8], ids: [&[u32]; 3], mar
     out
 }
 
-/// `diffy::create_patch(old, new)` in bounded time. Past the work limit,
-/// one hunk replaces every line between those both texts share at the
-/// start and at the end (with diffy's three lines of context). The patch
-/// borrows from `old`, `new` or `scratch`.
+/// `diffy::create_patch(old, new)` in bounded time. Past the work limit, one hunk replaces every line between those both texts share at the start and at the end (with diffy's three lines of context). The patch borrows from `old`, `new` or `scratch`.
 pub fn create_patch<'a>(old: &'a str, new: &'a str, scratch: &'a mut String) -> diffy::Patch<'a, str> {
     create_patch_within(old, new, scratch, None)
 }
@@ -361,8 +299,6 @@ fn create_patch_within<'a>(old: &'a str, new: &'a str, scratch: &'a mut String, 
     };
     let mut text = String::with_capacity(old.len() + new.len() + 64);
     text.push_str("--- original\n+++ modified\n");
-    // 1-based, except that an empty range (an empty text) names
-    // position 0, as diffy writes it.
     text.push_str(&format!("@@ -{} +{} @@\n", range(from, a_to - from), range(from, b_to - from)));
     let line = |text: &mut String, sign: char, l: &str| {
         text.push(sign);
@@ -385,18 +321,11 @@ fn create_patch_within<'a>(old: &'a str, new: &'a str, scratch: &'a mut String, 
     }
     *scratch = text;
     let scratch: &'a String = scratch;
-    // The text is well formed by construction; should diffy ever refuse
-    // it, the exact (unbounded) diff is still correct.
     diffy::Patch::from_str(scratch).unwrap_or_else(|_| diffy::create_patch(old, new))
 }
 
-/// The union merge of `ours` and `theirs` from `base` (`.veilattributes`
-/// `merge=union`): the line merge, where each conflicting hunk takes ours'
-/// lines followed by theirs'. Never fails, and never holds a line only the
-/// base has (the base's section of a conflict is dropped).
+/// The union merge of `ours` and `theirs` from `base` (`.veilattributes` `merge=union`): the line merge, where each conflicting hunk takes ours' lines followed by theirs'. Never fails, and never holds a line only the base has (the base's section of a conflict is dropped).
 pub fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
-    // Markers long enough to appear in no input, so the conflict blocks can
-    // be cut out unambiguously (as `merge::merge_keeping_base` does).
     let longest_run = [base, ours, theirs]
         .iter()
         .flat_map(|x| x.chunk_by(|a, b| a == b))
@@ -453,7 +382,6 @@ mod tests {
         assert!(m.is_err());
     }
 
-    /// The fallback's layout is diffy's for one conflict over the middle.
     #[test]
     fn past_the_limit_one_conflict_holds_every_side_whole() {
         let base = format!("top\n{}bottom\n", text("base", 50));
@@ -468,19 +396,15 @@ mod tests {
                 .unwrap_err();
             assert_eq!(String::from_utf8_lossy(&got), String::from_utf8_lossy(&want));
         }
-        // Trivial merges stay clean.
         let (b, o) = (base.as_bytes(), ours.as_bytes());
         assert_eq!(merge_within(b, o, o, 7, Style::Diff3, Some(1)), Ok(o.to_vec()));
         assert_eq!(merge_within(b, b, o, 7, Style::Diff3, Some(1)), Ok(o.to_vec()));
         assert_eq!(merge_within(b, o, b, 7, Style::Diff3, Some(1)), Ok(o.to_vec()));
         assert_eq!(merge_within(b"", b"", b"", 7, Style::Diff3, Some(1)), Ok(Vec::new()));
-        // No line in common.
         let got = merge_within(b"x\n", b"y", b"z\n", 7, Style::Diff3, Some(1)).unwrap_err();
         assert_eq!(got, b"<<<<<<< ours\ny||||||| original\nx\n=======\nz\n>>>>>>> theirs\n");
     }
 
-    /// The fallback hunk is the one diffy finds where no line in the
-    /// middle is shared, and applies like any other.
     #[test]
     fn past_the_limit_one_hunk_replaces_the_middle() {
         let cases = [
@@ -506,8 +430,6 @@ mod tests {
 
     #[test]
     fn the_measurement_agrees_with_the_cost() {
-        // Small and near-equal texts always fit; full rewrites of large
-        // ones do not.
         assert!(fits(text("a", 500).as_bytes(), text("b", 500).as_bytes()));
         let mut edited = text("a", 20_000);
         edited.insert_str(0, "new first line\n");

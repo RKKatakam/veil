@@ -59,7 +59,6 @@ impl Paths {
     /// home never makes it again.
     pub fn prepare(&self) -> Result<()> {
         match &self.home {
-            // `state` and `run` are one folder, in the home.
             Some(h) => private_subdir(&self.state).map_err(|e| anyhow::anyhow!("the Veil home {} is not there ({e:#})", h.display())),
             None => {
                 private_dir(&self.state)?;
@@ -71,8 +70,6 @@ impl Paths {
 
 pub fn paths() -> Paths {
     if let Some(home) = std::env::var_os("VEIL_HOME").filter(|h| !h.is_empty()) {
-        // Absolute, so that the daemon (started in its own folder) and
-        // every `vl` agree on it.
         let home = absolute(PathBuf::from(home));
         let d = home.join("daemon");
         return Paths { socket: d.join("sock"), store: d.join("store"), off: d.join("off"), run: d.clone(), state: d, home: Some(home) };
@@ -93,14 +90,10 @@ fn absolute(p: PathBuf) -> PathBuf {
     }
 }
 
-/// A directory an XDG variable names, as the XDG rules take it: set and
-/// absolute; empty or relative counts as unset (BUG-1515: an empty one put
-/// the daemon in whatever directory `vl` ran in).
 fn xdg_var(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-/// This user's home: `HOME` if absolute, else the account's.
 fn user_home() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
         return Some(h);
@@ -110,7 +103,6 @@ fn user_home() -> Option<PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let mut buf = vec![0 as libc::c_char; 16 << 10];
         // SAFETY: `pw` and `buf` are valid for writes of the sizes given;
-        // `res` is set to null or to `pw`.
         let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
         let mut res: *mut libc::passwd = std::ptr::null_mut();
         let r = unsafe { libc::getpwuid_r(my_uid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut res) };
@@ -124,10 +116,6 @@ fn user_home() -> Option<PathBuf> {
     None
 }
 
-/// `XDG_RUNTIME_DIR`, only as the XDG rules allow it: absolute, a folder
-/// owned by this user, mode 0700 (BUG-1515: a shared one, `/tmp`, let
-/// another user listen where `vl` connects). Else none: the daemon's
-/// socket then goes in its own folder (`~/.cache/veil/daemon/run`).
 fn runtime_dir() -> Option<PathBuf> {
     let r = xdg_var("XDG_RUNTIME_DIR")?;
     #[cfg(unix)]
@@ -243,7 +231,6 @@ pub(crate) fn spawn_self(args: &[&str], p: &Paths) -> Result<std::process::Child
     let log = std::fs::OpenOptions::new().create(true).append(true).open(p.state.join("daemon.log"))?;
     let mut c = std::process::Command::new(std::env::current_exe()?);
     c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log).current_dir(&p.state);
-    // The Veil home as this process resolved it (it runs elsewhere).
     if let Some(h) = &p.home {
         c.env("VEIL_HOME", h);
     }
@@ -256,8 +243,6 @@ pub(crate) fn spawn_self(args: &[&str], p: &Paths) -> Result<std::process::Child
     }
     Ok(c.spawn()?)
 }
-
-// ---- the client side -----------------------------------------------------------------
 
 #[cfg(unix)]
 pub use client::*;
@@ -279,7 +264,6 @@ mod client {
         spawn_self, Paths,
     };
 
-    /// Longest socket path a `sockaddr_un` holds.
     const MAX_SOCKET_PATH: usize = 100;
 
     /// The running daemon of this Veil home, if any.
@@ -287,10 +271,6 @@ mod client {
         connect_at(&paths())
     }
 
-    /// A connection to the daemon at `p`'s socket, only if this user's
-    /// process listens there (BUG-1515: whoever listens receives the
-    /// device's signed requests). Every caller goes through it: requests,
-    /// pins, status, stops.
     fn connect_at(p: &Paths) -> Option<UnixStream> {
         let s = UnixStream::connect(&p.socket).ok()?;
         if super::peer_uid(&s) != Some(super::my_uid()) {
@@ -310,22 +290,8 @@ mod client {
         }
     }
 
-    /// The daemon failed this process once (no acknowledgement within
-    /// [`ACK_WAIT`], an answer that stalled or made no sense, another
-    /// protocol version): the process reads from the server directly from
-    /// then on (BUG-1514: a stalled daemon cost every request a full wait).
     static UNUSABLE: AtomicBool = AtomicBool::new(false);
-    /// The longest a request waits for any message of the daemon's: the
-    /// acknowledgement, an object, the end, or the progress message the
-    /// daemon sends every 0.1 s while it works (its store, the server, its
-    /// budgets). Any gap longer than this, whatever the daemon is doing
-    /// (stopped, wedged, its store on a hung disk), costs the process this
-    /// once (BUG-1518).
     const ACK_WAIT: Duration = Duration::from_millis(500);
-    /// The longest a request waits between two whole objects (or from the
-    /// acknowledgement to the first object or the end), whatever progress
-    /// messages or partial bytes arrive meanwhile: the daemon's own 30 s
-    /// read of the server and a margin (BUG-1582).
     const BETWEEN_OBJECTS: Duration = Duration::from_secs(35);
 
     fn give_up() {
@@ -343,8 +309,6 @@ mod client {
         if let Some(s) = connect_at(&p) {
             return Some(s);
         }
-        // One attempt per process: a daemon that does not come up is not
-        // waited for again.
         if TRIED.swap(true, Ordering::SeqCst) {
             return None;
         }
@@ -365,8 +329,6 @@ mod client {
                 return Ok(());
             }
             if let Ok(Some(_)) = child.try_wait() {
-                // Another daemon took the lock first; it may still be
-                // binding its socket.
                 if connect_at(p).is_some() {
                     return Ok(());
                 }
@@ -430,8 +392,6 @@ mod client {
                 proto::P => {}
                 proto::O => {
                     let Ok((id, raw)) = proto::object_of(payload) else { return failed(got) };
-                    // Never wrong bytes: an object that is not what was
-                    // asked for, or sent twice, ends the answer.
                     if !wanted(&id) || !seen.insert(id) || ObjectId::hash(&raw) != id {
                         return failed(got);
                     }
@@ -457,10 +417,6 @@ mod client {
         request(s, &req, &|id| wanted.contains(id)).0
     }
 
-    /// Read `watch` (`bool` or `[watch]`) from `$VEIL_HOME/config.toml` and
-    /// `.veil/local/config.toml` (where the repository's setting wins).
-    /// Returns `None` when watching is turned off (`watch = false` or
-    /// `watch.enabled = false`), else `(max_dirs, max_dirty_paths)`.
     fn watch_config(root: &std::path::Path) -> Option<(Option<usize>, Option<usize>)> {
         let mut enabled = true;
         let mut max_dirs = None;
@@ -548,8 +504,6 @@ mod client {
         request(s, &Request::Status, &|_| false).1?.body
     }
 }
-
-// ---- `vl daemon` ---------------------------------------------------------------------
 
 /// `vl daemon`.
 #[derive(clap::Subcommand, Debug)]
@@ -667,8 +621,6 @@ fn print_status(p: &Paths) {
     println!("  {}", dim("objects only: tips, grants, history and pushes always go to the server"));
 }
 
-/// `vl daemon run`: one daemon per Veil home (a lock), its socket made
-/// private, then serve.
 #[cfg(unix)]
 fn run_daemon(p: &Paths) -> Result<()> {
     use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
@@ -684,10 +636,6 @@ fn run_daemon(p: &Paths) -> Result<()> {
     let _ = std::fs::remove_file(&p.socket);
     // SAFETY: umask has no preconditions; this process makes only private files.
     unsafe { libc::umask(0o077) };
-    // What the budgets count is what the process holds: glibc would keep
-    // each thread's freed buffers (an object of up to 16 MiB each) in
-    // arenas of their own. Allocations of 256 KiB and more are mapped and
-    // given back when freed, and there are at most 4 arenas.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: mallopt only changes the allocator's tuning, before any thread starts.
     unsafe {

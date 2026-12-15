@@ -1,4 +1,3 @@
-//! `vl gc` end to end on a real directory.
 
 use std::{
     path::{Path, PathBuf},
@@ -55,20 +54,17 @@ fn gc_packs_prunes_and_keeps_the_repository_usable() {
     std::fs::remove_file(proj.join("scratch.txt")).unwrap();
     assert!(loose_objects(&proj) > 10);
 
-    // Keep every op: pack only.
     let out = vl(&home, &proj, &["gc"]);
     assert!(out.contains("0 deleted"), "{out}");
     assert!(out.contains("delta"), "{out}");
     assert_eq!(loose_objects(&proj), 0);
 
-    // Prune the op log and delete immediately.
     let before_ops = ops(&proj);
     let out = vl(&home, &proj, &["gc", "--keep-ops-days", "0", "--prune-now"]);
     assert!(out.contains("Operations: pruned"), "{out}");
     assert!(ops(&proj) < before_ops);
     assert!(ops(&proj) >= 2, "the current op and its parent stay");
 
-    // Everything still works.
     let log = vl(&home, &proj, &["log"]);
     assert!(log.contains("v4") && log.contains("v0"), "{log}");
     assert!(vl(&home, &proj, &["cat", "notes.txt", "-r", "@-"]).contains("version 4"));
@@ -76,8 +72,6 @@ fn gc_packs_prunes_and_keeps_the_repository_usable() {
     vl(&home, &proj, &["evolog"]);
     std::fs::write(proj.join("after.txt"), "after gc\n").unwrap();
     vl(&home, &proj, &["commit", "-m", "after"]);
-    // A commit is one operation with what it recorded: undo takes the
-    // file back too, redo brings both back.
     vl(&home, &proj, &["undo"]);
     assert!(!proj.join("after.txt").exists());
     vl(&home, &proj, &["redo"]);
@@ -85,15 +79,10 @@ fn gc_packs_prunes_and_keeps_the_repository_usable() {
     let log = vl(&home, &proj, &["log"]);
     assert!(log.contains("after"), "{log}");
 
-    // fsck (from the durability stream) understands packed and pruned repos.
     let out = vl(&home, &proj, &["fsck"]);
     assert!(out.contains("No corruption found"), "{out}");
 }
 
-/// Background maintenance (scale stream G2, threat 11): never with
-/// `CI` set (or `VEIL_GC_AUTO=0`); otherwise one `vl gc --auto` once the
-/// store needs it, detached, logging to `.veil/local/maintenance.log`, and
-/// not again right after.
 #[test]
 fn background_maintenance_starts_only_where_allowed_and_once() {
     let tmp = tempfile::tempdir().unwrap();
@@ -113,9 +102,6 @@ fn background_maintenance_starts_only_where_allowed_and_once() {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
     run(&["init"], true, None);
-    // More loose objects than the threshold, in commits small enough to
-    // write loose objects (a transaction with many new objects writes a
-    // pack instead).
     for batch in 0..40 {
         for i in 0..225 {
             std::fs::write(proj.join(format!("f{batch}-{i}.txt")), format!("file {batch} {i}\n")).unwrap();

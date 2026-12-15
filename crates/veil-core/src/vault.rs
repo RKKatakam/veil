@@ -1,23 +1,4 @@
-//! The local vault: device-only, encrypted storage for secrets (`vl secret`)
-//! and backups of isolated files (`.env` & co).
-//!
-//! Sealed under the `local` scope, whose key is derived from the identity
-//! secret and never written anywhere. The vault lives in `.veil/local/`,
-//! which is never synchronised.
-//!
-//! **Replacing the identity** (`vl identity new --force`) changes the `local`
-//! key, so a vault sealed by the previous identity can no longer be opened.
-//! That never stops the repository from working:
-//!
-//! * snapshots skip backing up isolated files into a vault they cannot open
-//!   ([`Repo::capture_local_files`]), and leave it untouched;
-//! * only commands that need the vault's content (`vl secret`, `vl run`,
-//!   `vl ws exec --with-isolated`) fail, with an error explaining why;
-//! * [`Repo::vault_rekey`] re-seals the vault under the current identity
-//!   given the previous one. `vl identity new --force` keeps the replaced
-//!   identity for this, and `vl identity recover-vault` uses it.
-//!
-//! Every read-modify-write of the vault holds the repository lock.
+//! The local vault: device-only, encrypted storage for secrets (`vl secret`) and backups of isolated files (`.env` & co).
 
 use std::collections::BTreeMap;
 
@@ -42,12 +23,7 @@ pub struct VaultData {
     /// Isolated file path → hex-encoded content.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
-    /// Backups of isolated files that are no longer in the working copy,
-    /// kept for [`REMOVED_RETENTION_MS`] after they were first seen missing
-    /// (`vl secret recover` writes one back). Whoever removed the file (the
-    /// user, a tool, a checkout), the backup is the last copy of content
-    /// that is in no snapshot, so it is not dropped at the next snapshot.
-    /// Never injected into sandboxes: the file is gone from the working copy.
+    /// Backups of isolated files that are no longer in the working copy, kept for [`REMOVED_RETENTION_MS`] after they were first seen missing (`vl secret recover` writes one back). Whoever removed the file (the user, a tool, a checkout), the backup is the last copy of content that is in no snapshot, so it is not dropped at the next snapshot. Never injected into sandboxes: the file is gone from the working copy.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub removed: BTreeMap<String, RemovedFile>,
 }
@@ -70,7 +46,6 @@ fn vault_path() -> VPath {
     VPath::new(VAULT_PATH).unwrap()
 }
 
-/// What is on disk.
 enum Stored {
     Absent,
     Open(VaultData),
@@ -107,8 +82,7 @@ impl Repo {
         self.backend.write(&vault_path(), &env.to_bytes())
     }
 
-    /// The vault's content (empty if there is none yet). Fails with an
-    /// explanation if the vault was sealed by another identity.
+    /// The vault's content (empty if there is none yet). Fails with an explanation if the vault was sealed by another identity.
     pub fn vault_load(&self) -> Result<VaultData> {
         match self.vault_read(&self.local_key()?)? {
             Stored::Absent => Ok(VaultData::default()),
@@ -131,9 +105,7 @@ impl Repo {
         self.vault_write(&self.local_key()?, data)
     }
 
-    /// Read, modify and write the vault under the repository lock. The
-    /// vault is only written if `f` changed it. Fails without calling `f`
-    /// if the vault cannot be opened (it is never overwritten).
+    /// Read, modify and write the vault under the repository lock. The vault is only written if `f` changed it. Fails without calling `f` if the vault cannot be opened (it is never overwritten).
     pub fn vault_update<T>(&self, f: impl FnOnce(&mut VaultData) -> Result<T>) -> Result<T> {
         let _lock = RepoLock::acquire_reentrant(self.backend.clone())?;
         let key = self.local_key()?;
@@ -150,9 +122,7 @@ impl Repo {
         Ok(out)
     }
 
-    /// Re-seal a vault sealed by `previous` (an identity this one replaced)
-    /// under the current identity. Returns `false`, changing nothing, if
-    /// there is no vault, it already opens, or `previous` does not open it.
+    /// Re-seal a vault sealed by `previous` (an identity this one replaced) under the current identity. Returns `false`, changing nothing, if there is no vault, it already opens, or `previous` does not open it.
     pub fn vault_rekey(&self, previous: &Identity) -> Result<bool> {
         let _lock = RepoLock::acquire_reentrant(self.backend.clone())?;
         let key = self.local_key()?;
@@ -166,11 +136,7 @@ impl Repo {
         Ok(true)
     }
 
-    /// Back up local-only files reported by a snapshot into the vault, so
-    /// they can be injected into virtual workspaces (`vl ws exec
-    /// --with-isolated`) without ever entering history. A vault this
-    /// identity cannot open is left alone (see the module documentation):
-    /// nothing is backed up and `false` is returned.
+    /// Back up local-only files reported by a snapshot into the vault, so they can be injected into virtual workspaces (`vl ws exec
     pub fn capture_local_files(&self, fs: &dyn StorageBackend, report: &BuildReport) -> Result<bool> {
         if self.identity().is_none() {
             return Ok(false);
@@ -183,8 +149,6 @@ impl Repo {
             }
         }
         let keep: std::collections::HashSet<&str> = local.iter().map(|p| p.as_str()).collect();
-        // A backup whose file is still there (no longer local-only, say) is
-        // not the last copy; one whose file is gone is kept for a while.
         let mut gone = std::collections::HashSet::new();
         let read = self.vault_read(&self.local_key()?)?;
         if let Stored::Open(v) = &read {
@@ -221,10 +185,6 @@ impl Repo {
             vault.files.extend(contents.clone());
             *vault != before
         };
-        // Every command snapshots, so this runs every time: the lock (a
-        // read-modify-write of the vault) is only taken when the backup
-        // changes. The vault is replaced atomically, so reading it without
-        // the lock sees one version or the other.
         let unchanged = match &read {
             Stored::Open(v) => !apply(&mut v.clone()),
             Stored::Absent => !apply(&mut VaultData::default()),
@@ -240,10 +200,7 @@ impl Repo {
         }
     }
 
-    /// Write the vault's backup of the isolated file `path` back into the
-    /// working copy `fs` (the latest backup, or the one kept after the file
-    /// vanished). Refuses if anything exists at `path`: a backup never
-    /// overwrites. Returns whether there was a backup.
+    /// Write the vault's backup of the isolated file `path` back into the working copy `fs` (the latest backup, or the one kept after the file vanished). Refuses if anything exists at `path`: a backup never overwrites. Returns whether there was a backup.
     pub fn vault_recover_file(&self, fs: &dyn StorageBackend, path: &VPath) -> Result<bool> {
         let vault = self.vault_load()?;
         let key = path.as_str();

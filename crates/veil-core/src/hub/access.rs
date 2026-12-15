@@ -57,8 +57,7 @@ pub struct AccessPolicy {
     pub warnings: Vec<String>,
 }
 
-/// Normalise the pattern of an access line to a root-relative path, or say
-/// why it cannot be one.
+/// Normalise the pattern of an access line to a root-relative path, or say why it cannot be one.
 pub fn normalize_access_path(pattern: &str) -> Result<String, String> {
     if has_glob_syntax(pattern) {
         return Err(format!(
@@ -92,7 +91,6 @@ impl AccessPolicy {
             let is_access = grants
                 .iter()
                 .all(|f| f == "public" || f == "public!" || valid_principal_name(f))
-                // `public!` with names is not a line the device reads as access.
                 && !(grants.len() > 1 && grants.iter().any(|f| f == "public!"));
             if !is_access {
                 continue;
@@ -101,7 +99,7 @@ impl AccessPolicy {
                 Ok(path) => out.rules.push(AccessRule {
                     path,
                     public: grants.iter().any(|f| f == "public" || f == "public!"),
-                    names: grants.iter().filter(|f| !f.starts_with("public")).cloned().collect(),
+                    names: grants.iter().filter(|f| *f != "public" && *f != "public!").cloned().collect(),
                     line: n + 1,
                 }),
                 Err(why) => out.warnings.push(format!(".veilpolicy:{}: {why}", n + 1)),
@@ -122,8 +120,7 @@ impl AccessPolicy {
         self.rules.iter().rposition(|r| r.covers(&path))
     }
 
-    /// Is there a rule for a path strictly below directory `dir` (`""` is
-    /// the root)? Without one, everything below `dir` is decided like `dir`.
+    /// Is there a rule for a path strictly below directory `dir` (`""` is the root)? Without one, everything below `dir` is decided like `dir`.
     pub fn rule_below(&self, dir: &str) -> bool {
         if dir.is_empty() {
             return !self.rules.is_empty();
@@ -148,8 +145,7 @@ impl AccessPolicy {
     }
 }
 
-/// One viewer's access under one accepted policy: admin, a person, or
-/// anyone on Earth (no person).
+/// One viewer's access under one accepted policy: admin, a person, or anyone on Earth (no person).
 #[derive(Clone, Debug)]
 pub struct View<'a> {
     pub policy: &'a AccessPolicy,
@@ -158,20 +154,14 @@ pub struct View<'a> {
     read: Vec<bool>,
     /// Per rule: the rule lets this viewer write.
     write: Vec<bool>,
-    /// An agent session's narrowing (`--only PATH…`, [`crate::hub::agent`]):
-    /// it writes only at or below these paths. Reads are narrowed by the
-    /// routes that serve files; the view's history and its [`View::key`]
-    /// stay the person's, so narrowed sessions make no new projections.
+    /// An agent session's narrowing (`--only PATH…`, [`crate::hub::agent`]): it writes only at or below these paths. Reads are narrowed by the routes that serve files; the view's history and its [`View::key`] stay the person's, so narrowed sessions make no new projections.
     only: Option<Vec<String>>,
-    /// An agent session's view ([`View::for_agent`]): it never writes a
-    /// file that decides access or review ([`crate::hub::agent::decides_access`]).
+    /// An agent session's view ([`View::for_agent`]): it never writes a file that decides access or review ([`crate::hub::agent::decides_access`]).
     agent: bool,
 }
 
 impl<'a> View<'a> {
-    /// The view of someone for whom `is_me(rule, name)` says whether a name
-    /// on rule `rule` is them or a group they are in (the server binds
-    /// names when it accepts a policy).
+    /// The view of someone for whom `is_me(rule, name)` says whether a name on rule `rule` is them or a group they are in (the server binds names when it accepts a policy).
     pub fn new(policy: &'a AccessPolicy, admin: bool, is_me: impl Fn(usize, &str) -> bool) -> View<'a> {
         let write: Vec<bool> = policy
             .rules
@@ -183,15 +173,13 @@ impl<'a> View<'a> {
         View { policy, admin, read, write, only: None, agent: false }
     }
 
-    /// This view, narrowed to `only` (an agent session's `--only`); `None`
-    /// leaves it as it is.
+    /// This view, narrowed to `only` (an agent session's `--only`); `None` leaves it as it is.
     pub fn narrowed(mut self, only: Option<&[String]>) -> View<'a> {
         self.only = only.map(|o| o.to_vec());
         self
     }
 
-    /// This view as an agent session's (`agent`): files that decide access
-    /// or review are never its to write.
+    /// This view as an agent session's (`agent`): files that decide access or review are never its to write.
     pub fn for_agent(mut self, agent: bool) -> View<'a> {
         self.agent = agent;
         self
@@ -202,14 +190,12 @@ impl<'a> View<'a> {
         self.agent
     }
 
-    /// Does the narrowing (if any) let this viewer reach `path`, a file or
-    /// a folder at or below one of its paths?
+    /// Does the narrowing (if any) let this viewer reach `path`, a file or a folder at or below one of its paths?
     pub fn within_narrowing(&self, path: &str) -> bool {
         self.only.as_ref().is_none_or(|only| crate::hub::agent::within(only, path))
     }
 
-    /// Is folder `dir` inside the narrowing or on the way to it (the root,
-    /// a folder above one of its paths)? Only its tree is served then.
+    /// Is folder `dir` inside the narrowing or on the way to it (the root, a folder above one of its paths)? Only its tree is served then.
     pub fn toward_narrowing(&self, dir: &str) -> bool {
         self.only
             .as_ref()
@@ -250,7 +236,7 @@ impl<'a> View<'a> {
 
     /// Does this viewer see anything at all of the project?
     pub fn sees_anything(&self) -> bool {
-        self.admin || self.read.iter().any(|r| *r)
+        self.admin || self.policy.rules.iter().any(|r| self.read(&r.path))
     }
 
     /// May this viewer write at least one path in the project?
@@ -268,16 +254,18 @@ impl<'a> View<'a> {
             return true;
         }
         let path = crate::vpath::nfc(path);
-        self.policy.rules.iter().zip(&self.read).any(|(r, &read)| {
-            read && (r.path.len() > path.len() && r.path.starts_with(&*path) && r.path.as_bytes()[path.len()] == b'/')
+        if path.is_empty() {
+            return self.sees_anything();
+        }
+        self.policy.rules.iter().any(|r| {
+            r.path.len() > path.len()
+                && r.path.starts_with(&*path)
+                && r.path.as_bytes()[path.len()] == b'/'
+                && self.read(&r.path)
         })
     }
 
-    /// A key that is equal for two viewers exactly when they read the same
-    /// paths: projections are cached under it. A narrowing does not change
-    /// it: an agent session's history is its person's projection. Server-side only: it hashes
-    /// every rule's path, hidden ones included, so a client holding it could
-    /// confirm guesses of hidden folder names (BUG-1080).
+    /// A key that is equal for two viewers exactly when they read the same paths: projections are cached under it. A narrowing does not change it: an agent session's history is its person's projection. Server-side only: it hashes every rule's path, hidden ones included, so a client holding it could confirm guesses of hidden folder names (BUG-1080).
     pub fn key(&self) -> String {
         if self.admin {
             return "admin".into();
@@ -327,7 +315,6 @@ docs/*.md      public
         assert_eq!(p.deciding("src/secretive"), Some(0));
         assert_eq!(p.deciding("README"), None);
         assert_eq!(p.deciding(""), None);
-        // Order matters: a later broader rule wins.
         let q = AccessPolicy::parse("src/secret/ security\nsrc/ public\n");
         assert_eq!(q.deciding("src/secret/k"), Some(1));
     }

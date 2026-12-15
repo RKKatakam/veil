@@ -1,6 +1,3 @@
-// Every `println!` / `eprintln!` in this crate (these definitions shadow
-// std's in all modules declared below) goes through `render`, which survives
-// a closed pipe instead of panicking (`vl log | head`; see `render::Out`).
 macro_rules! println {
     () => {
         $crate::render::out_line(format_args!(""))
@@ -84,7 +81,9 @@ use crate::{
     render::*,
 };
 
-const DEFAULT_POLICY: &str = "\
+macro_rules! policy_header {
+    () => {
+        "\
 # Veil visibility policy — the last matching rule wins.
 #
 #   <pattern>          public | public! | cloak [scope] | isolate | ignore
@@ -108,10 +107,13 @@ const DEFAULT_POLICY: &str = "\
 # cannot be made public by a plain `public` rule. Public files are scanned
 # for credentials on every snapshot and quarantined on a hit.
 
-target/                  ignore
-node_modules/            ignore
+"
+    };
+}
 
-";
+pub(crate) const POLICY_HEADER: &str = policy_header!();
+
+const DEFAULT_POLICY: &str = concat!(policy_header!(), "target/                  ignore\nnode_modules/            ignore\n\n");
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -126,7 +128,6 @@ fn main() -> ExitCode {
     if first.as_ref().is_some_and(|a| a == ws_socket::COMMAND_ARG) {
         return run_in_workspace(std::env::args_os().skip(2).collect());
     }
-    // Inside a `vl ws exec` sandbox: the `vl` outside runs the command.
     if let Some(socket) = std::env::var_os(ws_socket::ENV).filter(|s| !s.is_empty()) {
         return ws_socket::client_main(&socket, std::env::args_os().skip(1).collect());
     }
@@ -136,15 +137,11 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             let message = format!("{e:#}");
-            // Errors may quote repository data (names, paths): escape them.
             eprintln!("{} {}", red("error:"), safe(&message));
             let hint = error_hint(&e);
             if let Some(h) = hint {
                 eprintln!("{} {h}", yellow("hint:"));
             }
-            // `--json`: the failure as this invocation's one document,
-            // unless the command already printed its own (then only stderr
-            // and the exit status tell).
             if json && !api::json_emitted() {
                 let _ = api::emit_json(&api::ErrorDoc::new(message, hint.map(String::from)));
             }
@@ -153,8 +150,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// A command a sandbox's `vl` sent through the workspace socket
-/// ([`ws_socket`]): checked again, then run on that workspace only.
 fn run_in_workspace(args: Vec<std::ffi::OsString>) -> ExitCode {
     let run = || -> Result<ExitCode> {
         let (root, ws, cli) = ws_socket::parse_command(args)?;
@@ -172,8 +167,6 @@ fn run_in_workspace(args: Vec<std::ffi::OsString>) -> ExitCode {
     })
 }
 
-/// The `hint:` printed after an error, if it has one (also the `hint` of
-/// its `veil.error/1` document, on the command line and over `vl serve`).
 fn error_hint(e: &anyhow::Error) -> Option<&'static str> {
     e.chain()
         .any(|c| matches!(c.downcast_ref::<veil_core::VeilError>(), Some(veil_core::VeilError::NameCollision(_))))
@@ -184,9 +177,6 @@ fn error_hint(e: &anyhow::Error) -> Option<&'static str> {
 }
 
 fn open(cli: &Cli) -> Result<Ctx> {
-    // `vl commit` records the directory in its own transaction (one
-    // operation with the commit, `Ctx::commit`): what it compiles for that
-    // starts now, on other threads (as `Ctx::open` does for a snapshot).
     if matches!(cli.cmd, Cmd::Commit { .. }) && !cli.no_snapshot {
         veil_core::secrets::prepare();
         veil_core::policy::prepare();
@@ -213,7 +203,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Import(c) => import_cmd::run(cli.repository.as_deref(), c),
         Cmd::Login { url, name, ca } => hub_cmd::login(url, name.as_deref(), ca.as_deref()),
         Cmd::Web { server, label, json } => hub_cmd::web(server.as_deref(), label.as_deref(), *json),
-        // Through the server's API, not the working copy: no snapshot.
         Cmd::Change(c) => hub_cmd::change(cli.repository.as_deref(), c),
         Cmd::Identity(c) => cmd_identity(c),
         Cmd::Fsck { verbose } => cmd_fsck(cli.repository.as_deref(), *verbose),
@@ -239,11 +228,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Upgrade { dry_run, force, .. } => cmd_upgrade(cli.repository.as_deref(), *dry_run, *force),
         Cmd::Scan { policy_from: Some(file), out } => cmd_scan_gate(cli.repository.as_deref(), file, out.json),
-        // Bypasses `Ctx::open` too: the server opens the repository afresh
-        // for every request.
         Cmd::Serve { call: Some(method), params, .. } => serve::call(cli.repository.as_deref(), method, params.as_deref()),
         Cmd::Serve { .. } => serve::run(cli.repository.as_deref(), !cli.no_snapshot),
-        // The serving process must not hold a `Ctx` while it serves.
         Cmd::Workspace(WsCmd::Mount {
             name,
             dir,
@@ -263,13 +249,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let mut ctx = open(&cli)?;
             refuse_bare(&ctx, runs_in_a_bare_repository(&cli.cmd))?;
             let before = hooks::checkout_point(&ctx);
-            // BUG-1509: a push of work that stands on an older view moves
-            // the clone to the current one first; any other command whose
-            // reads showed the view changed moves it after, once, and runs
-            // again if it failed for that.
-            // A move that cannot finish (the server not reached on the way)
-            // changes nothing and is a warning: the next command tries
-            // again (BUG-1564).
             let moved = |r: Result<bool>| match r {
                 Ok(m) => m,
                 Err(e) => {
@@ -286,18 +265,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     code
                 }
                 Err(e) => {
-                    // Run again only what the view change made fail, and
-                    // never a sandbox's command, which may have run
-                    // already (one refused before it ran has not,
-                    // BUG-1573).
                     let view = e.chain().any(|c| c.downcast_ref::<veil_core::VeilError>().is_some_and(veil_core::tree::is_view_error));
                     let exec = matches!(cli.cmd, Cmd::Workspace(WsCmd::Exec { .. })) && !sandbox::refused_before_its_command();
                     if !moved(hub_cmd::move_if_view_changed(&mut ctx, &cli.cmd)) {
                         return Err(e);
                     }
                     if !view || exec {
-                        // Moved: the working copy follows; the failure is
-                        // the command's own.
                         let _ = ctx.finish();
                         return Err(e);
                     }
@@ -320,7 +293,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-/// Refuse a command that needs a working copy in a bare repository.
 fn refuse_bare(ctx: &Ctx, runs_bare: bool) -> Result<()> {
     if ctx.bare && !runs_bare {
         bail!(
@@ -332,8 +304,6 @@ fn refuse_bare(ctx: &Ctx, runs_bare: bool) -> Result<()> {
     Ok(())
 }
 
-/// The commands that work in a bare repository (BUG-284): they read
-/// history, or garbage-collect it, and never need a working copy.
 fn runs_in_a_bare_repository(cmd: &Cmd) -> bool {
     matches!(
         cmd,
@@ -358,8 +328,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
         | Cmd::Man { .. }
         | Cmd::Upgrade { .. }
         | Cmd::Serve { .. } => unreachable!(),
-        // The read commands: a structured result (`api`), shown as text or
-        // as one JSON document.
         Cmd::Status { out } => match out.json {
             true => api::emit_json(&api::status(ctx)?)?,
             false => api::text::status(&api::status(ctx)?),
@@ -392,7 +360,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
                 false => render::lookup_shown(&ctx.repo, &tree, &p)?,
             };
             match &e {
-                // A symlink prints its target.
                 Some(e) if e.kind.is_file_like() || e.kind.is_special() => {}
                 Some(_) => bail!("{} is a directory in {}, not a file (`vl files -r {}` lists its files)", safe(p.as_str()), id.short(), id.short()),
                 None if p.is_root() => bail!("'{}' is the repository's root directory, not a file", safe(path)),
@@ -416,7 +383,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
                 if let Some(a) = &s.agent {
                     println!("    {}", dim(&render::safe(&a.summary())));
                 }
-                // A recorded dead end (`vl attempt drop`), with its reason.
                 if let Some(r) = &s.abandoned {
                     println!("    {}", render::yellow("abandoned attempt:"));
                     for l in render::safe_lines(r) {
@@ -431,9 +397,7 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
         Cmd::Search(a) => return search_cmd::search(ctx, a),
         Cmd::Stats(a) => return stats_cmd::stats(ctx, a),
         Cmd::Bisect(c) => return history::bisect(ctx, c),
-        // Shared with `vl serve --local` (`api`, write methods).
         Cmd::Describe { rev, message, hooks } => {
-            // `pre-commit` and `commit-msg` run for a describe of `@`.
             let message = match ctx.rev(rev)? == ctx.wc()? {
                 true => hooks::before_commit(ctx, hooks, message, !cli.no_snapshot, "describe")?,
                 false => message.clone(),
@@ -450,8 +414,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
             let c = api::commit(ctx, &message, !*no_advance, !cli.no_snapshot)?;
             println!("Committed {}", one_line(&ctx.repo, &c.result.committed));
             print_tags_kept(&c.result);
-            // Once, here: what the person keeps in a folder they no longer
-            // have access to was not recorded (BUG-1528).
             if !ctx.report.not_recorded.is_empty() {
                 let files: Vec<String> = ctx.report.not_recorded.iter().map(|p| safe(p.as_str()).into_owned()).collect();
                 render::warn(&format!(
@@ -556,7 +518,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
         Cmd::Tag(c) => cmd_tag(ctx, c)?,
         Cmd::Cloak { patterns, scope } => {
             validate_scope_name(scope)?;
-            // Only secret files are ever encrypted (`docs/VISIBILITY.md`).
             if let Some(p) = patterns.iter().find(|p| !veil_core::policy::names_secret(&rule_pattern(ctx, p).0)) {
                 bail!(
                     "`vl cloak` seals secret files only (.env, keys, ...), and '{}' is not one; to choose who sees a folder, use `vl access <folder> <group>`",
@@ -595,8 +556,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
             true => api::emit_json(&api::op_log(&ctx.repo, *limit)?)?,
             false => api::text::op_log(&api::op_log(&ctx.repo, *limit)?),
         },
-        // Both keep uncommitted working-copy edits: the automatic snapshot
-        // taken before the command is not what the user wants to undo.
         Cmd::Op(OpCmd::Heads { out }) => {
             let heads = api::op_heads(&ctx.repo)?;
             match out.json {
@@ -607,8 +566,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
         Cmd::Op(OpCmd::Restore { id, force }) => {
             let op = ctx.repo.ops().resolve_prefix(id)?;
             let ws = ctx.ws.clone();
-            // Work other workspaces (agents) recorded after the target would
-            // leave the view: refuse unless asked (it stays in the op log).
             let others = ctx.repo.other_workspaces_since(op, &ws)?;
             if !others.is_empty() && !*force {
                 let mut list = String::new();
@@ -632,10 +589,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
                 );
             }
             let outside = ctx.repo.manual_undo_since(op)?;
-            // Releases are not in the view: take back the staged ones made
-            // since, and say which published ones stay (BUG-109). Since
-            // the restore's own parents: a release another process staged
-            // while this one ran is behind the restore too (BUG-1404).
             let restore = ctx.repo.restore_operation_keeping_edits(&ws, op)?;
             let (staged, published) = ctx.repo.releases_restored(&restore)?;
             for e in &staged {
@@ -666,8 +619,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
                 Some(id) => ctx.repo.ops().resolve_prefix(id)?,
                 None => ctx.repo.undo_target(&ws)?,
             };
-            // The attachment is not in the view: undoing `vl ws switch` is
-            // switching back (each workspace keeps its own edits).
             if let Some(from) = ctx.repo.undo_switch(&ws, &target)? {
                 ctx.attach(&from)?;
                 ctx.repo.record_workspace_switch_undo(&ws, &from, target)?;
@@ -717,8 +668,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
             };
             #[cfg(not(debug_assertions))]
             let code = hub_cmd::push(ctx, name, tag, *force, hooks)?;
-            // Pushed: a change recorded without a quarantined file must not
-            // pass as a plain success either (BUG-2140, the route of BUG-1980).
             return Ok(match code == ExitCode::SUCCESS {
                 true => render::quarantine_status(&ctx.report, "pushed"),
                 false => code,
@@ -726,9 +675,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
         }
         Cmd::Land { rev, onto, remote, no_wait, status, delete } => {
             let code = hub_cmd::land(ctx, remote, rev.as_deref(), onto.as_deref(), !*no_wait, status.as_deref(), *delete)?;
-            // Sent, as `vl push` sends (BUG-2170): the change landed (or
-            // queued) without a quarantined file is not a plain success
-            // either. `--status` sends nothing.
             return Ok(match status.is_none() && code == ExitCode::SUCCESS {
                 true => render::quarantine_status(&ctx.report, "sent to land"),
                 false => code,
@@ -773,8 +719,6 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-// ---- setup ---------------------------------------------------------------
-
 fn cmd_init(path: Option<&Path>) -> Result<ExitCode> {
     let root = match path {
         Some(p) => p.to_path_buf(),
@@ -786,7 +730,6 @@ fn cmd_init(path: Option<&Path>) -> Result<ExitCode> {
     let fs = Arc::new(DiskBackend::new(&root));
     let mut repo = Repo::init(fs.clone(), Some(identity.clone()), &user_for(&identity))?;
     let policy = VPath::new(POLICY_FILE)?;
-    // Anything there (a symlinked or unreadable policy too) is kept.
     if std::fs::symlink_metadata(root.join(POLICY_FILE)).is_err() {
         let text = format!("{DEFAULT_POLICY}{}", veil_core::policy::SYNCED_SECRETS_POLICY);
         fs.write(&policy, text.as_bytes())?;
@@ -841,7 +784,6 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
             if previous.is_some() {
                 ctx::write_identity(&id)?;
             } else if !ctx::create_identity(&id)? {
-                // Another `vl` created one in the meantime (BUG-360).
                 bail!("an identity already exists (use --force to replace it; you will lose access to scopes granted to it)");
             }
             println!("Created identity {} {}", id.name, id.public_id());
@@ -850,8 +792,6 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
                     "The replaced identity was kept at {} (delete it once no vault needs it)",
                     kept.display()
                 );
-                // The vault key is derived from the identity: re-key the vault
-                // of the repository we are in now, while the old one is at hand.
                 if let (Some(old), Some(root)) = (old, std::env::current_dir().ok().and_then(|d| ctx::find_root(&d))) {
                     let repo = Repo::open(Arc::new(DiskBackend::new(&root)), Some(id.clone()), &user_for(&id))?;
                     if repo.vault_rekey(&old)? {
@@ -972,8 +912,6 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Before `vl identity new --force`: in the repository we are in, name the
-/// scopes whose only admin is the identity about to be replaced (BUG-089).
 fn warn_sole_admin_scopes() {
     use veil_core::keychain::Role;
     let Ok(id) = load_identity() else { return };
@@ -998,7 +936,6 @@ fn warn_sole_admin_scopes() {
     }
 }
 
-/// Where `vl identity new --force` keeps replaced identities.
 fn retired_dir() -> PathBuf {
     ctx::veil_home().join("retired")
 }
@@ -1017,9 +954,6 @@ fn retired_identities() -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Copy the identity file at `path` into [`retired_dir`] (owner-only, never
-/// world-readable, not even briefly) before it is replaced. Returns where it
-/// went and the identity, if the file parses.
 fn retire_identity(path: &Path) -> Result<(PathBuf, Option<Identity>)> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let dir = retired_dir();
@@ -1046,9 +980,6 @@ fn retire_identity(path: &Path) -> Result<(PathBuf, Option<Identity>)> {
     Ok((dest, old))
 }
 
-// ---- inspection ----------------------------------------------------------
-
-/// Tags a commit left at its parent, and how to move them on purpose.
 fn print_tags_kept(r: &CommitResult) {
     let plain: Vec<_> = r.kept.iter().collect();
     let names = |v: &[&(String, TagKept)]| v.iter().map(|(n, _)| safe(n).into_owned()).collect::<Vec<_>>().join(", ");
@@ -1062,20 +993,12 @@ fn print_tags_kept(r: &CommitResult) {
 }
 
 fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()> {
-    // Writes into the directory: under its lock until the closing snapshot
-    // has recorded them (BUG-1125).
     let _wc = ctx.lock_dir(None)?;
     let wc = ctx.repo.snapshot(&ctx.wc()?)?;
     let wc_tree = wc.tree;
-    // By default, what `vl status` compares with: the parents of `@`,
-    // merged for a merge (BUG-208).
     let (src_tree, shown, label) = match from {
         Some(rev) => {
             let src = ctx.rev(rev)?;
-            // A revision an unreleased embargo keeps back (its fix, work on
-            // it, its line) is restored only into a change inside that
-            // embargo: elsewhere it would be an ordinary edit, published
-            // before the release (BUG-681).
             let wc_id = ctx.wc()?;
             veil_core::confinement::Confinement::new(&ctx.repo)?.check_copy(&ctx.repo, "cannot restore from", &[src], &[wc_id])?;
             (ctx.repo.snapshot(&src)?.tree, one_line(&ctx.repo, &src), rev.to_string())
@@ -1091,8 +1014,6 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
     let filters: Vec<VPath> = paths.iter().map(|p| ctx.repo_path(p)).collect::<Result<_>>()?;
     let wanted = |p: &VPath| filters.is_empty() || filters.iter().any(|f| p.starts_with(f));
     let policy_path = VPath::new(POLICY_FILE)?;
-    // A folder the server refuses stays as `@` has it, unless a path asked
-    // for is in or above it (BUG-1529).
     let (changes, hidden) = veil_core::tree::diff_trees_hiding(ctx.repo.store(), Some(&wc_tree), Some(&src_tree))?;
     for h in hidden.iter().map(|h| &h.path) {
         if filters.is_empty() || filters.iter().any(|f| f.starts_with(h) || h.starts_with(f)) {
@@ -1100,13 +1021,8 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
             return Err(veil_core::tree::no_access(h, &asked).into());
         }
     }
-    // In a thin clone, what is put back, each at its own path (BUG-1506).
     veil_core::tree::prefetch_changes(ctx.repo.store(), None, Some(&src_tree), changes.iter().filter(|c| wanted(&c.path)))?;
     let mut done: std::collections::HashSet<VPath> = changes.iter().filter(|c| wanted(&c.path)).map(|c| c.path.clone()).collect();
-    // A version put back keeps its audience: a sealed version, or a
-    // conflict, is recorded as the entry it was written from, never as a
-    // public edit of `@`'s (BUG-481). A sealed version this reader cannot
-    // read is not put back at all.
     let mut unreadable: Vec<VPath> = Vec::new();
     for c in changes.iter().filter(|c| wanted(&c.path)) {
         let Some(e) = &c.new else { continue };
@@ -1118,8 +1034,6 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
         eprintln!("  {} {} (unreadable here; not restored)", render::yellow("redacted"), safe(p.as_str()));
     }
     let wanted = |p: &VPath| wanted(p) && !unreadable.contains(p);
-    // Removals before writes, nothing in the way deleted, emptied
-    // directories removed: checkout's rules (BUG-201, BUG-209).
     let r = ctx.restore(&wc_tree, &src_tree, &wanted)?;
     let skipped: usize =
         r.kept_local.len() + r.blocked.len() + r.obstructed.len() + r.nested.len() + r.failed.len() + r.redacted.len() + unreadable.len();
@@ -1141,8 +1055,6 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
         }
     }
     let mut n = done.len().saturating_sub(skipped);
-    // A quarantined edit is not in the working-copy tree (it keeps the
-    // previous version), so the diff above cannot see it: restore it too.
     for p in ctx.report.quarantine_kept.clone() {
         if done.contains(&p) || !wanted(&p) {
             continue;
@@ -1172,7 +1084,6 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
                     ctx.fs.write(&p, &data).and_then(|_| ctx.fs.set_executable(&p, exec))
                 }
             }
-            // A quarantined link (a token in its target) put back.
             Some(e) if e.kind == veil_core::EntryKind::Symlink => {
                 let target = read_file(&ctx.repo, &src_tree, &p, &e)?;
                 if restored_as_recorded(&ctx.repo, &e)? {
@@ -1191,30 +1102,17 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
             Err(e) => return Err(e.into()),
         }
     }
-    // A command of its own (not an automatic snapshot), so `vl undo` brings
-    // the discarded edits back.
     let what = if paths.is_empty() { "everything".to_string() } else { paths.join(" ") };
     let description = format!("restore {what} from {label}");
-    // A `.veilpolicy` put back from REV arrived from REV, not from the
-    // member's hand: it goes through the accepted policy like a pulled one.
-    // (`done` holds every path restore wrote or removed, or skipped.)
     ctx.snapshot_restored(description, done.contains(&policy_path), &carried)?;
     println!("Restored {n} path(s) from {shown}");
     Ok(())
 }
 
-/// Is version `e`, put back by `vl restore`, recorded as it is (rather
-/// than judged as an edit of the working copy's file)? A conflict always
-/// is (it is put back as the same conflict); a sealed secret file is, so
-/// that it keeps its audience. A plaintext file is an ordinary edit: the policy and the
-/// working copy's line decide its sealing, and it may only end up
-/// narrower. Labels are claims: a file labelled sealed whose object is
-/// plaintext is plaintext (`verify_sealing`).
 fn restored_as_recorded(repo: &veil_core::repo::Repo, e: &veil_core::TreeEntry) -> Result<bool> {
     use veil_core::builder::{verify_sealing, Sealing};
     Ok(match e.kind {
         veil_core::EntryKind::Conflict => true,
-        // A symlink's target is content too.
         veil_core::EntryKind::File | veil_core::EntryKind::Symlink => match verify_sealing(repo.store(), e)? {
             Sealing::Relabelled(actual) => !actual.is_public(),
             _ => !e.visibility.is_public(),
@@ -1227,16 +1125,12 @@ fn skipped_special(p: &VPath) {
     warn_untrusted(&format!("skipped {p}: a symlink or special file is in the way; Veil never writes through or over it"));
 }
 
-/// The furthest an embargo deadline may lie in the future.
 const MAX_DEADLINE_MS: i64 = 100 * 366 * 86_400_000;
 
 fn parse_time(s: &str) -> Result<i64> {
     parse_time_at(s, now_millis())
 }
 
-/// Parse an embargo deadline (`+7d`, RFC 3339 or `YYYY-MM-DD`) relative to
-/// `now`. Deadlines in the past or more than a century ahead are rejected:
-/// either would be a typo, and a past deadline releases the embargo at once.
 fn parse_time_at(s: &str, now: i64) -> Result<i64> {
     use chrono::{Local, NaiveDate};
     let t = if let Some(rest) = s.strip_prefix('+') {
@@ -1327,7 +1221,6 @@ fn cmd_merge(
         );
     }
     rewrite_cmd::print_renames(&res.renames);
-    // Warnings quote paths from the merged trees: escaped (BUG-680).
     for w in &res.warnings {
         warn_untrusted(w);
     }
@@ -1345,8 +1238,6 @@ fn cmd_embargo(ctx: &mut Ctx, c: &EmbargoCmd) -> Result<()> {
                 println!("No embargoes.");
             }
             let withdrawn = remote::withdrawn_embargoes(&ctx.repo)?;
-            // Where staged releases stand by the op log (BUG-1487): a push
-            // publishes only those in force.
             let (standing, _) = ctx.repo.staged_release_standing()?;
             for r in list {
                 let pending = || match r.until {
@@ -1364,7 +1255,6 @@ fn cmd_embargo(ctx: &mut Ctx, c: &EmbargoCmd) -> Result<()> {
                         green("released"),
                         yellow("(not pushed yet: `vl undo` takes it back)")
                     ),
-                    // BUG-1017: no visible merge carries it any more.
                     ReleaseState::Unreleased if withdrawn.contains(&r.id) => {
                         yellow("withdrawn (its embargoed merge was undone or abandoned: nothing holds the fix back)")
                     }
@@ -1440,8 +1330,6 @@ fn cmd_embargo_follow(ctx: &mut Ctx, id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `vl embargo release`: a previewed, confirmed release (BUG-109). The
-/// release is staged in this repository; the next push publishes it, and until then `vl undo` takes it back.
 fn cmd_embargo_release(ctx: &mut Ctx, id: &str, yes: bool) -> Result<()> {
     let keys = ctx.repo.keys();
     let Some(rec) = keys.load_embargo(id)? else {
@@ -1454,8 +1342,6 @@ fn cmd_embargo_release(ctx: &mut Ctx, id: &str, yes: bool) -> Result<()> {
             println!("Embargo {} is already released.", safe(id));
             return Ok(());
         }
-        // Staged, but the op log does not hold it in force: release it
-        // again (BUG-1487).
         ReleaseState::Staged if standing.get(id).is_some_and(|s| *s != veil_core::commands::Standing::InForce) => {
             keys.take_back_release(id)?;
         }
@@ -1465,7 +1351,6 @@ fn cmd_embargo_release(ctx: &mut Ctx, id: &str, yes: bool) -> Result<()> {
         }
         ReleaseState::Unreleased => {}
     }
-    // What becomes public.
     println!(
         "Releasing embargo {} (scope {}) publishes the fix: your next push sends it, and everyone who may see the code can read it.",
         bold(&safe(id)),
@@ -1473,8 +1358,6 @@ fn cmd_embargo_release(ctx: &mut Ctx, id: &str, yes: bool) -> Result<()> {
     );
     let mut merges = Vec::new();
     let mut tags = Vec::new();
-    // The embargoed merges, from the history index (it walks only lines
-    // that build on one), exactly.
     for sid in ctx.repo.exact().visible_embargoed()? {
         let s = ctx.repo.snapshot(&sid)?;
         if s.embargo.as_deref() == Some(id) {
@@ -1614,13 +1497,6 @@ fn cmd_tag(ctx: &mut Ctx, c: &TagCmd) -> Result<()> {
     Ok(())
 }
 
-// ---- visibility ----------------------------------------------------------
-
-/// The `.veilpolicy` pattern for a command-line argument, and whether it
-/// was taken literally. An argument naming an existing path matches exactly
-/// that path, even if the name contains glob characters (`config[prod].yml`,
-/// Next.js `app/[id]/`); anything else is a glob. Whitespace and `#` are
-/// always escaped so the rule stays one field.
 fn rule_pattern(ctx: &Ctx, arg: &str) -> (String, bool) {
     let arg = arg.trim();
     if has_glob_syntax(arg) && !arg.contains('\\') {
@@ -1629,8 +1505,6 @@ fn rule_pattern(ctx: &Ctx, arg: &str) -> (String, bool) {
         let trail = if core.ends_with('/') { "/" } else { "" };
         let core = core.trim_end_matches('/');
         let exists_at = |vp: Option<VPath>| vp.and_then(|vp| ctx.fs.metadata(&vp).ok().flatten()).is_some();
-        // Patterns are relative to the root; a bare name matches at any
-        // depth, so also look for it below the current directory.
         let exists = exists_at(VPath::new(core).ok())
             || (lead.is_empty() && !core.contains('/') && exists_at(ctx.repo_path(core).ok()));
         if exists {
@@ -1646,9 +1520,6 @@ fn rule_pattern(ctx: &Ctx, arg: &str) -> (String, bool) {
     (escape_field(arg), false)
 }
 
-/// Why `vl cloak --scope <scope>` cannot seal for `scope`, and what to do:
-/// create the scope if it does not exist; otherwise ask one of its admins
-/// for a grant (with this member's public key).
 fn not_a_member(ctx: &Ctx, scope: &str) -> Result<String> {
     use veil_core::keychain::Role;
     let keys = ctx.repo.keys();
@@ -1682,22 +1553,16 @@ fn not_a_member(ctx: &Ctx, scope: &str) -> Result<String> {
 
 fn cmd_policy_rules(ctx: &mut Ctx, patterns: &[String], tier: Tier, force: bool) -> Result<()> {
     use veil_core::policy::{read_policy_file, PolicyFile};
-    // Rewrites `.veilpolicy` in the directory: under its lock until the
-    // closing snapshot (BUG-1125).
     let _wc = ctx.lock_dir(None)?;
     let path = VPath::new(POLICY_FILE)?;
     let mut text = match read_policy_file(&*ctx.fs)? {
         PolicyFile::File(b) => String::from_utf8_lossy(&b).into_owned(),
-        // Writing would replace the link (and its rules) with a new file.
         PolicyFile::Linked(_) => bail!(
             "{POLICY_FILE} is a symlink; Veil reads its rules but never writes through or over it. Add the rule to \
              the file it leads to, or replace the link with a copy"
         ),
         PolicyFile::Unavailable(why) => bail!("cannot read {POLICY_FILE} ({why}); fix it first"),
-        // Missing: start from the recorded version, so that adding one rule
-        // does not drop every other.
         PolicyFile::Absent => {
-            // The working copy's snapshot has recorded the deletion already.
             let wc = ctx.repo.snapshot(&ctx.wc()?)?;
             let parent = ctx.repo.parents_tree(&wc.parents)?.tree;
             let recorded = match lookup(ctx.repo.store(), &wc.tree, &path)? {
@@ -1717,7 +1582,6 @@ fn cmd_policy_rules(ctx: &mut Ctx, patterns: &[String], tier: Tier, force: bool)
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    // Files already recorded in plaintext history before this rule.
     let parent_tree = {
         let wc = ctx.repo.snapshot(&ctx.wc()?)?;
         ctx.repo.parents_tree(&wc.parents)?.tree
@@ -1750,7 +1614,6 @@ fn cmd_policy_rules(ctx: &mut Ctx, patterns: &[String], tier: Tier, force: bool)
         }
     }
     ctx.fs.write(&path, text.as_bytes())?;
-    // A command of its own (not an automatic snapshot), so `vl undo` reverts it.
     let verb = match &tier {
         Tier::Public => "expose",
         Tier::Cloaked(_) => "cloak",
@@ -1761,10 +1624,6 @@ fn cmd_policy_rules(ctx: &mut Ctx, patterns: &[String], tier: Tier, force: bool)
     Ok(())
 }
 
-/// The edit of `.veilpolicy` a command made in virtual workspace `ws` that
-/// its recordings hold back (BUG-560): the `.veilpolicy` its mount's
-/// overlay or its `vl ws exec` sandbox holds, where that differs from the
-/// workspace's recorded one.
 fn held_policy_edit(ctx: &Ctx, ws: &str) -> Result<Vec<u8>> {
     let wc = ctx.repo.workspace_wc(ws)?;
     let tree = ctx.repo.snapshot(&wc)?.tree;
@@ -1779,7 +1638,6 @@ fn held_policy_edit(ctx: &Ctx, ws: &str) -> Result<Vec<u8>> {
     let mut found: Vec<(&str, Vec<u8>)> = Vec::new();
     for (place, dir) in places {
         let path = dir.join(POLICY_FILE);
-        // A regular file only, never through a symlink.
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             continue;
         }
@@ -1805,7 +1663,6 @@ fn held_policy_edit(ctx: &Ctx, ws: &str) -> Result<Vec<u8>> {
 }
 
 fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
-    // What snapshots apply: `.veilpolicy`, guarded by the accepted policy.
     let policy = ctx.repo.effective_policy(&*ctx.fs)?;
     match c {
         PolicyCmd::Show => {
@@ -1886,9 +1743,6 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
         PolicyCmd::Check { paths } => {
             for p in paths {
                 let vp = ctx.repo_path(p)?;
-                // As a snapshot walks: it never looks inside an ignored
-                // directory (Git's rule), so no later rule re-includes a
-                // file below one, nor inside a nested repository (BUG-203).
                 let mut skipped = None;
                 for a in vp.ancestors() {
                     let c = policy.classify(&a, true);
@@ -1949,7 +1803,6 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
     Ok(())
 }
 
-/// `vl scan` exits 1 when a public file contains a secret.
 fn scan_status(scan: &api::Scan) -> ExitCode {
     match scan.clean {
         true => ExitCode::SUCCESS,
@@ -1957,13 +1810,6 @@ fn scan_status(scan: &api::Scan) -> ExitCode {
     }
 }
 
-/// `vl scan --policy-from FILE`: the CI gate. It bypasses `Ctx::open` (no
-/// identity, no snapshot, no repository needed) and takes nothing from the
-/// scanned directory but its files: the rules come from FILE, a policy the
-/// pull request cannot edit. A CI checkout publishes every file whatever a
-/// `.veilpolicy` says, so only FILE's `public!` paths are
-/// exempt; isolated, cloaked and ignored paths are scanned too, and only
-/// VCS metadata (`.git`, …) and `.veil/` are skipped.
 fn cmd_scan_gate(repo_arg: Option<&Path>, file: &Path, json: bool) -> Result<ExitCode> {
     let start = match repo_arg {
         Some(p) => p.to_path_buf(),
@@ -1978,8 +1824,6 @@ fn cmd_scan_gate(repo_arg: Option<&Path>, file: &Path, json: bool) -> Result<Exi
     Ok(scan_status(&scan))
 }
 
-/// The gate scan of the files under `root`, with the rules of `file`
-/// (shown as `shown`). Shared with `vl serve --local`.
 fn scan_gate(root: &Path, file: &Path, shown: &str) -> Result<api::Scan> {
     let rules = std::fs::read(file).with_context(|| format!("reading the trusted policy {shown}"))?;
     let policy = Policy::parse(&String::from_utf8_lossy(&rules));
@@ -1988,8 +1832,6 @@ fn scan_gate(root: &Path, file: &Path, shown: &str) -> Result<api::Scan> {
     }
     api::scan_gate(&DiskBackend::new(root), &policy, shown)
 }
-
-// ---- secrets & identities ------------------------------------------------
 
 fn cmd_secret(ctx: &mut Ctx, c: &SecretCmd) -> Result<()> {
     match c {
@@ -2030,7 +1872,6 @@ fn cmd_secret(ctx: &mut Ctx, c: &SecretCmd) -> Result<()> {
             let v = vault.secrets.get(name).ok_or_else(|| anyhow!("no secret named '{name}'"))?;
             println!("{v}");
         }
-        // Names only: no value ever enters the result.
         SecretCmd::List { scope: None, out, .. } => match out.json {
             true => api::emit_json(&api::secret_list(&ctx.repo)?)?,
             false => api::text::secret_list(&api::secret_list(&ctx.repo)?),
@@ -2060,7 +1901,6 @@ fn cmd_secret(ctx: &mut Ctx, c: &SecretCmd) -> Result<()> {
         }
         SecretCmd::Recover { path } => {
             let p = ctx.repo_path(path)?;
-            // Writes into the directory (BUG-1125).
             let _wc = ctx.lock_dir(None)?;
             if !ctx.repo.vault_recover_file(&*ctx.fs, &p)? {
                 bail!("the local vault holds no backup of {}", safe(p.as_str()));
@@ -2103,8 +1943,6 @@ fn cmd_secret(ctx: &mut Ctx, c: &SecretCmd) -> Result<()> {
     Ok(())
 }
 
-/// `vl run`: team-vault secrets first, then the local vault's, which
-/// override them (`team_secret::run_env`).
 fn cmd_run(ctx: &mut Ctx, command: &[String], scopes: &[String], local_only: bool, remember: bool) -> Result<ExitCode> {
     if remember {
         if scopes.is_empty() && !local_only {
@@ -2117,7 +1955,6 @@ fn cmd_run(ctx: &mut Ctx, command: &[String], scopes: &[String], local_only: boo
     }
     let vault = ctx.repo.vault_load()?;
     let team = team_secret::run_env(ctx, scopes, local_only, &vault.secrets)?;
-    // BUG-523: say what is too big, instead of passing on E2BIG.
     let mut env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
     env.extend(team.vars.iter().chain(&vault.secrets).map(|(k, v)| (k.into(), v.into())));
     let (total, limit) = (team_secret::exec_size(command, &env), team_secret::arg_max());
@@ -2265,7 +2102,7 @@ fn cmd_scope(ctx: &mut Ctx, c: &ScopeCmd) -> Result<()> {
                 }
             }
             for c in &ring.log {
-                let who = names.get(&c.signer).cloned().unwrap_or_else(|| c.signer[..17].to_string());
+                let who = names.get(&c.signer).cloned().unwrap_or_else(|| c.signer.chars().take(17).collect());
                 let what = match &c.op {
                     veil_core::keychain::RingOp::Revoke { member, rotation }
                     | veil_core::keychain::RingOp::RevokeOwn { member, rotation } => format!(
@@ -2288,7 +2125,6 @@ fn cmd_scope(ctx: &mut Ctx, c: &ScopeCmd) -> Result<()> {
     Ok(())
 }
 
-/// After a rotation: name the members who received no key (BUG-070).
 fn warn_unreachable_members(keys: &veil_core::keychain::Keychain, scope: &str) {
     for (id, name) in keys.unreachable_members(scope) {
         warn(&format!(
@@ -2298,8 +2134,6 @@ fn warn_unreachable_members(keys: &veil_core::keychain::Keychain, scope: &str) {
         ));
     }
 }
-
-// ---- workspaces ----------------------------------------------------------
 
 fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
     match c {
@@ -2330,9 +2164,6 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
             mount::refuse_if_mounted(&ctx.root, name, "switch to")?;
             let from = ctx.ws.clone();
             ctx.attach(name)?;
-            // An operation of its own, so `vl undo` right after it does not
-            // undo the snapshot of the workspace just left (BUG-100). The
-            // files move when the command finishes, journalled (BUG-113).
             ctx.repo.record_workspace_switch(&from, name)?;
             println!("Project directory attached to workspace {}", bold(name));
         }
@@ -2374,10 +2205,6 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
             std::io::stdin().read_to_end(&mut data)?;
             let _wc = veil_core::lock::WcLock::acquire(&veil_core::repo::state_dir(&ctx.root), name)?;
             let vp = VPath::new(path)?;
-            // Written over the workspace as it is now, and recorded only if
-            // it still is: built on an older `@`, the snapshot reverted a
-            // write that landed while this one waited for the lock, or what
-            // another command changed in the workspace meanwhile (BUG-1120).
             let mut attempts = 0;
             let (overlay, out) = loop {
                 ctx.repo.reload()?;
@@ -2395,7 +2222,6 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
                 }
             };
             print_build_warnings(&out.report);
-            // Say what the builder did with it, not what was asked (BUG-102).
             let tree = ctx.repo.snapshot(&out.snapshot)?.tree;
             let recorded = match lookup(ctx.repo.store(), &tree, &vp)? {
                 Some(e) => ctx.repo.store().read_entry(&e).is_ok_and(|d| d == data),
@@ -2438,8 +2264,6 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
             attribution,
             command,
         } => {
-            // The recorded snapshot carries the harness's attribution: from
-            // this process's own flags, never from the sandbox.
             agent::set_from_args(attribution)?;
             ctx.repo.set_attribution(agent::current()?);
             return sandbox::exec(
@@ -2462,18 +2286,9 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// One tick of `vl watch` (and of a `vl serve` watch with
-/// `working_copy`): snapshot the directory, unless another command moved
-/// the working copy and may still be checking it out. `false` if it yielded.
 fn watch_step(ctx: &mut Ctx, behind_since: &mut Option<std::time::Instant>, interval_ms: u64) -> Result<bool> {
-    // Another command may have moved the working copy since the last
-    // tick: never judge the directory against a pointer read earlier
-    // (BUG-117).
     ctx.refresh()?;
     if ctx.behind()? {
-        // That command may still be checking the directory out. Leave it
-        // alone; only if it stays behind (the command died) recover it
-        // as any command would.
         let since = *behind_since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed() < ctx::WATCH_YIELD.max(Duration::from_millis(interval_ms.saturating_mul(2))) {
             return Ok(false);
@@ -2497,15 +2312,12 @@ fn cmd_watch(ctx: &mut Ctx, interval_ms: u64) -> Result<()> {
         if now != last {
             println!("{}  snapshot {}", dim(&fmt_time(now_millis())), one_line(&ctx.repo, &now));
             if stdout_closed() {
-                // Nobody is watching any more (`vl watch | head -1`).
                 return Ok(());
             }
             last = now;
         }
     }
 }
-
-// ---- sync ----------------------------------------------------------------
 
 fn cmd_remote(ctx: &mut Ctx, c: &RemoteCmd) -> Result<()> {
     match c {
@@ -2537,10 +2349,6 @@ fn cmd_remote(ctx: &mut Ctx, c: &RemoteCmd) -> Result<()> {
     Ok(())
 }
 
-// ---- integrity -----------------------------------------------------------
-
-/// `vl fsck` deliberately bypasses `Ctx::open`: it must not snapshot or
-/// write anything, and it has to work when the operation head is damaged.
 fn cmd_fsck(repo_arg: Option<&Path>, verbose: bool) -> Result<ExitCode> {
     use veil_core::fsck::{fsck, Severity};
     let start = match repo_arg {
@@ -2587,14 +2395,8 @@ fn cmd_fsck(repo_arg: Option<&Path>, verbose: bool) -> Result<ExitCode> {
     }
 }
 
-/// `vl upgrade` bypasses `Ctx::open` too: it must not snapshot, and it
-/// works on bare remotes.
-/// `vl upgrade --sync-secrets`: an existing repository starts sealing and
-/// syncing its shared secrets only through this explicit step, which lists
-/// the files first (`docs/VISIBILITY.md`, "Existing repositories").
 fn cmd_sync_secrets(ctx: &mut Ctx, dry_run: bool) -> Result<ExitCode> {
     use veil_core::policy::{Policy, Tier, SYNCED_SECRETS_POLICY};
-    // Rewrites `.veilpolicy` in the directory (BUG-1125).
     let _wc = ctx.lock_dir(None)?;
     if ctx.repo.effective_policy(&*ctx.fs)?.accepted().is_some() {
         bail!(
@@ -2609,7 +2411,6 @@ fn cmd_sync_secrets(ctx: &mut Ctx, dry_run: bool) -> Result<ExitCode> {
         println!("Shared secrets already sync in this repository ({POLICY_FILE} seals .env).");
         return Ok(ExitCode::SUCCESS);
     }
-    // Every file kept on this device today that would start syncing.
     let mut files = Vec::new();
     let mut stack = vec![ctx.root.clone()];
     while let Some(dir) = stack.pop() {
@@ -2672,8 +2473,6 @@ fn cmd_upgrade(repo_arg: Option<&Path>, dry_run: bool, force: bool) -> Result<Ex
     let root = ctx::find_root(&start)
         .ok_or_else(|| anyhow!("no Veil repository found in {} or its parents", start.display()))?;
     let backend = Arc::new(DiskBackend::new(&root)) as Arc<dyn StorageBackend>;
-    // A bare repository (an old path remote) is upgraded structurally, as a
-    // remote was: its sealed content and rings are not ours to re-key.
     let bare = Repo::open_remote(backend.clone()).is_ok_and(|r| r.view().workspaces.is_empty());
     let (label, identity) = match bare {
         true => ("this bare repository".to_string(), None),
@@ -2693,7 +2492,6 @@ fn cmd_upgrade(repo_arg: Option<&Path>, dry_run: bool, force: bool) -> Result<Ex
         return Ok(ExitCode::SUCCESS);
     }
     if r.from == r.to {
-        // Already at the format; only the key-ring step was pending (BUG-071).
         println!(
             "{} the key rings of {label} (format {}) to HPKE key wrapping",
             if dry_run { "Would move" } else { "Moved" },
@@ -2729,8 +2527,6 @@ fn cmd_upgrade(repo_arg: Option<&Path>, dry_run: bool, force: bool) -> Result<Ex
     }
     Ok(ExitCode::SUCCESS)
 }
-
-// ---- storage -------------------------------------------------------------
 
 fn cmd_gc(
     ctx: &mut Ctx,
@@ -2805,10 +2601,6 @@ fn cmd_gc(
     Ok(())
 }
 
-// ---- packaging ---------------------------------------------------------------
-
-/// `vl man`: the man page on stdout, or `vl.1` plus one `vl-<command>.1` page
-/// per (sub)command in `out_dir`. Packagers run this at release time.
 fn cmd_man(out_dir: Option<&Path>) -> Result<ExitCode> {
     let cmd = Cli::command();
     match out_dir {

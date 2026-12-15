@@ -1,20 +1,4 @@
-//! Approvals and the review gate (phase-4 design §4.9, threats 15 and 16;
-//! product decision 12).
-//!
-//! * **Who reviews:** someone who sees the PR and may write every path it
-//!   touches (an admin, or the groups and people the deciding lines name),
-//!   and is not its author. A review is a verdict on the current revision,
-//!   signed by the reviewer's device (`veil_core::hub::pr::review_message`)
-//!   and bound to the revision's patch.
-//! * **What counts** ([`gate`]): the current revision's files are rated
-//!   under the rules in force now (BUG-1424), and each reviewer's latest
-//!   verdict on any revision with the current patch counts (a rebase over unrelated changes keeps
-//!   approvals; any change to the files dismisses them), checked again
-//!   against the reviewer's access now. Approvals from agent sessions never
-//!   count where the rule says `people_only` (always for high risk). The
-//!   author's never count. A request for changes, on any revision, holds
-//!   the PR until that reviewer approves or an admin dismisses it
-//!   ([`dismiss`]); nothing the author does releases it.
+//! Approvals and the review gate (phase-4 design §4.9, threats 15 and 16; product decision 12).
 
 use std::collections::HashMap;
 
@@ -86,15 +70,11 @@ pub async fn paths_of_conn(c: &mut sqlx::PgConnection, project: i64, pr: &str) -
         .await?)
 }
 
-/// Reviews a PR answer shows (the latest ones), and the bytes of their
-/// texts it reads.
+/// Reviews a PR answer shows (the latest ones), and the bytes of their texts it reads.
 pub const REVIEWS_SHOWN: usize = 100;
 pub const REVIEW_BYTES: usize = 256 << 10;
 
-/// Every reviewer's latest verdict on the PR, without its text (one row per
-/// reviewer, chosen in the query), marked `current` if it was given on a
-/// revision with patch `patch`; the texts of the latest
-/// [`REVIEWS_SHOWN`] within [`REVIEW_BYTES`] are read after.
+/// Every reviewer's latest verdict on the PR, without its text (one row per reviewer, chosen in the query), marked `current` if it was given on a revision with patch `patch`; the texts of the latest [`REVIEWS_SHOWN`] within [`REVIEW_BYTES`] are read after.
 pub async fn verdicts(hub: &Hub, project: i64, pr: &str, patch: &str) -> Result<Vec<Verdict>> {
     let mut c = hub.db.acquire().await?;
     verdicts_conn(&mut c, project, pr, patch, true).await
@@ -148,13 +128,7 @@ pub async fn verdicts_conn(c: &mut sqlx::PgConnection, project: i64, pr: &str, p
     Ok(out)
 }
 
-/// One verdict, as every verdict is written: the review row, and the holds
-/// (BUG-1278, BUG-1323, BUG-1326). A request for changes holds every PR
-/// touching any path this PR touches, whoever opened it; an approval
-/// releases a hold for the PR approved only ([`gate`]), and only an
-/// admin's dismissal deletes it. With
-/// `only_current`, nothing is written unless `revision` is still the PR's
-/// and the PR is open; answers whether it was written.
+/// One verdict, as every verdict is written: the review row, and the holds (BUG-1278, BUG-1323, BUG-1326). A request for changes holds every PR touching any path this PR touches, whoever opened it; an approval releases a hold for the PR approved only ([`gate`]), and only an admin's dismissal deletes it. With `only_current`, nothing is written unless `revision` is still the PR's and the PR is open; answers whether it was written.
 #[allow(clippy::too_many_arguments)]
 pub async fn put_verdict(
     hub: &Hub,
@@ -247,22 +221,13 @@ pub async fn put_verdict(
     .await
 }
 
-/// The reviewers whose requests for changes are at any of `paths`
-/// (BUG-1326: whoever opened the PR), with the time of each one's latest
-/// hold there.
-pub async fn holds_on(hub: &Hub, project: i64, paths: &[String]) -> Result<Vec<(i64, String, i64)>> {
-    holds_for_pr(hub, project, "", paths).await
-}
-
-/// Holds applying to a PR in `embargo` (`""` for ordinary PRs; for embargoed
-/// PRs, includes holds in `pr_embargo_holds` for the same embargo).
+/// Holds applying to a PR in `embargo` (`""` for ordinary PRs; for embargoed PRs, includes holds in `pr_embargo_holds` for the same embargo).
 pub async fn holds_for_pr(hub: &Hub, project: i64, embargo: &str, paths: &[String]) -> Result<Vec<(i64, String, i64)>> {
     let mut c = hub.db.acquire().await?;
     holds_for_pr_conn(&mut c, project, embargo, paths).await
 }
 
-/// [`holds_for_pr`] on a connection (a landing batch asks inside its
-/// transaction: BUG-1880).
+/// [`holds_for_pr`] on a connection (a landing batch asks inside its transaction: BUG-1880).
 pub async fn holds_for_pr_conn(c: &mut sqlx::PgConnection, project: i64, embargo: &str, paths: &[String]) -> Result<Vec<(i64, String, i64)>> {
     if embargo.is_empty() {
         return Ok(sqlx::query_as(
@@ -296,8 +261,7 @@ pub struct Gate {
     pub people_only: bool,
     pub ready: bool,
     pub reasons: Vec<String>,
-    /// The latest reviews (at most [`REVIEWS_SHOWN`]), and how many
-    /// reviewers there are.
+    /// The latest reviews (at most [`REVIEWS_SHOWN`]), and how many reviewers there are.
     pub reviews: Vec<(Verdict, bool)>,
     pub total: usize,
 }
@@ -325,13 +289,10 @@ impl Gate {
     }
 }
 
-/// Refusal reason when a `change_id` has been automatically reverted twice by
-/// the server (BUG-1884).
+/// Refusal reason when a `change_id` has been automatically reverted twice by the server (BUG-1884).
 pub const REVERTED_TWICE_REASON: &str = "reverted twice: needs a person's approval";
 
-/// The review gate of `pr`, whose current revision has `patch` and risk
-/// `risk` (rated under `rules`, the rules in force: BUG-1424), as
-/// `viewer` is shown it. Every route asks through [`super::gate`].
+/// The review gate of `pr`, whose current revision has `patch` and risk `risk` (rated under `rules`, the rules in force: BUG-1424), as `viewer` is shown it. Every route asks through [`super::gate`].
 #[allow(clippy::too_many_arguments)]
 pub async fn gate(
     hub: &Hub,
@@ -347,8 +308,7 @@ pub async fn gate(
     gate_conn(&mut c, project, viewer, pr, patch, risk, rules, reverted_twice, true).await
 }
 
-/// [`gate`] on a connection (a landing batch asks inside its transaction:
-/// BUG-1880), with the reviews' bodies only when `with_bodies`.
+/// [`gate`] on a connection (a landing batch asks inside its transaction: BUG-1880), with the reviews' bodies only when `with_bodies`.
 #[allow(clippy::too_many_arguments)]
 pub async fn gate_conn(
     c: &mut sqlx::PgConnection,
@@ -372,10 +332,6 @@ pub async fn gate_conn(
     let mut approvals = 0u32;
     let mut access: HashMap<i64, bool> = HashMap::new();
     let latest = verdicts_conn(&mut *c, project.id, &pr.id, patch, with_bodies).await?;
-    // Requests for changes at any of these paths, whoever opened this PR
-    // (BUG-1326): released for this PR only by that reviewer's approval of
-    // it (its current patch, given after the hold), for every PR by an
-    // admin's dismissal.
     let held: Vec<String> = holds_for_pr_conn(&mut *c, project.id, &pr.embargo, &paths)
         .await?
         .into_iter()
@@ -384,8 +340,6 @@ pub async fn gate_conn(
         .collect();
     for v in latest {
         let reviewer = v.person != pr.author;
-        // An approval counts while its reviewer may write every path now
-        // (and, while embargoed, is still in the embargo).
         let counted = reviewer && v.current && v.verdict == "approve" && !(need.people_only && v.agent) && {
             match access.get(&v.person) {
                 Some(w) => *w,
@@ -409,8 +363,6 @@ pub async fn gate_conn(
     }
     let total = reviews.len();
     reviews.truncate(REVIEWS_SHOWN);
-    // `.veilrules` is the admins' file (no line names the root): its
-    // warnings quote it, so only admins read them.
     let mut reasons: Vec<String> = if project.view(viewer).admin {
         rules.warnings.clone()
     } else if rules.warnings.is_empty() {
@@ -450,12 +402,7 @@ pub async fn gate_conn(
     })
 }
 
-/// An admin dismisses `person`'s requests for changes on the PR (BUG-1259,
-/// BUG-1326): the only way one stops holding but the reviewer's own
-/// approval of a PR. Their holds at this PR's paths go, for every PR there;
-/// their review rows stay, shown as `dismissed`. Answers how many holds
-/// went (one statement: of two admins at once, one dismisses, the other
-/// finds none).
+/// An admin dismisses `person`'s requests for changes on the PR (BUG-1259, BUG-1326): the only way one stops holding but the reviewer's own approval of a PR. Their holds at this PR's paths go, for every PR there; their review rows stay, shown as `dismissed`. Answers how many holds went (one statement: of two admins at once, one dismisses, the other finds none).
 pub async fn dismiss(hub: &Hub, project: i64, pr: &PrRow, person: i64) -> Result<u64> {
     let paths = paths_of(hub, project, &pr.id).await?;
     let mut gone = sqlx::query("DELETE FROM pr_holds WHERE project_id = $1 AND person = $2 AND path = ANY($3)")

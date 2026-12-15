@@ -1,24 +1,4 @@
-//! Person-to-person secret shares (`vl secret share PATH --with PERSON`,
-//! `docs/HUB.md` §13.17, `docs/CRYPTO.md` C14).
-//!
-//! A share is a **copy of one secret file**, sealed for the confirmed
-//! devices of one person (and the sharing device), signed by the sharing
-//! device. It opens nothing else: not the access line's key, not another
-//! file under it.
-//!
-//! * Each version has its own random 32-byte key `K`. The file is sealed
-//!   under `K` with the random-nonce envelope (C2), label
-//!   `share:<share id>#<version>`, and `K` is wrapped with HPKE (C3) to
-//!   each device, bound to the same label. So a device left out of a version
-//!   (removed, or no longer the person's) cannot open it or any later one.
-//! * The record (project, path, sharer, recipient, version, time, signing
-//!   key, the sealed file and every wrap) is signed by the sharing device
-//!   (Ed25519, context `hub-share`). Whether that device is the sharer's is
-//!   decided by the reader against the project's key rings, never by the
-//!   server.
-//! * The server stores records and decides who may write and read them (the
-//!   sharer's access to the path, the recipient's part in the project). It
-//!   cannot open them, and a record it changes no longer verifies.
+//! Person-to-person secret shares (`vl secret share PATH --with PERSON`, `docs/HUB.md` §13.17, `docs/CRYPTO.md` C14).
 
 use serde::{Deserialize, Serialize};
 
@@ -39,15 +19,12 @@ pub const MAX_SHARE_DEVICES: usize = 64;
 /// The most shares one person keeps in one project (active or ended).
 pub const MAX_SHARES_PER_SHARER: i64 = 256;
 
-/// Names of personal private keys: never shared, whatever the policy says
-/// (`docs/VISIBILITY.md`, "Personal private keys never leave your machine").
+/// Names of personal private keys: never shared, whatever the policy says (`docs/VISIBILITY.md`, "Personal private keys never leave your machine").
 pub fn personal_key(path: &str) -> bool {
     crate::policy::personal_key_name(path).is_some()
 }
 
-/// May the file at `path` be shared under `policy`? Only a secret file the
-/// policy seals (`cloak`), never a personal key, never code (code is shared
-/// with `vl access`). `Err` says why not.
+/// May the file at `path` be shared under `policy`? Only a secret file the policy seals (`cloak`), never a personal key, never code (code is shared with `vl access`). `Err` says why not.
 pub fn shareable(policy: &Policy, path: &str) -> std::result::Result<VPath, String> {
     let vp = VPath::new(path).ok().filter(|v| !v.as_str().split('/').any(crate::object::is_reserved_name));
     let vp = vp.ok_or_else(|| format!("'{path}' is not a path in the project"))?;
@@ -65,9 +42,7 @@ pub fn shareable(policy: &Policy, path: &str) -> std::result::Result<VPath, Stri
     }
 }
 
-/// The share's id: which (project, path, sharer, recipient) it is, as 32
-/// hex digits. Part of every label, so a sealed file or a wrapped key
-/// cannot be moved from one share to another.
+/// The share's id: which (project, path, sharer, recipient) it is, as 32 hex digits. Part of every label, so a sealed file or a wrapped key cannot be moved from one share to another.
 pub fn share_id(project: &str, path: &str, sharer: &str, recipient: &str) -> String {
     let mut h = blake3::Hasher::new_derive_key(domains::HUB_SHARE_ID);
     for f in [project, path, sharer, recipient] {
@@ -96,8 +71,7 @@ pub struct ShareRecord {
     pub path: String,
     pub sharer: String,
     pub recipient: String,
-    /// Starts at 1; every change on the server (a new version, an unshare)
-    /// moves it forward.
+    /// Starts at 1; every change on the server (a new version, an unshare) moves it forward.
     pub version: u64,
     /// When this version was sealed (ms since the epoch, the sharer's clock).
     pub at: i64,
@@ -110,8 +84,6 @@ pub struct ShareRecord {
     pub signature: String,
 }
 
-/// The signed fields, in this order (never change it: signatures are over
-/// its exact JSON).
 #[derive(Serialize)]
 struct Body<'a> {
     format: u32,
@@ -136,8 +108,7 @@ pub struct ShareTarget<'a> {
 }
 
 impl ShareRecord {
-    /// Seal `content` for `devices` (member ids, `veil1…`), signed by
-    /// `signer`. Each call makes a fresh key.
+    /// Seal `content` for `devices` (member ids, `veil1…`), signed by `signer`. Each call makes a fresh key.
     pub fn seal(signer: &Identity, t: &ShareTarget<'_>, at: i64, content: &[u8], devices: &[String]) -> Result<ShareRecord> {
         if content.len() > MAX_SHARE_BYTES {
             return Err(VeilError::Policy(format!(
@@ -195,8 +166,7 @@ impl ShareRecord {
         .expect("serialising a share body")
     }
 
-    /// Well-formed, of a format this build reads, and signed by `signer`.
-    /// Who `signer` is, is the reader's question (the key rings).
+    /// Well-formed, of a format this build reads, and signed by `signer`. Who `signer` is, is the reader's question (the key rings).
     pub fn verify(&self) -> std::result::Result<(), String> {
         if self.format != SHARE_FORMAT {
             return Err(format!("share record format {} (this vl reads {SHARE_FORMAT})", self.format));
@@ -218,8 +188,7 @@ impl ShareRecord {
         self.wraps.iter().map(|w| w.device.clone()).collect()
     }
 
-    /// Open this version with `me`'s key: the file. Fails unless it is
-    /// wrapped for `me` and every label is this share's.
+    /// Open this version with `me`'s key: the file. Fails unless it is wrapped for `me` and every label is this share's.
     pub fn open(&self, me: &Identity) -> Result<Vec<u8>> {
         let label = share_label(&share_id(&self.project, &self.path, &self.sharer, &self.recipient), self.version);
         let w = self
@@ -241,12 +210,7 @@ fn share_label(id: &str, version: u64) -> String {
     format!("{}{id}{}{version}", domains::SHARE_LABEL_PREFIX, domains::GENERATION_SEPARATOR)
 }
 
-// ---- the server's API -------------------------------------------------------------------
-
-/// `POST /v1/projects/{p}/shares`: a new version of a share. `expect` is
-/// the version the sender built on (0: none yet); the record's version is
-/// `expect + 1`. `reshare` (an explicit `vl secret share`) may start again
-/// a share that was ended; a background update never does.
+/// `POST /v1/projects/{p}/shares`: a new version of a share. `expect` is the version the sender built on (0: none yet); the record's version is `expect + 1`. `reshare` (an explicit `vl secret share`) may start again a share that was ended; a background update never does.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharePut {
@@ -263,10 +227,7 @@ pub struct ShareRemove {
     pub recipient: String,
 }
 
-/// One share, as the server lists it (`GET /v1/projects/{p}/shares`):
-/// admins see every share of the project, others the ones they made or
-/// receive. Never the content; the record (ciphertext) only for its sharer
-/// and recipient while it is active.
+/// One share, as the server lists it (`GET /v1/projects/{p}/shares`): admins see every share of the project, others the ones they made or receive. Never the content; the record (ciphertext) only for its sharer and recipient while it is active.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareInfo {
     pub path: String,
@@ -278,8 +239,7 @@ pub struct ShareInfo {
     /// When the sharer ended it.
     #[serde(default)]
     pub unshared_at: Option<i64>,
-    /// Served to the recipient now: not ended, the sharer may still read
-    /// the path, and the recipient still takes part in the project.
+    /// Served to the recipient now: not ended, the sharer may still read the path, and the recipient still takes part in the project.
     pub active: bool,
     /// Why it is not active, if it is not.
     #[serde(default)]
@@ -310,7 +270,6 @@ mod tests {
         assert_eq!(r.open(&bob).unwrap(), b"KEY=1\n");
         assert_eq!(r.open(&alice).unwrap(), b"KEY=1\n");
         assert!(r.open(&eve).is_err());
-        // Eve's key listed under Bob's device id does not open it either.
         let mut moved = r.clone();
         moved.wraps[0].device = eve.public_hex();
         assert!(moved.open(&eve).is_err());
@@ -336,14 +295,10 @@ mod tests {
             e(&mut t);
             assert!(t.verify().is_err(), "{t:?}");
         }
-        // An extra wrap for Eve's device, made with a key of Eve's own: the
-        // signature fails (and the wrap opens a key that is not this one).
         let other = ShareRecord::seal(&eve, &target(2), 5, b"X", &[eve.public_hex()]).unwrap();
         let mut t = r.clone();
         t.wraps.push(other.wraps[0].clone());
         assert!(t.verify().is_err());
-        // Re-signed by another device: it verifies as Eve's, never as
-        // Alice's (the reader checks `signer` against the key rings).
         let mut t = r.clone();
         t.signer = eve.verifying_hex();
         t.signature = eve.sign(domains::SIG_CONTEXT_HUB_SHARE, &t.signing_body());

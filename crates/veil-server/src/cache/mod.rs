@@ -1,35 +1,4 @@
-//! The regional cache (milestone S9, `docs/HUB.md` §13.18; design:
-//! `docs/design/server/phase-2-thin-clients.md` §4.1–§4.4):
-//! `veil-server cache --upstream URL`.
-//!
-//! It answers S5's object routes (`GET /v1/objects/{p}/{id}`, `POST
-//! /v1/objects/{p}:batch`) near the clients, from a bounded store of the
-//! objects that passed through it, and passes everything else to the Veil
-//! server with the client's own signed request. It holds **no permission
-//! authority, no database and no key**: it serves an object only under a
-//! read grant the server signed, for the device that signed the request,
-//! at the end of a chain from the grant's root that it checks in its own
-//! hash-checked store (`veil_core::hub::grant`, the checks the server and
-//! the Veil daemon run), and only while the server has confirmed the
-//! grant's access epochs at most [`epochs::STALE`] ago (`epochs`). Whatever
-//! it cannot decide that way (a tree it does not hold, epochs not confirmed,
-//! the grant key not known yet) goes to the server, which decides.
-//!
-//! * **Never wider than the server.** Every object reachable from a grant's
-//!   projected root is one its holder may read, and nothing else is; the
-//!   check reads only trees already reached from the root, and an object is
-//!   looked up only after its chain allows it. A refused chain gets what
-//!   the server gives: `404` alike for "not reachable" and "not there"; in
-//!   a batch it is left out.
-//! * **Removal within 5 seconds** (the owner's bound): epochs polled every
-//!   second; a cache that cannot read the feed stops serving from its store
-//!   (fail closed) and passes every request up.
-//! * **Secrets stay ciphertext:** objects are kept as the server sends
-//!   them; nothing is decrypted, and nothing new is encrypted.
-//! * **Bounded:** the store by `--size` bytes; memory by `--memory` (the
-//!   decoded trees, the store's index, batch requests, and answers being
-//!   sent) plus each connection's buffers; every connection's time by a
-//!   minimum rate (`deadline`).
+//! The regional cache (milestone S9, `docs/HUB.md` §13.18; design: `docs/design/server/phase-2-thin-clients.md` §4.1–§4.4): `veil-server cache --upstream URL`.
 
 pub(crate) mod deadline;
 pub mod disk;
@@ -76,49 +45,18 @@ use crate::{
 
 /// Largest object the store keeps; larger ones pass through.
 pub const MAX_OBJECT: u64 = 16 << 20;
-/// The slices an answer is handed to the connection in, and the size of
-/// each connection's write buffer: a connection holds about two of them
-/// outside `--memory` (BUG-1181).
 const SLICE: usize = 64 << 10;
-/// Each connection's HTTP/1.1 read buffer, which is also the longest
-/// request head the cache reads: the longest valid one (a `Veil-Chain` of
-/// `MAX_CHAIN` ids, 66,689 bytes, with its grant and signature) fits with
-/// room. hyper refuses a head only if it is not whole by this many bytes,
-/// so a valid head is always read, however its bytes arrive (BUG-1415,
-/// BUG-1420, BUG-2469: at one slice, 64 KiB, the same head was read, or
-/// refused `431`, or its connection closed while it was being written,
-/// depending on whether one read took it past the buffer).
 const HTTP_BUFFER: usize = 80 << 10;
 const _: () = assert!(MAX_CHAIN * 65 + (8 << 10) <= HTTP_BUFFER);
-/// How long a poll of the feed may take.
 const POLL_TIMEOUT: Duration = Duration::from_secs(3);
-/// Most objects being fetched from the server at once that later requests
-/// can wait on, and how long they wait.
 const MAX_FLIGHTS: usize = 1 << 16;
 const FLIGHT_WAIT: Duration = Duration::from_secs(2);
-/// Most objects one request marks in flight.
 const MAX_MARKS: usize = 256;
-/// How long a request keeps its marks while its client has not taken the
-/// last chunk: a client that reads takes it within moments (BUG-1180).
 const MARK_GRACE: Duration = Duration::from_millis(100);
-/// How long a write to a client may stay pending before its connection is
-/// closed (BUG-1181), and how long writes may wait in all before the
-/// minimum rate counts (BUG-1183).
 const WRITE_DEADLINE: Duration = Duration::from_secs(30);
-/// The slowest client served, in bytes a second: past a grace, a request's
-/// body must arrive, and its answer be read, at least this fast on average,
-/// or its connection is closed, so every connection slot is given back in
-/// bounded time (BUG-1183). 128 kbit/s: a slow mobile link.
 const MIN_RATE: u64 = 16 << 10;
-/// How long a request's body may take before [`MIN_RATE`] counts.
 const BODY_GRACE: Duration = Duration::from_secs(20);
-/// The largest batch body the cache decides itself; a larger one goes to
-/// the server as it arrives, so the cache never holds it (BUG-1184). About
-/// 20,000 wants two folders deep.
 const LOCAL_BODY: usize = 4 << 20;
-/// A batch decided here holds about this many times its body's bytes (the
-/// parsed request, the copy sent to the server, the answer's plan), under
-/// a share of the requests' pool (BUG-1184).
 const REQUEST_FACTOR: u64 = 3;
 
 pub struct Config {
@@ -136,9 +74,7 @@ pub struct Config {
     pub size: u64,
     /// About the most memory it holds beyond its fixed costs.
     pub memory: u64,
-    /// Most connections open at once; the next waits until one closes.
-    /// Each may hold its TLS and HTTP buffers outside `memory` (about
-    /// 368 KiB, `docs/HUB.md` §13.18).
+    /// Most connections open at once; the next waits until one closes. Each may hold its TLS and HTTP buffers outside `memory` (about 368 KiB, `docs/HUB.md` §13.18).
     pub max_connections: usize,
 }
 
@@ -150,8 +86,7 @@ pub struct Stats {
     pub local: AtomicU64,
     /// Objects the server sent through the cache.
     pub upstream: AtomicU64,
-    /// Requests answered without the server: refused (an invalid grant or
-    /// signature, a chain the root does not reach).
+    /// Requests answered without the server: refused (an invalid grant or signature, a chain the root does not reach).
     pub refused: AtomicU64,
     /// Requests passed to the server.
     pub forwarded: AtomicU64,
@@ -173,29 +108,17 @@ pub struct Cache {
     /// Decoded trees, by the store's key.
     trees: LruCache<Arc<Tree>>,
     pub epochs: epochs::Tracker,
-    /// KiB of answers being read or sent, across every request: held by
-    /// each chunk until its connection takes it (BUG-1181). **No answer
-    /// waits for it while holding any of it** (BUG-1185): see [`Out::reserve`].
+    /// KiB of answers being read or sent, across every request: held by each chunk until its connection takes it (BUG-1181). **No answer waits for it while holding any of it** (BUG-1185): see [`Out::reserve`].
     budget: Arc<tokio::sync::Semaphore>,
     budget_kib: u32,
-    /// KiB of batch requests being read and answered (their bodies, parsed
-    /// requests and plans), taken in one step before a body is read, and
-    /// held until its answer ends (BUG-1184). Always taken before any of
-    /// [`Cache::budget`], never while holding it, so waits for the two
-    /// never form a cycle.
+    /// KiB of batch requests being read and answered (their bodies, parsed requests and plans), taken in one step before a body is read, and held until its answer ends (BUG-1184). Always taken before any of [`Cache::budget`], never while holding it, so waits for the two never form a cycle.
     requests: Arc<tokio::sync::Semaphore>,
     requests_kib: u32,
-    /// Objects a request is fetching from the server, by the store's key:
-    /// a later request for one waits for it (closed when it is done)
-    /// instead of asking again.
+    /// Objects a request is fetching from the server, by the store's key: a later request for one waits for it (closed when it is done) instead of asking again.
     flights: std::sync::Mutex<std::collections::HashMap<[u8; 32], Arc<tokio::sync::Semaphore>>>,
     pub stats: Stats,
 }
 
-/// The objects one request is fetching for others to wait on. A mark is
-/// let go when its object is kept ([`Flight::done`]), and every mark when
-/// the flight is dropped: once the server's answer has passed, or before
-/// the request waits for its client or the budget (BUG-1180).
 struct Flight {
     cache: Arc<Cache>,
     keys: Vec<[u8; 32]>,
@@ -239,10 +162,8 @@ impl Running {
     }
 }
 
-/// Start the cache: open its store, start polling the server's feed, and
-/// serve.
+/// Start the cache: open its store, start polling the server's feed, and serve.
 pub async fn start(c: Config) -> anyhow::Result<Running> {
-    // The caches' token and the grant key never cross the network in clear.
     anyhow::ensure!(c.upstream.starts_with("https://"), "the upstream server must be an https:// URL (given: {})", c.upstream);
     std::fs::create_dir_all(&c.dir)?;
     let (tls, cert_pem, _) = crate::tls::server_config(&c.tls, &c.dir)?;
@@ -253,8 +174,6 @@ pub async fn start(c: Config) -> anyhow::Result<Running> {
     if let Some(pem) = &c.upstream_ca {
         b = b.add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).context("the upstream certificate")?);
     }
-    // A quarter of the memory for decoded trees, a quarter for the store's
-    // index, an eighth for batch requests, three eighths for answers.
     let quarter = (c.memory / 4).max(1 << 20);
     let store = disk::Store::open(&c.dir.join("store"), c.size, (quarter / disk::ENTRY_BYTES) as usize, MAX_OBJECT.min(quarter))
         .context("opening the cache's store")?;
@@ -295,10 +214,6 @@ pub async fn start(c: Config) -> anyhow::Result<Running> {
     })
 }
 
-// ---- the epoch feed --------------------------------------------------------------------------
-
-/// Poll the server's feed every [`epochs::POLL`], and soon after a grant
-/// names a new key, until stopped.
 async fn poll(cache: Arc<Cache>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let mut logged: Option<Instant> = None;
     loop {
@@ -328,14 +243,11 @@ async fn poll(cache: Arc<Cache>, mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 impl Cache {
-    /// The server's answer for every key of `asked`, in requests of at most
-    /// [`feed::FEED_KEYS`] keys.
     async fn feed(&self, asked: &epochs::Asked) -> anyhow::Result<feed::FeedAnswer> {
         let mut all = feed::FeedAnswer::default();
         let keys: Vec<(bool, &String)> = asked.projects.iter().map(|p| (true, p)).chain(asked.devices.iter().map(|d| (false, d))).collect();
         let mut chunks: Vec<&[(bool, &String)]> = keys.chunks(feed::FEED_KEYS).collect();
         if chunks.is_empty() {
-            // Nothing to ask yet: the grant key still.
             chunks.push(&[]);
         }
         for chunk in chunks {
@@ -361,34 +273,25 @@ impl Cache {
     }
 }
 
-// ---- deciding locally --------------------------------------------------------------------------
-
-/// What the cache can say of a request by itself.
 enum Decision {
     /// The grant, or the request's signature, does not hold: `grant_invalid`.
     Invalid,
     /// Only the server can say (the grant key or the epochs not confirmed).
     Forward,
-    /// The answer's plan, in the request's order, each id once. A want in
-    /// it is refused.
+    /// The answer's plan, in the request's order, each id once. A want in it is refused.
     Checked(Vec<(ObjectId, Plan)>),
 }
 
-/// What the cache plans for one object of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Plan {
     /// Its chain checked and the store holds it (its size).
     Local(u64),
-    /// Its chain checked, the store does not hold it: the server sends it
-    /// (the size its entry records).
+    /// Its chain checked, the store does not hold it: the server sends it (the size its entry records).
     Fetch(u64),
     /// Only the server can say: a tree of its chain is not held.
     Unknown,
 }
 
-/// The store, as a chain check reads it: trees decoded once (in
-/// [`Cache::trees`]), every object hash-checked; `missed` once anything
-/// asked for is not held, so a refusal after it is not final.
 struct Local<'a> {
     cache: &'a Cache,
     project: &'a str,
@@ -431,8 +334,6 @@ impl ChainSource for Local<'_> {
     }
 }
 
-/// Object `id` of `project` from the store, checked; the empty tree and
-/// the universal root, which no project stores, are anyone's.
 fn read_local(cache: &Cache, project: &str, id: &ObjectId) -> Option<Vec<u8>> {
     if let Some(b) = crate::sync::builtin(id) {
         return Some(b.to_vec());
@@ -440,11 +341,6 @@ fn read_local(cache: &Cache, project: &str, id: &ObjectId) -> Option<Vec<u8>> {
     cache.store.get(project, id)
 }
 
-/// Decide what the cache can of a request under grant `token` for
-/// `project`, signed `signature` at `ts`, for `wants`; ids in
-/// `skip` are not served. The grant and the request's signature first, then
-/// the epochs, then each want's chain: no object is looked up before its
-/// chain allows it.
 async fn decide(
     cache: &Arc<Cache>,
     project: &str,
@@ -478,9 +374,6 @@ async fn decide(
             if skip.contains(id) || local.contains(id) {
                 continue;
             }
-            // Wanted again after a want only the server decides: where the
-            // server sends it depends on which of its wants the server
-            // allows, so the server answers it all (BUG-1182).
             if up.contains(id) {
                 return Decision::Forward;
             }
@@ -489,7 +382,6 @@ async fn decide(
                     Some(held) => Plan::Local(held),
                     None => Plan::Fetch(size),
                 },
-                // Refused: final only if everything it read was held.
                 Ok(None) if !src.missed.get() => continue,
                 Ok(None) | Err(_) => Plan::Unknown,
             };
@@ -505,13 +397,6 @@ async fn decide(
     checked.unwrap_or(Decision::Forward)
 }
 
-/// [`decide`], then, for the objects the server must send whose chains
-/// checked: the request marks those nobody else is fetching (the
-/// [`Flight`] it holds while it reads them from the server, at most
-/// [`MAX_MARKS`]), and first waits, at most [`FLIGHT_WAIT`], for those
-/// another request is fetching, then decides again. So many readers of a
-/// new object (a tree after each landing) cost the server one request, not
-/// one each.
 async fn decide_joined(
     cache: &Arc<Cache>,
     project: &str,
@@ -526,8 +411,6 @@ async fn decide_joined(
     let (mut mine, mut others) = (Vec::new(), Vec::new());
     {
         let mut f = cache.flights.lock().unwrap();
-        // Only objects whose chain checked and that the store will keep
-        // (BUG-1180): a fetch of anything else helps no one.
         let fetch = plan.iter().filter(|p| matches!(p.1, Plan::Fetch(size) if size <= cache.store.max_object));
         for (id, _) in fetch {
             let k = disk::key(project, id);
@@ -548,7 +431,6 @@ async fn decide_joined(
     cache.stats.joined.fetch_add(1, Relaxed);
     let _ = tokio::time::timeout(FLIGHT_WAIT, async {
         for s in others {
-            // Closed when its fetch is done: an error is the wake-up.
             let _ = s.acquire().await;
         }
     })
@@ -556,13 +438,8 @@ async fn decide_joined(
     (decide(cache, project, token, ts, signature, wants, skip).await, flight)
 }
 
-// ---- answers -----------------------------------------------------------------------------------
-
-/// A chunk of an answer.
 type Item = std::io::Result<Bytes>;
 
-/// A body sent as it is produced; an error ends it unfinished, so it is
-/// never taken as whole.
 struct Chunks(tokio::sync::mpsc::Receiver<Item>);
 
 impl hyper::body::Body for Chunks {
@@ -581,9 +458,6 @@ fn body(rx: tokio::sync::mpsc::Receiver<Item>) -> axum::body::Body {
     axum::body::Body::new(Chunks(rx))
 }
 
-/// A slice's bytes with its share of the budget, given back only when the
-/// connection lets go of the bytes, that is, once they are written
-/// (BUG-1181).
 struct Held {
     bytes: Vec<u8>,
     _share: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -604,25 +478,16 @@ fn broken(what: &str) -> std::io::Error {
     std::io::Error::other("the answer stopped")
 }
 
-/// How sending an object from the store in slices ended.
 enum Streamed {
     Sent,
     /// Gone before any of it went out (evicted, or not its checked size).
     Gone,
-    /// Damaged (then removed) after some of it may have gone out: the
-    /// answer must end unfinished.
+    /// Damaged (then removed) after some of it may have gone out: the answer must end unfinished.
     Damaged,
     /// The client went away.
     Stopped,
 }
 
-/// What an answer holds beyond the bytes it sends: its marks (others wait
-/// on them) and the object it is collecting to keep (its bytes and their
-/// share of the budget). **Both are let go before the answer waits for the
-/// budget, or for its client past [`MARK_GRACE`]**, so no answer waits for
-/// the budget holding any of it (BUG-1185), and a slow client holds neither
-/// marks (BUG-1180) nor an object's share (BUG-1186): the object is then
-/// not kept, and nobody waits for it.
 #[derive(Default)]
 struct Hold {
     flight: Option<Flight>,
@@ -639,7 +504,6 @@ impl Hold {
         self.keeping = None;
     }
 
-    /// Object `id` of `project` will not be kept: nobody waits for it.
     fn done(&mut self, project: &str, id: &ObjectId) {
         if let Some(f) = &mut self.flight {
             f.done(&disk::key(project, id));
@@ -647,14 +511,6 @@ impl Hold {
     }
 }
 
-/// An answer being sent: bytes gathered with their share of the budget,
-/// and sent with it, **each slice of at most [`SLICE`] with its own share**,
-/// given back once that slice is written, so what an answer holds while
-/// its client reads is a slice or two whatever the object's size
-/// (BUG-1186). It never waits long holding its [`Hold`] (above), and it
-/// never waits for the budget holding any of it (BUG-1185): it sends what
-/// it gathered first, so every share is free or on its way to a client, and
-/// answers never wait on each other.
 struct Out {
     cache: Arc<Cache>,
     tx: tokio::sync::mpsc::Sender<Item>,
@@ -675,7 +531,6 @@ impl Out {
         }
     }
 
-    /// The budget's share for `size` more bytes, if it is free now.
     fn try_reserve(&mut self, size: u64) -> bool {
         match self.cache.budget.clone().try_acquire_many_owned(self.cache.kib(size)) {
             Ok(p) => {
@@ -686,9 +541,6 @@ impl Out {
         }
     }
 
-    /// The budget's share for `size` more bytes; `false` if the client went
-    /// away. If it is not free now, it lets go of `hold`, sends what it
-    /// gathered (each slice's share with it), then waits, holding nothing.
     async fn reserve(&mut self, size: u64, hold: &mut Hold) -> bool {
         let n = self.cache.kib(size);
         match self.cache.budget.clone().try_acquire_many_owned(n) {
@@ -712,9 +564,6 @@ impl Out {
         }
     }
 
-    /// Send what it gathered, in slices of at most [`SLICE`], each its own
-    /// bytes with its own part of the share, given back once the connection
-    /// has written it (BUG-1181, BUG-1186). `false` if the client went away.
     async fn flush(&mut self, hold: &mut Hold) -> bool {
         let mut rest = std::mem::take(&mut self.buf);
         let mut share = self.permit.take();
@@ -728,8 +577,6 @@ impl Out {
             match self.tx.try_send(Ok(piece)) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
-                // A client that reads takes it within moments; one that does
-                // not is let go of what it would hold up.
                 Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => match self.tx.send_timeout(item, MARK_GRACE).await {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => return false,
@@ -749,7 +596,6 @@ impl Out {
         self.buf.len() < SLICE || self.flush(hold).await
     }
 
-    /// End the answer unfinished.
     async fn fail(mut self, e: std::io::Error) {
         self.end_unfinished(e).await;
     }
@@ -766,12 +612,10 @@ impl Cache {
         (size.div_ceil(1024).max(1)).min(self.budget_kib as u64) as u32
     }
 
-    /// The requests' pool's share for a batch body of `len` bytes.
     fn request_kib(&self, len: u64) -> u32 {
         ((REQUEST_FACTOR * len).div_ceil(1024).max(1)).min(self.requests_kib as u64) as u32
     }
 
-    /// Keep the objects a relay collected (each checked against its id).
     async fn keep(self: &Arc<Self>, project: &str, kept: Vec<(ObjectId, Vec<u8>)>) {
         if kept.is_empty() {
             return;
@@ -785,8 +629,6 @@ impl Cache {
         .await;
     }
 
-    /// Store the whole objects a relay collected, then let their shares and
-    /// marks go.
     async fn keep_whole(self: &Arc<Self>, project: &str, kept: &mut Vec<relay::Keeping>, hold: &mut Hold) {
         if kept.is_empty() {
             return;
@@ -797,10 +639,6 @@ impl Cache {
         ids.iter().for_each(|id| hold.done(project, id));
     }
 
-    /// Send object `id` of `project` from the store, `size` bytes as
-    /// checked, to `out` in slices, each read under its own share, its hash
-    /// checked as they go (BUG-1186): the bytes from `start` to `last` of it
-    /// for `Some((start, last))`, or all of it as a frame for `None`.
     async fn stream_local(self: &Arc<Self>, project: &str, id: ObjectId, size: u64, part: Option<(u64, u64)>, out: &mut Out, hold: &mut Hold) -> Streamed {
         let (c, q) = (self.clone(), project.to_string());
         let Ok(Some(mut reading)) = tokio::task::spawn_blocking(move || c.store.open_object(&q, &id)).await else { return Streamed::Gone };
@@ -840,18 +678,11 @@ impl Cache {
         Streamed::Sent
     }
 
-    /// Send the store's objects of `plan` to `out`; one gone or damaged
-    /// before any of it went out is left out (the client asks again), one
-    /// damaged after ends the answer unfinished. `false` if the answer
-    /// stopped.
     async fn locals(self: &Arc<Self>, project: &str, plan: &[(ObjectId, Plan)], out: &mut Out, hold: &mut Hold) -> bool {
         let wanted: Vec<(ObjectId, u64)> = plan.iter().filter_map(|(id, p)| match p {
             Plan::Local(size) => Some((*id, *size)),
             _ => None,
         }).collect();
-        // Objects of up to a slice are read whole in groups of about a
-        // slice, each on one blocking thread under one share of the budget;
-        // larger ones a slice at a time (BUG-1186).
         let mut rest = &wanted[..];
         while let Some(&(id, size)) = rest.first() {
             if size > SLICE as u64 {
@@ -894,13 +725,6 @@ impl Cache {
         true
     }
 
-    /// Send the answer to a batch, in the request's order: the store's
-    /// objects of `plan` read here, the others as the server's answer `resp`
-    /// (a `200` of frames) brings them, dropping those in the relay's `sent`
-    /// and keeping what the store takes. Before each frame of the server's,
-    /// the store's objects planned before it go out. Each mark of `flight`
-    /// is let go once its object is kept, and all of them once the server's
-    /// answer has passed.
     async fn answer(self: &Arc<Self>, project: &str, plan: Vec<(ObjectId, Plan)>, resp: Option<reqwest::Response>, mut r: relay::Relay, mut out: Out, flight: Option<Flight>) {
         let at: std::collections::HashMap<ObjectId, usize> =
             plan.iter().enumerate().filter(|(_, p)| !matches!(p.1, Plan::Local(_))).map(|(i, p)| (p.0, i)).collect();
@@ -922,8 +746,6 @@ impl Cache {
                     match r.feed(&mut rest, &mut out.buf, &mut hold.keeping, &mut kept) {
                         Ok(Some(f)) => {
                             self.stats.upstream.fetch_add(1, Relaxed);
-                            // The frame before it is whole: keep it, and let
-                            // its share go, before the store's objects may wait.
                             self.keep_whole(project, &mut kept, &mut hold).await;
                             hold.keeping = None;
                             if let Some(&i) = at.get(&f.id).filter(|i| **i >= next) {
@@ -948,7 +770,6 @@ impl Cache {
                     return;
                 }
             }
-            // The server's part has passed: nobody waits on this answer now.
             hold.let_go();
             if !r.whole() {
                 return out.fail(broken("the server's answer ended inside a frame")).await;
@@ -960,9 +781,6 @@ impl Cache {
         }
     }
 
-    /// The headers that tell the server a request is this cache's, for
-    /// `client` (S24, BUG-1332): the caches' token, and the client's
-    /// address, so the server's limits count the client, not the cache.
     fn as_cache(&self, client: Option<&str>) -> reqwest::header::HeaderMap {
         let mut h = reqwest::header::HeaderMap::new();
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&self.token) {
@@ -991,7 +809,6 @@ impl Cache {
     }
 }
 
-/// The status and the headers of a server's answer the cache passes on.
 fn head_of(resp: &reqwest::Response) -> (StatusCode, HeaderMap) {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = HeaderMap::new();
@@ -1003,9 +820,6 @@ fn head_of(resp: &reqwest::Response) -> (StatusCode, HeaderMap) {
     (status, headers)
 }
 
-/// A server's answer that is not one to keep (an error, a range), passed
-/// on as it is: its status, type, range and body, each chunk under its
-/// share of the budget.
 fn pass_on(cache: &Arc<Cache>, resp: reqwest::Response) -> Response {
     let (status, headers) = head_of(&resp);
     let (mut out, rx) = Out::new(cache.clone());
@@ -1034,8 +848,6 @@ fn frames_response(rx: tokio::sync::mpsc::Receiver<Item>) -> Response {
     ([(header::CONTENT_TYPE, "application/octet-stream")], body(rx)).into_response()
 }
 
-/// A batch request as the cache sends it to the server: the client's, with
-/// `skip` naming what the cache sends itself ([`BatchRequest`]'s form).
 #[derive(serde::Serialize)]
 struct Forwarded<'a> {
     grant: &'a str,
@@ -1047,7 +859,6 @@ struct Forwarded<'a> {
     skip: Vec<ObjectId>,
 }
 
-/// The next bytes of a request's body; `None` at its end.
 async fn next_chunk(body: &mut axum::body::Body) -> Option<Result<Bytes, axum::Error>> {
     use hyper::body::Body as _;
     loop {
@@ -1061,17 +872,12 @@ async fn next_chunk(body: &mut axum::body::Body) -> Option<Result<Bytes, axum::E
     }
 }
 
-/// A request's body arriving: since when, and how many bytes so far. Its
-/// next bytes are due by [`BODY_GRACE`] plus a second per [`MIN_RATE`]
-/// bytes received, so a body takes at most that (BUG-1183).
 struct Arrival {
     start: Instant,
     got: u64,
 }
 
 impl Arrival {
-    /// The next bytes, or `None` at the end; `Err` if they are late, or the
-    /// body broke.
     async fn next(&mut self, body: &mut axum::body::Body) -> Result<Option<Bytes>, Error> {
         let due = self.start + BODY_GRACE + Duration::from_secs_f64(self.got as f64 / MIN_RATE as f64);
         match tokio::time::timeout_at(due.into(), next_chunk(body)).await {
@@ -1086,29 +892,17 @@ impl Arrival {
     }
 }
 
-/// `POST /v1/objects/{p}:batch`, as the server answers it: the objects of
-/// the request that its grant reaches, as frames, in the request's order.
-/// The store's are read here; the server sends the rest, asked with the
-/// client's own signed request and told to skip what the cache sends.
-///
-/// **Its body is held only under a share of the requests' pool**, taken in
-/// one step before it is read (BUG-1184): at most [`LOCAL_BODY`] bytes; a
-/// larger body goes to the server as it arrives, whose answer is passed on
-/// as it is (the server's own limit and checks then apply).
 async fn batch(State(cache): State<Arc<Cache>>, Path(target): Path<String>, headers: HeaderMap, mut body: axum::body::Body) -> Response {
     cache.stats.requests.fetch_add(1, Relaxed);
     let Some(p) = target.strip_suffix(":batch") else {
         return Error::not_found("no such route").into_response();
     };
     let p = p.to_string();
-    // Its client's address, for the server's limits (S24, BUG-1332).
     let client = header(&headers, crate::limits::CLIENT_ADDRESS).map(str::to_string);
     let declared = header(&headers, header::CONTENT_LENGTH.as_str()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > LOCAL_BODY as u64) {
         return forward_streamed(&cache, &p, client.as_deref(), None, body, Arrival { start: Instant::now(), got: 0 }).await;
     }
-    // Its share for the bytes it declared (or a slice's, for a body of
-    // unknown length), in one step, holding nothing else.
     let mut share = match cache.requests.clone().acquire_many_owned(cache.request_kib(declared.unwrap_or(SLICE as u64))).await {
         Ok(s) => s,
         Err(_) => return unavailable().into_response(),
@@ -1119,10 +913,6 @@ async fn batch(State(cache): State<Arc<Cache>>, Path(target): Path<String>, head
         match arrival.next(&mut body).await {
             Ok(Some(c)) => {
                 raw.extend_from_slice(&c);
-                // More than it declared cannot arrive; more than a body of
-                // unknown length had only if it is free now (never waiting
-                // while holding a share); larger than the cache decides
-                // itself, or no share for it: the server's.
                 let more = (cache.request_kib(raw.len() as u64) as usize).saturating_sub(share.num_permits());
                 let grown = more == 0 || cache.requests.clone().try_acquire_many_owned(more as u32).map(|m| share.merge(m)).is_ok();
                 if raw.len() > LOCAL_BODY || !grown {
@@ -1159,7 +949,6 @@ async fn batch(State(cache): State<Arc<Cache>>, Path(target): Path<String>, head
         }
     };
     if plan.is_empty() && !upstream {
-        // Every want refused, by the server's own rule.
         cache.stats.refused.fetch_add(1, Relaxed);
     }
     let resp = if upstream {
@@ -1167,7 +956,6 @@ async fn batch(State(cache): State<Arc<Cache>>, Path(target): Path<String>, head
         let fwd = Forwarded { grant: &grant, ts, signature: signature.as_deref(), wants: &wants, skip: skip.iter().copied().collect() };
         match cache.post_batch(&p, &fwd, client.as_deref()).await {
             Ok(r) if r.status() == reqwest::StatusCode::OK => Some(r),
-            // Nothing is sent yet: the server's refusal, as it is.
             Ok(r) => return pass_on(&cache, r),
             Err(e) => return e.into_response(),
         }
@@ -1178,18 +966,12 @@ async fn batch(State(cache): State<Arc<Cache>>, Path(target): Path<String>, head
     drop(wants);
     let (out, rx) = Out::new(cache.clone());
     tokio::spawn(async move {
-        // The request's share, until its answer ends.
         let _share = share;
         cache.answer(&p, plan, resp, r, out, flight).await
     });
     frames_response(rx)
 }
 
-/// A batch whose body is larger than the cache decides itself
-/// ([`LOCAL_BODY`]): `first` and the rest of `body` go to the server as they
-/// arrive, still due at the client's minimum rate, and the server's answer
-/// is passed on as it is. The cache holds a chunk of it at a time. Past the
-/// server's own limit it stops reading, and the server refuses what it got.
 async fn forward_streamed(cache: &Arc<Cache>, p: &str, client: Option<&str>, first: Option<Bytes>, mut body: axum::body::Body, mut arrival: Arrival) -> Response {
     cache.stats.forwarded.fetch_add(1, Relaxed);
     let (tx, rx) = tokio::sync::mpsc::channel::<Item>(1);
@@ -1236,10 +1018,6 @@ async fn forward_streamed(cache: &Arc<Cache>, p: &str, client: Option<&str>, fir
     }
 }
 
-/// `GET /v1/objects/{p}/{id}`, as the server answers it: from the store
-/// when the grant reaches the object there (`Range` as the server takes
-/// it), else from the server with the client's own headers, keeping a
-/// whole object that arrives.
 async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String, String)>, headers: HeaderMap) -> Response {
     cache.stats.requests.fetch_add(1, Relaxed);
     let Some(token) = header(&headers, "veil-grant") else {
@@ -1272,10 +1050,6 @@ async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String
             }
             let (mut out, rx) = Out::new(cache.clone());
             if size > SLICE as u64 {
-                // A slice at a time, each under its own share, its hash
-                // checked as it goes (BUG-1186): its head now; one gone or
-                // damaged since the check ends it unfinished (the client asks
-                // again, and the cache, which removed it, asks the server).
                 tokio::spawn(async move {
                     let part = Some(part.unwrap_or((0, size - 1)));
                     match cache.stream_local(&p, id, size, part, &mut out, &mut Hold::default()).await {
@@ -1295,7 +1069,6 @@ async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String
             };
             if out.try_reserve(size) {
                 let Ok(Some(raw)) = read_sized(&cache, &p, id, size).await else {
-                    // Gone or damaged since the check: the server sends it.
                     return forward_get(cache, p, id, headers, range.is_some(), flight).await;
                 };
                 cache.stats.local.fetch_add(1, Relaxed);
@@ -1303,9 +1076,6 @@ async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String
                 tokio::spawn(async move { out.flush(&mut Hold::default()).await });
                 return (status, head, body(rx)).into_response();
             }
-            // The budget is taken: the answer's head now, its bytes once its
-            // share is free (one lost since the check ends it unfinished, and
-            // the client asks again).
             tokio::spawn(async move {
                 if !out.reserve(size, &mut Hold::default()).await {
                     return;
@@ -1329,16 +1099,11 @@ async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String
     }
 }
 
-/// Object `id` of `project` from the store, if it is still the `size` bytes
-/// its check found.
 fn read_sized(cache: &Arc<Cache>, project: &str, id: ObjectId, size: u64) -> tokio::task::JoinHandle<Option<Vec<u8>>> {
     let (c, q) = (cache.clone(), project.to_string());
     tokio::task::spawn_blocking(move || read_local(&c, &q, &id).filter(|raw| raw.len() as u64 == size))
 }
 
-/// The head of an answer of an object of `len` bytes from the store, whole
-/// or the `Range` asked for, as the server answers it: the status, the
-/// headers, and the bytes to send (`None`: all of them).
 fn local_head(len: u64, range: Option<(u64, u64)>) -> (StatusCode, HeaderMap, Option<(u64, u64)>) {
     let mut h = HeaderMap::new();
     let Some((start, end)) = range else {
@@ -1355,10 +1120,6 @@ fn local_head(len: u64, range: Option<(u64, u64)>) -> (StatusCode, HeaderMap, Op
     (StatusCode::PARTIAL_CONTENT, h, Some((start, last)))
 }
 
-/// Ask the server for one object with the client's headers; pass its
-/// answer on, each chunk under its share of the budget, keeping a whole
-/// object (no range) that matches its id if the budget allows; `flight`'s
-/// mark is let go once it is kept, or the server's answer has passed.
 async fn forward_get(cache: Arc<Cache>, p: String, id: ObjectId, headers: HeaderMap, ranged: bool, flight: Option<Flight>) -> Response {
     cache.stats.forwarded.fetch_add(1, Relaxed);
     let mut r = cache.up.get(format!("{}/v1/objects/{}/{}", cache.base, p, id.hex())).headers(cache.as_cache(header(&headers, crate::limits::CLIENT_ADDRESS)));
@@ -1381,8 +1142,6 @@ async fn forward_get(cache: Arc<Cache>, p: String, id: ObjectId, headers: Header
     let (mut out, rx) = Out::new(cache.clone());
     tokio::spawn(async move {
         let (mut resp, max) = (resp, cache.store.max_object as usize);
-        // The object as it arrives, and its share of the budget: let go of
-        // before the answer waits for the budget or a slow client (`Hold`).
         let mut hold = Hold { flight, keeping: Some(relay::Keeping { id, bytes: Vec::new(), share: None }) };
         loop {
             match resp.chunk().await {
@@ -1446,8 +1205,6 @@ pub fn stats_json(cache: &Cache) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    /// The caches' token and the grant key never cross the network in
-    /// clear: an upstream that is not `https://` is refused at start.
     #[test]
     fn an_upstream_that_is_not_https_is_refused() {
         let dir = tempfile::tempdir().unwrap();

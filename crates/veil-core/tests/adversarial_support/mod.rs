@@ -1,9 +1,3 @@
-//! Shared helpers for the adversarial test suites (`adversarial_*.rs`).
-//!
-//! Everything here builds hostile inputs *through the public API only*: raw
-//! objects are written straight into a backend, trees are assembled entry by
-//! entry (no sorting, no validation), and "remotes" are bare repositories
-//! whose view we edit by hand.
 
 #![allow(dead_code)]
 
@@ -45,15 +39,11 @@ pub fn file_entry(repo: &Repo, rev: &ObjectId, path: &str) -> Option<TreeEntry> 
     lookup(repo.store(), &tree, &p(path)).unwrap()
 }
 
-/// What a reader gets for `path` at `rev`: a file's content, or a
-/// conflict's materialisation (the file with markers) for this reader.
 pub fn read_at(repo: &Repo, rev: &ObjectId, path: &str) -> Vec<u8> {
     let e = file_entry(repo, rev, path).unwrap_or_else(|| panic!("{path} missing"));
     veil_core::conflict::read_file_like(repo.store(), &e).unwrap()
 }
 
-/// The audience and content a reader sees for entry `e`: a file's own, or
-/// the materialised conflict's (repository format 4).
 pub fn seen(repo: &Repo, e: &TreeEntry) -> (Visibility, Vec<u8>) {
     match e.kind {
         EntryKind::Conflict => {
@@ -64,9 +54,6 @@ pub fn seen(repo: &Repo, e: &TreeEntry) -> (Visibility, Vec<u8>) {
     }
 }
 
-/// Every version a file-like entry holds, each with the visibility its
-/// object really has and its plaintext when this reader can open it: one
-/// version for a file, every term for a conflict.
 pub fn versions(repo: &Repo, e: &TreeEntry) -> Vec<(Visibility, Option<Vec<u8>>)> {
     let terms: Vec<TreeEntry> = match e.kind {
         EntryKind::Conflict => repo
@@ -91,7 +78,6 @@ pub fn versions(repo: &Repo, e: &TreeEntry) -> Vec<(Visibility, Option<Vec<u8>>)
         .collect()
 }
 
-/// Commit `files` on top of the current working copy and return the commit.
 pub fn commit_files(repo: &mut Repo, fs: &dyn StorageBackend, files: &[(&str, &str)], msg: &str) -> ObjectId {
     for (path, data) in files {
         fs.write(&p(path), data.as_bytes()).unwrap();
@@ -100,7 +86,6 @@ pub fn commit_files(repo: &mut Repo, fs: &dyn StorageBackend, files: &[(&str, &s
     repo.commit_working_copy(WS, msg).unwrap().0
 }
 
-/// Every raw object stored in a backend's CAS, as `(id, bytes)`.
 pub fn all_objects(backend: &dyn StorageBackend) -> Vec<(String, Vec<u8>)> {
     let root = p(".veil/objects");
     let mut out = Vec::new();
@@ -117,11 +102,6 @@ pub fn all_objects(backend: &dyn StorageBackend) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// True if `needle` appears anywhere in the backend (objects, ops, meta...).
-/// Every place `needle` occurs on `backend`: raw file bytes, **and** the
-/// decoded (decompressed, delta-resolved) bytes of every object in every
-/// pack. Packed objects are zstd-compressed, so a raw byte search alone would
-/// never find plaintext that was pushed in a pack.
 pub fn backend_contains(backend: &dyn StorageBackend, needle: &[u8]) -> Vec<String> {
     let has = |data: &[u8]| data.windows(needle.len()).any(|w| w == needle);
     let files = veil_core::vfs::walk_files(backend, &VPath::root(), &|_| false).unwrap();
@@ -138,9 +118,6 @@ pub fn backend_contains(backend: &dyn StorageBackend, needle: &[u8]) -> Vec<Stri
     hits
 }
 
-/// `(label, decoded bytes)` of every object in every pack on `backend`:
-/// published ones (`objects/pack/`) and staged ones (`objects/incoming/*/`),
-/// which a raw reader of the store can read too.
 pub fn packed_objects(backend: &dyn StorageBackend) -> Vec<(String, Vec<u8>)> {
     use veil_core::{cache::LruCache, pack};
     let mut dirs = vec![VPath::new(".veil/objects/pack").unwrap()];
@@ -164,8 +141,6 @@ pub fn packed_objects(backend: &dyn StorageBackend) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-// ---- hostile object construction ---------------------------------------
-
 pub fn file(name: &str, id: ObjectId) -> TreeEntry {
     TreeEntry {
         name: name.to_string(),
@@ -181,7 +156,6 @@ pub fn dir(name: &str, id: ObjectId) -> TreeEntry {
     TreeEntry::dir(name, id)
 }
 
-/// Store a tree exactly as given (no sorting, no dedup, no validation).
 pub fn raw_tree(repo: &Repo, entries: Vec<TreeEntry>) -> ObjectId {
     repo.store().put(&Object::Tree(Tree { entries })).unwrap()
 }
@@ -210,8 +184,6 @@ pub fn raw_snapshot(repo: &Repo, parents: Vec<ObjectId>, tree: ObjectId, desc: &
         .unwrap()
 }
 
-/// A bare "remote" repository whose tag `main` points at a snapshot whose
-/// tree is built by `build`.
 pub fn evil_remote(build: impl FnOnce(&Repo) -> ObjectId) -> (Arc<MemoryBackend>, ObjectId) {
     let backend = Arc::new(MemoryBackend::new());
     let mut remote = Repo::init_bare(backend.clone()).unwrap();
@@ -229,7 +201,6 @@ pub fn set_remote_tag(remote: &mut Repo, name: &str, target: ObjectId) {
     tx.commit().unwrap();
 }
 
-/// Write a raw object file at the path for `id` without any verification.
 pub fn plant_raw_object(backend: &dyn StorageBackend, id: &ObjectId, raw: &[u8]) {
     let h = id.hex();
     backend
@@ -237,8 +208,6 @@ pub fn plant_raw_object(backend: &dyn StorageBackend, id: &ObjectId, raw: &[u8])
         .unwrap();
 }
 
-/// Pull `main` from `remote` and move the working copy onto it, checking the
-/// result out onto `wc`.
 pub fn pull_and_checkout(victim: &mut Repo, wc: &dyn StorageBackend, remote: Arc<dyn StorageBackend>) -> veil_core::Result<()> {
     veil_core::remote::pull(victim, "origin", remote)?;
     let main = victim.view().tags["main"].target;

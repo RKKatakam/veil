@@ -1,50 +1,4 @@
 //! Persistent `vl ws exec` sandboxes.
-//!
-//! Each virtual workspace has at most one sandbox: a directory holding its
-//! files, kept between runs so that a run only rewrites what changed (as a
-//! Git worktree is kept), and removed by `vl ws rm`. Everything lives in
-//! `.veil/local/sandboxes/<workspace>/` (`0700`, device-local):
-//!
-//! | Entry | What it is |
-//! |-------|------------|
-//! | `lock` | `flock`ed by the run using the sandbox ([`SandboxLock`](crate::vfs::SandboxLock)) |
-//! | `manifest.json` | [`Manifest`]: which tree the files are, the run in progress |
-//! | `statcache` | the files' stamps and content ids ([`StatCache`]) |
-//! | `files/` | the files; the command's working directory |
-//!
-//! **The manifest** says what the sandbox holds: the tree its files were
-//! last synced to or recorded as ([`Manifest::tree`]) plus, per file, the
-//! blob id and the stat stamp (size, mtime, ctime, inode, executable bit)
-//! in the stat cache next to it, exactly as the project directory's
-//! working copy keeps them. A run diffs [`Manifest::tree`] against the
-//! workspace's tree and rewrites only what differs ([`sync`]), and after
-//! the command the builder records the files through the stat cache:
-//! stamps first, content hash when they are ambiguous (the racy-mtime rule
-//! of [`crate::statcache`]). Files checkout just wrote are vouched for
-//! without being read back ([`vouch_written`]).
-//!
-//! **Sparse sandboxes** (`vl ws exec --only`) hold a [`SparseSet`] of the
-//! tree ([`Manifest::only`]) and `.veilpolicy`: [`sync_to`] checks out the
-//! tree restricted to the set ([`restrict`]), from the previous tree
-//! restricted to the previous set, so a different set only adds and
-//! removes what differs. The result is recorded through a [`SparseView`](crate::vfs::SparseView)
-//! (everything outside the set is the synced tree's, unchanged), and what
-//! the command wrote outside the set ([`strays`]) is never recorded and is
-//! removed from the sandbox ([`remove_strays`]).
-//!
-//! **Crash safety.** A run first writes, durably, that it is in progress
-//! ([`Manifest::running`]) and the boot it runs in. The files themselves
-//! are never fsynced. A run that finds a sandbox it cannot trust (a run
-//! that never finished, a different boot, a corrupt or unknown manifest,
-//! files missing or not a directory, a tree no longer in the store)
-//! rebuilds it from scratch ([`rebuild_reason`], [`wipe`]): when in doubt,
-//! rebuild.
-//!
-//! **Injected secrets** (`--with-isolated`) are written for one run only
-//! ([`inject`]) and taken out again after it is recorded
-//! ([`remove_injected`]), together with every file the builder quarantined
-//! because it contains one of them: nothing that copies an injected secret
-//! survives into a run that no longer guards against it.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -59,7 +13,7 @@ use crate::{
     crypto::Envelope,
     error::VeilError,
     keychain::LOCAL_SCOPE,
-    policy::{PolicyFile, POLICY_FILE},
+    policy::PolicyFile,
     checkout::{behind_special, CheckoutReport, Materialised},
     error::Result,
     id::ObjectId,
@@ -70,7 +24,7 @@ use crate::{
     object::is_reserved_name,
     policy::{Policy, Tier},
     tree::lookup,
-    vfs::{holds_repository, is_temp_name, remove_tree, restrict, DiskBackend, NodeKind, SandboxFs, SparseSet, StorageBackend},
+    vfs::{holds_repository, is_temp_name, remove_tree, restrict_with_folding, DiskBackend, NodeKind, SandboxFs, SparseSet, StorageBackend},
     vpath::VPath,
     workspace::validate_workspace_name,
 };
@@ -84,12 +38,9 @@ const CACHE_FILE: &str = "statcache";
 const LOCK_FILE: &str = "lock";
 const FILES_DIR: &str = "files";
 const TRASH_PREFIX: &str = "files.trash-";
-/// The injected-secret guard of a sandbox: every isolated file ever
-/// injected into it, sealed under the `local` scope ([`Guard`]).
+/// The injected-secret guard of a sandbox: every isolated file ever injected into it, sealed under the `local` scope ([`Guard`]).
 pub const GUARD_FILE: &str = "guard.sealed";
-/// Prefix of a directory a rebuild moved the previous files to, whole,
-/// because they may hold unrecorded work ([`set_aside`]). Never removed
-/// by Veil except by `vl ws rm --force`.
+/// Prefix of a directory a rebuild moved the previous files to, whole, because they may hold unrecorded work ([`set_aside`]). Never removed by Veil except by `vl ws rm --force`.
 pub const KEPT_PREFIX: &str = "unrecorded-";
 const REBUILD_PREFIX: &str = "files.rebuild-";
 
@@ -109,9 +60,7 @@ pub fn is_sandboxes_dir(dir: &Path) -> bool {
         && names[2].is_some_and(|n| n == crate::repo::VEIL_DIR)
 }
 
-/// Name of workspace `ws`'s directory in [`sandboxes_dir`]: the name
-/// itself, except that `.` and `..` (valid workspace names) are spelt
-/// `%2e` and `%2e%2e` (`%` cannot occur in a workspace name).
+/// Name of workspace `ws`'s directory in [`sandboxes_dir`]: the name itself, except that `.` and `..` (valid workspace names) are spelt `%2e` and `%2e%2e` (`%` cannot occur in a workspace name).
 pub fn dir_name(ws: &str) -> String {
     match ws {
         "." => "%2e".into(),
@@ -201,74 +150,46 @@ pub struct Manifest {
     pub version: u32,
     /// The workspace the sandbox belongs to.
     pub workspace: String,
-    /// The tree the files are: what the last run synced them to, then
-    /// recorded them as. `None`: no files yet.
+    /// The tree the files are: what the last run synced them to, then recorded them as. `None`: no files yet.
     #[serde(default)]
     pub tree: Option<ObjectId>,
     /// The workspace snapshot of [`Manifest::tree`] (informational).
     #[serde(default)]
     pub snapshot: Option<ObjectId>,
-    /// What the files hold where they differ from [`Manifest::tree`] as
-    /// this reader reads it now (unreadable files).
+    /// What the files hold where they differ from [`Manifest::tree`] as this reader reads it now (unreadable files).
     #[serde(default, skip_serializing_if = "Materialised::is_empty")]
     pub materialised: Materialised,
-    /// The boot the files were written in ([`crate::lock::boot_identity`]).
-    /// Unsynced files of another boot may be torn: rebuilt.
+    /// The boot the files were written in ([`crate::lock::boot_identity`]). Unsynced files of another boot may be torn: rebuilt.
     #[serde(default)]
     pub boot: String,
-    /// Set (durably) by a run before it touches anything, cleared when it
-    /// has recorded the result and cleaned up. Found set, the run died.
+    /// Set (durably) by a run before it touches anything, cleared when it has recorded the result and cleaned up. Found set, the run died.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<String>,
-    /// The paths materialised ([`SparseSet::to_strings`]), `None` for the
-    /// whole tree. Files the sandbox holds outside them (besides
-    /// `.veilpolicy`) are not the workspace's: ignored or isolated output,
-    /// or [`Manifest::quarantined`] files. Readers before sparse sandboxes
-    /// rebuild a sandbox with a set.
+    /// The paths materialised ([`SparseSet::to_strings`]), `None` for the whole tree. Files the sandbox holds outside them (besides `.veilpolicy`) are not the workspace's: ignored or isolated output, or [`Manifest::quarantined`] files. Readers before sparse sandboxes rebuild a sandbox with a set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<Vec<String>>,
-    /// Files the last run left in the sandbox that the builder quarantined
-    /// (they hold what looks like a secret): local work that is in no
-    /// snapshot. `vl ws rm` refuses to delete them without `--force`.
+    /// Files the last run left in the sandbox that the builder quarantined (they hold what looks like a secret): local work that is in no snapshot. `vl ws rm` refuses to delete them without `--force`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quarantined: Vec<String>,
-    /// Directories outside the sparse set that a command of this sandbox
-    /// left unlistable ([`Strays::unlisted`] after a run, not before it):
-    /// what they hold is that command's output outside its paths, which
-    /// could not be removed then. The next sparse run that can list one
-    /// removes it, and a run whose paths hold one (the whole tree) does
-    /// not start while it is there (BUG-2200).
+    /// Directories outside the sparse set that a command of this sandbox left unlistable ([`Strays::unlisted`] after a run, not before it): what they hold is that command's output outside its paths, which could not be removed then. The next sparse run that can list one removes it, and a run whose paths hold one (the whole tree) does not start while it is there (BUG-2200).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shut_by_command: Vec<ShutDir>,
-    /// Set (durably) just before the command starts, cleared once its
-    /// output is recorded and the sandbox cleaned up: the files hold a
-    /// command's output that is in no snapshot yet. Never wiped; the next
-    /// run (or `vl ws exec --record-only`) records it first.
+    /// Set (durably) just before the command starts, cleared once its output is recorded and the sandbox cleaned up: the files hold a command's output that is in no snapshot yet. Never wiped; the next run (or `vl ws exec --record-only`) records it first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
-    /// For a sandbox that ever held injected secrets ([`GUARD_FILE`]): when
-    /// the last run that checked the sandbox for copies of them started
-    /// (ns since the epoch, wall clock). The next check reads files
-    /// changed since ([`scrub`]).
+    /// For a sandbox that ever held injected secrets ([`GUARD_FILE`]): when the last run that checked the sandbox for copies of them started (ns since the epoch, wall clock). The next check reads files changed since ([`scrub`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_checked: Option<i64>,
-    /// The [`crate::oplog::WorkspaceState::id`] of the workspace the files
-    /// belong to: a later workspace of the same name is another one, and
-    /// never gets them (BUG-1033). Absent for a workspace without one.
+    /// The [`crate::oplog::WorkspaceState::id`] of the workspace the files belong to: a later workspace of the same name is another one, and never gets them (BUG-1033). Absent for a workspace without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
 }
 
-/// The output of a command that is not recorded yet ([`Manifest::pending`]).
-/// A directory a command left unlistable outside its `--only` paths
-/// ([`Manifest::shut_by_command`]).
+/// The output of a command that is not recorded yet ([`Manifest::pending`]). A directory a command left unlistable outside its `--only` paths ([`Manifest::shut_by_command`]).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ShutDir {
     pub dir: String,
-    /// The `--only` paths of the run whose command shut it: what that run
-    /// held below the directory is its sandbox's, not output outside its
-    /// paths. They never change while the entry lasts: no run with other
-    /// paths below the directory starts ([`ShutDir::refuses`]).
+    /// The `--only` paths of the run whose command shut it: what that run held below the directory is its sandbox's, not output outside its paths. They never change while the entry lasts: no run with other paths below the directory starts ([`ShutDir::refuses`]).
     pub only: Vec<String>,
 }
 
@@ -278,23 +199,12 @@ impl ShutDir {
         SparseSet::from_strings(&self.only).ok().flatten()
     }
 
-    /// Is `path` at or below the directory and outside the paths of the
-    /// run that shut it: that run's output outside its paths, or where it
-    /// would be?
+    /// Is `path` at or below the directory and outside the paths of the run that shut it: that run's output outside its paths, or where it would be?
     pub fn covers(&self, path: &VPath) -> bool {
         VPath::new(&self.dir).is_ok_and(|d| path.starts_with(&d)) && !self.only_set().is_some_and(|o| o.contains(path))
     }
 
-    /// Does a run with the paths `set` (`None`: the whole tree) hold, at or
-    /// below the directory, anything but exactly what the run that shut it
-    /// held there? Such a run does not start while the directory exists
-    /// (BUG-2651): one that held more would record what the command wrote
-    /// there outside its paths; one that held less, or other paths naming
-    /// the same files, could write there itself, outside its own paths and
-    /// inside this entry's, where nothing would take it for a stray. So an
-    /// entry's paths never change, and the only run that starts with the
-    /// directory in its way is one with the same paths below it, which
-    /// removes what was written there.
+    /// Does a run with the paths `set` (`None`: the whole tree) hold, at or below the directory, anything but exactly what the run that shut it held there? Such a run does not start while the directory exists (BUG-2651): one that held more would record what the command wrote there outside its paths; one that held less, or other paths naming the same files, could write there itself, outside its own paths and inside this entry's, where nothing would take it for a stray. So an entry's paths never change, and the only run that starts with the directory in its way is one with the same paths below it, which removes what was written there.
     pub fn refuses(&self, set: Option<&SparseSet>) -> bool {
         let Ok(d) = VPath::new(&self.dir) else { return false };
         let below = |s: Option<&SparseSet>| -> Vec<VPath> {
@@ -311,32 +221,23 @@ impl ShutDir {
 pub struct Pending {
     /// The run that started the command.
     pub run: String,
-    /// The workspace snapshot the files were synced to before the command
-    /// ([`Manifest::tree`] is its tree): recorded with it as the expected
-    /// working copy.
+    /// The workspace snapshot the files were synced to before the command ([`Manifest::tree`] is its tree): recorded with it as the expected working copy.
     pub base: ObjectId,
     /// `-m`, if given.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
-    /// When the run started (ns since the epoch, wall clock), before the
-    /// sync and any injection.
+    /// When the run started (ns since the epoch, wall clock), before the sync and any injection.
     pub started: i64,
-    /// Files outside the sparse set before the command ran ([`strays`]):
-    /// not its output.
+    /// Files outside the sparse set before the command ran ([`strays`]): not its output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
-    /// Directories that could not be listed before the command ran
-    /// ([`Strays::unlisted`]) and that no earlier command of the sandbox
-    /// left so ([`Manifest::shut_by_command`]): what they hold is not
-    /// known to be a command's output, so nothing below them is removed
-    /// as such.
+    /// Directories that could not be listed before the command ran ([`Strays::unlisted`]) and that no earlier command of the sandbox left so ([`Manifest::shut_by_command`]): what they hold is not known to be a command's output, so nothing below them is removed as such.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlisted: Vec<String>,
     /// Isolated files were injected for the command.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub injected: bool,
-    /// Once recorded: the snapshot and tree it was recorded as (only the
-    /// cleanup is left).
+    /// Once recorded: the snapshot and tree it was recorded as (only the cleanup is left).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<(ObjectId, ObjectId)>,
 }
@@ -382,10 +283,7 @@ pub enum Loaded {
     Found(Box<Manifest>),
 }
 
-/// Why the sandbox described by `loaded` must be rebuilt before workspace
-/// `ws` can use it, if it must: `Some("")` for a sandbox that does not
-/// exist yet, `Some(why)` for one that cannot be trusted, `None` to reuse
-/// it.
+/// Why the sandbox described by `loaded` must be rebuilt before workspace `ws` can use it, if it must: `Some("")` for a sandbox that does not exist yet, `Some(why)` for one that cannot be trusted, `None` to reuse it.
 pub fn rebuild_reason(repo: &Repo, paths: &SandboxPaths, ws: &str, loaded: &Loaded) -> Option<String> {
     let m = match loaded {
         Loaded::Missing => return Some(String::new()),
@@ -428,10 +326,7 @@ pub fn workspace_id(repo: &Repo, ws: &str) -> Option<String> {
     repo.view().workspaces.get(ws).and_then(|w| w.id.clone())
 }
 
-/// Remove the sandbox's files, manifest and stat cache (the lock stays):
-/// the next run rebuilds it. The manifest goes first, so a crash half way
-/// leaves a sandbox the next run sees as new. Leftovers of earlier,
-/// interrupted wipes go too.
+/// Remove the sandbox's files, manifest and stat cache (the lock stays): the next run rebuilds it. The manifest goes first, so a crash half way leaves a sandbox the next run sees as new. Leftovers of earlier, interrupted wipes go too.
 pub fn wipe(paths: &SandboxPaths) -> io::Result<()> {
     for f in [MANIFEST_FILE, CACHE_FILE] {
         match std::fs::remove_file(paths.dir.join(f)) {
@@ -439,8 +334,6 @@ pub fn wipe(paths: &SandboxPaths) -> io::Result<()> {
             _ => {}
         }
     }
-    // Out of the way first: a run that rebuilds right after never sees a
-    // half-removed tree under `files/`.
     if std::fs::symlink_metadata(&paths.files).is_ok() {
         let trash = paths
             .dir
@@ -457,16 +350,13 @@ pub fn wipe(paths: &SandboxPaths) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove the whole sandbox directory, lock file included (`vl ws rm`).
-/// The caller holds the lock; a run waiting for it notices that the lock
-/// file is gone.
+/// Remove the whole sandbox directory, lock file included (`vl ws rm`). The caller holds the lock; a run waiting for it notices that the lock file is gone.
 pub fn remove(paths: &SandboxPaths) -> io::Result<()> {
     wipe(paths)?;
     remove_tree(&paths.dir)
 }
 
-/// Every sandbox directory under `root`'s [`sandboxes_dir`], with the
-/// workspace it belongs to (`None` for a name no workspace can have).
+/// Every sandbox directory under `root`'s [`sandboxes_dir`], with the workspace it belongs to (`None` for a name no workspace can have).
 pub fn list(root: &Path) -> Vec<(Option<String>, SandboxPaths)> {
     let base = sandboxes_dir(root);
     let Ok(entries) = std::fs::read_dir(&base) else {
@@ -484,20 +374,12 @@ pub fn list(root: &Path) -> Vec<(Option<String>, SandboxPaths)> {
     out
 }
 
-/// Bring the sandbox's files from [`Manifest::tree`] to `tree`, rewriting
-/// only what differs, with every rule of a checkout (files that hold
-/// something else are kept and reported, nothing is written through a
-/// symlink, …). Afterwards the manifest says the files are `tree`.
+/// Bring the sandbox's files from [`Manifest::tree`] to `tree`, rewriting only what differs, with every rule of a checkout (files that hold something else are kept and reported, nothing is written through a symlink, …). Afterwards the manifest says the files are `tree`.
 pub fn sync(repo: &Repo, fs: &SandboxFs, m: &mut Manifest, tree: &ObjectId, cache: &mut StatCache) -> Result<CheckoutReport> {
     sync_to(repo, fs, m, tree, None, cache)
 }
 
-/// [`sync`] to `tree` restricted to `only` (`None`: all of it). The files
-/// go from what the manifest says they are ([`Manifest::tree`] restricted
-/// to [`Manifest::only`]) to the new set: paths that leave the set are
-/// removed (as checkout removes files: only if they hold what was
-/// checked out), paths that join it are written, the rest is synced as
-/// usual. Afterwards the manifest says the files are `tree` and `only`.
+/// [`sync`] to `tree` restricted to `only` (`None`: all of it). The files go from what the manifest says they are ([`Manifest::tree`] restricted to [`Manifest::only`]) to the new set: paths that leave the set are removed (as checkout removes files: only if they hold what was checked out), paths that join it are written, the rest is synced as usual. Afterwards the manifest says the files are `tree` and `only`.
 pub fn sync_to(
     repo: &Repo,
     fs: &SandboxFs,
@@ -507,12 +389,13 @@ pub fn sync_to(
     cache: &mut StatCache,
 ) -> Result<CheckoutReport> {
     let store = repo.store();
+    let folding = fs.name_folding();
     let from = match (m.tree, m.only_set()?) {
-        (Some(t), Some(old)) => Some(restrict(store, &t, &old)?),
+        (Some(t), Some(old)) => Some(restrict_with_folding(store, &t, &old, folding)?),
         (t, _) => t,
     };
     let to = match only {
-        Some(set) => restrict(store, tree, set)?,
+        Some(set) => restrict_with_folding(store, tree, set, folding)?,
         None => *tree,
     };
     let report = repo.checkout_tree_recorded(fs, from.as_ref(), &to, &mut m.materialised, Some(cache))?;
@@ -521,26 +404,10 @@ pub fn sync_to(
     Ok(report)
 }
 
-/// The files of the sparse working copy `fs` outside `set` that a full
-/// working copy would record: what a command wrote outside its `--only`
-/// paths. Files any of `policies` ignores or isolates are left out (build
-/// output, `.env`: no full snapshot records them either), and so are
-/// nested repositories, symlinks and other special files, crash debris and
-/// `.veil`. Sorted.
-///
-/// After a command, pass the policy it started with and the one it left:
-/// a file only counts if neither ignores or isolates it, so a command that
-/// edits `.veilpolicy` never makes ignored files it did not write (a build
-/// cache, a local config) look like its output (BUG-549).
-///
-/// A directory below the root that cannot be listed (`chmod 000`) is no
-/// error, as for a recording (which keeps what it tracked there and says
-/// so): it is returned in [`Strays::unlisted`], and what it holds is not
-/// known (BUG-2200).
+/// The files of the sparse working copy `fs` outside `set` that a full working copy would record: what a command wrote outside its `--only` paths. Files any of `policies` ignores or isolates are left out (build output, `.env`: no full snapshot records them either), and so are nested repositories, symlinks and other special files, crash debris and `.veil`. Sorted.
 pub fn strays(fs: &dyn StorageBackend, set: &SparseSet, policies: &[&Policy]) -> Result<Strays> {
     let mut out = Vec::new();
     let mut unlisted = Vec::new();
-    // (directory, entirely outside the set?)
     let mut stack = vec![(VPath::root(), false)];
     while let Some((dir, outside)) = stack.pop() {
         let listing = match fs.list_dir_full(&dir) {
@@ -556,21 +423,28 @@ pub fn strays(fs: &dyn StorageBackend, set: &SparseSet, policies: &[&Policy]) ->
             continue;
         }
         for e in listing.entries {
-            // Symlinks are never strays: never followed, never removed.
-            if is_reserved_name(&e.name) || (e.kind == NodeKind::File && is_temp_name(&e.name)) || e.kind == NodeKind::Symlink {
+            if is_reserved_name(&e.name) || (e.kind == NodeKind::File && is_temp_name(&e.name)) {
                 continue;
             }
             let p = dir.join(&e.name);
             let is_dir = e.kind == NodeKind::Dir;
-            if !outside && set.contains(&p) {
+            if !outside && set.contains_with(&p, fs.name_folding()) {
                 continue;
             }
             if !outside && is_dir && set.is_spine(&p) {
                 stack.push((p, false));
                 continue;
             }
-            // Outside the set (a file where a spine directory belongs too).
-            if policies.iter().any(|policy| matches!(policy.classify(&p, is_dir).tier, Tier::Ignored | Tier::Isolated)) {
+            let is_link = e.kind == NodeKind::Symlink;
+            let folding = fs.name_folding();
+            if policies.iter().any(|policy| {
+                let class = if is_link {
+                    policy.classify_link(&p)
+                } else {
+                    policy.classify_with_folding(&p, is_dir, folding)
+                };
+                matches!(class.tier, Tier::Ignored | Tier::Isolated)
+            }) {
                 continue;
             }
             match is_dir {
@@ -587,17 +461,14 @@ pub fn strays(fs: &dyn StorageBackend, set: &SparseSet, policies: &[&Policy]) ->
 /// What [`strays`] found.
 #[derive(Debug, Default)]
 pub struct Strays {
-    /// The files outside the set that a full working copy would record.
-    /// Sorted.
+    /// The files outside the set that a full working copy would record. Sorted.
     pub files: Vec<VPath>,
-    /// The directories that could not be listed, with why: what they hold
-    /// is not in `files`. Sorted.
+    /// The directories that could not be listed, with why: what they hold is not in `files`. Sorted.
     pub unlisted: Vec<(VPath, VeilError)>,
 }
 
 impl Strays {
-    /// Why a directory of [`Strays::unlisted`] could not be listed, as a
-    /// recording words it ("Permission denied (os error 13)").
+    /// Why a directory of [`Strays::unlisted`] could not be listed, as a recording words it ("Permission denied (os error 13)").
     pub fn why(e: &VeilError) -> String {
         match e {
             VeilError::Io { source, .. } => source.to_string(),
@@ -606,15 +477,14 @@ impl Strays {
     }
 }
 
-/// Remove `paths` (from [`strays`]) from the sandbox, and the directories
-/// that leaves empty outside the set. Returns the paths that could not be
-/// removed, with why.
+/// Remove `paths` (from [`strays`]) from the sandbox, and the directories that leaves empty outside the set. Returns the paths that could not be removed, with why.
 pub fn remove_strays(fs: &SandboxFs, set: &SparseSet, paths: &[VPath], cache: &mut StatCache) -> Vec<(VPath, String)> {
     let mut failed = Vec::new();
     let mut dirs = BTreeSet::new();
     for p in paths {
         cache.invalidate(p);
-        match behind_special(fs, p) {
+        let parent_special = p.parent().map_or(Ok(false), |parent| behind_special(fs, &parent));
+        match parent_special {
             Ok(false) => {}
             Ok(true) => continue,
             Err(e) => {
@@ -632,7 +502,6 @@ pub fn remove_strays(fs: &SandboxFs, set: &SparseSet, paths: &[VPath], cache: &m
             dirs.insert(dir);
         }
     }
-    // Deepest first.
     for d in dirs.into_iter().rev() {
         if let Ok(l) = fs.list_dir_full(&d) {
             if l.entries.is_empty() && l.special.is_empty() && l.unrepresentable.is_empty() {
@@ -652,22 +521,11 @@ pub enum VouchWait {
     Always,
 }
 
-/// Rough cost of hashing what checkout wrote, in nanoseconds: what waiting
-/// out the racy window to vouch for it instead may cost at most.
 fn rehash_cost_ns(files: usize, bytes: u64) -> i64 {
-    // ~1 GB/s to read and hash, plus ~25 µs of open/stat/close per file.
     (bytes as i64).saturating_add(files as i64 * 25_000)
 }
 
-/// Vouch, in the sandbox's stat cache, for the public files [`sync`] just
-/// wrote into `fs` (they are `tree`'s), so that recording the sandbox after
-/// the command does not read them back. A record is only trusted once its
-/// stamp is older than the racy window (see [`crate::statcache`]); if
-/// `wait` allows (by default: if waiting for that costs less than
-/// re-reading the files would), this waits, then
-/// stats every file again and vouches for those whose stamp has not moved
-/// since the write. Sealed secret files are left to the builder,
-/// which verifies their sealing. Returns the number of files vouched for.
+/// Vouch, in the sandbox's stat cache, for the public files [`sync`] just wrote into `fs` (they are `tree`'s), so that recording the sandbox after the command does not read them back. A record is only trusted once its stamp is older than the racy window (see [`crate::statcache`]); if `wait` allows (by default: if waiting for that costs less than re-reading the files would), this waits, then stats every file again and vouches for those whose stamp has not moved since the write. Sealed secret files are left to the builder, which verifies their sealing. Returns the number of files vouched for.
 pub fn vouch_written(
     store: &ObjectStore,
     fs: &SandboxFs,
@@ -706,8 +564,6 @@ pub fn vouch_written(
     if needed > 0 {
         std::thread::sleep(std::time::Duration::from_nanos(needed as u64));
     }
-    // Read before the files are stat'ed again: what they hold now is what
-    // was written, unless their stamp moved.
     let Some(now) = fs.stat_clock() else { return Ok(0) };
     let key = CacheKey::compute(fs, &store.keys, now)?;
     let mut records = Vec::new();
@@ -724,9 +580,6 @@ pub fn vouch_written(
                 content,
                 scanned_clean: false,
                 sealed: None,
-                // Written as recorded (`vouchable`: the entry's id is the
-                // written content) against the tree the sandbox is
-                // recorded against, so no line-ending fact is needed.
                 eol: None,
             },
         ));
@@ -736,9 +589,6 @@ pub fn vouch_written(
     Ok(n)
 }
 
-/// Can a record of a file written with `content` vouch for `entry`? Only
-/// for public entries whose id is that very content (plaintext by
-/// construction; nothing to verify).
 fn vouchable(entry: &TreeEntry, content: &ObjectId, executable: bool) -> bool {
     entry.kind == EntryKind::File
         && entry.visibility.is_public()
@@ -751,8 +601,7 @@ fn vouchable(entry: &TreeEntry, content: &ObjectId, executable: bool) -> bool {
 pub struct Injection {
     /// Paths written.
     pub paths: Vec<VPath>,
-    /// Paths not written, with why (a symlink or a directory is in the
-    /// way, the name is invalid here, the filesystem refused).
+    /// Paths not written, with why (a symlink or a directory is in the way, the name is invalid here, the filesystem refused).
     pub skipped: Vec<(String, String)>,
     /// What was at each written path before (content, executable).
     stash: HashMap<VPath, (Vec<u8>, bool)>,
@@ -760,21 +609,14 @@ pub struct Injection {
     pub secrets: InjectedSecrets,
 }
 
-/// Write the vault's local-only files (`files`: path and content) into the
-/// sandbox, remembering what each one replaces. Never through or over a
-/// symlink or a directory. The guard covers every file given, written or
-/// not. [`plan_injection`] then [`write_injection`], with nothing in
-/// between.
+/// Write the vault's local-only files (`files`: path and content) into the sandbox, remembering what each one replaces. Never through or over a symlink or a directory. The guard covers every file given, written or not. [`plan_injection`] then [`write_injection`], with nothing in between.
 pub fn inject(fs: &SandboxFs, files: &[(String, Vec<u8>)]) -> Result<Injection> {
     let mut inj = plan_injection(fs, files)?;
     write_injection(fs, &mut inj, files);
     Ok(inj)
 }
 
-/// What [`inject`] would do: the paths it would write ([`Injection::paths`])
-/// and what they hold now (the stash), without writing anything. A caller
-/// that must survive its own death saves this ([`Injection::to_saved`])
-/// before [`write_injection`].
+/// What [`inject`] would do: the paths it would write ([`Injection::paths`]) and what they hold now (the stash), without writing anything. A caller that must survive its own death saves this ([`Injection::to_saved`]) before [`write_injection`].
 pub fn plan_injection(fs: &SandboxFs, files: &[(String, Vec<u8>)]) -> Result<Injection> {
     let mut inj = Injection {
         secrets: InjectedSecrets::try_from_files(files.iter().map(|(p, d)| (p.as_str(), d.as_slice())))?,
@@ -813,8 +655,7 @@ pub fn plan_injection(fs: &SandboxFs, files: &[(String, Vec<u8>)]) -> Result<Inj
     Ok(inj)
 }
 
-/// Write the files [`plan_injection`] planned. A path that cannot be
-/// written gets back what it held and moves to [`Injection::skipped`].
+/// Write the files [`plan_injection`] planned. A path that cannot be written gets back what it held and moves to [`Injection::skipped`].
 pub fn write_injection(fs: &SandboxFs, inj: &mut Injection, files: &[(String, Vec<u8>)]) {
     let planned = std::mem::take(&mut inj.paths);
     for vp in planned {
@@ -822,7 +663,6 @@ pub fn write_injection(fs: &SandboxFs, inj: &mut Injection, files: &[(String, Ve
         match fs.write_secret(&vp, data, false) {
             Ok(()) => inj.paths.push(vp),
             Err(e) => {
-                // Put back what was there, if the write got that far.
                 if let Some((old, exec)) = inj.stash.remove(&vp) {
                     let _ = fs.write(&vp, &old).and_then(|_| fs.set_executable(&vp, exec));
                 }
@@ -832,8 +672,7 @@ pub fn write_injection(fs: &SandboxFs, inj: &mut Injection, files: &[(String, Ve
     }
 }
 
-/// An [`Injection`] as the guard file keeps it (see [`Guard`]), so that a
-/// run that dies after injecting can still be cleaned up exactly.
+/// An [`Injection`] as the guard file keeps it (see [`Guard`]), so that a run that dies after injecting can still be cleaned up exactly.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedInjection {
     /// The run ([`Pending::run`]).
@@ -893,18 +732,7 @@ pub struct Cleanup {
     pub failed: Vec<(VPath, String)>,
 }
 
-/// After a run with `inj` was recorded as tree `recorded` (from `synced`,
-/// the tree the sandbox was synced to before the run, with `report`): take
-/// the injected files out of the sandbox again, and every file the builder
-/// quarantined because it holds an injected secret. Each such path ends up
-/// as:
-///
-/// * what the snapshot recorded, if it recorded something new there (the
-///   command rewrote the file without the secret: it is the workspace's
-///   now, and stays);
-/// * otherwise what was there before the injection, if anything was;
-/// * otherwise `recorded`'s version of a tracked file;
-/// * otherwise nothing (and directories it leaves empty go too).
+/// After a run with `inj` was recorded as tree `recorded` (from `synced`, the tree the sandbox was synced to before the run, with `report`): take the injected files out of the sandbox again, and every file the builder quarantined because it holds an injected secret. Each such path ends up as:
 pub fn remove_injected(
     store: &ObjectStore,
     fs: &SandboxFs,
@@ -939,7 +767,7 @@ fn clean_one(
     p: &VPath,
     out: &mut Cleanup,
 ) -> Result<()> {
-    if behind_special(fs, p)? {
+    if p.parent().map_or(Ok(false), |parent| behind_special(fs, &parent))? {
         return Ok(());
     }
     let entry_at = |tree: &ObjectId| match lookup(store, tree, p) {
@@ -950,8 +778,6 @@ fn clean_one(
     let now = entry_at(recorded)?;
     let current = fs.metadata(p)?;
     if now != entry_at(synced)? && current.as_ref().is_some_and(|m| m.kind == NodeKind::File) {
-        // Recorded from this very file (the guard found no injected secret
-        // in it): it is the workspace's content now.
         if let Some(e) = &now {
             if e.kind == EntryKind::File && store.read_entry(e).is_ok_and(|d| fs.read(p).is_ok_and(|have| have == d)) {
                 return Ok(());
@@ -959,16 +785,35 @@ fn clean_one(
         }
     }
     if current.as_ref().is_some_and(|m| m.kind == NodeKind::Dir) {
-        // The command put a directory there; nothing of ours to clean.
         return Ok(());
     }
+    let is_symlink = current.as_ref().is_some_and(|m| m.kind == NodeKind::Symlink);
     if let Some((old, exec)) = inj.stash.get(p) {
+        if is_symlink {
+            fs.remove_file(p)?;
+        }
         fs.write(p, old)?;
         fs.set_executable(p, *exec)?;
         out.restored.push(p.clone());
         return Ok(());
     }
+    if let Some(e) = now.as_ref().filter(|e| e.kind == EntryKind::Symlink) {
+        if let Ok(want) = store.read_entry(e) {
+            if current.is_some() {
+                fs.remove_file(p)?;
+            }
+            match fs.write_link(p, &want) {
+                Ok(()) => out.restored.push(p.clone()),
+                Err(VeilError::Policy(_)) => out.removed.push(p.clone()),
+                Err(err) => return Err(err),
+            }
+            return Ok(());
+        }
+    }
     if let Some((data, executable, secret)) = now.and_then(|e| as_checked_out(store, &e)) {
+        if is_symlink {
+            fs.remove_file(p)?;
+        }
         if secret {
             fs.write_secret(p, &data, executable)?;
         } else {
@@ -995,12 +840,6 @@ fn clean_one(
     Ok(())
 }
 
-/// The recorded file or conflict `e` as checkout writes it into a sandbox:
-/// its content (a conflict's rendering, markers and all), whether it is
-/// executable, and whether it is a secret's (owner-only). A conflicted
-/// file is put back as its conflict, never removed (BUG-1932: the guard
-/// holds a conflicted secret's versions, so the scrub meets its copy).
-/// `None` for anything else, or what this reader cannot read.
 fn as_checked_out(store: &ObjectStore, e: &TreeEntry) -> Option<(Vec<u8>, bool, bool)> {
     match e.kind {
         EntryKind::File => Some((store.read_entry(e).ok()?, e.executable, !e.visibility.is_public())),
@@ -1012,18 +851,7 @@ fn as_checked_out(store: &ObjectStore, e: &TreeEntry) -> Option<(Vec<u8>, bool, 
     }
 }
 
-// ---- the injected-secret guard -------------------------------------------------
-
-/// The injected-secret guard of a sandbox ([`GUARD_FILE`], sealed under
-/// the `local` scope like the vault it copies from).
-///
-/// The guard of a `--with-isolated` run is not dropped after the run:
-/// anything holding an injected value that is in the sandbox later (a
-/// background process the command started that writes the environment to
-/// a log after `vl` returned, a copy a later command moves) must not be
-/// recorded by a later run that was not given the secrets (BUG-547). So
-/// every isolated file ever injected into the sandbox is kept here, and
-/// every recording of the sandbox applies the guard, until `vl ws rm`.
+/// The injected-secret guard of a sandbox ([`GUARD_FILE`], sealed under the `local` scope like the vault it copies from).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Guard {
     /// Every file injected so far: path, hex content (deduplicated).
@@ -1071,8 +899,7 @@ impl Guard {
         self.files.iter().map(|(_, h)| h.len() / 2).sum()
     }
 
-    /// Add one `(path, content)` pair if not already present, failing closed
-    /// when [`Self::total_bytes`] would exceed [`MAX_GUARD_BYTES`] (BUG-2650).
+    /// Add one `(path, content)` pair if not already present, failing closed when [`Self::total_bytes`] would exceed [`MAX_GUARD_BYTES`] (BUG-2650).
     pub fn try_add_one(&mut self, path: &str, data: &[u8]) -> Result<bool> {
         if self.files.iter().any(|(p, h)| p == path && hex_eq(h.as_bytes(), data)) {
             return Ok(false);
@@ -1110,15 +937,7 @@ impl Guard {
         Ok(changed)
     }
 
-    /// Absorb every sealed (`Cloaked`) file or conflict in `root` that
-    /// `store` holds locally and can decrypt (falling back to `fallback_fs`
-    /// when given, for an unchanged file already checked out into a sandbox
-    /// whose thin-clone cache evicted the blob; never fetches from the
-    /// server). A conflict with a sealed version (BUG-1932) gives what the
-    /// sandbox holds there, the rendering, and each readable version whole
-    /// under the conflict's path. Oversized readable entries (`>`
-    /// [`MAX_GUARD_BYTES`]) fail closed by header inspection before reading
-    /// or decrypting the blob (BUG-2650).
+    /// Absorb every sealed (`Cloaked`) file or conflict in `root` that `store` holds locally and can decrypt (falling back to `fallback_fs` when given, for an unchanged file already checked out into a sandbox whose thin-clone cache evicted the blob; never fetches from the server). A conflict with a sealed version (BUG-1932) gives what the sandbox holds there, the rendering, and each readable version whole under the conflict's path. Oversized readable entries (`>` [`MAX_GUARD_BYTES`]) fail closed by header inspection before reading or decrypting the blob (BUG-2650).
     pub fn absorb_tree(
         &mut self,
         store: &ObjectStore,
@@ -1184,6 +1003,17 @@ impl Guard {
                             }
                         }
                     }
+                    EntryKind::Symlink if sealed_leaf(store, &e) != Some(false) => {
+                        if e.size > MAX_GUARD_BYTES as u64 {
+                            if readable_oversize_blob(store, &e) {
+                                return Err(guard_bytes_limit_error(Some(p.as_str()), e.size));
+                            }
+                            continue;
+                        }
+                        if let Ok(d) = store.read_entry(&e) {
+                            changed |= self.try_add_one(p.as_str(), &d)?;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1191,9 +1021,7 @@ impl Guard {
         })
     }
 
-    /// The guard as the builder applies it, decoding one entry at a time so
-    /// peak memory is bounded and failing closed if [`MAX_GUARD_BYTES`] or
-    /// [`crate::builder::MAX_WINDOWS`] is exceeded (BUG-2650).
+    /// The guard as the builder applies it, decoding one entry at a time so peak memory is bounded and failing closed if [`MAX_GUARD_BYTES`] or [`crate::builder::MAX_WINDOWS`] is exceeded (BUG-2650).
     pub fn try_secrets(&self) -> Result<InjectedSecrets> {
         if self.total_bytes() > MAX_GUARD_BYTES {
             return Err(guard_bytes_limit_error(None, self.total_bytes() as u64));
@@ -1214,11 +1042,7 @@ impl Guard {
     }
 }
 
-/// Is the leaf `e` sealed: a file whose label is not public, or a conflict
-/// with a sealed version? A conflict entry's own label is always public (it
-/// "carries nothing but its name and object id"): its terms say what its
-/// versions are sealed for (BUG-1932). `None`: a conflict that `store` does
-/// not hold, so nothing says.
+/// Is the leaf `e` sealed: a file whose label is not public, or a conflict with a sealed version? A conflict entry's own label is always public (it "carries nothing but its name and object id"): its terms say what its versions are sealed for (BUG-1932). `None`: a conflict that `store` does not hold, so nothing says.
 pub fn sealed_leaf(store: &ObjectStore, e: &TreeEntry) -> Option<bool> {
     match e.kind {
         EntryKind::Conflict => {
@@ -1248,7 +1072,7 @@ pub fn sealed_paths_in_tree(store: &ObjectStore, root: &ObjectId) -> Vec<VPath> 
                         stack.push((p, child, 0));
                     }
                 }
-                EntryKind::File | EntryKind::Conflict if sealed_leaf(store, &e) != Some(false) => {
+                EntryKind::File | EntryKind::Symlink | EntryKind::Conflict if sealed_leaf(store, &e) != Some(false) => {
                     out.push(p);
                 }
                 _ => {}
@@ -1263,9 +1087,7 @@ impl SandboxPaths {
         VPath::new(GUARD_FILE).expect("valid")
     }
 
-    /// The sandbox's guard, if it ever held injected secrets. An error if
-    /// there is one this identity cannot open: recording without it could
-    /// record a secret.
+    /// The sandbox's guard, if it ever held injected secrets. An error if there is one this identity cannot open: recording without it could record a secret.
     pub fn load_guard(&self, repo: &Repo) -> Result<Option<Guard>> {
         let Some(raw) = self.meta().read_opt(&Self::guard_path())? else { return Ok(None) };
         let key = repo.keys().require(LOCAL_SCOPE)?;
@@ -1299,8 +1121,6 @@ pub fn now_ns() -> i64 {
         .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
 }
 
-/// Slack for file times on coarse clocks (some filesystems keep whole
-/// seconds, the kernel's file clock lags the wall clock by a tick).
 const CTIME_SLACK_NS: i64 = 2_000_000_000;
 /// Files larger than this are not read by [`scrub`] (reported instead).
 pub const MAX_SCRUB: u64 = 1 << 30;
@@ -1329,33 +1149,58 @@ pub struct Scrub {
     pub unchecked: Vec<(PathBuf, String)>,
 }
 
-/// Every regular file under `root` (the sandbox's files, symlinks never
-/// followed) that holds one of `secrets`, wherever it is: ignored and
-/// isolated paths (`target/`, `.env.bak`), outside a sparse set, in a
-/// nested repository, under a name that is not UTF-8. The builder only
-/// guards what it records; these are never recorded but stay readable by
-/// every later command (BUG-546).
-///
-/// Only files changed since `since` (ns, wall clock; their ctime, which
-/// no command can set back) are read: nothing older can hold a value
-/// injected since. Files `cache` vouches for (recorded or checked out
-/// content, unchanged since) and `skip` (the injected files themselves,
-/// which [`remove_injected`] takes care of) are left out.
+/// Every regular file under `root` (the sandbox's files, symlinks never followed) that holds one of `secrets`, wherever it is: ignored and isolated paths (`target/`, `.env.bak`), outside a sparse set, in a nested repository, under a name that is not UTF-8. The builder only guards what it records; these are never recorded but stay readable by every later command (BUG-546).
 pub fn scrub(fs: &SandboxFs, since: i64, secrets: &InjectedSecrets, cache: &StatCache, skip: &[VPath]) -> Scrub {
     let mut out = Scrub::default();
     let since = since.saturating_sub(CTIME_SLACK_NS);
     let root = fs.root().to_path_buf();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else { continue };
-        for e in rd.flatten() {
+        let rd = match std::fs::read_dir(root.join(&rel)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                out.unchecked.push((rel, e.to_string()));
+                continue;
+            }
+        };
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    out.unchecked.push((rel.clone(), err.to_string()));
+                    continue;
+                }
+            };
             let r = rel.join(e.file_name());
-            let Ok(md) = std::fs::symlink_metadata(root.join(&r)) else { continue };
+            let md = match std::fs::symlink_metadata(root.join(&r)) {
+                Ok(md) => md,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    out.unchecked.push((r, err.to_string()));
+                    continue;
+                }
+            };
             if md.is_dir() {
                 stack.push(r);
                 continue;
             }
-            if !md.is_file() || ctime_ns(&md) < since {
+            if ctime_ns(&md) < since {
+                continue;
+            }
+            if md.file_type().is_symlink() {
+                match std::fs::read_link(root.join(&r)) {
+                    Ok(target) => {
+                        if secrets.find(target.as_os_str().as_encoded_bytes()).is_some() {
+                            out.found.push(r);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => out.unchecked.push((r, e.to_string())),
+                }
+                continue;
+            }
+            if !md.is_file() {
                 continue;
             }
             let vp = r.to_str().and_then(|s| VPath::new(&s.replace(std::path::MAIN_SEPARATOR, "/")).ok());
@@ -1384,12 +1229,7 @@ pub fn scrub(fs: &SandboxFs, since: i64, secrets: &InjectedSecrets, cache: &Stat
     out
 }
 
-/// Take the files [`scrub`] found out of the sandbox: a file `recorded`
-/// (the tree the sandbox was just recorded as) has gets its recorded
-/// version back, any other is removed. A file whose recorded version is
-/// this very content, or is public and holds every injected value the file
-/// does, is left (history has them already, at that path: the builder's
-/// rule, BUG-1931).
+/// Take the files [`scrub`] found out of the sandbox: a file `recorded` (the tree the sandbox was just recorded as) has gets its recorded version back, any other is removed. A file whose recorded version is this very content, or is public and holds every injected value the file does, is left (history has them already, at that path: the builder's rule, BUG-1931).
 pub fn clean_copies(
     store: &ObjectStore,
     fs: &SandboxFs,
@@ -1405,14 +1245,56 @@ pub fn clean_copies(
         let result = (|| -> Result<()> {
             if let Some(vp) = &vp {
                 cache.invalidate(vp);
-                if behind_special(fs, vp)? {
+                if vp.parent().map_or(Ok(false), |parent| behind_special(fs, &parent))? {
                     return Ok(());
                 }
+                let is_symlink = fs.metadata(vp)?.is_some_and(|m| m.kind == NodeKind::Symlink);
                 let entry = match lookup(store, recorded, vp) {
                     Ok(e) => e,
                     Err(e) if e.is_unreadable() => None,
                     Err(e) => return Err(e),
                 };
+                if is_symlink {
+                    if let Some(e) = entry.as_ref().filter(|e| e.kind == EntryKind::Symlink) {
+                        if let Ok(want) = store.read_entry(e) {
+                            let have = fs.read_link(vp).unwrap_or_default();
+                            if have == want || (e.visibility.is_public() && secrets.find_new(None, &have, &want).is_none()) {
+                                return Ok(());
+                            }
+                            fs.remove_file(vp)?;
+                            match fs.write_link(vp, &want) {
+                                Ok(()) => out.restored.push(vp.clone()),
+                                Err(VeilError::Policy(_)) => out.removed.push(vp.clone()),
+                                Err(e) => return Err(e),
+                            }
+                            return Ok(());
+                        }
+                    }
+                    fs.remove_file(vp)?;
+                    if let Some((data, executable, secret)) = entry.and_then(|e| as_checked_out(store, &e)) {
+                        if secret {
+                            fs.write_secret(vp, &data, executable)?;
+                        } else {
+                            fs.write(vp, &data)?;
+                            fs.set_executable(vp, executable)?;
+                        }
+                        out.restored.push(vp.clone());
+                    } else {
+                        out.removed.push(vp.clone());
+                    }
+                    return Ok(());
+                }
+                if let Some(e) = entry.as_ref().filter(|e| e.kind == EntryKind::Symlink) {
+                    if let Ok(want) = store.read_entry(e) {
+                        fs.remove_file(vp)?;
+                        match fs.write_link(vp, &want) {
+                            Ok(()) => out.restored.push(vp.clone()),
+                            Err(VeilError::Policy(_)) => out.removed.push(vp.clone()),
+                            Err(err) => return Err(err),
+                        }
+                        return Ok(());
+                    }
+                }
                 if let Some((data, executable, secret)) = entry.and_then(|e| as_checked_out(store, &e)) {
                     if fs.read(vp).is_ok_and(|have| have == data || (!secret && secrets.find_new(None, &have, &data).is_none())) {
                         return Ok(());
@@ -1430,7 +1312,6 @@ pub fn clean_copies(
                 out.removed.push(vp.clone());
                 return Ok(());
             }
-            // A name Veil cannot represent: never recorded, simply removed.
             std::fs::remove_file(&full).map_err(|e| VeilError::Io {
                 path: full.display().to_string(),
                 source: e,
@@ -1443,14 +1324,10 @@ pub fn clean_copies(
     out
 }
 
-/// One injected file as the reaper of a run knows it: where, what was
-/// injected (blob id), and what it replaced (content, executable).
+/// One injected file as the reaper of a run knows it: where, what was injected (blob id), and what it replaced (content, executable).
 pub type ReaperEntry = (VPath, ObjectId, Option<(Vec<u8>, bool)>);
 
-/// For a run that died after injecting (the reaper): take out each
-/// injected file that still holds exactly what was injected, putting back
-/// what it replaced. Nothing else is touched: whatever the command wrote
-/// is its output, recorded (under the guard) by the next run.
+/// For a run that died after injecting (the reaper): take out each injected file that still holds exactly what was injected, putting back what it replaced. Nothing else is touched: whatever the command wrote is its output, recorded (under the guard) by the next run.
 pub fn take_out_unchanged(fs: &SandboxFs, entries: &[ReaperEntry]) {
     for (p, id, stash) in entries {
         if behind_special(fs, p).unwrap_or(true) {
@@ -1466,28 +1343,15 @@ pub fn take_out_unchanged(fs: &SandboxFs, entries: &[ReaperEntry]) {
     }
 }
 
-// ---- the policy of a sandbox ---------------------------------------------------
+type PinnedPolicy = (String, Vec<u8>, bool, ObjectId);
 
-/// A sandbox `inner` whose `.veilpolicy` is not a regular, readable file
-/// (deleted, unreadable, a symlink, a directory), seen with the
-/// `.veilpolicy` of `tree`, the tree it was synced from, in its place.
-///
-/// In the project directory such a policy file is never the member's edit:
-/// the accepted policy keeps guarding until `vl policy accept` (BUG-106,
-/// BUG-107). A sandbox has no accepted policy of its own that could keep
-/// guarding its next run, so it keeps the recorded one: the snapshot
-/// applies it and records it unchanged. Deleting `.veilpolicy` in a
-/// sandbox thus never exposes a sealed secret file (BUG-553), and an
-/// unreadable one never fails the recording (BUG-554). Only a regular,
-/// readable `.veilpolicy` is an edit of the policy, and one that weakens
-/// the recorded policy is held back by the recording (BUG-560, see
-/// `SnapshotOptions::policy_from_command`).
+/// A sandbox `inner` whose `.veilpolicy` is not a regular, readable file (deleted, unreadable, a symlink, a directory), seen with the `.veilpolicy` of `tree`, the tree it was synced from, in its place.
 #[derive(Debug)]
 pub struct PolicyPin<'a> {
     inner: &'a dyn StorageBackend,
-    /// `Some` when the pin applies: the tree's policy (content, executable,
-    /// entry id), `None` inside for a tree without one.
-    pinned: Option<Option<(Vec<u8>, bool, ObjectId)>>,
+    folding: crate::vpath::NameFolding,
+    /// `Some` when the pin applies: the tree's policy (name, content, executable, entry id), `None` inside for a tree without one.
+    pinned: Option<Option<PinnedPolicy>>,
     /// Why the pin applies (for the warning).
     pub why: Option<String>,
     /// The sandbox has no `.veilpolicy` at all (it was deleted).
@@ -1496,6 +1360,7 @@ pub struct PolicyPin<'a> {
 
 impl<'a> PolicyPin<'a> {
     pub fn new(inner: &'a dyn StorageBackend, store: &ObjectStore, tree: &ObjectId) -> Result<PolicyPin<'a>> {
+        let folding = inner.name_folding();
         let why = match crate::policy::read_policy_file(inner)? {
             PolicyFile::File(_) => None,
             PolicyFile::Absent => Some("was deleted".to_string()),
@@ -1503,29 +1368,33 @@ impl<'a> PolicyPin<'a> {
             PolicyFile::Unavailable(why) => Some(format!("cannot be read ({why})")),
         };
         let Some(why) = why else {
-            return Ok(PolicyPin { inner, pinned: None, why: None, deleted: false });
+            return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
         };
-        let entry = match lookup(store, tree, &VPath::new(POLICY_FILE)?) {
-            Ok(e) => e,
-            Err(e) if e.is_unreadable() => return Ok(PolicyPin { inner, pinned: None, why: None, deleted: false }),
+        let root = match store.tree(tree) {
+            Ok(t) => t,
+            Err(e) if e.is_unreadable() => return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false }),
             Err(e) => return Err(e),
         };
-        let pinned = match entry {
-            None => None,
-            Some(e) if e.kind == EntryKind::File => match store.read_entry(&e) {
-                Ok(d) => Some((d, e.executable, e.id)),
-                // Nothing to keep that this reader can read: as before.
-                Err(_) => return Ok(PolicyPin { inner, pinned: None, why: None, deleted: false }),
+        let pinned = match crate::policy::find_policy_entry(&root, folding) {
+            crate::policy::PolicyEntry::Absent => None,
+            crate::policy::PolicyEntry::Ambiguous => {
+                return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
+            }
+            crate::policy::PolicyEntry::Single(e) if e.kind == EntryKind::File => match store.read_entry(e) {
+                Ok(d) => Some((e.name.clone(), d, e.executable, e.id)),
+                Err(_) => return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false }),
             },
-            Some(_) => return Ok(PolicyPin { inner, pinned: None, why: None, deleted: false }),
+            crate::policy::PolicyEntry::Single(_) => {
+                return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
+            }
         };
         let deleted = why == "was deleted";
-        // A sandbox with no policy file, synced from a tree with none.
         if pinned.is_none() && deleted {
-            return Ok(PolicyPin { inner, pinned: None, why: None, deleted: false });
+            return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
         }
         Ok(PolicyPin {
             inner,
+            folding,
             pinned: Some(pinned),
             why: Some(why),
             deleted,
@@ -1534,11 +1403,11 @@ impl<'a> PolicyPin<'a> {
 
     /// The recorded policy's text, if the pin applies and there is one.
     pub fn pinned_text(&self) -> Option<&[u8]> {
-        self.pinned.as_ref()?.as_ref().map(|(d, _, _)| d.as_slice())
+        self.pinned.as_ref()?.as_ref().map(|(_, d, _, _)| d.as_slice())
     }
 
-    fn pins(&self, p: &VPath) -> Option<&Option<(Vec<u8>, bool, ObjectId)>> {
-        self.pinned.as_ref().filter(|_| p.as_str() == POLICY_FILE)
+    fn pins(&self, p: &VPath) -> Option<&Option<PinnedPolicy>> {
+        self.pinned.as_ref().filter(|_| crate::policy::is_policy_path(p, self.folding))
     }
 
     fn refuse(&self, p: &VPath) -> Result<()> {
@@ -1556,7 +1425,7 @@ impl StorageBackend for PolicyPin<'_> {
 
     fn read(&self, path: &VPath) -> Result<Vec<u8>> {
         match self.pins(path) {
-            Some(Some((d, _, _))) => Ok(d.clone()),
+            Some(Some((_, d, _, _))) => Ok(d.clone()),
             Some(None) => Err(VeilError::NotFound(path.to_string())),
             None => self.inner.read(path),
         }
@@ -1651,14 +1520,38 @@ impl StorageBackend for PolicyPin<'_> {
     fn list_dir_full(&self, path: &VPath) -> Result<crate::vfs::DirListing> {
         let mut l = self.inner.list_dir_full(path)?;
         if let (true, Some(pinned)) = (path.is_root(), &self.pinned) {
-            l.entries.retain(|e| e.name != POLICY_FILE);
-            l.special.retain(|n| n != POLICY_FILE);
-            if pinned.is_some() {
-                l.entries.push(crate::vfs::DirEntry {
-                    name: POLICY_FILE.to_string(),
-                    kind: NodeKind::File,
-                });
-                l.entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let has_stats = l.stats.len() == l.entries.len();
+            l.special.retain(|n| !crate::policy::is_policy_name(n, self.folding));
+            if has_stats {
+                let mut paired: Vec<(crate::vfs::DirEntry, Option<crate::vfs::Metadata>)> = l
+                    .entries
+                    .into_iter()
+                    .zip(l.stats)
+                    .filter(|(e, _)| !crate::policy::is_policy_name(&e.name, self.folding))
+                    .collect();
+                if let Some((name, d, x, _)) = pinned {
+                    paired.push((
+                        crate::vfs::DirEntry {
+                            name: name.clone(),
+                            kind: NodeKind::File,
+                        },
+                        Some(crate::vfs::Metadata::unstamped(NodeKind::File, d.len() as u64, *x)),
+                    ));
+                }
+                paired.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+                let (entries, stats): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
+                l.entries = entries;
+                l.stats = stats;
+            } else {
+                l.stats.clear();
+                l.entries.retain(|e| !crate::policy::is_policy_name(&e.name, self.folding));
+                if let Some((name, _, _, _)) = pinned {
+                    l.entries.push(crate::vfs::DirEntry {
+                        name: name.clone(),
+                        kind: NodeKind::File,
+                    });
+                    l.entries.sort_by(|a, b| a.name.cmp(&b.name));
+                }
             }
         }
         Ok(l)
@@ -1666,7 +1559,7 @@ impl StorageBackend for PolicyPin<'_> {
 
     fn metadata(&self, path: &VPath) -> Result<Option<crate::vfs::Metadata>> {
         match self.pins(path) {
-            Some(Some((d, x, _))) => Ok(Some(crate::vfs::Metadata::unstamped(NodeKind::File, d.len() as u64, *x))),
+            Some(Some((_, d, x, _))) => Ok(Some(crate::vfs::Metadata::unstamped(NodeKind::File, d.len() as u64, *x))),
             Some(None) => Ok(None),
             None => self.inner.metadata(path),
         }
@@ -1679,7 +1572,7 @@ impl StorageBackend for PolicyPin<'_> {
 
     fn known_id(&self, path: &VPath) -> Option<ObjectId> {
         match self.pins(path) {
-            Some(p) => p.as_ref().map(|(_, _, id)| *id),
+            Some(p) => p.as_ref().map(|(_, _, _, id)| *id),
             None => self.inner.known_id(path),
         }
     }
@@ -1709,56 +1602,31 @@ impl StorageBackend for PolicyPin<'_> {
     }
 }
 
-// ---- rebuilding without losing work --------------------------------------------
-
 /// What [`set_aside`] did with the files of a sandbox about to be rebuilt.
 #[derive(Debug)]
 pub enum SetAside {
     /// There was nothing to keep.
     Nothing,
-    /// The files that are unrecorded work (quarantined files, files outside
-    /// a sparse set that the tree does not have as they are) are to be
-    /// copied into the rebuilt sandbox ([`reimport`]) from `from`.
+    /// The files that are unrecorded work (quarantined files, files outside a sparse set that the tree does not have as they are) are to be copied into the rebuilt sandbox ([`reimport`]) from `from`.
     Reimport {
         from: PathBuf,
         paths: Vec<VPath>,
         /// The quarantined files among them.
         quarantined: Vec<String>,
-        /// Other files differed from both the tree the sandbox held and the
-        /// one it is rebuilt to (hand edits, or files a crash tore): `from`
-        /// is kept whole after the re-import instead of being removed.
+        /// Other files differed from both the tree the sandbox held and the one it is rebuilt to (hand edits, or files a crash tore): `from` is kept whole after the re-import instead of being removed.
         keep_whole: bool,
     },
-    /// The previous files were moved, whole, to `dir`: they may hold work
-    /// in no snapshot that Veil cannot tell from torn or unknown files (the
-    /// output of a run that cannot be recorded, a sandbox whose manifest
-    /// cannot be read).
+    /// The previous files were moved, whole, to `dir`: they may hold work in no snapshot that Veil cannot tell from torn or unknown files (the output of a run that cannot be recorded, a sandbox whose manifest cannot be read).
     Kept { dir: PathBuf },
 }
 
-/// Get the files of the sandbox out of the way of a rebuild without
-/// deleting anything that may be unrecorded work (BUG-548): a rebuild
-/// never deletes quarantined files, hand edits a sparse set keeps outside
-/// it, or a command's unrecorded output. Recorded content (the tree's
-/// files), ignored and isolated output (build caches, `.env`) and
-/// injected files go. The manifest and stat cache go too, after the files
-/// (a crash half way leaves a sandbox the next run rebuilds again, and a
-/// re-import that was interrupted is kept whole). What a command left in a
-/// directory it made unlistable outside its paths is no work
-/// ([`ShutDir::covers`]): it is not brought over, and is returned beside
-/// the result, to be named.
-///
-/// `target`: the tree the sandbox is rebuilt to. A file that is neither the
-/// previous tree's nor `target`'s (a hand edit in the sandbox, or a file a
-/// power loss tore, which Veil cannot tell apart) keeps the previous files
-/// whole.
+/// Get the files of the sandbox out of the way of a rebuild without deleting anything that may be unrecorded work (BUG-548): a rebuild never deletes quarantined files, hand edits a sparse set keeps outside it, or a command's unrecorded output. Recorded content (the tree's files), ignored and isolated output (build caches, `.env`) and injected files go. The manifest and stat cache go too, after the files (a crash half way leaves a sandbox the next run rebuilds again, and a re-import that was interrupted is kept whole). What a command left in a directory it made unlistable outside its paths is no work ([`ShutDir::covers`]): it is not brought over, and is returned beside the result, to be named.
 pub fn set_aside(repo: &Repo, paths: &SandboxPaths, ws: &str, loaded: &Loaded, target: Option<&ObjectId>) -> Result<(SetAside, Vec<VPath>)> {
     let mut not_work = Vec::new();
     let io = |e: io::Error| VeilError::Io {
         path: paths.files.display().to_string(),
         source: e,
     };
-    // An earlier re-import that never finished: keep it whole.
     if let Ok(entries) = std::fs::read_dir(&paths.dir) {
         for e in entries.flatten() {
             if e.file_name().to_str().is_some_and(|n| n.starts_with(REBUILD_PREFIX)) {
@@ -1769,7 +1637,6 @@ pub fn set_aside(repo: &Repo, paths: &SandboxPaths, ws: &str, loaded: &Loaded, t
     let result = match std::fs::symlink_metadata(&paths.files) {
         Err(_) => SetAside::Nothing,
         Ok(md) if !md.is_dir() => {
-            // A symlink or file where the directory belongs: never followed.
             std::fs::remove_file(&paths.files).map_err(io)?;
             SetAside::Nothing
         }
@@ -1778,8 +1645,6 @@ pub fn set_aside(repo: &Repo, paths: &SandboxPaths, ws: &str, loaded: &Loaded, t
             SetAside::Nothing
         }
         Ok(_) => match loaded {
-            // Only this very workspace's work is re-imported: another one's
-            // (an earlier workspace of the same name) is kept aside whole.
             Loaded::Found(m) if m.pending.is_none() && m.version == MANIFEST_VERSION && m.workspace == ws && m.workspace_id == workspace_id(repo, ws) => {
                 let Work { keep, quarantined, differing, dropped } = unrecorded_work(repo, paths, m, target)?;
                 not_work = dropped;
@@ -1822,7 +1687,6 @@ fn kept_dir(paths: &SandboxPaths) -> PathBuf {
     ))
 }
 
-/// Move `files/` to the trash (removed by [`wipe`]).
 fn trash(paths: &SandboxPaths) -> io::Result<()> {
     let trash = paths
         .dir
@@ -1830,23 +1694,17 @@ fn trash(paths: &SandboxPaths) -> io::Result<()> {
     std::fs::rename(&paths.files, trash)
 }
 
-/// What [`unrecorded_work`] found.
 struct Work {
     /// The files to re-import.
     keep: Vec<VPath>,
     /// The quarantined ones among them.
     quarantined: Vec<String>,
-    /// Other files (in the set) differ from both the manifest's tree and
-    /// the target.
+    /// Other files (in the set) differ from both the manifest's tree and the target.
     differing: bool,
-    /// What a command left in a directory it shut outside its paths
-    /// ([`ShutDir::covers`]): no work.
+    /// What a command left in a directory it shut outside its paths ([`ShutDir::covers`]): no work.
     dropped: Vec<VPath>,
 }
 
-/// The files of the sandbox `m` describes that are unrecorded work to
-/// re-import, the quarantined ones among them, and whether other files
-/// (in the set) differ from both `m`'s tree and `target`.
 fn unrecorded_work(repo: &Repo, paths: &SandboxPaths, m: &Manifest, target: Option<&ObjectId>) -> Result<Work> {
     let fs = SandboxFs::new(&paths.files, None, false);
     let mut keep: BTreeSet<VPath> = BTreeSet::new();
@@ -1863,28 +1721,32 @@ fn unrecorded_work(repo: &Repo, paths: &SandboxPaths, m: &Manifest, target: Opti
     if let Ok(Some(set)) = m.only_set() {
         let (policy, _) = Policy::load_or_accepted(&fs, None)?;
         let found = strays(&fs, &set, &[&policy])?;
-        // Work that cannot be listed cannot be re-imported: the rebuild is
-        // refused, and the sandbox stays as it is.
         if let Some((_, e)) = found.unlisted.into_iter().next() {
             return Err(e);
         }
-        // What a command left in a directory it made unlistable outside its
-        // paths is no work to keep: it was to be removed (BUG-2200).
         let (left, work): (Vec<VPath>, Vec<VPath>) = found.files.into_iter().partition(|f| m.shut_by_command.iter().any(|d| d.covers(f)));
         dropped = left;
         keep.extend(work);
     }
-    // What is the tree's own content is no work of anyone's.
     let store = repo.store();
     let tree = m.tree.filter(|t| store.has(t));
     let mut out = Vec::new();
     for p in keep {
         if let Some(t) = &tree {
             if let Ok(Some(e)) = lookup(store, t, &p) {
-                let same = e.kind == EntryKind::File
-                    && e.visibility.is_public()
-                    && fs.metadata(&p)?.is_some_and(|md| md.executable == e.executable)
-                    && fs.read(&p).is_ok_and(|d| crate::object::Object::blob_id(&d) == e.id);
+                let same = match e.kind {
+                    EntryKind::File => {
+                        e.visibility.is_public()
+                            && fs.metadata(&p)?.is_some_and(|md| md.kind == NodeKind::File && md.executable == e.executable)
+                            && fs.read(&p).is_ok_and(|d| crate::object::Object::blob_id(&d) == e.id)
+                    }
+                    EntryKind::Symlink => {
+                        e.visibility.is_public()
+                            && fs.metadata(&p)?.is_some_and(|md| md.kind == NodeKind::Symlink)
+                            && fs.read_link(&p).is_ok_and(|d| crate::object::Object::blob_id(&d) == e.id)
+                    }
+                    _ => false,
+                };
                 if same && !quarantined.iter().any(|q| q == p.as_str()) {
                     continue;
                 }
@@ -1896,10 +1758,6 @@ fn unrecorded_work(repo: &Repo, paths: &SandboxPaths, m: &Manifest, target: Opti
     Ok(Work { keep: out, quarantined, differing, dropped })
 }
 
-/// Does a file of the sandbox `fs` (inside `m`'s set; recorded under its
-/// policy) hold something that is neither `old`'s nor `target`'s version
-/// of it? Files in `skip` (re-imported anyway) do not count. The old stat
-/// cache spares reading files it vouches for.
 fn differs_from_trees(
     store: &ObjectStore,
     fs: &SandboxFs,
@@ -1912,6 +1770,7 @@ fn differs_from_trees(
     let set = m.only_set().ok().flatten();
     let (policy, _) = Policy::load_or_accepted(fs, None)?;
     let cache = paths.load_cache();
+    let folding = fs.name_folding();
     let entry = |tree: Option<&ObjectId>, p: &VPath| -> Option<TreeEntry> {
         lookup(store, tree?, p).ok().flatten().filter(|e| e.kind == EntryKind::File)
     };
@@ -1931,10 +1790,15 @@ fn differs_from_trees(
             }
             let p = dir.join(&e.name);
             let is_dir = e.kind == NodeKind::Dir;
-            if set.as_ref().is_some_and(|s| s.is_outside(&p) || (!is_dir && !s.contains(&p))) {
+            if set.as_ref().is_some_and(|s| s.is_outside_with(&p, folding) || (!is_dir && !s.contains_with(&p, folding))) {
                 continue;
             }
-            if matches!(policy.classify(&p, is_dir).tier, Tier::Ignored | Tier::Isolated) {
+            let class = if e.kind == NodeKind::Symlink {
+                policy.classify_link(&p)
+            } else {
+                policy.classify_with_folding(&p, is_dir, folding)
+            };
+            if matches!(class.tier, Tier::Ignored | Tier::Isolated) {
                 continue;
             }
             if is_dir {
@@ -1945,8 +1809,6 @@ fn differs_from_trees(
                 continue;
             }
             if e.kind == NodeKind::Symlink {
-                // A link (format 5) is work unless it is one of the trees'
-                // links, target for target.
                 let have = fs.read_link(&p).ok();
                 let same_link = |tree: Option<&ObjectId>| -> bool {
                     let Some(tree) = tree else { return false };
@@ -1962,7 +1824,6 @@ fn differs_from_trees(
             let mut have = rec.as_ref().map(|r| r.content);
             let mut same = |e: Option<TreeEntry>| -> bool {
                 let Some(e) = e else { return false };
-                // The stat cache knows the sealed object: no need to decrypt.
                 if rec.as_ref().is_some_and(|r| r.sealed.as_ref().is_some_and(|(_, id)| *id == e.id)) {
                     return true;
                 }
@@ -1983,11 +1844,7 @@ fn differs_from_trees(
     Ok(false)
 }
 
-/// Copy `paths` from `from` (set aside by [`set_aside`]) into the rebuilt
-/// sandbox `fs`, over what the rebuild checked out (they are the newer
-/// work), never through a symlink. Then `from` goes, unless `keep_whole`
-/// or something could not be copied: it is then kept whole, and returned
-/// with the failures.
+/// Copy `paths` from `from` (set aside by [`set_aside`]) into the rebuilt sandbox `fs`, over what the rebuild checked out (they are the newer work), never through a symlink. Then `from` goes, unless `keep_whole` or something could not be copied: it is then kept whole, and returned with the failures.
 pub fn reimport(
     fs: &SandboxFs,
     from: &Path,
@@ -2000,19 +1857,31 @@ pub fn reimport(
     for p in paths {
         cache.invalidate(p);
         let r = (|| -> Result<()> {
-            if behind_special(&old, p)? {
+            if p.parent().map_or(Ok(false), |parent| behind_special(&old, &parent))? {
                 return Err(VeilError::InvalidPath(format!("{p}: a symlink is in the way in the old sandbox")));
             }
-            let exec = old.metadata(p)?.is_some_and(|m| m.executable);
-            let data = old.read(p)?;
-            if behind_special(fs, p)? {
+            let old_md = old.metadata(p)?;
+            if p.parent().map_or(Ok(false), |parent| behind_special(fs, &parent))? {
                 return Err(VeilError::InvalidPath(format!("{p}: a symlink is in the way")));
             }
             if fs.metadata(p)?.is_some_and(|m| m.kind == NodeKind::Dir) {
                 return Err(VeilError::InvalidPath(format!("{p}: the rebuilt sandbox has a directory there")));
             }
-            fs.write(p, &data)?;
-            fs.set_executable(p, exec)
+            if old_md.as_ref().is_some_and(|m| m.kind == NodeKind::Symlink) {
+                let target = old.read_link(p)?;
+                if fs.metadata(p)?.is_some() {
+                    fs.remove_file(p)?;
+                }
+                fs.write_link(p, &target)
+            } else {
+                let exec = old_md.is_some_and(|m| m.executable);
+                let data = old.read(p)?;
+                if fs.metadata(p)?.is_some_and(|m| m.kind == NodeKind::Symlink) {
+                    fs.remove_file(p)?;
+                }
+                fs.write(p, &data)?;
+                fs.set_executable(p, exec)
+            }
         })();
         if let Err(e) = r {
             failed.push((p.clone(), e.to_string()));
@@ -2028,8 +1897,7 @@ pub fn reimport(
     }
 }
 
-/// Directories of the sandbox in `paths` that a rebuild kept whole
-/// ([`SetAside::Kept`]): work that may be in no snapshot.
+/// Directories of the sandbox in `paths` that a rebuild kept whole ([`SetAside::Kept`]): work that may be in no snapshot.
 pub fn kept_dirs(paths: &SandboxPaths) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(&paths.dir)
         .map(|rd| {

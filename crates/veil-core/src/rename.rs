@@ -1,33 +1,4 @@
-//! Rename and copy detection (computed, never stored): exact and inexact
-//! passes within limits, on what this reader can read.
-//!
-//! Renames are never recorded in snapshots, trees or operations; they exist
-//! only in this reader's output. Detection runs on the changes between two trees as
-//! [`crate::tree::diff_trees`] lists them.
-//!
-//! 1. **Exact pass** (linear): a deleted and an added entry of the same
-//!    kind and the same object id. Sealed objects pair only with the same
-//!    sealed id: deterministic sealing makes that equal content, an
-//!    equality every reader of the trees can already see. A conflict pairs
-//!    only with an equal conflict id (threat review 9). Empty files never
-//!    pair (every empty file is "the same").
-//! 2. **Inexact pass**, only on files this reader reads as
-//!    [`Readable::Plain`] (never ciphertext): similarity
-//!    is Git's span hash (chunks of a line, at most 64 bytes, hashed and
-//!    weighed by their bytes; score = shared bytes / larger size). It runs
-//!    only while `sources × destinations ≤ limit²`, each file is at most
-//!    [`MAX_INEXACT_FILE`], at most [`RenameOptions::budget`] bytes are
-//!    read and hashed, and the comparisons' work is bounded too
-//!    ([`COMPARE_BUDGET`]). Past any limit no inexact pair is reported and
-//!    [`Detected::truncated`] says so: the result is exact pairs only, as
-//!    with Git's `diff.renameLimit`.
-//! 3. With [`RenameOptions::copies`], the sources also include the old
-//!    sides of modified files, and with [`detect_with_sources`] the
-//!    unchanged files of the old tree.
-//!
-//! Each destination gets at most one source, assigned greedily by score,
-//! then by path; a deleted source is renamed once and may then only be
-//! copied. The output is linear in the number of changes.
+//! Rename and copy detection (computed, never stored): exact and inexact passes within limits, on what this reader can read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -49,10 +20,8 @@ pub const DEFAULT_LIMIT: usize = 1000;
 pub const DEFAULT_BUDGET: u64 = 1 << 30;
 /// Largest file the inexact pass reads.
 pub const MAX_INEXACT_FILE: u64 = 16 << 20;
-/// Bound on the inexact pass's comparisons: chunk-list entries merged,
-/// summed over every pair compared.
+/// Bound on the inexact pass's comparisons: chunk-list entries merged, summed over every pair compared.
 pub const COMPARE_BUDGET: u64 = 1 << 28;
-/// Longest chunk hashed as one span.
 const SPAN: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,8 +56,7 @@ pub struct Pair {
     pub new: TreeEntry,
 }
 
-/// One line of a diff after detection: a change as it was, or a pair in
-/// the place of its destination's addition.
+/// One line of a diff after detection: a change as it was, or a pair in the place of its destination's addition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Change(TreeChange),
@@ -98,20 +66,17 @@ pub enum Item {
 #[derive(Clone, Debug, Default)]
 pub struct Detected {
     pub pairs: Vec<Pair>,
-    /// The changes no pair took (a renamed file's deletion and addition
-    /// are gone; a copy's source change stays).
+    /// The changes no pair took (a renamed file's deletion and addition are gone; a copy's source change stays).
     pub changes: Vec<TreeChange>,
     /// Some limit stopped the inexact pass: only exact pairs are reported.
     pub truncated: bool,
     pub stats: ReadStats,
-    /// For [`Detected::items`]: per input change, `Some(i)` when it is the
-    /// destination of `pairs[i]`, and whether it was kept in `changes`.
+    /// For [`Detected::items`]: per input change, `Some(i)` when it is the destination of `pairs[i]`, and whether it was kept in `changes`.
     order: Vec<(Option<usize>, bool)>,
 }
 
 impl Detected {
-    /// Every change and pair in the order of the input changes, each pair
-    /// where its destination was added.
+    /// Every change and pair in the order of the input changes, each pair where its destination was added.
     pub fn items(&self) -> Vec<Item> {
         let mut changes = self.changes.iter();
         let mut out = Vec::with_capacity(self.order.len());
@@ -128,12 +93,10 @@ impl Detected {
     }
 }
 
-/// The empty file's id: never a rename (every empty file would pair).
 fn empty_blob() -> ObjectId {
     Object::blob_id(b"")
 }
 
-/// A possible source.
 struct Source {
     path: VPath,
     entry: TreeEntry,
@@ -143,15 +106,12 @@ struct Source {
     change: Option<usize>,
 }
 
-/// Detect renames (and copies) among `changes` (from `from` to `to`),
-/// reading as `reader`. In a thin clone, what the inexact pass reads is
-/// asked for at its path in `from` or `to` (BUG-1506).
+/// Detect renames (and copies) among `changes` (from `from` to `to`), reading as `reader`. In a thin clone, what the inexact pass reads is asked for at its path in `from` or `to` (BUG-1506).
 pub fn detect(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&ObjectId>, changes: &[TreeChange], reader: Reader, o: &RenameOptions) -> Result<Detected> {
     detect_in(store, (from, to), false, changes, reader, o)
 }
 
-/// [`detect`]; with copies on and `old_tree` given, the unchanged files of
-/// `old_tree` are copy sources too.
+/// [`detect`]; with copies on and `old_tree` given, the unchanged files of `old_tree` are copy sources too.
 pub fn detect_with_sources(
     store: &ObjectStore,
     old_tree: Option<&ObjectId>,
@@ -203,11 +163,9 @@ fn detect_in(
         }
     }
     let empty = empty_blob();
-    // dest change index → (source index, score, a rename rather than a copy)
     let mut assigned: HashMap<usize, (usize, u8, bool)> = HashMap::new();
     let mut renamed: HashSet<usize> = HashSet::new();
 
-    // ---- exact pass --------------------------------------------------------------
     #[derive(Default)]
     struct Bucket {
         by_name: HashMap<String, VecDeque<usize>>,
@@ -242,8 +200,6 @@ fn detect_in(
         }
         let Some(b) = buckets.get_mut(&(kind_tag(e.kind), e.id)) else { continue };
         let name = changes[di].path.file_name();
-        // A deleted source of the same name, then any deleted source, not
-        // renamed yet.
         let mut pick = None;
         if let Some(q) = b.by_name.get_mut(name) {
             while let Some(si) = q.pop_front() {
@@ -274,7 +230,6 @@ fn detect_in(
         }
     }
 
-    // ---- inexact pass ------------------------------------------------------------
     let open_dests: Vec<usize> = dests
         .iter()
         .copied()
@@ -295,7 +250,6 @@ fn detect_in(
             match inexact(store, &sources, &open_sources, changes, &open_dests, reader, o, &mut d.stats)? {
                 None => d.truncated = true,
                 Some(mut cands) => {
-                    // Best score first, then by destination and source path.
                     cands.sort_by(|a, b| {
                         b.0.cmp(&a.0)
                             .then_with(|| changes[a.1].path.as_str().cmp(changes[b.1].path.as_str()))
@@ -318,8 +272,6 @@ fn detect_in(
         }
     }
 
-    // ---- result --------------------------------------------------------------------
-    // A deleted source renamed away no longer shows as deleted.
     let consumed: HashSet<usize> = renamed.iter().filter_map(|si| sources[*si].change).collect();
     let mut pair_at: HashMap<usize, usize> = HashMap::new();
     let mut dest_order: Vec<usize> = assigned.keys().copied().collect();
@@ -351,7 +303,6 @@ fn detect_in(
     Ok(d)
 }
 
-/// Span-hash summary of a file: (hash, bytes) sorted by hash, and its size.
 struct Spans {
     spans: Vec<(u32, u32)>,
     size: u64,
@@ -366,7 +317,6 @@ fn spans(data: &[u8]) -> Spans {
             .take(SPAN)
             .position(|b| *b == b'\n')
             .map_or((start + SPAN).min(data.len()), |i| start + i + 1);
-        // FNV-1a, 32 bits.
         let mut h: u32 = 0x811c_9dc5;
         for b in &data[start..end] {
             h ^= u32::from(*b);
@@ -386,7 +336,6 @@ fn spans(data: &[u8]) -> Spans {
     Spans { spans: out, size: data.len() as u64 }
 }
 
-/// Similarity in percent: bytes in shared spans over the larger size.
 fn similarity(a: &Spans, b: &Spans) -> u8 {
     let max = a.size.max(b.size);
     if max == 0 {
@@ -409,8 +358,6 @@ fn similarity(a: &Spans, b: &Spans) -> u8 {
     ((common * 100) / max).min(100) as u8
 }
 
-/// Read a file for the inexact pass: plain content only, within the size
-/// cap. `None` for anything else.
 fn read_plain(store: &ObjectStore, e: &TreeEntry, reader: Reader, stats: &mut ReadStats) -> Result<Option<Vec<u8>>> {
     if e.size > MAX_INEXACT_FILE {
         return Ok(None);
@@ -421,8 +368,6 @@ fn read_plain(store: &ObjectStore, e: &TreeEntry, reader: Reader, stats: &mut Re
     })
 }
 
-/// In a thin clone, what [`inexact`] reads (in its order, within its
-/// budget), each at its own path: sources in `from`, destinations in `to`.
 fn prefetch_inexact(
     store: &ObjectStore,
     (from, to): (Option<&ObjectId>, Option<&ObjectId>),
@@ -458,8 +403,6 @@ fn prefetch_inexact(
     Ok(())
 }
 
-/// The inexact candidates `(score, dest change, source)`, or `None` when a
-/// limit stopped the pass.
 #[allow(clippy::too_many_arguments)]
 fn inexact(
     store: &ObjectStore,
@@ -499,7 +442,6 @@ fn inexact(
             Ok(None) => {}
         }
     }
-    // The comparisons' work, bounded before any is done.
     let src_work: u64 = src.iter().map(|(_, s)| s.spans.len() as u64).sum();
     let dst_work: u64 = dst.iter().map(|(_, s)| s.spans.len() as u64).sum();
     let work = src_work.saturating_mul(dst.len() as u64).saturating_add(dst_work.saturating_mul(src.len() as u64));
@@ -510,8 +452,6 @@ fn inexact(
     let mut out = Vec::new();
     for (di, ds) in &dst {
         for (si, ss) in &src {
-            // The score cannot reach the threshold when the sizes differ
-            // too much.
             let (lo, hi) = (ds.size.min(ss.size), ds.size.max(ss.size));
             if hi > 0 && lo * 100 < threshold * hi {
                 continue;
@@ -537,7 +477,6 @@ mod tests {
         assert!(s.spans.iter().any(|x| x.1 == 4));
         let long = vec![b'x'; 200];
         let s = spans(&long);
-        // 64 + 64 + 64 + 8: three equal chunks and one short one.
         assert_eq!(s.spans.iter().map(|x| x.1).sum::<u32>(), 200);
         assert_eq!(s.spans.len(), 2);
     }

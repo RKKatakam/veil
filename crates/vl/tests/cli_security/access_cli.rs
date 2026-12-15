@@ -1,5 +1,3 @@
-//! Scope administration through the real `vl` binary: revocation survives
-//! push/pull, rotation hides new content, and signatures show in log/show.
 
 use std::{
     path::{Path, PathBuf},
@@ -72,20 +70,17 @@ fn revoke_rotates_and_survives_push_and_pull() {
     let team = env.root.join("team");
     env.ok("alice", &proj, &["remote", "add", "origin", team.to_str().unwrap()]);
     let bob = env.public_key("bob");
-    // veil1 + X25519 + Ed25519 + the binding signature (BUG-069).
     assert_eq!(bob.len(), 5 + 256, "full public identity: {bob}");
     env.ok("alice", &proj, &["scope", "grant", "team", &bob, "--name", "bob"]);
     env.ok("alice", &proj, &["push"]);
     env.ok("bob", &env.root, &["clone", "team", "bob"]);
     let bob_dir = env.root.join("bob");
 
-    // Bob cannot administer the scope.
     let carol = env.public_key("carol");
     let out = env.vl("bob", &bob_dir, &["scope", "grant", "team", &carol, "--name", "carol"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("only an admin"));
 
-    // Alice revokes Bob, pulls from the remote that still lists him, pushes.
     let out = env.ok("alice", &proj, &["scope", "revoke", "team", &bob]);
     assert!(out.contains("generation 1"), "{out}");
     env.ok("alice", &proj, &["pull"]);
@@ -96,7 +91,6 @@ fn revoke_rotates_and_survives_push_and_pull() {
     env.ok("alice", &proj, &["tag", "set", "main", "-r", "@-"]);
     env.ok("alice", &proj, &["push"]);
 
-    // Bob pulls: still revoked, history readable, new content is not.
     env.ok("bob", &bob_dir, &["pull"]);
     let list = env.ok("bob", &bob_dir, &["scope", "list"]);
     assert!(list.contains("revoked (history only)") && !list.contains("bob "), "{list}");
@@ -106,7 +100,6 @@ fn revoke_rotates_and_survives_push_and_pull() {
     let log = env.ok("alice", &proj, &["scope", "log", "team"]);
     assert!(log.contains("grant bob") && log.contains("revoke bob → generation 1"), "{log}");
 
-    // Signatures are visible to both.
     let show = env.ok("bob", &bob_dir, &["show", "main"]);
     assert!(show.contains("Signature : good, signed by alice"), "{show}");
     let vlog = env.ok("alice", &proj, &["log"]);

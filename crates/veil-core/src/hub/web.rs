@@ -1,10 +1,4 @@
-//! Web client helpers shared by `veil-server` and the portable WASM build
-//! (`docs/HUB.md` §13.39; `docs/design/server/phase-4-agent-scale.md` §4.12).
-//!
-//! **No secrets in the browser (S25):** this module intentionally contains
-//! **no** key ring, keychain, HPKE unwrap, or envelope decryption path.
-//! Sealed entries and `Object::Sealed` envelopes are identified strictly as
-//! `Sealed` ("open with `vl`") and their bytes are never opened.
+//! Web client helpers shared by `veil-server` and the portable WASM build (`docs/HUB.md` §13.39; `docs/design/server/phase-4-agent-scale.md` §4.12).
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -46,8 +40,7 @@ pub const MAX_WEB_ENROLL_MS: i64 = 15 * 60 * 1000;
 /// Maximum plain-text bytes `diff_text_bounded` diffs in one file version.
 pub const MAX_WEB_DIFF_BYTES: usize = 1 << 20;
 
-/// `POST /v1/sessions/web`: mint a short-lived web session from a person's
-/// device session.
+/// `POST /v1/sessions/web`: mint a short-lived web session from a person's device session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebSessionRequest {
@@ -64,15 +57,7 @@ pub struct WebSession {
     pub expires_at: i64,
 }
 
-/// `POST /v1/sessions/web-enroll`: mint a short-lived single-use browser
-/// enrollment code from a person's confirmed `vl` device (`docs/HUB.md` §13.40).
-///
-/// **Signed by the device's identity key**, as `vl login` is: a passkey
-/// outlives the `vl` session that made its code, so a session token alone
-/// (copied from the device, say) never mints one. The device answers a
-/// single-use challenge of `POST /v1/auth/challenge` under the context
-/// [`crate::crypto::domains::SIG_CONTEXT_HUB_WEB_ENROLL`], over
-/// [`crate::hub::wire::login_message`]`(hub, challenge)`.
+/// `POST /v1/sessions/web-enroll`: mint a short-lived single-use browser enrollment code from a person's confirmed `vl` device (`docs/HUB.md` §13.40).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebEnrollRequest {
@@ -99,8 +84,7 @@ pub struct WebEnrollResponse {
     pub expires_at: i64,
 }
 
-/// Stored `token_hash` of a `web-` token, domain-separated under
-/// [`HUB_WEB_SESSION`] so pre-S25 servers never match it.
+/// Stored `token_hash` of a `web-` token, domain-separated under [`HUB_WEB_SESSION`] so pre-S25 servers never match it.
 pub fn web_token_hash(token: &str) -> String {
     blake3::Hasher::new_derive_key(HUB_WEB_SESSION)
         .update(token.as_bytes())
@@ -109,8 +93,7 @@ pub fn web_token_hash(token: &str) -> String {
         .to_string()
 }
 
-/// Stored `code_hash` of a `web-enroll-` token, domain-separated under
-/// [`HUB_WEB_ENROLL`].
+/// Stored `code_hash` of a `web-enroll-` token, domain-separated under [`HUB_WEB_ENROLL`].
 pub fn web_enroll_hash(code: &str) -> String {
     blake3::Hasher::new_derive_key(HUB_WEB_ENROLL)
         .update(code.as_bytes())
@@ -202,8 +185,7 @@ pub fn csrf_matches(session_hash: &str, candidate: &str) -> bool {
     constant_time_eq(expected.as_bytes(), candidate.trim().as_bytes())
 }
 
-/// Escape arbitrary repository or user text for safe HTML text and double- or
-/// single-quoted attribute contexts. Never renders HTML or scripts.
+/// Escape arbitrary repository or user text for safe HTML text and double- or single-quoted attribute contexts. Never renders HTML or scripts.
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -243,9 +225,7 @@ struct MetaProbe {
     kind: Option<String>,
 }
 
-/// Classify file metadata using both the visibility claim (`sealed`) and the
-/// object encoding (`encoding == "content"`). Any sealed or non-content object
-/// is reported as [`WebFileState::Sealed`].
+/// Classify file metadata using both the visibility claim (`sealed`) and the object encoding (`encoding == "content"`). Any sealed or non-content object is reported as [`WebFileState::Sealed`].
 pub fn classify_file_meta(meta_json: &str) -> Result<WebFileState> {
     let m: MetaProbe = serde_json::from_str(meta_json)
         .map_err(|e| VeilError::Corrupt("web-file-meta".into(), e.to_string()))?;
@@ -264,8 +244,7 @@ pub fn classify_file_meta(meta_json: &str) -> Result<WebFileState> {
     }
 }
 
-/// Summary of a decoded Veil object in the browser engine, with zero secret
-/// decryption paths.
+/// Summary of a decoded Veil object in the browser engine, with zero secret decryption paths.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WebObjectSummary {
@@ -390,9 +369,7 @@ pub fn diff_text_bounded(old: &str, new: &str, max_bytes: usize) -> WebDiff {
     WebDiff { binary: false, too_large: false, hunks }
 }
 
-/// Public browser device registration material plus the passkey-PRF-encrypted
-/// identity record stored in IndexedDB (`docs/HUB.md` §13.40). Plain private
-/// keys never cross the WASM or Worker boundary.
+/// Public browser device registration material plus the passkey-PRF-encrypted identity record stored in IndexedDB (`docs/HUB.md` §13.40). Plain private keys never cross the WASM or Worker boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserDeviceBundle {
     pub public_identity: String,
@@ -402,8 +379,7 @@ pub struct BrowserDeviceBundle {
     pub sealed_identity_hex: String,
 }
 
-/// Validate a 32-byte WebAuthn PRF output and derive its domain-separated
-/// wrapping key.
+/// Validate a 32-byte WebAuthn PRF output and derive its domain-separated wrapping key.
 pub(crate) fn derive_prf_wrapping_key(prf_output: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     if prf_output.len() != 32 {
         return Err(VeilError::Crypto("WebAuthn PRF output must be 32 bytes".into()));
@@ -414,8 +390,7 @@ pub(crate) fn derive_prf_wrapping_key(prf_output: &[u8]) -> Result<Zeroizing<[u8
     Ok(Zeroizing::new(blake3::derive_key(HUB_WEB_PRF_KEY, prf_output)))
 }
 
-/// Associated-data label binding a sealed browser device record in IndexedDB
-/// to a single passkey credential id.
+/// Associated-data label binding a sealed browser device record in IndexedDB to a single passkey credential id.
 pub fn browser_device_label(credential_id: &str) -> Result<String> {
     let trimmed = credential_id.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
@@ -424,10 +399,7 @@ pub fn browser_device_label(credential_id: &str) -> Result<String> {
     Ok(format!("{WEB_DEVICE_IDENTITY_LABEL_PREFIX}{trimmed}"))
 }
 
-/// Generate a fresh browser device `Identity` inside WASM memory and seal its
-/// private keys under a key derived from the passkey's 32-byte WebAuthn PRF
-/// output (`HUB_WEB_PRF_KEY`). Returns only the public device identity,
-/// fingerprint, and encrypted IndexedDB blob — never plain private keys.
+/// Generate a fresh browser device `Identity` inside WASM memory and seal its private keys under a key derived from the passkey's 32-byte WebAuthn PRF output (`HUB_WEB_PRF_KEY`). Returns only the public device identity, fingerprint, and encrypted IndexedDB blob — never plain private keys.
 pub fn seal_new_browser_device(person: &str, credential_id: &str, prf_output: &[u8]) -> Result<BrowserDeviceBundle> {
     let wrap_key = derive_prf_wrapping_key(prf_output)?;
     let label = browser_device_label(credential_id)?;

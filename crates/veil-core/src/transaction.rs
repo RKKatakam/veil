@@ -1,24 +1,4 @@
 //! Transactions: the only way to change a repository's view.
-//!
-//! A transaction mutates a private copy of the view, and on commit (1)
-//! automatically rebases every visible descendant of rewritten snapshots —
-//! Jujutsu-style, so there is never a "detached" or orphaned descendant —
-//! and (2) appends one operation to the op log.
-//!
-//! **Up to format 5, and on remotes,** a transaction holds the repository
-//! lock from start to commit, and moves the single op head under it.
-//! **From format 6, locally,** it takes no lock (`docs/design/scale/
-//! 2-lock-free-oplog.md`): it records the heads it started from (its
-//! *base*), stages its new objects in its own directory
-//! (`ObjectStore::begin_tx_staging`), and at commit
-//! publishes them, re-checks what it was promised (the working copies it
-//! recorded still where they were; the repository not upgraded), and
-//! publishes its operation with the base as parents. Concurrent operations
-//! leave several heads, which [`Repo::settle`] merges at once: a
-//! deterministic 3-way merge of the views ([`crate::oplog::merge_views`])
-//! that applies each side's rewrites to the other's new snapshots
-//! (`Transaction::for_merge`) and never lets that move a change out of an
-//! unreleased embargo.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -33,42 +13,31 @@ use crate::{
     vpath::VPath,
 };
 
-/// How old a transaction may get before it freshens, at commit, every
-/// pre-existing object it references (half of gc's default grace period:
-/// gc deletes only what stayed unreachable for the whole grace period).
 const FRESHEN_AFTER_MS: i64 = (crate::gc::DEFAULT_GRACE.as_secs() as i64) * 1000 / 2;
 
-/// The marker a superseded compare-and-swap returns (see
-/// [`Transaction::expect_wc`]).
+/// The marker a superseded compare-and-swap returns (see [`Transaction::expect_wc`]).
 pub(crate) const SUPERSEDED: &str = "the working copy moved while this command ran";
 
-/// What a merge transaction ([`Transaction::for_merge`]) works from.
 struct MergeCtx {
-    /// The views of the merged heads and of the common operations the
-    /// merge was computed against: a change any of them had inside an
-    /// unreleased embargo must stay inside it.
+    /// The views of the merged heads and of the common operations the merge was computed against: a change any of them had inside an unreleased embargo must stay inside it.
     before: Vec<View>,
     /// The merged view and rewrites, before any was dropped.
     view: View,
     rewritten: HashMap<ObjectId, Rewrite>,
-    /// Seed of change ids the merge creates, and their timestamp: two
-    /// processes merging the same heads write the same objects.
+    /// Seed of change ids the merge creates, and their timestamp: two processes merging the same heads write the same objects.
     seed: ObjectId,
     timestamp: i64,
     warnings: Vec<String>,
-    /// Snapshots the current round left on their old parents, because
-    /// rebasing them was refused (with why).
+    /// Snapshots the current round left on their old parents, because rebasing them was refused (with why).
     held: Vec<(ObjectId, String)>,
     /// Refs the rebase leaves where they are (`MergePlan::pinned`).
     pinned: BTreeSet<crate::repo::RefKey>,
     /// Snapshots the rebase leaves where they are (`MergePlan::divergent`).
     divergent: BTreeSet<ObjectId>,
-    /// Rewrites from shared-history commands an undo, redo or op restore put
-    /// back in force: applied to the view, not recorded again (`MergePlan::transient`).
+    /// Rewrites from shared-history commands an undo, redo or op restore put back in force: applied to the view, not recorded again (`MergePlan::transient`).
     transient: BTreeSet<ObjectId>,
 }
 
-/// Rewrites an undo, redo or op restore puts back in force (BUG-2640).
 struct RestoreCtx {
     pinned: BTreeSet<crate::repo::RefKey>,
     divergent: BTreeSet<ObjectId>,
@@ -90,8 +59,7 @@ pub struct Transaction<'r> {
     description: String,
     record_always: bool,
     manual_undo: Option<String>,
-    /// The workspace this operation attaches the project directory to (a
-    /// `ws switch`, its undo or redo): its working copy is fetched ahead.
+    /// The workspace this operation attaches the project directory to (a `ws switch`, its undo or redo): its working copy is fetched ahead.
     attaches: Option<String>,
     undo_of: Option<ObjectId>,
     redo_of: Option<ObjectId>,
@@ -104,41 +72,29 @@ pub struct Transaction<'r> {
     stale: RawHeads,
     /// [`Operation::workspace`].
     workspace: Option<String>,
-    /// Working copies this transaction recorded, with the snapshot each
-    /// pointed at when it started: re-checked at commit.
+    /// Working copies this transaction recorded, with the snapshot each pointed at when it started: re-checked at commit.
     expected: Vec<(String, ObjectId)>,
     /// When it started, on the wall clock (threat 14).
     started: i64,
     /// New objects go to a staging directory (format 6, not over a network).
     staging: bool,
-    /// Registered for gc's deletion fence (and naming the staging
-    /// directory) until the transaction ends (BUG-811,
-    /// [`crate::maintenance`]).
+    /// Registered for gc's deletion fence (and naming the staging directory) until the transaction ends (BUG-811, [`crate::maintenance`]).
     reg: Option<crate::maintenance::Registration>,
-    /// gc deleted objects since the command last read its view: check at
-    /// commit that what this transaction brought in is still there.
+    /// gc deleted objects since the command last read its view: check at commit that what this transaction brought in is still there.
     pub(crate) check_carried: bool,
     merge: Option<MergeCtx>,
     restore: Option<RestoreCtx>,
     done: bool,
-    /// The staging directory, kept after the objects' publication for the
-    /// staged operation ([`STAGED_OP`]); removed when it is published, or
-    /// when the transaction ends without publishing it.
+    /// The staging directory, kept after the objects' publication for the staged operation ([`STAGED_OP`]); removed when it is published, or when the transaction ends without publishing it.
     kept_dir: Option<VPath>,
     /// [`Transaction::keep_attribution`].
     keep_attribution: bool,
-    /// Paths whose sealed entries a command (`vl restore`) carried into the
-    /// directory it records (BUG-492).
+    /// Paths whose sealed entries a command (`vl restore`) carried into the directory it records (BUG-492).
     carried_sealed: HashSet<VPath>,
-    /// [`Transaction::drop_ancestor_heads`] ran: the heads it leaves are
-    /// apart (none descends from another), for the snapshots held when it
-    /// ran; with the history index's drop count read before its walk
-    /// ([`crate::settled::record`]).
+    /// [`Transaction::drop_ancestor_heads`] ran: the heads it leaves are apart (none descends from another), for the snapshots held when it ran; with the history index's drop count read before its walk ([`crate::settled::record`]).
     settles: Option<u64>,
 }
 
-/// Names of the operation's bytes and of its (empty) head file in a
-/// transaction's staging directory (format 6).
 const STAGED_OP: &str = "operation";
 const STAGED_HEAD: &str = "head";
 
@@ -147,8 +103,7 @@ impl<'r> Transaction<'r> {
         Self::registered(repo, description, lock, None)
     }
 
-    /// [`Transaction::new`], registered (if it stages objects) by `reg`,
-    /// taken before the caller read the heads it starts from.
+    /// [`Transaction::new`], registered (if it stages objects) by `reg`, taken before the caller read the heads it starts from.
     pub(crate) fn registered(
         repo: &'r mut Repo,
         description: String,
@@ -162,15 +117,10 @@ impl<'r> Transaction<'r> {
                     Some(r) => r,
                     None => crate::maintenance::Registration::enter(&repo.store)?,
                 };
-                // Packs gc removed before we registered may still be in
-                // this process's list: a presence check must not trust it.
                 repo.store.refresh_packs()?;
                 repo.store.begin_tx_staging(reg.tag())?;
                 Some(reg)
             }
-            // Objects are written unsynced and made durable by one barrier
-            // in `commit` (or `drop`), before the operation that references
-            // them.
             false => {
                 repo.store.begin_unsynced();
                 None
@@ -209,11 +159,7 @@ impl<'r> Transaction<'r> {
         })
     }
 
-    /// The merge of the heads `parents` (sorted) into one operation: starts
-    /// from their merged `view`, applies `rewritten` (the sides' rewrites)
-    /// at commit, and keeps every change any of `before` had inside an
-    /// unreleased embargo inside it. Takes no lock: the caller holds it if
-    /// the repository needs one.
+    /// The merge of the heads `parents` (sorted) into one operation: starts from their merged `view`, applies `rewritten` (the sides' rewrites) at commit, and keeps every change any of `before` had inside an unreleased embargo inside it. Takes no lock: the caller holds it if the repository needs one.
     pub(crate) fn for_merge(repo: &'r mut Repo, parents: Vec<ObjectId>, stale: RawHeads, plan: crate::repo::MergePlan) -> Result<Self> {
         let crate::repo::MergePlan {
             view,
@@ -265,8 +211,6 @@ impl<'r> Transaction<'r> {
         Ok(tx)
     }
 
-    /// What this uncommitted command itself takes back, if it is an undo,
-    /// redo or op restore.
     fn own_retractor(&self) -> Result<Option<crate::repo::Retractor>> {
         use crate::repo::Retractor;
         if let Some(u) = self.undo_of {
@@ -289,14 +233,12 @@ impl<'r> Transaction<'r> {
         }
     }
 
-    /// Record this operation as one of no particular workspace (tags,
-    /// remotes, push, pull): `vl undo` in any workspace may undo it.
+    /// Record this operation as one of no particular workspace (tags, remotes, push, pull): `vl undo` in any workspace may undo it.
     pub fn repository_wide(&mut self) {
         self.workspace = None;
     }
 
-    /// This operation attaches the project directory to workspace `ws`
-    /// (thin clones fetch ahead what it will hold, BUG-1263).
+    /// This operation attaches the project directory to workspace `ws` (thin clones fetch ahead what it will hold, BUG-1263).
     pub fn attaches(&mut self, ws: &str) {
         self.attaches = Some(ws.to_string());
     }
@@ -306,10 +248,7 @@ impl<'r> Transaction<'r> {
         self.workspace = Some(ws.to_string());
     }
 
-    /// The working copy of `ws` is being recorded from a directory that
-    /// was materialised from `wc`: commit fails with "superseded"
-    /// ([`Transaction::is_superseded`]) if an operation that landed since
-    /// this transaction started moved it.
+    /// The working copy of `ws` is being recorded from a directory that was materialised from `wc`: commit fails with "superseded" ([`Transaction::is_superseded`]) if an operation that landed since this transaction started moved it.
     pub fn expect_wc(&mut self, ws: &str, wc: ObjectId) {
         self.expected.push((ws.to_string(), wc));
     }
@@ -333,36 +272,30 @@ impl<'r> Transaction<'r> {
         self.description = d.into();
     }
 
-    /// Record an operation even if the view did not change (e.g. embargo
-    /// release, which changes shared metadata rather than the view).
+    /// Record an operation even if the view did not change (e.g. embargo release, which changes shared metadata rather than the view).
     pub fn record_always(&mut self) {
         self.record_always = true;
     }
 
-    /// Record this operation (even with an unchanged view) as one whose
-    /// effect `vl undo` cannot reach: `how` says how to reverse it by hand
-    /// (see [`crate::oplog::Operation::manual_undo`]).
+    /// Record this operation (even with an unchanged view) as one whose effect `vl undo` cannot reach: `how` says how to reverse it by hand (see [`crate::oplog::Operation::manual_undo`]).
     pub fn manual_undo(&mut self, how: impl Into<String>) {
         self.record_always = true;
         self.manual_undo = Some(how.into());
     }
 
-    /// Record this operation as the undo of operation `op` (see
-    /// [`crate::oplog::Operation::undo_of`]).
+    /// Record this operation as the undo of operation `op` (see [`crate::oplog::Operation::undo_of`]).
     pub fn undo_of(&mut self, op: ObjectId) {
         self.record_always = true;
         self.undo_of = Some(op);
     }
 
-    /// Record this operation as the redo that reverts the undo `op` (see
-    /// [`crate::oplog::Operation::redo_of`]).
+    /// Record this operation as the redo that reverts the undo `op` (see [`crate::oplog::Operation::redo_of`]).
     pub fn redo_of(&mut self, op: ObjectId) {
         self.record_always = true;
         self.redo_of = Some(op);
     }
 
-    /// Record this operation as the restore of operation `op`'s view (see
-    /// [`crate::oplog::Operation::restore_of`]).
+    /// Record this operation as the restore of operation `op`'s view (see [`crate::oplog::Operation::restore_of`]).
     pub fn restore_of(&mut self, op: ObjectId) {
         self.record_always = true;
         self.restore_of = Some(op);
@@ -377,11 +310,7 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// Sign `snap` as produced by this repository's identity (or strip any
-    /// stale signature when there is no identity). Every snapshot a
-    /// transaction writes passes through here, so whoever *produced* a
-    /// snapshot is its signer, including when the auto-rebase rewrites a
-    /// snapshot somebody else authored.
+    /// Sign `snap` as produced by this repository's identity (or strip any stale signature when there is no identity). Every snapshot a transaction writes passes through here, so whoever *produced* a snapshot is its signer, including when the auto-rebase rewrites a snapshot somebody else authored.
     pub(crate) fn signed(&self, snap: &Snapshot) -> Snapshot {
         self.sign(snap)
     }
@@ -395,20 +324,13 @@ impl<'r> Transaction<'r> {
         s
     }
 
-    /// `snap` with its conflict index brought up to date (repository format
-    /// 4, see [`crate::conflict::index_conflicts`]): every conflict entry of
-    /// its tree, plus the older kinds of conflict the operation carried,
-    /// less those resolved since the snapshot it was derived from (the one
-    /// it rewrites, else its first parent). Below format 4 the list is the
-    /// operation's, unchanged.
+    /// `snap` with its conflict index brought up to date (repository format 4, see [`crate::conflict::index_conflicts`]): every conflict entry of its tree, plus the older kinds of conflict the operation carried, less those resolved since the snapshot it was derived from (the one it rewrites, else its first parent). Below format 4 the list is the operation's, unchanged.
     pub(crate) fn indexed(&self, snap: Snapshot) -> Result<Snapshot> {
         let store = &self.repo.store;
         if store.format() < crate::object::CONFLICT_REPO_FORMAT {
             return Ok(snap);
         }
         let mut s = snap;
-        // A tree this reader cannot walk (sealed, withheld, or hostile and
-        // refused) keeps the list the operation computed.
         let tolerated = |e: &VeilError| {
             e.is_unreadable() || e.is_not_found() || matches!(e, VeilError::Corrupt(..) | VeilError::Json(_) | VeilError::Unsupported(_))
         };
@@ -427,18 +349,6 @@ impl<'r> Transaction<'r> {
         Ok(s)
     }
 
-    /// Re-derive any sealed entry at a non-secret path in `s` whose sealing
-    /// `s.parents` do not explain (`policy::sealed_secret`, BUG-1833): its
-    /// content arrived at an ordinary path and is classified (and scanned)
-    /// there, across commits, squashes, splits, rebases and duplicates.
-    ///
-    /// The rule is asked exactly as the server's push check asks it
-    /// (`known = false`: a parent holds a sealed entry at the path, or the
-    /// snapshot moves a secret of that scope away), for every command, so
-    /// `vl` writes nothing the server refuses. A laxer question here (any
-    /// object a parent holds sealed; `split` exempt) let a split and a
-    /// partial squash write a renamed secret the push check refused
-    /// (BUG-1911).
     fn reconcile_sealing(&self, s: &mut Snapshot, tolerated: &impl Fn(&VeilError) -> bool) -> Result<()> {
         use crate::object::{EntryKind, TermKind, TreeEntry, Visibility};
         use crate::policy::{Policy, Tier};
@@ -449,10 +359,6 @@ impl<'r> Transaction<'r> {
         let Some(first_parent) = self.repo.exact().snapshot(&s.parents[0]).ok().flatten() else {
             return Ok(());
         };
-        // A folder the server refuses to this thin clone is carried by its
-        // id (a merge where one side changed it, a squash of other paths):
-        // its entries are not this command's to re-decide, and the command
-        // does not need its content (BUG-1897).
         let changes = match crate::tree::diff_trees_hiding(store, Some(&first_parent.tree), Some(&s.tree)) {
             Ok((c, _refused)) => c,
             Err(e) if tolerated(&e) => return Ok(()),
@@ -508,7 +414,10 @@ impl<'r> Transaction<'r> {
                 return Ok(pol);
             }
             let accepted = crate::policy::load_accepted(&*self.repo.backend).ok().flatten();
-            let (pol, _) = Policy::load_or_accepted(&crate::tree::TreeView::new(store.clone(), initial_tree), accepted.as_deref())?;
+            let (mut pol, _) = crate::policy::load_from_tree_or_accepted(store, &initial_tree, self.repo.backend.name_folding(), accepted.as_deref())?;
+            if let Some(acc) = accepted.as_deref() {
+                pol = pol.guarded_by(Policy::parse(&String::from_utf8_lossy(acc)));
+            }
             let _ = policy_cache.set(pol);
             Ok(policy_cache.get().expect("just set"))
         };
@@ -625,19 +534,11 @@ impl<'r> Transaction<'r> {
         }
     }
 
-    /// Snapshots this transaction writes keep their own attribution
-    /// instead of taking the process's ([`Repo::set_attribution`]): a
-    /// rebase or a duplicate moves or copies someone's change, it does not
-    /// produce its content.
+    /// Snapshots this transaction writes keep their own attribution instead of taking the process's ([`Repo::set_attribution`]): a rebase or a duplicate moves or copies someone's change, it does not produce its content.
     pub fn keep_attribution(&mut self) {
         self.keep_attribution = true;
     }
 
-    /// `snap` with the process's attribution, when it has one and this
-    /// transaction produces content ([`Transaction::keep_attribution`]).
-    /// An abandoned attempt keeps the attribution of whoever made it, and
-    /// an empty, undescribed change (the one `vl commit` starts) gets none:
-    /// whoever fills it is stamped then.
     fn stamped(&self, mut snap: Snapshot) -> Snapshot {
         let Some(a) = self.repo.attribution() else { return snap };
         if self.keep_attribution || snap.abandoned.is_some() {
@@ -655,12 +556,8 @@ impl<'r> Transaction<'r> {
         snap
     }
 
-    /// Refuse `snap` when a parent of it is an abandoned attempt: attempts
-    /// never enter ancestry (`Snapshot::abandoned`).
     fn check_parents(&self, snap: &Snapshot) -> Result<()> {
         for p in &snap.parents {
-            // A parent this clone does not hold (withheld by an embargo) is
-            // no attempt it could build on.
             if self.repo.snapshot(p).is_ok_and(|s| s.abandoned.is_some()) {
                 return Err(VeilError::repo(format!(
                     "{} is an abandoned attempt (`vl attempt drop`): nothing is built on it",
@@ -680,17 +577,11 @@ impl<'r> Transaction<'r> {
         Ok(id)
     }
 
-    /// Create a new change on top of `parents` (merging them if several).
-    /// Sealed secrets it inherits stay sealed: the builder never moves
-    /// sealed content to a wider audience (see `builder.rs`).
-    ///
-    /// A parent named more than once is recorded once (BUG-240).
+    /// Create a new change on top of `parents` (merging them if several). Sealed secrets it inherits stay sealed: the builder never moves sealed content to a wider audience (see `builder.rs`).
     pub fn new_change(&mut self, parents: Vec<ObjectId>, description: &str) -> Result<ObjectId> {
         let parents = dedup_parents(parents);
         let merged = self.repo.parents_tree(&parents)?;
         let conflicts = merged.conflicts.iter().map(|p| p.to_string()).collect();
-        // A merge of concurrent operations derives what is random elsewhere,
-        // so that every process merging the same heads writes the same.
         let (change_id, timestamp) = match &self.merge {
             Some(m) => {
                 let mut seed = m.seed.0.to_vec();
@@ -723,9 +614,6 @@ impl<'r> Transaction<'r> {
         self.write_snapshot(&snap)
     }
 
-    /// Make each parent in `old_parents` that `new_parents` no longer keeps a
-    /// head, unless it is missing (hidden) or an abandoned attempt. Ancestor
-    /// heads that still have another visible descendant are dropped at commit.
     fn release_parents(&mut self, old_parents: &[ObjectId], new_parents: &[ObjectId]) -> Result<()> {
         for p in old_parents {
             if !new_parents.contains(p) && self.repo.exact().snapshot(p)?.is_some_and(|s| s.abandoned.is_none()) {
@@ -735,8 +623,7 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// Drop any head in `self.view.heads` that another head already descends
-    /// from, keeping `heads` the maximal tips of the visible DAG.
+    /// Drop any head in `self.view.heads` that another head already descends from, keeping `heads` the maximal tips of the visible DAG.
     pub(crate) fn drop_ancestor_heads(&mut self) -> Result<()> {
         self.settles = Some(self.repo.graph_voids());
         if self.view.heads.len() <= 1 {
@@ -760,24 +647,6 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// The heads this transaction started from, with the parents of each,
-    /// when none of those heads is known to descend from another; nothing
-    /// otherwise. [`Transaction::drop_ancestor_heads`] then stops at them
-    /// instead of reading the history between the newest head and the
-    /// oldest (every snapshot since a branch left long ago, at each commit).
-    ///
-    /// Known (BUG-1960) only from the settled-heads record
-    /// ([`crate::settled`]): the commit of the operation this transaction
-    /// builds on ended with [`Transaction::drop_ancestor_heads`], which left
-    /// its heads apart for the snapshots held then, and the record lists
-    /// every parent the history index took as missing at that moment. A
-    /// snapshot's parents never change, so a head's history grows only when
-    /// one of those arrives: while none is in the store (this transaction's
-    /// own writes included: a pull that brings the joining history), the
-    /// heads are apart now. Otherwise, without a record for that operation
-    /// (one written before records existed, a merge of concurrent
-    /// operations, an operation that rewrote nothing), and in a thin clone
-    /// (its history grows below its boundary), the walk reads the range.
     fn settled_heads(&self) -> Result<(HashSet<ObjectId>, HashSet<ObjectId>)> {
         let unknown = || Ok((HashSet::new(), HashSet::new()));
         if self.merge.is_some() || self.base.len() != 1 || self.repo.store.is_partial() {
@@ -793,8 +662,6 @@ impl<'r> Transaction<'r> {
         let tips: HashSet<ObjectId> = self.start_view.heads.iter().copied().collect();
         let mut under = HashSet::new();
         for h in &tips {
-            // One that cannot be read (it is no head any more) names no
-            // parents: the walk reads past them as before.
             if let Ok(Some(s)) = self.repo.held().snapshot(h) {
                 under.extend(s.parents.iter().copied());
             }
@@ -802,9 +669,6 @@ impl<'r> Transaction<'r> {
         Ok((tips, under))
     }
 
-    /// Rebase each recorded attempt in `attempts` onto `new_parents` under
-    /// `change_id`, keeping what the attempt itself changed relative to its
-    /// former parents, its reason and its attribution.
     fn rebase_attempts(&self, attempts: &[ObjectId], new_parents: &[ObjectId], change_id: ChangeId) -> Result<Vec<ObjectId>> {
         use crate::object::EntryKind;
         if attempts.is_empty() {
@@ -883,11 +747,6 @@ impl<'r> Transaction<'r> {
         if old == self.repo.root_id {
             return Err(VeilError::repo("the root snapshot cannot be rewritten"));
         }
-        // Content identical to `old`: keep `old` and its original signer
-        // instead of re-signing an unchanged snapshot. Signatures,
-        // predecessors and the timestamp are bookkeeping of the rewrite
-        // itself, not content: a rewrite that changes nothing else changes
-        // nothing (BUG-246).
         let prev = self.repo.snapshot(&old)?;
         self.check_parents(&new)?;
         new.attempts = self.rebase_attempts(&new.attempts, &new.parents, new.change_id)?;
@@ -907,11 +766,7 @@ impl<'r> Transaction<'r> {
         Ok(id)
     }
 
-    /// Record that `old` was superseded by `new`, a snapshot this repository
-    /// already holds: the same change as the server landed it (BUG-1910).
-    /// `old` leaves the view as any rewritten version of a change does (it
-    /// stays in the change's history and resolves by its id), and what
-    /// stands on it (changes, tags, working copies) follows at commit.
+    /// Record that `old` was superseded by `new`, a snapshot this repository already holds: the same change as the server landed it (BUG-1910). `old` leaves the view as any rewritten version of a change does (it stays in the change's history and resolves by its id), and what stands on it (changes, tags, working copies) follows at commit.
     pub fn supersede(&mut self, old: ObjectId, new: ObjectId) -> Result<()> {
         if old == new {
             return Ok(());
@@ -928,21 +783,7 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// Move this clone to its person's current view (BUG-1509), in this
-    /// transaction: after an access change the server names every snapshot
-    /// above a folder the person lost under another id (its projection in
-    /// the view they have now), and serves the old ids no more. Each server
-    /// snapshot the view refers to (a tag, a head, a workspace, the base of
-    /// a change only this clone holds) is replaced by its current
-    /// projection; each change only this clone holds is rebased onto its
-    /// parents' projections (`Repo::rebase_tree`: what the new parent no
-    /// longer names is gone, and the server grafts it back on push).
-    /// Nothing below a folder the person lost is read or written: the
-    /// paths lost are found where the old and new parents differ, and a
-    /// change is only compared with its parent there. A change that edited
-    /// inside one stays exactly where it is, never rewritten, with every
-    /// change connected to it (they cannot move without it), and is named
-    /// in [`ViewMove::kept`]. Tags, workspaces and heads follow at commit.
+    /// Move this clone to its person's current view (BUG-1509), in this transaction: after an access change the server names every snapshot above a folder the person lost under another id (its projection in the view they have now), and serves the old ids no more. Each server snapshot the view refers to (a tag, a head, a workspace, the base of a change only this clone holds) is replaced by its current projection; each change only this clone holds is rebased onto its parents' projections (`Repo::rebase_tree`: what the new parent no longer names is gone, and the server grafts it back on push). Nothing below a folder the person lost is read or written: the paths lost are found where the old and new parents differ, and a change is only compared with its parent there. A change that edited inside one stays exactly where it is, never rewritten, with every change connected to it (they cannot move without it), and is named in [`ViewMove::kept`]. Tags, workspaces and heads follow at commit.
     pub fn move_to_view(&mut self) -> Result<ViewMove> {
         let store = self.repo.store.clone();
         if !store.is_partial() {
@@ -951,16 +792,11 @@ impl<'r> Transaction<'r> {
         self.move_to_view_from(&*store)
     }
 
-    /// [`Transaction::move_to_view`], asking `source` which snapshots are
-    /// the server's and what each is in the current view: a thin clone's
-    /// store (its server reads), or what a full clone's pull knows
-    /// (BUG-1562), whose trees are all held, so what a base lost is read
-    /// from its own trees.
+    /// [`Transaction::move_to_view`], asking `source` which snapshots are the server's and what each is in the current view: a thin clone's store (its server reads), or what a full clone's pull knows (BUG-1562), whose trees are all held, so what a base lost is read from its own trees.
     pub fn move_to_view_from(&mut self, source: &dyn ViewSource) -> Result<ViewMove> {
         let store = self.repo.store.clone();
         let root = self.repo.root_id;
         let mut out = ViewMove::default();
-        // What the view refers to, and the changes only this clone holds.
         let mut refs: Vec<ObjectId> = self.view.tags.values().filter(|t| t.annotation.is_none()).map(|t| t.target).collect();
         refs.extend(self.view.workspaces.values().map(|w| w.wc));
         refs.extend(self.view.heads.iter().copied());
@@ -969,8 +805,6 @@ impl<'r> Transaction<'r> {
         let mut local: HashMap<ObjectId, std::sync::Arc<Snapshot>> = HashMap::new();
         let mut servers: BTreeSet<ObjectId> = BTreeSet::new();
         let mut order: Vec<ObjectId> = Vec::new();
-        // Parents first (an explicit post-order: history depth is not
-        // trusted).
         let mut stack: Vec<(ObjectId, bool)> = refs.iter().map(|r| (*r, false)).collect();
         let mut seen: HashSet<ObjectId> = HashSet::new();
         while let Some((id, done)) = stack.pop() {
@@ -981,8 +815,6 @@ impl<'r> Transaction<'r> {
             if !seen.insert(id) {
                 continue;
             }
-            // A request that fails stops the move, nothing changed: never
-            // a server snapshot taken for local work (BUG-1564).
             if id == root || source.is_servers(&id)? {
                 servers.insert(id);
                 continue;
@@ -992,7 +824,6 @@ impl<'r> Transaction<'r> {
             stack.extend(snap.parents.iter().map(|p| (*p, false)));
             local.insert(id, snap);
         }
-        // Each server snapshot's current projection.
         let mut map: HashMap<ObjectId, ObjectId> = HashMap::new();
         for s in &servers {
             if *s == root {
@@ -1007,7 +838,6 @@ impl<'r> Transaction<'r> {
         if map.is_empty() {
             return Ok(out);
         }
-        // The paths each base lost, then each change's (its parents').
         let mut lost: HashMap<ObjectId, Option<Vec<VPath>>> = HashMap::new();
         for (old, new) in &map {
             if local.values().any(|c| c.parents.contains(old)) {
@@ -1015,8 +845,6 @@ impl<'r> Transaction<'r> {
             }
         }
         let mut refused: HashMap<ObjectId, VPath> = HashMap::new();
-        // Changes that edit nothing, on a parent whose tree this clone
-        // cannot tell (BUG-1573).
         let mut blind: HashSet<ObjectId> = HashSet::new();
         for id in &order {
             let c = &local[id];
@@ -1031,16 +859,9 @@ impl<'r> Transaction<'r> {
                     _ => paths = None,
                 }
             }
-            // Its own entry at each lost path, against its parents'.
             let paths = match paths {
                 Some(p) => p,
                 None => {
-                    // What its parent held cannot be told (a server
-                    // snapshot whose tree was never fetched, refused now).
-                    // A change whose tree is its sole parent's edits
-                    // nothing, inside a folder its person lost or
-                    // anywhere: it moves, onto exactly what its new parent
-                    // holds (BUG-1573). Any other stays.
                     match c.parents.as_slice() {
                         [p] if self.repo.snapshot(p)?.tree == c.tree => blind.insert(*id),
                         _ => refused.insert(*id, VPath::root()).is_none(),
@@ -1062,7 +883,6 @@ impl<'r> Transaction<'r> {
             }
             lost.insert(*id, Some(paths));
         }
-        // What cannot move: every change connected to a refused one.
         let mut kept: HashSet<ObjectId> = HashSet::new();
         if !refused.is_empty() {
             let mut neighbours: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
@@ -1085,7 +905,6 @@ impl<'r> Transaction<'r> {
             }
             out.kept_with = kept.len() - out.kept.len();
         }
-        // Parents first, onto the projections of theirs.
         let mut moved: HashMap<ObjectId, ObjectId> = HashMap::new();
         for id in order.iter().filter(|id| !kept.contains(id)) {
             let s = &local[id];
@@ -1094,8 +913,6 @@ impl<'r> Transaction<'r> {
                 continue;
             }
             let merged = match blind.contains(id) {
-                // It edits nothing: its new parent's tree, with no read of
-                // the old one.
                 true => crate::merge::MergeOutcome { tree: self.repo.snapshot(&parents[0])?.tree, conflicts: Vec::new(), renames: Vec::new() },
                 false => self.repo.rebase_tree(&s.parents, &parents, s.tree)?,
             };
@@ -1114,8 +931,6 @@ impl<'r> Transaction<'r> {
             self.add_head(nid)?;
             moved.insert(*id, nid);
             if let Some(Some(paths)) = lost.get(id) {
-                // With the version the working copy held there, for when
-                // the folder comes back.
                 let held: Vec<(VPath, Option<ObjectId>)> = paths
                     .iter()
                     .map(|r| (r.clone(), crate::tree::lookup(&store, &s.tree, r).ok().flatten().filter(|e| e.kind == crate::object::EntryKind::Dir).map(|e| e.id)))
@@ -1128,7 +943,6 @@ impl<'r> Transaction<'r> {
             }
         }
         out.moved = moved.len();
-        // The server's snapshots the view names: their projections.
         for t in self.view.tags.values_mut().filter(|t| t.annotation.is_none()) {
             if let Some(n) = map.get(&t.target) {
                 t.target = *n;
@@ -1161,8 +975,7 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// Point a workspace at `id`. An empty, undescribed change left behind is
-    /// abandoned automatically (no clutter from savepoints you never used).
+    /// Point a workspace at `id`. An empty, undescribed change left behind is abandoned automatically (no clutter from savepoints you never used).
     pub fn set_workspace_wc(&mut self, ws: &str, id: ObjectId) -> Result<()> {
         if id == self.repo.root_id {
             return Err(VeilError::repo("cannot edit the root snapshot; use `vl new root` instead"));
@@ -1188,9 +1001,6 @@ impl<'r> Transaction<'r> {
         }
         let s = self.repo.snapshot(&id)?;
         let undescribed = s.description.as_str().trim().is_empty();
-        // A change holding a conflict of its own (a merge that conflicted)
-        // is kept; one that only inherits its parent's conflicts (format 4:
-        // they are in its tree too) is as empty as any.
         let mut own_conflict = false;
         for c in &s.conflicts {
             let mut inherited = false;
@@ -1207,15 +1017,10 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// Where did `id` end up? Returns the replacement(s) and whether the
-    /// chain passed through an abandon.
     fn resolve(&self, id: ObjectId) -> (Vec<ObjectId>, bool) {
         self.resolve_from(id, &mut Vec::new())
     }
 
-    /// [`Transaction::resolve`], safe against cycles (merged rewrites from
-    /// concurrent operations can form one, e.g. a rewrite and its
-    /// reversal): a snapshot on a cycle resolves to itself.
     fn resolve_from(&self, id: ObjectId, path: &mut Vec<ObjectId>) -> (Vec<ObjectId>, bool) {
         if path.contains(&id) {
             return (vec![path[0]], false);
@@ -1240,10 +1045,7 @@ impl<'r> Transaction<'r> {
         out
     }
 
-    /// Rebase the descendants of what was rewritten so far now, rather than
-    /// at commit: for a rewrite that then edits one of them (`vl squash
-    /// --into` a descendant, or from a descendant into an ancestor). Commit
-    /// rebases again whatever is rewritten after this.
+    /// Rebase the descendants of what was rewritten so far now, rather than at commit: for a rewrite that then edits one of them (`vl squash
     pub(crate) fn rebase_now(&mut self) -> Result<()> {
         if self.rewritten.is_empty() {
             return Ok(());
@@ -1251,8 +1053,7 @@ impl<'r> Transaction<'r> {
         self.rebase_descendants()
     }
 
-    /// The snapshot `id` is now, if it was rewritten into exactly one (or
-    /// left alone); `None` if it was abandoned.
+    /// The snapshot `id` is now, if it was rewritten into exactly one (or left alone); `None` if it was abandoned.
     pub(crate) fn current(&self, id: ObjectId) -> Option<ObjectId> {
         match self.resolve(id) {
             (r, false) if r.len() == 1 => Some(r[0]),
@@ -1261,10 +1062,6 @@ impl<'r> Transaction<'r> {
     }
 
     fn rebase_descendants(&mut self) -> Result<()> {
-        // A merge (or an undo/restore putting rewrites back in force) leaves
-        // the refs it pinned where they are, and what only they reach
-        // (BUG-1434, BUG-2640). A ref whose snapshot this command itself
-        // rewrote (`restore_view_keeping_edits`) still moves to its edit.
         let pinned = self
             .merge
             .as_ref()
@@ -1300,20 +1097,12 @@ impl<'r> Transaction<'r> {
             out
         };
         let mut roots = match self.restore.is_some() {
-            // An undo, redo or op restore replaced `start_view` with `view`:
-            // walking `start_view` would rebase heads it just dropped and put
-            // them back into `view.heads` (BUG-2640).
             true => Vec::new(),
             false => unpinned(&self.start_view, &self.rewritten, &self.restore),
         };
         roots.extend(unpinned(&self.view, &self.rewritten, &self.restore));
-        // Only descendants of a rewritten snapshot can move, and each has a
-        // larger generation than the oldest one: the walk stops there
-        // instead of reading all history.
         let mut floor = crate::graph_index::Gen::MAX;
         for old in self.rewritten.keys() {
-            // Exactly (a thin clone: the rewritten change may be one it
-            // has just fetched, its descendants above it unheld: BUG-1290).
             if let Some(g) = self.repo.exact().generation(old)? {
                 floor = floor.min(g);
             }
@@ -1322,18 +1111,7 @@ impl<'r> Transaction<'r> {
             crate::graph_index::Gen::MAX => HashMap::new(),
             f => self.repo.exact().down_to(roots.iter().copied(), f + 1)?,
         };
-        // A merge (or reinstated rewrites): whatever follows a rewrite lands
-        // on a current snapshot (BUG-1444, BUG-2640). A side's rewrite can
-        // name a replacement no ref of the merged view shows (a settler's
-        // rebased copy whose head the views' merge dropped, the commit a
-        // restored working copy was snapshotted into), on a parent rewritten
-        // since. A ref or a parent that resolves to it would be left there,
-        // above what a rewrite replaced: the replacement is part of the
-        // rebase, with its ancestors above the floor. (An ordinary command's
-        // replacements are where the command put them: the server's version
-        // of a change, a projection.)
         let merging = (self.merge.is_some() || self.restore.is_some()) && floor != crate::graph_index::Gen::MAX;
-        // Leave a divergent snapshot where it is (BUG-1488).
         let divergent = self
             .merge
             .as_ref()
@@ -1342,10 +1120,6 @@ impl<'r> Transaction<'r> {
             .unwrap_or_default();
         if merging {
             let mut asked: HashSet<ObjectId> = HashSet::new();
-            // What lands somewhere: a ref, and a parent of a snapshot the
-            // rebase may move (not one that is itself rewritten, which
-            // goes, nor a divergent one, which stays: rebasing what their
-            // parents became would bring back what nothing shows).
             let mut todo: Vec<ObjectId> = roots.clone();
             todo.extend(
                 walked.iter().filter(|(id, _)| !self.rewritten.contains_key(*id) && !divergent.contains(*id)).flat_map(|(_, (_, s))| s.parents.iter().copied()),
@@ -1367,15 +1141,9 @@ impl<'r> Transaction<'r> {
             }
         }
         let mut sorted: Vec<(crate::graph_index::Gen, i64, ObjectId)> = walked.iter().map(|(id, (g, s))| (*g, s.timestamp, *id)).collect();
-        // Parents first: a parent has a smaller generation than its child.
         sorted.sort();
         let mut order: Vec<ObjectId> = Vec::with_capacity(sorted.len());
         if merging {
-            // And a replacement before what follows a rewrite onto it: it
-            // can have a higher generation than the children of what it
-            // replaces, so the order is by dependency (a snapshot after its
-            // parents and after what its parents resolve to), the
-            // generations only breaking ties.
             let mut done: HashSet<ObjectId> = HashSet::new();
             let mut open: HashSet<ObjectId> = HashSet::new();
             for (_, _, seed) in &sorted {
@@ -1389,8 +1157,6 @@ impl<'r> Transaction<'r> {
                         order.push(id);
                         continue;
                     }
-                    // (A cycle of rewrites, a rewrite and its reversal: each
-                    // once.)
                     if !open.insert(id) {
                         continue;
                     }
@@ -1401,7 +1167,6 @@ impl<'r> Transaction<'r> {
                         deps.push(*p);
                         deps.extend(self.resolve(*p).0);
                     }
-                    // Pushed in reverse: the first parent is settled first.
                     for d in deps.into_iter().rev() {
                         if walked.contains_key(&d) && !done.contains(&d) && !open.contains(&d) {
                             stack.push((d, false));
@@ -1429,20 +1194,12 @@ impl<'r> Transaction<'r> {
             if new_parents == s.parents {
                 continue;
             }
-            // The merge of the new parents, plus what this snapshot changed
-            // relative to the merge of its old ones. A merge one of whose
-            // parents moved is re-merged, never rebased by one parent's diff
-            // (that dropped what the other parents hold, BUG-251).
             let (out, attempts) = match self
                 .repo
                 .rebase_tree(&s.parents, &new_parents, s.tree)
                 .map_err(|e| Repo::naming_change(e, &s))
                 .and_then(|o| Ok((o, self.rebase_attempts(&s.attempts, &new_parents, s.change_id)?)))
             {
-                // A merge of concurrent operations never fails for a policy
-                // reason (threat 18; two embargoes combined, say): this
-                // snapshot, and what is built on it, stay where their side
-                // put them, and the warning names it.
                 Err(VeilError::Policy(why)) if self.merge.is_some() => {
                     self.merge.as_mut().expect("a merge").held.push((id, why));
                     continue;
@@ -1458,8 +1215,6 @@ impl<'r> Transaction<'r> {
             ns.predecessors = vec![id];
             ns.conflicts = conflicts.into_iter().collect();
             ns.attempts = attempts;
-            // Rebasing someone else's change: `author` stays theirs, the
-            // signature becomes ours, and `predecessors` keeps the original.
             let ns = match self.indexed(ns) {
                 Err(VeilError::Policy(why)) if self.merge.is_some() => {
                     self.merge.as_mut().expect("a merge").held.push((id, why));
@@ -1475,7 +1230,6 @@ impl<'r> Transaction<'r> {
             self.add_head(nid)?;
         }
 
-        // Re-point every reference (but those pinned).
         let heads: Vec<ObjectId> = self.view.heads.iter().copied().collect();
         self.view.heads = heads
             .into_iter()
@@ -1485,9 +1239,6 @@ impl<'r> Transaction<'r> {
             })
             .collect();
         let root = self.repo.root_id;
-        // A release tag (annotated, format 5) is immutable: it stays on the
-        // snapshot it was made for, which it keeps visible, and its signed
-        // annotation keeps matching it.
         let tags: Vec<(String, ObjectId)> =
             self.view.tags.iter().filter(|(_, t)| t.annotation.is_none()).map(|(n, t)| (n.clone(), t.target)).collect();
         for (name, target) in tags {
@@ -1514,28 +1265,6 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// BUG-942/943/990/1015/1016: what an unreleased embargo withholds
-    /// stays withheld. The rule is by change (`remote::Withheld`): every
-    /// version of a change of the fix line, and everything descending from
-    /// one. After any transaction, no visible snapshot that the rule of the
-    /// view it started from withheld may be left unwithheld, unless its
-    /// embargo was released or withdrawn: a squash of the merge into its
-    /// follow-up or into the fix, an abandon that rebases the follow-up
-    /// onto the merge's parents, a rebase of the merge onto other parents
-    /// (which keeps its `embargo` field but no longer covers the fix), ...
-    ///
-    /// And every withheld snapshot the transaction rewrote (not abandoned)
-    /// must have visible successors that are still withheld, unless the
-    /// embargo was released (BUG-1040: work withheld only by descent, which
-    /// holds the fix after `vl squash -r fix --into` it, rebased off the
-    /// merge when the merge goes).
-    ///
-    /// An embargo is withdrawn, as undoing the merge withdraws it, when no
-    /// visible snapshot carries it any more and the transaction replaced
-    /// nothing it withheld (only dropped it: the bare merge abandoned, or a
-    /// view restored by `vl undo`). The rule depends only on the visible
-    /// embargoed merges: a transaction without rewrites that leaves them as
-    /// they were cannot break it, and is not checked further.
     fn check_withheld(&mut self) -> Result<()> {
         let before = vec![self.repo.view.clone()];
         match self.withheld_violations(&before)?.into_iter().next() {
@@ -1547,7 +1276,6 @@ impl<'r> Transaction<'r> {
         }
     }
 
-    /// The visible unreleased embargoed merges of view `v`, sorted.
     fn embargoed_merges_in(&mut self, v: &View) -> Result<Vec<ObjectId>> {
         let mut v = v.clone();
         std::mem::swap(&mut self.repo.view, &mut v);
@@ -1563,12 +1291,7 @@ impl<'r> Transaction<'r> {
         Ok(out)
     }
 
-    /// [`Transaction::check_withheld`]'s findings: `(a version of a
-    /// withheld change, visible and no longer withheld, its embargo)`,
-    /// sorted.
     fn withheld_violations(&mut self, before: &[View]) -> Result<Vec<(ObjectId, String)>> {
-        // Nothing withheld before: nothing to lose (and the view it ends
-        // with is not read: most transactions stop here).
         let mut before_merges = Vec::new();
         for v in before {
             before_merges.push(self.embargoed_merges_in(v)?);
@@ -1582,9 +1305,6 @@ impl<'r> Transaction<'r> {
             return Ok(Vec::new());
         }
         let mut was = crate::remote::Withheld::default();
-        // What each view the transaction started from withheld, and which
-        // of its rewritten snapshots were withheld there: those replaced
-        // (not abandoned), with their finals.
         let olds: Vec<ObjectId> = self.rewritten.keys().copied().collect();
         let mut replaced: Vec<(ObjectId, String)> = Vec::new();
         for v in before {
@@ -1613,11 +1333,6 @@ impl<'r> Transaction<'r> {
         replaced.sort();
         replaced.dedup();
         let replaced_embargoes: HashSet<String> = replaced.iter().map(|(_, e)| e.clone()).collect();
-        // ...against what the view it ends with withholds: every version
-        // of a withheld change visible now must still be withheld (all
-        // that descends from one then is too), and so must every final of
-        // a withheld snapshot the transaction replaced (BUG-1040: work that
-        // was withheld only by descent, and now holds the fix).
         std::mem::swap(&mut self.repo.view, &mut self.view);
         type Lost = (Vec<(ObjectId, String)>, Vec<(ObjectId, String)>, HashSet<String>);
         let res = (|repo: &Repo| -> Result<Lost> {
@@ -1655,27 +1370,17 @@ impl<'r> Transaction<'r> {
             if self.repo.keys().embargo_released(&e) {
                 continue;
             }
-            // Withdrawn: nothing carries it, and nothing it withheld was
-            // replaced (only dropped).
             if !carried.contains(&e) && !replaced_embargoes.contains(&e) {
                 continue;
             }
             out.push((y, e));
         }
-        // A replaced snapshot is never withdrawn: its finals stay withheld.
         out.extend(moved.into_iter().filter(|(_, e)| !self.repo.keys().embargo_released(e)));
         out.sort();
         out.dedup();
         Ok(out)
     }
 
-    /// BUG-681: no rewrite moves a change confined to an unreleased embargo
-    /// (its fix, work built on it, the embargoed line) out of it. A rebase,
-    /// or an abandon whose descendants move, that puts such a change onto
-    /// parents outside the embargo would publish the fix's file names (the
-    /// moved change's edits of them, as conflicts) before the release.
-    /// Only rewrites that change parents are judged: confinement follows
-    /// the history.
     fn check_confinement(&mut self) -> Result<()> {
         let before = vec![self.repo.view.clone()];
         match self.confinement_violations(&before)?.into_iter().next() {
@@ -1690,10 +1395,6 @@ impl<'r> Transaction<'r> {
         }
     }
 
-    /// The rewritten snapshots, with their embargo, that some view of
-    /// `before` had inside an unreleased embargo that is still active in
-    /// this transaction's view, and that this transaction moves (onto
-    /// other parents) out of it. Sorted.
     fn confinement_violations(&mut self, before: &[View]) -> Result<Vec<(ObjectId, String)>> {
         let mut moved: Vec<(ObjectId, Vec<ObjectId>)> = Vec::new();
         let mut olds: Vec<ObjectId> = self.rewritten.keys().copied().collect();
@@ -1720,7 +1421,6 @@ impl<'r> Transaction<'r> {
         if moved.is_empty() {
             return Ok(Vec::new());
         }
-        // Judged in each view the transaction started from...
         let mut was: Vec<(ObjectId, String, Vec<ObjectId>)> = Vec::new();
         for v in before {
             let mut v = v.clone();
@@ -1745,14 +1445,9 @@ impl<'r> Transaction<'r> {
         if was.is_empty() {
             return Ok(Vec::new());
         }
-        // ...and in the one it ends with.
         std::mem::swap(&mut self.repo.view, &mut self.view);
         let res = (|repo: &Repo| -> Result<Vec<(ObjectId, String)>> {
             let mut after = crate::confinement::Confinement::new(repo)?;
-            // Abandoning the embargoed merge itself, with nothing built on
-            // it (`check_withheld` refuses it otherwise), withdraws
-            // the embargo, as undoing the merge does: nothing is moved out
-            // of it.
             let active = crate::confinement::active_embargoes(repo)?;
             let mut out = Vec::new();
             for (old, e, finals) in &was {
@@ -1775,11 +1470,6 @@ impl<'r> Transaction<'r> {
         Ok(out)
     }
 
-    /// The merge's rebase, with every rewrite that would move a change out
-    /// of an unreleased embargo dropped: the moved change goes back onto
-    /// its old parents (the side's replacement is itself rewritten back),
-    /// and a warning names it. Never fails for a policy reason (threat 18):
-    /// each round drops at least one rewrite.
     fn merge_rebase(&mut self) -> Result<()> {
         let m = self.merge.as_ref().expect("a merge");
         let (before, base_view, mut union) = (m.before.clone(), m.view.clone(), m.rewritten.clone());
@@ -1805,9 +1495,6 @@ impl<'r> Transaction<'r> {
                 self.rebase_descendants()?;
             }
             let mut bad = self.confinement_violations(&before)?;
-            // A side's rewrite of an embargoed merge that stops withholding
-            // what it withheld (BUG-942/943/990), such as a drop of the
-            // merge another side built on: the rewrite goes, the merge stays.
             for (x, e) in self.withheld_violations(&before)? {
                 let mut merges: Vec<ObjectId> = Vec::new();
                 for old in union.keys() {
@@ -1816,9 +1503,6 @@ impl<'r> Transaction<'r> {
                     }
                 }
                 if merges.is_empty() {
-                    // No rewrite of its merge to drop: the rewrite that
-                    // made `x` (a final no longer withheld, BUG-1040), or
-                    // that of what was withheld, or of what it followed.
                     let mut made: Vec<ObjectId> = Vec::new();
                     for (old, r) in &union {
                         if matches!(r, Rewrite::Replaced(_)) && self.resolve(*old).0.contains(&x) {
@@ -1841,15 +1525,11 @@ impl<'r> Transaction<'r> {
             let mut progress = false;
             for (old, e) in bad {
                 if reversals.contains_key(&old) {
-                    // Moving it back would move it out of an embargo too:
-                    // leave the side's replacement where it is.
                     reversals.remove(&old);
                     kept.insert(old);
                     progress = true;
                     continue;
                 }
-                // The rewrite to drop: `old`'s own, or (a snapshot the
-                // merge moved) that of the rewritten ancestor it followed.
                 let culprits: Vec<ObjectId> = match union.contains_key(&old) {
                     true => vec![old],
                     false => self.rewritten_ancestors(&old, &union)?,
@@ -1859,9 +1539,6 @@ impl<'r> Transaction<'r> {
                     progress = true;
                     dropped.push((c, e.clone()));
                     if let Rewrite::Replaced(n) = r {
-                        // The side already shows the replacement (or what
-                        // that was rewritten into in turn): rewrite each
-                        // back, so their descendants return as well.
                         let mut chain = vec![n];
                         while let Some(Rewrite::Replaced(next)) = union.get(chain.last().expect("non-empty")) {
                             if chain.contains(next) || *next == c {
@@ -1914,10 +1591,7 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// The rewritten snapshots (keys of `union`) among the ancestors of
-    /// `id`, nearest first; the walk stops at each.
     fn rewritten_ancestors(&self, id: &ObjectId, union: &HashMap<ObjectId, Rewrite>) -> Result<Vec<ObjectId>> {
-        // `id` is a snapshot the merge rebased: start from the original.
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut stack = vec![*id];
@@ -1925,7 +1599,6 @@ impl<'r> Transaction<'r> {
             if !seen.insert(x) || seen.len() > 100_000 {
                 continue;
             }
-            // A walk of the history: what is held only (BUG-1260).
             let Some(s) = self.repo.held().snapshot(&x)? else { continue };
             for p in &s.parents {
                 if union.contains_key(p) {
@@ -1946,13 +1619,6 @@ impl<'r> Transaction<'r> {
         self.merge.as_mut().map(|m| std::mem::take(&mut m.warnings)).unwrap_or_default()
     }
 
-    /// Every pre-existing object this transaction's new objects and view
-    /// reference, freshened for gc (threat 14). An object that is gone
-    /// fails the commit: the operation would reference nothing. With
-    /// `all` false, only what the view gained and what the new objects
-    /// name: everything else is the base view's, which gc's deletion
-    /// fence keeps (BUG-811), but an id this command carried from an
-    /// older view may be gone.
     fn freshen_references(&self, all: bool) -> Result<()> {
         let store = &self.repo.store;
         let staged: std::collections::HashSet<ObjectId> = store.tx_staged().into_iter().collect();
@@ -1963,26 +1629,51 @@ impl<'r> Transaction<'r> {
             before.extend(self.start_view.annotations());
             refs.retain(|r| !before.contains(r));
         }
+        let mut required: std::collections::HashSet<ObjectId> = refs.iter().copied().collect();
         for id in store.tx_staged_naming() {
             match store.get(&id)? {
                 crate::object::Object::Snapshot(s) => {
                     refs.push(s.tree);
-                    refs.extend(s.parents.iter().copied());
+                    required.insert(s.tree);
+                    for (i, p) in s.parents.iter().copied().enumerate() {
+                        refs.push(p);
+                        if s.embargo.is_none() || i == 0 {
+                            required.insert(p);
+                        }
+                    }
+                    for a in s.attempts.iter().copied() {
+                        refs.push(a);
+                        required.insert(a);
+                    }
                 }
                 crate::object::Object::Tree(t) => {
                     for e in &t.entries {
                         refs.push(e.id);
+                        if e.visibility.is_public() {
+                            required.insert(e.id);
+                        }
                     }
                 }
-                crate::object::Object::Conflict(c) => refs.extend(c.referenced_ids()),
-                crate::object::Object::Atag(a) => refs.push(a.target),
+                crate::object::Object::Conflict(c) => {
+                    for t in c.adds.iter().chain(&c.removes).flatten() {
+                        refs.push(t.id);
+                        if t.visibility.is_public() {
+                            required.insert(t.id);
+                        }
+                    }
+                }
+                crate::object::Object::Atag(a) => {
+                    refs.push(a.target);
+                    required.insert(a.target);
+                }
                 _ => {}
             }
         }
         refs.sort();
         refs.dedup();
+        let partial = store.is_partial();
         for r in refs.into_iter().filter(|r| !staged.contains(r)) {
-            if !store.has_fresh(&r) {
+            if !store.has_fresh(&r) && !partial && required.contains(&r) {
                 return Err(VeilError::repo(format!(
                     "object {} this command uses was removed by `vl gc` while the command ran; run the command again",
                     r.short()
@@ -1992,9 +1683,6 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// The compare-and-swap of a lock-free commit: the repository was not
-    /// upgraded, and no operation that landed since this transaction
-    /// started moved a working copy it recorded.
     fn recheck(&self) -> Result<()> {
         let config = crate::repo::read_config(&*self.repo.backend)?;
         if config.format != self.repo.config.format {
@@ -2002,9 +1690,6 @@ impl<'r> Transaction<'r> {
                 "the repository was upgraded while this command ran; run the command again",
             ));
         }
-        // An operation whose parent is gone has no common operation with
-        // the heads that landed meanwhile, and would be merged against an
-        // empty view (deleted tags and workspaces coming back).
         for b in &self.base {
             if self.repo.ops.try_get(b)?.is_none() {
                 return Err(VeilError::repo(format!(
@@ -2020,9 +1705,6 @@ impl<'r> Transaction<'r> {
         if raw.all == self.stale.all {
             return Ok(());
         }
-        // The view the current heads merge to (in memory): a head that did
-        // not move the workspace itself (one built on an older base) does
-        // not count as moving it.
         let heads = self.repo.ops.drop_ancestors(&raw.all)?;
         let view = match heads.as_slice() {
             [one] => self.repo.ops.get(one)?.view,
@@ -2036,8 +1718,6 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// The operation this transaction records (its view and rewrites as
-    /// they are now).
     fn operation(&self) -> Operation {
         let format6 = self.repo.format() >= crate::oplog::OP_HEADS_REPO_FORMAT;
         let mut parents = self.base.clone();
@@ -2071,19 +1751,12 @@ impl<'r> Transaction<'r> {
         }
     }
 
-    /// No head, workspace, tag or remote tag this transaction adds is an
-    /// abandoned attempt: attempts are reached only through a later
-    /// version's `attempts`, never visible, never landed.
     fn check_no_abandoned_refs(&self) -> Result<()> {
         let before: HashSet<ObjectId> = self.start_view.refs().into_iter().collect();
         for id in self.view.refs() {
             if before.contains(&id) {
                 continue;
             }
-            // A ref this reader cannot read (missing, hostile, withheld, or
-            // beyond a thin clone's boundary) is judged where it is read;
-            // here only what is held and is an attempt, read as bytes so
-            // nothing is fetched or recorded for it.
             let held = self.repo.store.has(&id).then(|| self.repo.store.get_raw(&id).ok()).flatten();
             let abandoned = held.is_some_and(|raw| matches!(crate::object::Object::decode(&raw), Ok(crate::object::Object::Snapshot(s)) if s.abandoned.is_some()));
             if abandoned {
@@ -2096,12 +1769,6 @@ impl<'r> Transaction<'r> {
         Ok(())
     }
 
-    /// Finish the transaction. Returns the new operation id, or `None` if
-    /// nothing changed.
-    /// [`Transaction::commit`]'s fetch-ahead (one rule for moves): the
-    /// tree the project directory will hold after this operation (its
-    /// workspace's working copy, or that of the workspace it attaches the
-    /// directory to), against what the directory holds now.
     fn fetch_ahead_move(&self) -> Result<()> {
         let Some(st) = crate::working_copy::CheckoutState::load(&*self.repo.backend)? else { return Ok(()) };
         let ws = self.attaches.as_deref().unwrap_or(st.attached());
@@ -2150,9 +1817,6 @@ impl<'r> Transaction<'r> {
             if !self.rewritten.is_empty() {
                 self.rebase_descendants()?;
             }
-            // The more specific refusal first (a change moved out of the
-            // embargo), then the withholding rule, for any change of the
-            // view, rewrites or not (`vl undo`, a tag moved).
             if !self.rewritten.is_empty() {
                 self.check_confinement()?;
             }
@@ -2168,24 +1832,12 @@ impl<'r> Transaction<'r> {
         if self.view != self.start_view {
             self.check_no_abandoned_refs()?;
         }
-        // A thin clone: an operation that moves the working copy of the
-        // project directory fetches what the move reads before it is
-        // published (BUG-1146). Keyed on what the operation does (any
-        // command: new, merge, rebase, cherry-pick, undo, op restore), so a
-        // full cache or a lost server fails it with nothing recorded,
-        // instead of leaving a move every later command retries.
         if self.repo.store.is_partial() && (self.view != self.repo.view || self.attaches.is_some()) {
             self.fetch_ahead_move()?;
         }
         let record = self.view != self.start_view || self.record_always;
-        // The operation (format 6), when one is recorded: its bytes and its
-        // empty head file are staged with the objects, so that the objects'
-        // barrier makes them durable too (`OpStore::publish_staged`).
         let mut staged = None;
         if self.staging {
-            // A long transaction freshens everything it references (gc's
-            // grace period); one that gc deleted objects under checks what
-            // it brought in (an id from an older view).
             let long = now_millis() - self.started > FRESHEN_AFTER_MS;
             if long || self.check_carried {
                 self.freshen_references(long)?;
@@ -2197,9 +1849,6 @@ impl<'r> Transaction<'r> {
                 let head = self.repo.store.stage_tx_file(STAGED_HEAD, b"")?;
                 staged = Some((id, op, op_file, head));
             }
-            // Durability barrier, then publication: every object this
-            // transaction wrote is on stable storage, under its final name,
-            // before the operation that references it is named.
             self.done = true;
             self.kept_dir = match record {
                 true => self.repo.store.publish_tx_staging_keeping_dir()?,
@@ -2209,26 +1858,17 @@ impl<'r> Transaction<'r> {
                 }
             };
         } else {
-            // Durability barrier: every object this transaction wrote is on
-            // stable storage before the operation that references it.
             self.repo.store.sync_barrier()?;
         }
         if !record {
             return Ok(None);
         }
         let lock_free = self.lock.is_none() && self.merge.is_none();
-        // A recording's compare-and-swap (`recheck`) and its publication are
-        // one step for the threads of this process: otherwise two recorders
-        // of one workspace both pass the check and both publish (BUG-806).
-        // Other processes recording a workspace hold its `WcLock` for the
-        // whole recording.
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let publishing = (lock_free && !self.expected.is_empty()).then(|| PUBLISH.lock().unwrap_or_else(|e| e.into_inner()));
         if lock_free || self.repo.format() >= crate::oplog::OP_HEADS_REPO_FORMAT {
             self.recheck()?;
         } else {
-            // A format-5 writer under the lock: an upgrade to format 6 since
-            // it opened the repository makes `op_head` a stray head.
             let config = crate::repo::read_config(&*self.repo.backend)?;
             if config.format != self.repo.config.format {
                 return Err(VeilError::repo(
@@ -2237,7 +1877,6 @@ impl<'r> Transaction<'r> {
             }
         }
         if let Some(lock) = &self.lock {
-            // Fencing: never move the head unless we still hold the lock.
             lock.ensure_held()?;
         }
         let (id, time) = match staged {
@@ -2263,19 +1902,12 @@ impl<'r> Transaction<'r> {
         };
         self.repo.view = std::mem::take(&mut self.view);
         self.repo.pin_working_copies();
-        // Best effort: the index is a cache.
         self.repo.persist_index();
-        // Best effort too: without the record the next rewrite reads the
-        // range between its heads (a merge moves heads after the step).
         if let (Some(voids), None) = (self.settles, &self.merge) {
             crate::settled::record(self.repo, &id, voids);
         }
         let warnings = self.take_merge_warnings();
         self.repo.warnings.extend(warnings);
-        // Concurrent operations are merged by the next open or
-        // transaction, not here: every committer merging right after it
-        // publishes races the others into a storm of merges (measured: 13×
-        // slower with eight writers).
         Ok(Some(id))
     }
 }
@@ -2292,27 +1924,11 @@ pub(crate) fn dedup_parents(parents: Vec<ObjectId>) -> Vec<ObjectId> {
 }
 
 impl Drop for Transaction<'_> {
-    /// Also on abort or error. Staged objects (format 6) are published
-    /// anyway: something may already name them (a stat cache updated by a
-    /// snapshot that was then superseded), as the unsynced objects of
-    /// formats ≤ 5 stay. Only a failed barrier removes them.
-    ///
-    /// Formats ≤ 5: unsynced objects do not outlive the lock (released
-    /// after this, when `lock` drops): only a holder that dies leaves any,
-    /// and the next holder recovers them. A failed barrier (here or in
-    /// `commit`) voids the objects it covered: the store removes them, so
-    /// neither this process nor the next lock holder reuses a copy that
-    /// may never reach the disk. If they cannot be removed, the lock is
-    /// left behind flagged for recovery instead of being released, and the
-    /// next holder (in any process) rewrites or removes them before doing
-    /// anything else.
     fn drop(&mut self) {
         if self.staging {
             if !self.done {
                 let _ = self.repo.store.publish_tx_staging();
             }
-            // An operation staged but not published (superseded, or a
-            // barrier failed): nothing names it.
             if let Some(dir) = self.kept_dir.take() {
                 self.repo.store.drop_tx_dir(&dir);
             }
@@ -2331,12 +1947,7 @@ impl Drop for Transaction<'_> {
 
 /// What [`Transaction::move_to_view_from`] asks about a snapshot.
 pub trait ViewSource {
-    /// Is `s` on the server (not a change only this clone holds)? An
-    /// answer that cannot be had is an error, never "no" (BUG-1564).
     fn is_servers(&self, s: &ObjectId) -> Result<bool>;
-    /// `s` as its person's current view names it, held by this clone: `s`
-    /// itself when the view is the one the clone met it in; `None` for a
-    /// snapshot the server does not know.
     fn current_projection(&self, s: &ObjectId) -> Result<Option<ObjectId>>;
 }
 
@@ -2353,19 +1964,15 @@ impl ViewSource for crate::store::ObjectStore {
 /// What [`Transaction::move_to_view`] did (BUG-1509).
 #[derive(Clone, Debug, Default)]
 pub struct ViewMove {
-    /// References to server snapshots (tags, workspaces, heads) re-pointed
-    /// to their projections.
+    /// References to server snapshots (tags, workspaces, heads) re-pointed to their projections.
     pub mapped: usize,
     /// Changes only this clone holds, moved onto those.
     pub moved: usize,
-    /// Changes that edited inside a folder the person can no longer see,
-    /// each with the folder (`/`: the clone could not tell): kept where
-    /// they are.
+    /// Changes that edited inside a folder the person can no longer see, each with the folder (`/`: the clone could not tell): kept where they are.
     pub kept: Vec<KeptChange>,
     /// Changes kept with them (connected to one: they cannot move alone).
     pub kept_with: usize,
-    /// Per workspace whose working-copy change moved: the paths it lost,
-    /// each with the folder's tree as the working copy's change had it.
+    /// Per workspace whose working-copy change moved: the paths it lost, each with the folder's tree as the working copy's change had it.
     pub lost: BTreeMap<String, Vec<(VPath, Option<ObjectId>)>>,
 }
 
@@ -2375,11 +1982,7 @@ pub struct KeptChange {
     pub folder: VPath,
 }
 
-/// The paths tree `old` names and tree `new` (the same snapshot, projected
-/// for a view that reads less) no longer does: the topmost of each, never
-/// below (a folder the server refuses is not walked,
-/// `tree::diff_trees_hiding`). `None` when `old`'s root is refused (the
-/// clone cannot tell).
+/// The paths tree `old` names and tree `new` (the same snapshot, projected for a view that reads less) no longer does: the topmost of each, never below (a folder the server refuses is not walked, `tree::diff_trees_hiding`). `None` when `old`'s root is refused (the clone cannot tell).
 pub(crate) fn lost_paths(store: &crate::store::ObjectStore, old: &ObjectId, new: &ObjectId) -> Result<Option<Vec<VPath>>> {
     let (changes, hidden) = crate::tree::diff_trees_hiding(store, Some(old), Some(new))?;
     if hidden.iter().any(|h| h.path.is_root()) {
@@ -2388,7 +1991,6 @@ pub(crate) fn lost_paths(store: &crate::store::ObjectStore, old: &ObjectId, new:
     let mut out: BTreeSet<VPath> = BTreeSet::new();
     let gone = changes.iter().filter(|c| c.new.is_none()).map(|c| &c.path).chain(hidden.iter().filter(|h| h.new.is_none()).map(|h| &h.path));
     for p in gone {
-        // The topmost ancestor the new tree no longer names.
         let mut at = VPath::root();
         for c in p.components() {
             at = at.join(c);

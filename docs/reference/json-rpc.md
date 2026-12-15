@@ -5,8 +5,7 @@
 
 [`vl serve --local`](serve.md) serves one repository on a Unix socket,
 `.veil/local/sock`, to editors, agents and scripts that would otherwise start
-one `vl` process per question. The [guide](../guide/editors-and-agents.md)
-shows it in use; this page is the contract.
+one `vl` process per question. This page is the contract.
 
 ```sh
 vl serve --local &                          # in the repository
@@ -105,7 +104,7 @@ between requests), and record the same operations, so `vl undo` and
 the operation log afterwards.
 
 `commit`, and `describe` of `@`, run the same `pre-commit` and `commit-msg`
-hooks as the commands (see [the hooks guide](../guide/hooks.md)), unless
+hooks as the commands (see [`vl hooks`](hooks.md)), unless
 `no_verify` is `true`. A hook's output goes to the server's stderr, never
 into the reply; a failing hook is an error reply, and nothing is
 committed. There is no method to trust repository hooks.

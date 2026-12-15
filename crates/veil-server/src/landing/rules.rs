@@ -27,23 +27,18 @@ pub struct Rules {
     pub protected: BTreeSet<String>,
     /// Protected branches where automatic revert is disabled (`auto_revert = false`).
     pub no_auto_revert: BTreeSet<String>,
-    /// Whether `[branches] delete_merged = false` disables automatic deletion of
-    /// a PR's merged source branch when the PR lands (`BUG-1885`).
+    /// Whether `[branches] delete_merged = false` disables automatic deletion of a PR's merged source branch when the PR lands (`BUG-1885`).
     pub keep_merged_branches: bool,
-    /// Branch → the check names that must pass before `<branch>@tested`
-    /// moves to a tip (`[branches.<name>] required_checks = [...]`).
+    /// Branch → the check names that must pass before `<branch>@tested` moves to a tip (`[branches.<name>] required_checks = [...]`).
     pub required_checks: BTreeMap<String, Vec<String>>,
-    /// Check name → the paths its runner reads (`[checks.<name>] paths = [...]`),
-    /// normalised with [`veil_core::hub::agent::normalize_only`].
+    /// Check name → the paths its runner reads (`[checks.<name>] paths = [...]`), normalised with [`veil_core::hub::agent::normalize_only`].
     pub checks: BTreeMap<String, Vec<String>>,
     /// Check name → number of parallel bisect probes (`[checks.<name>] parallel = k`, 1..=8).
     pub check_parallel: BTreeMap<String, usize>,
 }
 
 impl Rules {
-    /// Does `branch` allow automatic revert of a confirmed culprit?
-    /// True when `branch` is protected and `auto_revert` is not set to `false`
-    /// (product decision 11).
+    /// Does `branch` allow automatic revert of a confirmed culprit? True when `branch` is protected and `auto_revert` is not set to `false` (product decision 11).
     pub fn allows_auto_revert(&self, branch: &str) -> bool {
         self.protected.contains(branch) && !self.no_auto_revert.contains(branch)
     }
@@ -53,8 +48,7 @@ impl Rules {
         !self.keep_merged_branches
     }
 
-    /// Parse `.veilrules`; the error says what is wrong (never echoing more
-    /// than the key it names).
+    /// Parse `.veilrules`; the error says what is wrong (never echoing more than the key it names).
     pub fn parse(text: &str) -> Result<Rules, String> {
         let doc = text.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{RULES_FILE} is not valid TOML: {}", e.message()))?;
         let mut out = Rules::default();

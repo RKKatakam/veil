@@ -1,11 +1,4 @@
-//! Bulkheads (`docs/HUB.md` §13.25): a gate per project and one for the
-//! whole server, each letting at most so many requests run at once. A
-//! request waits for its project's gate, then the server's, each for at
-//! most its class's wait; a free place goes to the waiting landings first,
-//! then pulls, then search and grep, so under overload search is shed
-//! first and landings last (design §4.11). A pull that has waited
-//! [`AGE`] goes before landings: a steady stream of them never starves the
-//! pulls agents need to land again (S24 cycle 2).
+//! Bulkheads (`docs/HUB.md` §13.25): a gate per project and one for the whole server, each letting at most so many requests run at once. A request waits for its project's gate, then the server's, each for at most its class's wait; a free place goes to the waiting landings first, then pulls, then search and grep, so under overload search is shed first and landings last (design §4.11). A pull that has waited [`AGE`] goes before landings: a steady stream of them never starves the pulls agents need to land again (S24 cycle 2).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -23,20 +16,14 @@ pub enum Class {
     Search = 0,
     /// Pulls and every other read: tips, history, fetch, objects, queries.
     Read = 1,
-    /// Landings (`push`, `changes`, uploads) and every other change. S17's
-    /// `land` joins this class.
+    /// Landings (`push`, `changes`, uploads) and every other change. S17's `land` joins this class.
     Write = 2,
 }
 
 /// How long a pull waits before it goes ahead of newer landings.
 pub const AGE: Duration = Duration::from_secs(1);
 
-/// Once the landing that has waited longest for a place has waited this
-/// long, a new one is told to come back (`503 busy`, `retry_after_ms`) at
-/// once: the gate takes landings in slower than they come (BUG-1955: past
-/// the server's capacity a submit waited up to [`Class::wait`] here, 9 s
-/// on average with 1,500 a second offered, told nothing). Those waiting
-/// keep their places.
+/// Once the landing that has waited longest for a place has waited this long, a new one is told to come back (`503 busy`, `retry_after_ms`) at once: the gate takes landings in slower than they come (BUG-1955: past the server's capacity a submit waited up to [`Class::wait`] here, 9 s on average with 1,500 a second offered, told nothing). Those waiting keep their places.
 pub const WRITE_BACKLOG: Duration = Duration::from_secs(2);
 
 impl Class {
@@ -56,9 +43,7 @@ struct State {
     /// Waiting requests by class, each with its ticket.
     queues: [VecDeque<(u64, oneshot::Sender<()>, tokio::time::Instant)>; 3],
     next: u64,
-    /// The last place went to an aged pull: the next goes by the normal
-    /// order, so aged pulls and landings alternate and neither starves the
-    /// other (BUG-1630).
+    /// The last place went to an aged pull: the next goes by the normal order, so aged pulls and landings alternate and neither starves the other (BUG-1630).
     aged_turn: bool,
 }
 
@@ -74,8 +59,7 @@ pub struct Gate {
     state: Mutex<State>,
 }
 
-/// A place in a gate, given back (to the next waiting request, landings
-/// first) when dropped.
+/// A place in a gate, given back (to the next waiting request, landings first) when dropped.
 pub struct Place {
     gate: Arc<Gate>,
     /// The project's map, to forget the gate once nobody is in or waiting.
@@ -110,9 +94,6 @@ impl Gate {
         Enter::Wait(t, rx)
     }
 
-    /// Give a place back: to a pull that has waited [`AGE`] (unless the last
-    /// place went to one: then by the normal order), else the first waiting
-    /// landing, else pull, else search; `true` if the gate is now idle.
     fn leave(&self) -> bool {
         let mut s = self.state.lock().unwrap();
         let read = Class::Read as usize;
@@ -148,9 +129,6 @@ impl Gate {
     }
 }
 
-/// A request waiting in a gate. Dropped while waiting (its client went
-/// away), it leaves the queue, or gives back a place handed to it just
-/// then: no place is ever lost.
 struct Ticket {
     gate: Arc<Gate>,
     class: Class,
@@ -160,8 +138,6 @@ struct Ticket {
 }
 
 impl Ticket {
-    /// Wait until `deadline`: `true` if a place came (it is then the
-    /// caller's).
     async fn wait(mut self, deadline: tokio::time::Instant) -> bool {
         let rx = self.rx.as_mut().expect("a ticket waits once");
         if tokio::time::timeout_at(deadline, rx).await.is_ok_and(|r| r.is_ok()) {
@@ -175,7 +151,6 @@ impl Ticket {
                 q.remove(i);
                 false
             }
-            // Handed over under the lock: it is ours.
             None => self.rx.as_mut().is_some_and(|rx| rx.try_recv().is_ok()),
         };
         self.rx = None;
@@ -218,15 +193,9 @@ impl Drop for Place {
 /// What a project gate is keyed by.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
-    /// A project, by the name the route names: whether a project of that
-    /// name exists (or this server knows it) changes nothing here, so
-    /// how long a request waits says nothing about hidden projects. Made-up
-    /// names get gates of their own; the server's gate bounds them all.
+    /// A project, by the name the route names: whether a project of that name exists (or this server knows it) changes nothing here, so how long a request waits says nothing about hidden projects. Made-up names get gates of their own; the server's gate bounds them all.
     Project(String),
-    /// Requests naming a project the caller is not yet cached as seeing
-    /// (cold cache, unauthorized, or nonexistent): bounded together so a
-    /// flood of random project names cannot bypass the project bulkhead
-    /// without creating an existence oracle.
+    /// Requests naming a project the caller is not yet cached as seeing (cold cache, unauthorized, or nonexistent): bounded together so a flood of random project names cannot bypass the project bulkhead without creating an existence oracle.
     Uncached,
     /// Routes of no project: sign-in, devices, the epoch feeds.
     Server,
@@ -234,9 +203,7 @@ pub enum Key {
 
 const SHARDS: usize = 16;
 
-/// The project gates that have a request in or waiting; a gate is
-/// forgotten when it has neither, so the map holds at most one entry per
-/// request in flight.
+/// The project gates that have a request in or waiting; a gate is forgotten when it has neither, so the map holds at most one entry per request in flight.
 pub struct Map {
     cap: usize,
     hasher: std::collections::hash_map::RandomState,
@@ -254,8 +221,6 @@ impl Map {
 
     /// Wait for a place in `key`'s gate until `deadline`.
     pub async fn place(self: &Arc<Map>, key: Key, class: Class, deadline: tokio::time::Instant) -> Option<Place> {
-        // Entered under the shard's lock, so a gate is never forgotten while
-        // someone is about to enter it.
         let (gate, entered) = {
             let mut m = self.shard(&key).lock().unwrap();
             let gate = m.entry(key.clone()).or_insert_with(|| Gate::new(self.cap)).clone();
@@ -268,7 +233,6 @@ impl Map {
             Enter::Full => false,
         };
         if !got {
-            // Nobody may be left in it: forget it then.
             let mut m = self.shard(&key).lock().unwrap();
             if m.get(&key).is_some_and(|g| Arc::ptr_eq(g, &gate)) && gate.load() == (0, 0) {
                 m.remove(&key);
@@ -313,7 +277,6 @@ mod tests {
         Instant::now() + Duration::from_millis(ms)
     }
 
-    /// A gate lets `cap` in; the next waits, and gets the place given back.
     #[tokio::test]
     async fn a_gate_holds_its_cap_and_hands_places_on() {
         let g = Gate::new(2);
@@ -328,8 +291,6 @@ mod tests {
         assert!(waiter.await.unwrap(), "the place given back goes to the waiting request");
     }
 
-    /// Landings get a free place before pulls, and pulls before search,
-    /// whatever order they came in.
     #[tokio::test]
     async fn landings_are_let_in_first_and_search_last() {
         let g = Gate::new(1);
@@ -353,8 +314,6 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec![Class::Write, Class::Read, Class::Search]);
     }
 
-    /// Gates are forgotten once idle, timed-out waiters included: the map
-    /// holds nothing for names no request is using.
     #[tokio::test]
     async fn idle_gates_are_forgotten() {
         let m = Map::new(1);
@@ -364,7 +323,6 @@ mod tests {
         assert_eq!(m.len(), 2);
         drop((a, b));
         assert_eq!(m.len(), 0);
-        // Many at once, all given back.
         let mut tasks = Vec::new();
         for i in 0..64 {
             let m = m.clone();
@@ -384,8 +342,6 @@ mod tests {
         assert_eq!(m.len(), 0);
     }
 
-    /// Under a full gate search gives up first (its wait is the shortest),
-    /// pulls next, and landings wait longest.
     #[tokio::test(start_paused = true)]
     async fn search_is_shed_first_and_landings_last() {
         assert!(Class::Search.wait() < Class::Read.wait() && Class::Read.wait() < Class::Write.wait());
@@ -411,25 +367,18 @@ mod tests {
         assert_eq!(g.load(), (1, 0), "no waiter left behind");
     }
 
-    /// Guarantee (design §4.11): landings are shed last. A steady stream of
-    /// pulls whose waits all pass [`AGE`] (the queue is longer than a
-    /// second's worth of places) must not keep every free place from the
-    /// landings: a landing waits for at most a few pulls' turns, not for
-    /// the stream to end.
     #[tokio::test(start_paused = true)]
     async fn a_stream_of_aged_pulls_does_not_starve_landings() {
         let g = Gate::new(1);
         let held = g.place(Class::Write, soon(10)).await.unwrap();
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
-        // 40 pulls queue up at once; a landing comes half a second later.
         for (i, (c, after)) in (0..40).map(|_| (Class::Read, 0u64)).chain([(Class::Write, 500)]).enumerate() {
             let (g, order) = (g.clone(), order.clone());
             tasks.push(tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(after)).await;
                 let p = g.place(c, soon(60_000)).await.unwrap();
                 order.lock().unwrap().push((i, c));
-                // Each request runs 100 ms: forty pulls are four seconds.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 drop(p);
             }));
@@ -444,10 +393,6 @@ mod tests {
         assert!(landing_at <= 2, "the landing ran {landing_at}th, after {} aged pulls: {order:?}", landing_at);
     }
 
-    /// BUG-1955: behind landings that have waited [`WRITE_BACKLOG`] a new
-    /// landing is answered at once, not after its whole wait; those
-    /// waiting keep their places and get in; pulls still wait; and once
-    /// the backlog is gone landings wait again.
     #[tokio::test(start_paused = true)]
     async fn a_landing_behind_a_long_backlog_is_told_at_once() {
         let g = Gate::new(1);
@@ -457,7 +402,6 @@ mod tests {
             tokio::spawn(async move { g.place(Class::Write, soon(60_000)).await.is_some() })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
-        // Behind a backlog younger than the bound: it waits (and gets in).
         let second = {
             let g = g.clone();
             tokio::spawn(async move { g.place(Class::Write, soon(60_000)).await.is_some() })
@@ -474,7 +418,6 @@ mod tests {
         drop(held);
         assert!(first.await.unwrap() && second.await.unwrap() && pull.await.unwrap(), "those waiting got in");
         assert_eq!(g.load(), (0, 0));
-        // No backlog: a landing waits for its place again.
         let held = g.place(Class::Write, soon(10)).await.unwrap();
         let later = {
             let g = g.clone();
@@ -485,8 +428,6 @@ mod tests {
         assert!(later.await.unwrap());
     }
 
-    /// A pull that has waited [`AGE`] goes before a newer landing: a steady
-    /// stream of landings does not starve pulls.
     #[tokio::test(start_paused = true)]
     async fn a_pull_that_waited_goes_before_newer_landings() {
         let g = Gate::new(1);

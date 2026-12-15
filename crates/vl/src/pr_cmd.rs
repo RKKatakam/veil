@@ -1,10 +1,4 @@
 //! `vl pr`: PRs and review on the Veil server (`docs/HUB.md` §13.24).
-//!
-//! Everything is the server's: a PR is a record on it, made from changes
-//! already pushed, and every answer is what the signed-in person may see
-//! (a PR touching a folder they cannot read does not exist for them).
-//! Reviews are signed by this device over the revision's patch, so an
-//! approval stops counting when the files change.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -22,7 +16,6 @@ fn client(ctx: &Ctx) -> Result<Client> {
     Ok(crate::hub_cmd::client_for(ctx, "origin")?.0)
 }
 
-/// `s` for a URL's query.
 fn q(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -35,8 +28,6 @@ fn q(s: &str) -> String {
     out
 }
 
-/// The PR id as a path segment: the server answers anything malformed as
-/// no PR, so only refuse what could change the path.
 fn pr_path(id: &str, rest: &str) -> Result<String> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         bail!("no such PR that you can see");
@@ -44,9 +35,6 @@ fn pr_path(id: &str, rest: &str) -> Result<String> {
     Ok(format!("/prs/{id}{rest}"))
 }
 
-/// The branch name (when `rev` is a tag pushed to `origin` at the same tip)
-/// or the snapshot id REV names here: the server takes ids of your history
-/// (or an `embargo/<id>` line).
 fn head_of(ctx: &Ctx, rev: &str) -> Result<String> {
     let view = ctx.repo.view();
     if let Some(tag) = view.tags.get(rev) {
@@ -356,8 +344,6 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
                 None
             };
             let v = c.project_json("POST", &pr_path(id, "/land")?, body.as_ref())?;
-            // The PR as it is now: JSON with `--json`, one line otherwise
-            // (BUG-1730: the text was the whole JSON document).
             emit(&v, out.json, |v| {
                 if *at_release {
                     println!("{} will land when its embargo releases", bold(id));
@@ -371,8 +357,6 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
     }
 }
 
-/// Every thread of a PR with every comment, page by page (the server
-/// answers about 1 MiB of comments at a time).
 fn all_threads(c: &Client, id: &str) -> Result<Value> {
     let mut threads: Vec<Value> = Vec::new();
     let mut after: Option<String> = None;
@@ -405,7 +389,6 @@ fn all_threads(c: &Client, id: &str) -> Result<Value> {
     }
 }
 
-/// A revision the server does not know is one this clone has not pushed.
 fn hint_push(e: anyhow::Error) -> anyhow::Error {
     let m = e.to_string();
     if m.contains("no such revision") {

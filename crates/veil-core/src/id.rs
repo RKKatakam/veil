@@ -56,11 +56,7 @@ impl<'de> Deserialize<'de> for ObjectId {
     }
 }
 
-/// Stable identity of a logical line of work. Survives rewrites (describe,
-/// rebase, amend) while the snapshot's [`ObjectId`] changes.
-///
-/// Displayed in "reverse hex" (`z`..`k` instead of `0`..`f`, as in Jujutsu)
-/// so change ids and snapshot ids can never be confused on the command line.
+/// Stable identity of a logical line of work. Survives rewrites (describe, rebase, amend) while the snapshot's [`ObjectId`] changes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChangeId(pub [u8; 16]);
 

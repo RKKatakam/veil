@@ -1,4 +1,3 @@
-//! Drives the real `vl` binary against temporary directories.
 
 use std::{
     path::{Path, PathBuf},
@@ -23,7 +22,6 @@ impl Env {
         d
     }
 
-    /// Run `vl` as `user` (each user has their own VEIL_HOME / identity).
     fn vl(&self, user: &str, cwd: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_vl"))
             .env("VEIL_TEST_PATH_REMOTES", "1")
@@ -73,7 +71,6 @@ fn init_isolates_secrets_and_commits_without_staging() {
     assert!(st.contains("A src/lib.rs"));
     assert!(st.contains("L .netrc"));
     assert!(st.contains("Q leak.txt"));
-    // Committed without `leak.txt`, which the exit status 3 tells (BUG-2140).
     let out = env.vl("alice", &proj, &["commit", "-m", "first"]);
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("  leak.txt (aws-access-key-id at line 1; never recorded)"));
@@ -131,17 +128,14 @@ fn cloaked_content_and_public_mirrors() {
     env.ok("alice", &proj, &["remote", "add", "origin", team.to_str().unwrap()]);
     assert!(env.ok("alice", &proj, &["push", "public"]).contains("withheld"));
 
-    // Bob clones the public mirror: no plaintext anywhere.
     let out = env.ok("bob", &env.root, &["clone", "mirror", "bob-public"]);
     assert!(out.contains("1 cloaked file(s)"), "{out}");
     assert!(env.root.join("bob-public/README.md").exists());
     assert!(!env.root.join("bob-public/internal/.env.plan").exists());
     let grep = Command::new("grep").args(["-r", "secret plan"]).arg(&mirror).output().unwrap();
     assert!(grep.stdout.is_empty(), "plaintext leaked into the public mirror");
-    // Pushed objects arrive zstd-packed, which grep cannot see into.
     assert!(packed_contains(&mirror, b"secret plan").is_empty(), "plaintext leaked into a pack on the public mirror");
 
-    // Alice grants Bob; Bob clones the team remote and can read.
     let bob_key = env.ok("bob", &env.root, &["identity", "show"]);
     let bob_key = bob_key.lines().find(|l| l.starts_with("public key")).unwrap().split_whitespace().last().unwrap().to_string();
     env.ok("alice", &proj, &["scope", "grant", "team", &bob_key, "--name", "bob"]);
@@ -177,7 +171,6 @@ fn vault_secrets_are_injected_by_run() {
     assert!(grep.stdout.is_empty(), "vault must be encrypted at rest");
 }
 
-/// Packs on a Veil repository directory whose decoded objects contain `needle`.
 fn packed_contains(repo: &Path, needle: &[u8]) -> Vec<String> {
     use veil_core::{cache::LruCache, pack, DiskBackend, StorageBackend, VPath};
     let fs = DiskBackend::new(repo);

@@ -1,43 +1,5 @@
 //! `vl ws mount` and `vl ws unmount`: a workspace as a directory (FUSE).
-//!
-//! **What is served.** Reads come from the workspace's tree as this reader
-//! may see it ([`fs::ReaderView`]: a secret file it cannot decrypt is
-//! absent, as in a checkout). Every write, create,
-//! delete, rename, `mkdir`, `chmod +x` and truncate goes to a copy-on-write
-//! overlay whose upper layer and whiteouts live in
-//! `.veil/local/mounts/<ws>/` (`0700`), so a crash of the mount loses no
-//! closed file.
-//!
-//! **One process owns a mount**: `vl ws mount --foreground` itself, or the
-//! background process `vl ws mount` starts (the same binary, setsid'd, its
-//! output in `.veil/local/mounts/<ws>/log`). It holds the mount's `lock`
-//! (`flock`) for its whole life, and `state.json` names it: pid, boot,
-//! mountpoint, control socket, and `base`, the snapshot the overlay is
-//! over. `vl ws unmount`, `vl ws rm`, `vl doctor` and every other command
-//! find it there.
-//!
-//! **Recording** goes through [`veil_core::Repo::snapshot_workspace_with`],
-//! as for `vl ws write` and `vl ws exec`: the policy, the secret scanner,
-//! sealing, isolation and quarantine all apply, and isolated, ignored or
-//! quarantined files stay in the overlay (local), never in a snapshot. It
-//! happens:
-//! * when `vl ws unmount` asks (before and after unmounting);
-//! * before every other `vl` command that snapshots: `Ctx::open` asks each
-//!   live mount to record first ([`record_live`]), so `vl diff -r agent@`,
-//!   `vl commit`, `vl merge agent@` see what was written in the mount, just
-//!   as they see the project directory's edits;
-//! * every `--record-every` seconds (default 60) while there are changes;
-//! * when the file system is unmounted from outside (`fusermount -u`).
-//!
-//! **The workspace moving under the mount** (another command commits,
-//! rewrites or undoes it; `vl ws write`; `vl ws exec`) is followed within a
-//! second: the overlay is put over the new tree and keeps its edits. If the
-//! move changed a path the overlay also changed, the overlay's content is
-//! first saved as a change of its own on top of the snapshot it was over
-//! (as `ws exec` does when its workspace moves), then those paths show the
-//! new tree. Nothing is lost; the warning names the change.
 
-// Without FUSE only the recording half of the file system is used.
 #[cfg_attr(not(vl_fuse), allow(dead_code))]
 pub mod fs;
 #[cfg(vl_fuse)]
@@ -75,9 +37,7 @@ use crate::{
 
 /// Where mounts keep their state, relative to the project directory.
 pub const MOUNTS_DIR: &str = ".veil/local/mounts";
-/// Version of [`State`].
 const STATE_VERSION: u32 = 1;
-/// How often the server looks whether the workspace moved.
 const TICK: Duration = Duration::from_millis(250);
 const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
@@ -94,8 +54,7 @@ pub struct Paths {
     pub dir: PathBuf,
     pub upper: PathBuf,
     whiteouts: PathBuf,
-    /// The files the whiteouts hide that the mount never showed
-    /// ([`MountFs::unseen`]), one JSON string per line.
+    /// The files the whiteouts hide that the mount never showed ([`MountFs::unseen`]), one JSON string per line.
     unseen: PathBuf,
     lock: PathBuf,
     pub log: PathBuf,
@@ -139,7 +98,6 @@ impl Paths {
         Ok(Some(st))
     }
 
-    /// Durably (temp file, fsync, rename).
     fn save_state(&self, st: &State) -> Result<()> {
         self.backend().write(&VPath::new(STATE_FILE)?, &serde_json::to_vec_pretty(st)?)?;
         Ok(())
@@ -180,11 +138,8 @@ impl Paths {
     }
 }
 
-/// A journal of paths (whiteouts, unseen files).
 fn load_paths(file: &Path) -> Vec<VPath> {
     let Ok(data) = std::fs::read_to_string(file) else { return Vec::new() };
-    // One JSON string per line; a torn last line (a crash while appending)
-    // is skipped: the file it hid comes back, nothing is lost.
     data.lines()
         .filter_map(|l| serde_json::from_str::<String>(l).ok())
         .filter_map(|s| VPath::new(&s).ok().filter(|p| !p.is_root()))
@@ -192,7 +147,6 @@ fn load_paths(file: &Path) -> Vec<VPath> {
 }
 
 impl Paths {
-    /// Does the overlay hold anything (files kept from earlier mounts)?
     fn upper_files(&self) -> Vec<VPath> {
         if !self.upper.is_dir() {
             return Vec::new();
@@ -206,8 +160,7 @@ impl Paths {
 pub struct State {
     pub version: u32,
     pub workspace: String,
-    /// The snapshot (hex id) the overlay is over: recorded into, or
-    /// followed to.
+    /// The snapshot (hex id) the overlay is over: recorded into, or followed to.
     pub base: String,
     /// Where it is mounted, while it is (or was, if its process died).
     #[serde(default)]
@@ -227,7 +180,6 @@ impl State {
     }
 }
 
-/// The whiteout journal of a mount on disk.
 struct DiskJournal {
     paths: Paths,
 }
@@ -253,7 +205,6 @@ impl Journal for DiskJournal {
 }
 
 impl DiskJournal {
-    /// Durably replace journal `name` with `all`.
     fn write_all(&self, name: &str, all: &[VPath]) -> std::io::Result<()> {
         let mut out = String::new();
         for p in all {
@@ -270,21 +221,17 @@ impl DiskJournal {
 fn open_repo(root: &Path) -> Result<Repo> {
     let identity = load_identity()?;
     let user = user_for(&identity);
-    let repo = Repo::open(Arc::new(DiskBackend::new(root)), Some(identity.clone()), &user)?;
+    let mut repo = Repo::open(Arc::new(DiskBackend::new(root)), Some(identity.clone()), &user)?;
+    repo.set_attribution(crate::agent::current()?);
     crate::thin::attach(&repo, &identity);
     Ok(repo)
 }
 
-/// Snapshot `snapshot` as `repo`'s reader sees it now (with the keys
-/// `repo` was opened with).
 fn lower_of(repo: &Repo, snapshot: &ObjectId) -> Result<Arc<dyn Lower>> {
     let tree = repo.snapshot(snapshot)?.tree;
     Ok(Arc::new(ReaderView::new(repo.store().clone(), tree)))
 }
 
-/// What the overlay over `snapshot` shows, for the builder: everything as
-/// read now, except the files the mount never showed (`unseen`, see
-/// [`MountFs::unseen`]), which are carried (BUG-534).
 fn shown_record(repo: &Repo, snapshot: &ObjectId, unseen: &[VPath]) -> Result<Materialised> {
     if unseen.is_empty() {
         return Ok(Materialised::default());
@@ -295,7 +242,6 @@ fn shown_record(repo: &Repo, snapshot: &ObjectId, unseen: &[VPath]) -> Result<Ma
     for u in unseen {
         match lookup(store, &tree, u) {
             Ok(Some(e)) if e.kind == EntryKind::Dir => {
-                // Unreadable: carried by the builder anyway.
                 if let Ok(files) = veil_core::tree::walk_files(store, &e.id) {
                     hidden.extend(files.into_iter().filter_map(|(p, _)| VPath::new(&format!("{u}/{p}")).ok()));
                 }
@@ -307,9 +253,6 @@ fn shown_record(repo: &Repo, snapshot: &ObjectId, unseen: &[VPath]) -> Result<Ma
     Ok(Materialised::hiding(hidden))
 }
 
-/// Do `ov` and `tree` hold the same at `p`: nothing, the same file, or a
-/// directory of the same files? (A recording that reached the workspace
-/// but not `state.json`, BUG-539, leaves the overlay agreeing with it.)
 fn agrees(ov: &dyn StorageBackend, tree: &dyn StorageBackend, p: &VPath) -> bool {
     match (ov.metadata(p), tree.metadata(p)) {
         (Ok(None), Ok(None)) => true,
@@ -324,7 +267,6 @@ fn agrees(ov: &dyn StorageBackend, tree: &dyn StorageBackend, p: &VPath) -> bool
     }
 }
 
-/// Do `a` and `b` hold the same file (content and executable bit) at `p`?
 fn same_file(a: &dyn StorageBackend, b: &dyn StorageBackend, p: &VPath) -> bool {
     match (a.metadata(p), b.metadata(p)) {
         (Ok(Some(ma)), Ok(Some(mb))) if ma.executable == mb.executable && ma.len == mb.len => {
@@ -338,10 +280,6 @@ fn fs_err(errno: i32) -> anyhow::Error {
     anyhow!(std::io::Error::from_raw_os_error(errno))
 }
 
-// ---- recording ---------------------------------------------------------------
-
-/// Records a mount's overlay into its workspace (the server, or the
-/// recovery of a mount whose process died).
 struct Recorder {
     root: PathBuf,
     ws: String,
@@ -356,15 +294,13 @@ struct Recorder {
     report: BuildReport,
     /// Secrets shown by this mount (and any sandbox guard of the workspace).
     guard: Guard,
-    /// Compiled [`InjectedSecrets`] for `(guard.files.len(), secrets)`, reused
-    /// across recordings until `guard.files` grows (BUG-2650).
+    /// Compiled [`InjectedSecrets`] for `(guard.files.len(), secrets)`, reused across recordings until `guard.files` grows (BUG-2650).
     cached_secrets: Option<(usize, Arc<InjectedSecrets>)>,
     /// The workspace is gone: the overlay was saved, the mount should go.
     orphaned: bool,
 }
 
 impl Recorder {
-    /// Open the persisted overlay of `ws` (creating the state if needed).
     fn open(root: &Path, ws: &str) -> Result<Recorder> {
         let paths = Paths::new(root, ws);
         private_dir(&paths.dir).with_context(|| format!("creating {}", paths.dir.display()))?;
@@ -392,9 +328,6 @@ impl Recorder {
         let base = state.base()?;
         let (shown_snap, lower): (ObjectId, Arc<dyn Lower>) = match lower_of(&repo, &base) {
             Ok(l) => (base, l),
-            // The snapshot is gone (gc after the workspace moved on): the
-            // overlay goes over the workspace as it is now, keeping all of
-            // its edits.
             Err(_) => {
                 let wc = repo.workspace_wc(ws)?;
                 (wc, lower_of(&repo, &wc)?)
@@ -432,8 +365,6 @@ impl Recorder {
             paths.save_guard(&repo, &guard)?;
         }
         let upper: Arc<dyn StorageBackend> = Arc::new(DiskBackend::new(&paths.upper));
-        // Large open files' content: anonymous files here, never in memory
-        // (BUG-1365).
         let spill = paths.dir.join("spill");
         private_dir(&spill)?;
         let whiteouts = paths.load_whiteouts();
@@ -468,9 +399,6 @@ impl Recorder {
         self.paths.save_state(&self.state)
     }
 
-    /// Refresh [`Self::guard`] from the workspace's sandbox guard and from
-    /// `snapshot`'s sealed entries, failing closed if the guard limit is
-    /// exceeded (BUG-2650).
     fn absorb_guard(&mut self, repo: &Repo, snapshot: &ObjectId) -> Result<()> {
         let mut changed = false;
         if let Some(g) = SandboxPaths::new(&self.root, &self.ws).load_guard(repo)? {
@@ -485,8 +413,6 @@ impl Recorder {
         Ok(())
     }
 
-    /// Secrets the mount has shown (plus any sandbox guard of the workspace),
-    /// refreshed from `snapshot` (what `repo`'s store holds locally).
     fn secrets(&mut self, repo: &Repo, snapshot: &ObjectId) -> Result<Option<Arc<InjectedSecrets>>> {
         self.absorb_guard(repo, snapshot)?;
         if self.guard.files.is_empty() {
@@ -503,9 +429,6 @@ impl Recorder {
         Ok(Some(s))
     }
 
-    /// Read the overlay's base again with `repo`'s keys: a grant or an
-    /// embargo release since shows in the mount, and the recording that
-    /// follows judges what the mount shows with the keys the builder uses.
     fn refresh(&self, repo: &Repo) -> Result<()> {
         if let Ok(lower) = lower_of(repo, &self.base()?) {
             self.fs.refresh_lower(lower);
@@ -513,13 +436,10 @@ impl Recorder {
         Ok(())
     }
 
-    /// What the overlay over `snapshot` shows, for the builder.
     fn shown(&self, repo: &Repo, snapshot: &ObjectId) -> Result<Materialised> {
         shown_record(repo, snapshot, &self.fs.unseen())
     }
 
-    /// The workspace moved from the overlay's base to `wc` (another command
-    /// recorded or rewrote it): put the overlay over `wc`'s tree.
     fn follow(&mut self, repo: &mut Repo, wc: ObjectId, notes: &mut Vec<String>) -> Result<()> {
         let old = self.base()?;
         self.absorb_guard(repo, &old)?;
@@ -534,10 +454,6 @@ impl Recorder {
         if old_tree.is_some() && !changed.is_empty() {
             let (_, whiteouts) = self.fs.region();
             let overlaps = |x: &VPath| changed.iter().any(|d| d.starts_with(x) || x.starts_with(d));
-            // Where the overlay already shows what the move brought (the
-            // mount's own recording, whose `base` a crash kept from
-            // `state.json`; the same edit made twice) there is no conflict:
-            // nothing to save (BUG-539).
             let target = lower_of(repo, &wc)?;
             drop = self
                 .fs
@@ -548,7 +464,6 @@ impl Recorder {
                 .collect();
             drop.sort();
             drop.dedup();
-            // Ancestors cover their descendants.
             let all = drop.clone();
             drop.retain(|p| !all.iter().any(|a| a != p && p.starts_with(a)));
         }
@@ -559,8 +474,6 @@ impl Recorder {
             let secrets = self.secrets(repo, &old)?;
             let (id, _) = self.fs.with_view(|ov| repo.commit_fs_as_child_with(old, ov, &desc, secrets.as_deref(), Some(&shown), &[], true))?;
             let change = repo.snapshot(&id)?.change_id.short();
-            // Give up only what the saved change holds: an upper file it
-            // left out (quarantined, held back) stays, over the new tree.
             let saved = lower_of(repo, &id)?;
             let upper = self.fs.upper_files();
             let (gone, kept): (Vec<VPath>, Vec<VPath>) = drop.into_iter().partition(|p| {
@@ -597,14 +510,19 @@ impl Recorder {
         self.set_base(wc)
     }
 
-    /// Record the overlay into the workspace (following it first if it
-    /// moved). Returns what to tell the user.
     fn record(&mut self) -> Result<Vec<String>> {
+        self.record_with_attr(None)
+    }
+
+    fn record_with_attr(&mut self, attr_override: Option<Option<veil_core::object::Attribution>>) -> Result<Vec<String>> {
         let mut notes = Vec::new();
         let _wc = veil_core::lock::WcLock::acquire(&veil_core::repo::state_dir(&self.root), &self.ws)?;
         for _ in 0..8 {
             let generation = self.fs.generation();
             let mut repo = open_repo(&self.root)?;
+            if let Some(attr) = &attr_override {
+                repo.set_attribution(attr.clone());
+            }
             repo.set_command_workspace(Some(self.ws.clone()));
             let Some(wc) = repo.view().workspaces.get(&self.ws).map(|w| w.wc) else {
                 self.orphan(&mut repo, &mut notes)?;
@@ -626,7 +544,6 @@ impl Recorder {
             let ws = self.ws.clone();
             let shown = self.shown(&repo, &wc)?;
             let secrets = self.secrets(&repo, &wc)?;
-            // Recorded and reconciled with requests waiting throughout.
             let out = self.fs.record_with(|ov| {
                 let out = repo.snapshot_workspace_with(
                     &ws,
@@ -634,12 +551,8 @@ impl Recorder {
                     SnapshotOptions {
                         expected_wc: Some(wc),
                         injected: secrets.as_deref(),
-                        // Never a command of the user's: `vl undo` skips it
-                        // and keeps what it recorded (BUG-538).
                         description: Some(mount_record_op_description(&ws)),
                         materialised: Some(&shown),
-                        // Whoever writes in the mount (an agent, a tool, the
-                        // member) is not known to be the member (BUG-560).
                         policy_from_command: true,
                         ..Default::default()
                     },
@@ -651,10 +564,6 @@ impl Recorder {
                 continue;
             }
             if out.changed {
-                // A crash before this point leaves `base` behind the
-                // workspace: recovery follows the mount's own recording,
-                // finds the overlay agreeing with it and saves nothing
-                // (BUG-539).
                 self.set_base(out.snapshot)?;
                 let _ = self.absorb_guard(&repo, &out.snapshot);
                 notes.push(format!("Recorded {}", one_line(&repo, &out.snapshot)));
@@ -667,10 +576,8 @@ impl Recorder {
         bail!("workspace '{}' kept moving while its mount was being recorded; try again", self.ws)
     }
 
-    /// Record the overlay after a `vl ws exec --mount` run and remove any
-    /// unrecorded files holding a secret value from the mount (`VISIBILITY.md`).
-    fn record_exec(&mut self) -> Result<(Vec<String>, Vec<LeftOut>)> {
-        let mut notes = self.record()?;
+    fn record_exec(&mut self, attr_override: Option<Option<veil_core::object::Attribution>>) -> Result<(Vec<String>, Vec<LeftOut>)> {
+        let mut notes = self.record_with_attr(attr_override)?;
         let cleaned = self.clean_secret_copies()?;
         if !cleaned.is_empty() {
             notes.push(format!(
@@ -678,8 +585,6 @@ impl Recorder {
                 cleaned.join(", ")
             ));
         }
-        // A clean overlay holds nothing of the command's (its last report
-        // may be of files since taken out).
         let left = match self.fs.is_clean() {
             true => Vec::new(),
             false => crate::render::left_out(&self.report, true),
@@ -687,8 +592,6 @@ impl Recorder {
         Ok((notes, left))
     }
 
-    /// Remove files in the upper layer that hold a secret value given to the
-    /// mount (restoring tracked files to their recorded version).
     fn clean_secret_copies(&mut self) -> Result<Vec<String>> {
         if self.orphaned || self.fs.is_clean() {
             return Ok(Vec::new());
@@ -716,9 +619,6 @@ impl Recorder {
             let own_sealed = recorded.as_ref().filter(|e| sealed_leaf(repo.store(), e) != Some(false)).map(|_| p.as_str());
             let hit = self.fs.with_view(|ov| ov.read(&p)).is_ok_and(|data| {
                 secrets.find_for(own_sealed, &data).is_some() && {
-                    // The builder's rule (BUG-1931): a value the path's
-                    // recorded public version holds is not a copy made in
-                    // the mount. (Read only for a file that holds a value.)
                     let prior = recorded
                         .filter(|e| e.kind == veil_core::EntryKind::File && e.visibility.is_public())
                         .and_then(|e| repo.store().read_entry(&e).ok());
@@ -742,7 +642,6 @@ impl Recorder {
         Ok(names)
     }
 
-    /// Say (once) what the recording left out.
     fn left_out(&mut self, r: &BuildReport, notes: &mut Vec<String>) {
         let mut lines = Vec::new();
         for (p, f) in &r.quarantined {
@@ -765,8 +664,6 @@ impl Recorder {
         }
     }
 
-    /// The workspace no longer exists (`vl undo` of its `vl ws new`, `vl op
-    /// restore`): keep the overlay's content as a change on top of its base.
     fn orphan(&mut self, repo: &mut Repo, notes: &mut Vec<String>) -> Result<()> {
         if !self.orphaned && !self.fs.is_clean() {
             let desc = format!("edits made in the mount of workspace {} (the workspace was removed)", self.ws);
@@ -784,7 +681,6 @@ impl Recorder {
                     "workspace '{}' no longer exists; what its mount held was saved as change {change}",
                     safe(&self.ws)
                 ),
-                // The overlay stays on disk either way.
                 Err(e) => format!(
                     "workspace '{}' no longer exists, and what its mount held could not be saved as a change ({e:#}); \
                      it stays in {}",
@@ -797,9 +693,6 @@ impl Recorder {
         Ok(())
     }
 
-    /// After the last recording: forget the mount, or keep the files the
-    /// workspace does not record (isolated, ignored, quarantined) for the
-    /// next mount.
     fn finish(&mut self, notes: &mut Vec<String>) -> Result<()> {
         if self.fs.is_clean() || self.orphaned && self.fs.upper_files().is_empty() {
             remove_tree(&self.paths.dir).with_context(|| format!("removing {}", self.paths.dir.display()))?;
@@ -826,8 +719,6 @@ impl Recorder {
     }
 }
 
-// ---- the control socket ----------------------------------------------------------
-
 #[derive(Serialize, Deserialize, Debug)]
 struct Reply {
     ok: bool,
@@ -840,8 +731,6 @@ struct Reply {
     left: Vec<LeftOut>,
 }
 
-/// Send `request` to the process serving `state`'s mount. `None` when
-/// nothing answers (no process, or a dead one).
 fn request(state: &State, request: &str, timeout: Duration) -> Option<Result<Reply>> {
     let socket = state.socket.as_ref()?;
     let mut stream = UnixStream::connect(socket).ok()?;
@@ -857,9 +746,6 @@ fn request(state: &State, request: &str, timeout: Duration) -> Option<Result<Rep
     })())
 }
 
-/// A socket path short enough for `sun_path` (104 bytes on macOS): in the
-/// mount's directory if it fits, else in a private directory under
-/// `$XDG_RUNTIME_DIR` or the temp directory.
 fn socket_path(paths: &Paths) -> Result<PathBuf> {
     let p = paths.dir.join("ctl");
     if p.as_os_str().len() < 100 {
@@ -880,9 +766,6 @@ enum Msg {
     Ended,
 }
 
-/// Where the answer to a request goes; [`Answer::send`] returns once it
-/// was written to the socket (the last answer is sent just before the
-/// server exits).
 struct Answer {
     reply: mpsc::Sender<Reply>,
     written: mpsc::Receiver<()>,
@@ -916,8 +799,6 @@ fn serve_socket(listener: UnixListener, tx: mpsc::Sender<Msg>) {
     }
 }
 
-// ---- mounted or not -----------------------------------------------------------------
-
 /// Is a file system mounted at `dir` (an absolute path)?
 pub fn is_mounted(dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
@@ -934,7 +815,6 @@ pub fn is_mounted(dir: &Path) -> bool {
     }
 }
 
-/// `/proc/self/mountinfo` escapes space, tab, newline and `\` as `\ooo`.
 #[cfg(target_os = "linux")]
 fn unescape_mountinfo(s: &str) -> String {
     let b = s.as_bytes();
@@ -952,8 +832,7 @@ fn unescape_mountinfo(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Unmount `dir`: `fusermount3 -u` (or `fusermount`), `-z` for a lazy
-/// unmount that detaches it even while busy; `umount` on macOS.
+/// Unmount `dir`: `fusermount3 -u` (or `fusermount`), `-z` for a lazy unmount that detaches it even while busy; `umount` on macOS.
 pub fn fuse_unmount(dir: &Path, lazy: bool) -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
     let tries: Vec<(&str, Vec<&str>)> = vec![
@@ -981,7 +860,6 @@ pub fn fuse_unmount(dir: &Path, lazy: bool) -> std::result::Result<(), String> {
     Err(last)
 }
 
-/// Is a process serving `paths`' mount right now? (It holds the lock.)
 fn served(paths: &Paths) -> bool {
     if !paths.lock.exists() {
         return false;
@@ -989,9 +867,6 @@ fn served(paths: &Paths) -> bool {
     matches!(SandboxLock::try_acquire(&paths.lock), Ok(None))
 }
 
-// ---- hooks for other commands ------------------------------------------------------------
-
-/// Every mount of project directory `root`: workspace, state directory.
 fn mounts(root: &Path) -> Vec<(String, Paths)> {
     let Ok(rd) = std::fs::read_dir(mounts_dir(root)) else { return Vec::new() };
     let mut out: Vec<(String, Paths)> = rd
@@ -1002,8 +877,7 @@ fn mounts(root: &Path) -> Vec<(String, Paths)> {
     out
 }
 
-/// Before a command snapshots: have every live mount record what was
-/// written in it, so the command sees it (see the module documentation).
+/// Before a command snapshots: have every live mount record what was written in it, so the command sees it (see the module documentation).
 pub fn record_live(root: &Path) {
     for (ws, paths) in mounts(root) {
         let Ok(Some(st)) = paths.load_state() else { continue };
@@ -1029,8 +903,7 @@ pub fn record_live(root: &Path) {
     }
 }
 
-/// Refuse `what` (switching the project directory to it, say) while `ws`
-/// is mounted.
+/// Refuse `what` (switching the project directory to it, say) while `ws` is mounted.
 pub fn refuse_if_mounted(root: &Path, ws: &str, what: &str) -> Result<()> {
     let paths = Paths::new(root, ws);
     if let Ok(Some(st)) = paths.load_state() {
@@ -1046,9 +919,7 @@ pub fn refuse_if_mounted(root: &Path, ws: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// `vl ws rm`: refused while mounted, and without `force` while the
-/// overlay holds files no snapshot has. `Ok(true)`: there is mount state to
-/// remove afterwards ([`remove_state`]).
+/// `vl ws rm`: refused while mounted, and without `force` while the overlay holds files no snapshot has. `Ok(true)`: there is mount state to remove afterwards ([`remove_state`]).
 pub fn check_removable(root: &Path, ws: &str, force: bool) -> Result<bool> {
     let paths = Paths::new(root, ws);
     if std::fs::symlink_metadata(&paths.dir).is_err() {
@@ -1119,8 +990,6 @@ pub fn doctor_status(root: &Path, repo: Option<&Repo>) -> Vec<(bool, String)> {
     out
 }
 
-// ---- vl ws mount / unmount ------------------------------------------------------------------
-
 /// `vl ws mount`.
 pub struct MountArgs<'a> {
     pub name: &'a str,
@@ -1129,8 +998,7 @@ pub struct MountArgs<'a> {
     pub record_every: u64,
 }
 
-/// Bypasses the usual command flow: the serving process must not hold a
-/// `Ctx` (its view would go stale while it serves).
+/// Bypasses the usual command flow: the serving process must not hold a `Ctx` (its view would go stale while it serves).
 pub fn cmd_mount(repo_arg: Option<&Path>, snapshot: bool, a: &MountArgs<'_>) -> Result<std::process::ExitCode> {
     let mut ctx = Ctx::open(repo_arg, snapshot)?;
     if ctx.bare {
@@ -1163,8 +1031,6 @@ pub fn cmd_mount(repo_arg: Option<&Path>, snapshot: bool, a: &MountArgs<'_>) -> 
             );
         }
         if let Some(old) = &st.mountpoint {
-            // Its process died: detach the dead mount; the overlay is
-            // picked up as it is.
             if is_mounted(old) {
                 let _ = fuse_unmount(old, true);
             }
@@ -1177,8 +1043,6 @@ pub fn cmd_mount(repo_arg: Option<&Path>, snapshot: bool, a: &MountArgs<'_>) -> 
     spawn(&root, ws, &dir, a.record_every)
 }
 
-/// The mountpoint `dir`: an empty directory (created if missing) outside
-/// the project directory, as an absolute path.
 fn mountpoint(root: &Path, dir: &Path) -> Result<PathBuf> {
     if let Err(e) = std::fs::metadata(dir) {
         if e.raw_os_error() == Some(libc::ENOTCONN) {
@@ -1204,10 +1068,6 @@ fn mountpoint(root: &Path, dir: &Path) -> Result<PathBuf> {
             root.display()
         );
     }
-    // Inside another Veil repository (or a nested one), that repository's
-    // snapshots would record what the mount shows, cloaked files in
-    // plaintext, as its own files (BUG-535). The rule of BUG-200: a
-    // directory holding a `.veil` is a repository.
     if let Some(repo) = abs.ancestors().find(|a| holds_veil(a)) {
         bail!(
             "{} is inside the Veil repository {}: its snapshots would record what the mount shows (cloaked files in plaintext) \
@@ -1222,8 +1082,6 @@ fn mountpoint(root: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(abs)
 }
 
-/// Does directory `dir` hold a `.veil` (a directory, or a symlink to one,
-/// in any case of the name)?
 fn holds_veil(dir: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return std::fs::symlink_metadata(dir.join(veil_core::repo::VEIL_DIR)).is_ok();
@@ -1234,7 +1092,6 @@ fn holds_veil(dir: &Path) -> bool {
     })
 }
 
-/// Start the serving process in the background and wait until it serves.
 fn spawn(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<std::process::ExitCode> {
     let pid = start(root, ws, dir, record_every)?;
     println!("Mounted workspace {} at {} (process {pid})", bold(ws), dir.display());
@@ -1242,13 +1099,10 @@ fn spawn(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<std::pr
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-/// [`spawn`], saying nothing: the serving process's pid.
 fn start(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<u32> {
     use std::os::unix::process::CommandExt;
     let paths = Paths::new(root, ws);
     private_dir(&paths.dir)?;
-    // Appended to (a mount that is starting must not truncate a live
-    // one's log); started afresh once it grows past 1 MiB.
     if std::fs::metadata(&paths.log).is_ok_and(|m| m.len() > 1 << 20) {
         let _ = std::fs::remove_file(&paths.log);
     }
@@ -1260,15 +1114,13 @@ fn start(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<u32> {
         .args(["ws", "mount", "--foreground", "--record-every", &record_every.to_string(), "--"])
         .arg(ws)
         .arg(dir)
-        // Never a directory the mount could keep busy.
         .current_dir(root)
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .env("VEIL_MOUNT_DAEMON", "1");
+    crate::agent::apply_to_command(&mut cmd)?;
     // SAFETY: setsid is async-signal-safe; the child calls nothing else
-    // before exec. Its own session: a Ctrl-C or a closed terminal does not
-    // reach it.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -1300,9 +1152,6 @@ fn start(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<u32> {
     Ok(child.id())
 }
 
-// ---- vl ws exec --mount ---------------------------------------------------------------------
-
-/// The prefix of the private directories `vl ws exec --mount` mounts in.
 const EXEC_PREFIX: &str = "veil-ws-mnt-";
 
 /// Can this machine mount a workspace? `Err(why)` when it cannot.
@@ -1310,7 +1159,6 @@ pub fn fuse_available() -> std::result::Result<(), String> {
     if !cfg!(vl_fuse) {
         return Err("this vl was built without FUSE".into());
     }
-    // Tests of the fallback run where FUSE works.
     #[cfg(debug_assertions)]
     if std::env::var_os("VEIL_TEST_NO_FUSE").is_some() {
         return Err("FUSE is turned off (VEIL_TEST_NO_FUSE)".into());
@@ -1336,23 +1184,18 @@ pub struct ExecMount {
     ws: String,
     /// Where the workspace is mounted (outside the project).
     pub dir: PathBuf,
-    /// The private directory holding `dir`, when this run mounted it (and
-    /// so unmounts it).
+    /// The private directory holding `dir`, when this run mounted it (and so unmounts it).
     ours: Option<PathBuf>,
-    /// The mount is an earlier `vl ws exec`'s, which did not finish (`vl`
-    /// was killed): what it held was recorded before this run.
+    /// The mount is an earlier `vl ws exec`'s, which did not finish (`vl` was killed): what it held was recorded before this run.
     pub recovered: bool,
 }
 
-/// Mount `ws` for a run in a private directory (`$XDG_RUNTIME_DIR`, or the
-/// temp directory), or use the mount already serving it.
+/// Mount `ws` for a run in a private directory (`$XDG_RUNTIME_DIR`, or the temp directory), or use the mount already serving it.
 pub fn for_exec(root: &Path, ws: &str) -> Result<ExecMount> {
     let paths = Paths::new(root, ws);
     if let Some(st) = paths.load_state()? {
         match (served(&paths), st.mountpoint) {
             (true, Some(mp)) => {
-                // An earlier run's own mount (that run was killed) is this
-                // run's to unmount.
                 let ours = mp.parent().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(EXEC_PREFIX))).map(Path::to_path_buf);
                 let recovered = ours.is_some();
                 return Ok(ExecMount { root: root.to_path_buf(), ws: ws.to_string(), dir: mp, ours, recovered });
@@ -1379,25 +1222,56 @@ pub fn for_exec(root: &Path, ws: &str) -> Result<ExecMount> {
     }
 }
 
+fn record_exec_request() -> Result<String> {
+    let attr = crate::agent::current()?;
+    Ok(format!("record-exec {}", serde_json::to_string(&attr)?))
+}
+
+/// Record a mounted workspace with the calling process's current agent attribution before a workspace-socket command runs.
+pub fn record_with_current_attr(root: &Path, ws: &str) -> Result<()> {
+    let st = Paths::new(root, ws)
+        .load_state()?
+        .ok_or_else(|| anyhow!("the mount of workspace '{}' has no state", safe(ws)))?;
+    let req = format!("record {}", serde_json::to_string(&crate::agent::current()?)?);
+    let r = request(&st, &req, Duration::from_secs(60))
+        .ok_or_else(|| anyhow!("the mount process does not answer"))??;
+    if let Some(e) = r.error {
+        bail!(e);
+    }
+    Ok(())
+}
+
+fn parse_attr_override(rest: Option<&str>) -> Result<Option<Option<veil_core::object::Attribution>>> {
+    let Some(json) = rest else { return Ok(None) };
+    let attr = serde_json::from_str::<Option<veil_core::object::Attribution>>(json)
+        .map_err(|e| anyhow!("invalid mount record attribution: {e}"))?;
+    if let Some(a) = &attr {
+        if let Err(why) = a.validate() {
+            bail!("invalid agent attribution: {why}");
+        }
+    }
+    Ok(Some(attr))
+}
+
 impl ExecMount {
     /// Have the mount record what it holds now (and clean secret copies).
     pub fn record(&self) -> Result<()> {
         let st = Paths::new(&self.root, &self.ws).load_state()?.ok_or_else(|| anyhow!("the mount of workspace '{}' has no state", safe(&self.ws)))?;
-        let r = request(&st, "record-exec", Duration::from_secs(600)).ok_or_else(|| anyhow!("the mount process does not answer"))??;
+        let req = record_exec_request()?;
+        let r = request(&st, &req, Duration::from_secs(600)).ok_or_else(|| anyhow!("the mount process does not answer"))??;
         match r.error {
             Some(e) => bail!(e),
             None => Ok(()),
         }
     }
 
-    /// After the run: the mount records what it holds into the workspace
-    /// (its notes), removes any copies of secrets, and one this run mounted
-    /// is then unmounted.
+    /// After the run: the mount records what it holds into the workspace (its notes), removes any copies of secrets, and one this run mounted is then unmounted.
     pub fn finish(self) -> Result<(Vec<String>, Vec<LeftOut>)> {
         let paths = Paths::new(&self.root, &self.ws);
         let st = paths.load_state()?.ok_or_else(|| anyhow!("the mount of workspace '{}' has no state", safe(&self.ws)))?;
         let lost = || anyhow!("the mount process does not answer; `vl ws unmount {}` records what the command wrote", safe(&self.ws));
-        let r = request(&st, "record-exec", Duration::from_secs(600)).ok_or_else(lost)??;
+        let req = record_exec_request()?;
+        let r = request(&st, &req, Duration::from_secs(600)).ok_or_else(lost)??;
         if let Some(e) = r.error {
             bail!("the command's output was not recorded: {e}. It stays in the mount; `vl ws unmount {}` records it", safe(&self.ws));
         }
@@ -1407,8 +1281,6 @@ impl ExecMount {
                 Some(Ok(u)) => {
                     notes.extend(u.notes);
                     match u.error {
-                        // Recorded already; something the command left
-                        // running keeps it busy.
                         Some(e) => notes.push(format!("the mount stays: {e}")),
                         None => {
                             let _ = std::fs::remove_dir(&self.dir);
@@ -1424,19 +1296,15 @@ impl ExecMount {
     }
 }
 
-/// Signals that ask the foreground server to unmount (Ctrl-C, SIGTERM).
 static SIGNALS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_signal(_: libc::c_int) {
     SIGNALS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Serve `ws` at `dir` until it is unmounted.
 fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> Result<std::process::ExitCode> {
     let paths = Paths::new(root, ws);
     private_dir(&paths.dir)?;
-    // One server per mount. A command probing liveness holds the lock for
-    // an instant: retry a little before calling it taken.
     let mut lock = None;
     for _ in 0..100 {
         if let Some(l) = SandboxLock::try_acquire(&paths.lock)? {
@@ -1450,7 +1318,6 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
     };
     let mut rec = Recorder::open(root, ws)?;
     let mut notes = Vec::new();
-    // Recover first: a crash left edits, or the workspace moved since.
     let first = rec.record();
     match first {
         Ok(n) => notes.extend(n),
@@ -1464,8 +1331,6 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
         let tx = tx.clone();
         std::thread::spawn(move || serve_socket(listener, tx));
     }
-    // Recorded before mounting: if this process dies half way, the next
-    // `vl ws unmount` knows where to look.
     rec.state.mountpoint = Some(dir.to_path_buf());
     rec.state.pid = Some(std::process::id());
     rec.state.boot = Some(veil_core::lock::boot_identity());
@@ -1503,7 +1368,6 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
     let mut last_record = Instant::now();
     let mut last_follow = Instant::now();
     let mut signals_seen = 0;
-    // Who asked to unmount, waiting for the reply.
     let mut unmounting: Option<Option<Answer>> = None;
     let mut pending_notes: Vec<String> = Vec::new();
     loop {
@@ -1513,16 +1377,16 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
                 "status" => {
                     reply.send(Reply { ok: true, left: Vec::new(), notes: Vec::new(), error: None });
                 }
-                "record" => {
-                    let r = match rec.record() {
+                s if s == "record" || s.starts_with("record ") => {
+                    let r = match parse_attr_override(s.strip_prefix("record ")).and_then(|attr| rec.record_with_attr(attr)) {
                         Ok(n) => Reply { ok: true, left: Vec::new(), notes: n, error: None },
                         Err(e) => Reply { ok: false, left: Vec::new(), notes: Vec::new(), error: Some(format!("{e:#}")) },
                     };
                     last_record = Instant::now();
                     reply.send(r);
                 }
-                "record-exec" => {
-                    let r = match rec.record_exec() {
+                s if s == "record-exec" || s.starts_with("record-exec ") => {
+                    let r = match parse_attr_override(s.strip_prefix("record-exec ")).and_then(|attr| rec.record_exec(attr)) {
                         Ok((n, left)) => Reply { ok: true, left, notes: n, error: None },
                         Err(e) => Reply { ok: false, left: Vec::new(), notes: Vec::new(), error: Some(format!("{e:#}")) },
                     };
@@ -1575,7 +1439,6 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
                 Ok(n) => pending_notes.extend(n),
                 Err(e) => eprintln!("could not record the mount: {e:#}"),
             }
-            // A second signal detaches it even while busy.
             match fuse_unmount(dir, signals > 1) {
                 Ok(()) => {
                     unmounting.get_or_insert(None);
@@ -1613,7 +1476,6 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
             }
         }
     }
-    // Unmounted (asked, signalled, or from outside): record what is left.
     drop(session);
     let mut out = pending_notes;
     let result = rec.record().and_then(|n| {
@@ -1646,21 +1508,17 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
     result.map(|_| std::process::ExitCode::SUCCESS)
 }
 
-/// A tick without recording: only follow the workspace if it moved.
 fn follow_only(rec: &mut Recorder) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let mut repo = open_repo(&rec.root)?;
     match repo.view().workspaces.get(&rec.ws).map(|w| w.wc) {
         None => rec.orphan(&mut repo, &mut notes)?,
         Some(wc) if wc != rec.base()? => rec.follow(&mut repo, wc, &mut notes)?,
-        // A grant or a release shows within a tick.
         Some(_) => rec.refresh(&repo)?,
     }
     Ok(notes)
 }
 
-/// The kernel side of a mount; dropping it after the file system was
-/// unmounted joins the session thread.
 struct Session {
     #[cfg_attr(not(vl_fuse), allow(dead_code))]
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1682,7 +1540,6 @@ fn mount_fs(fs: Arc<MountFs>, dir: &Path, ws: &str, upper: &Path, tx: mpsc::Send
             dir.display()
         )
     })?;
-    /// Says the session ended, also when it panicked.
     struct Ended(mpsc::Sender<Msg>);
     impl Drop for Ended {
         fn drop(&mut self) {
@@ -1724,7 +1581,6 @@ pub fn cmd_unmount(ctx: &mut Ctx, ws: &str) -> Result<()> {
         );
         return Ok(());
     }
-    // Nobody answers: the process died (or never finished starting).
     let Some(_lock) = SandboxLock::try_acquire(&paths.lock)? else {
         bail!(
             "the process serving the mount of workspace '{}' (pid {}) does not answer; stop it (`kill {}`), then run this again",
@@ -1752,7 +1608,7 @@ pub fn cmd_unmount(ctx: &mut Ctx, ws: &str) -> Result<()> {
     let from_exec = mp
         .parent()
         .is_some_and(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(EXEC_PREFIX)));
-    let mut notes = if from_exec { rec.record_exec()?.0 } else { rec.record()? };
+    let mut notes = if from_exec { rec.record_exec(None)?.0 } else { rec.record()? };
     rec.finish(&mut notes)?;
     for n in &notes {
         eprintln!("{n}");
@@ -1812,7 +1668,6 @@ mod tests {
         assert!(ok.is_absolute() && ok.is_dir());
         std::fs::write(ok.join("f"), "x").unwrap();
         assert!(mountpoint(&root, &ok).is_err(), "not empty");
-        // BUG-535: inside another repository, or a nested one, at any depth.
         let other = tmp.path().join("other");
         std::fs::create_dir_all(other.join(".veil")).unwrap();
         assert!(mountpoint(&root, &other.join("a/b/mnt")).is_err());
@@ -1880,8 +1735,6 @@ mod tests {
             assert!(rec.record().unwrap().is_empty());
             let start = self_hwm_mib();
 
-            // 1. Plain edit beside the 4 MiB sealed file (and a second edit to
-            // exercise repeated recordings).
             for body in [b"edited\n".as_slice(), b"edited twice\n".as_slice()] {
                 fs_put(&rec.fs, "README.md", body);
                 let notes = rec.record().unwrap();
@@ -1893,10 +1746,6 @@ mod tests {
                 "recording edits beside a 4 MiB sealed file grew Recorder VmHWM from {start} to {peak} MiB"
             );
 
-            // 2. Copying the 4 MiB unbroken secret, a 2 KiB line secret, or a
-            // short KEY=value secret from sealed files into plain files MUST
-            // all be quarantined, while editing the sealed file itself in place
-            // is permitted.
             let plan = fs_cat(&rec.fs, "internal/.env.plan");
             let extra = fs_cat(&rec.fs, "internal/.env.extra");
             let extra_str = std::str::from_utf8(&extra).unwrap();
@@ -1944,8 +1793,6 @@ mod tests {
         .unwrap();
         drop(plan);
 
-        // Create identity directly in `home` (never mutating the test runner's
-        // process-global `VEIL_HOME`, so parallel tests cannot race).
         let id = veil_core::identity::Identity::generate("kittu");
         std::fs::write(home.join("identity.json"), id.to_json()).unwrap();
         let user = crate::ctx::user_for(&id);
@@ -2013,18 +1860,15 @@ mod tests {
         let base = repo.commit("default", "base", false).unwrap().committed;
         repo.create_workspace("live", vec![base]).unwrap();
 
-        // Open a Recorder on the small base snapshot.
         let mut live = Recorder::open(&proj, "live").unwrap();
         assert!(live.record().unwrap().is_empty());
 
-        // Commit a 17 MiB cloaked file (> MAX_GUARD_BYTES = 16 MiB).
         std::fs::write(proj.join(veil_core::policy::POLICY_FILE), "internal/.env.plan cloak team\n").unwrap();
         std::fs::write(proj.join("internal/.env.plan"), vec![b'a'; 17 << 20]).unwrap();
         repo.snapshot_workspace("default", &*fs).unwrap();
         let over = repo.commit("default", "oversize sealed", false).unwrap().committed;
         repo.create_workspace("over", vec![over]).unwrap();
 
-        // 1. Opening a Recorder on `over` fails closed before creating state.json.
         let err = match Recorder::open(&proj, "over") {
             Ok(_) => panic!("expected Recorder::open to fail closed above 16 MiB"),
             Err(e) => format!("{e:#}"),
@@ -2032,9 +1876,6 @@ mod tests {
         assert!(err.contains("16 MiB limit") && err.contains("internal/.env.plan"), "{err}");
         assert!(Paths::new(&proj, "over").load_state().unwrap().is_none(), "refused open must not leave state.json");
 
-        // 2. Moving `live` onto `over` while `live` has an unrecorded edit makes
-        // `record()` fail closed inside `follow()` without switching the lower
-        // layer or recording without the guard.
         let readme = live.fs.lookup(1, std::ffi::OsStr::new("README.md")).unwrap();
         let fh = live.fs.open(readme.ino, true, true).unwrap();
         live.fs.write(fh, 0, b"live edit\n").unwrap();
@@ -2048,7 +1889,6 @@ mod tests {
             "follow() must not switch the lower layer to an unguarded oversize secret"
         );
 
-        // 3. Uncloaking the oversized data file lets `live` follow and record its edit.
         std::fs::write(proj.join(veil_core::policy::POLICY_FILE), "internal/.env.plan public\n").unwrap();
         repo.snapshot_workspace("default", &*fs).unwrap();
         let uncloaked = repo.commit("default", "uncloak dump", false).unwrap().committed;

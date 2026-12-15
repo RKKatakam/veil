@@ -92,8 +92,6 @@ pub struct RenormalizeArgs {
     pub paths: Vec<String>,
 }
 
-// ---- vl attr check --------------------------------------------------------------------------
-
 /// `vl attr check --json` (`veil.attr-check/1`).
 #[derive(Serialize, Debug)]
 pub struct AttrCheck {
@@ -252,13 +250,10 @@ pub fn attr(ctx: &mut Ctx, args: &AttrArgs) -> Result<ExitCode> {
     }
 }
 
-// ---- vl renormalize -------------------------------------------------------------------------
-
 /// `vl renormalize`: re-record the selected files with the line endings
 /// `.veilattributes` asks for now (an operation of its own, which `vl undo`
 /// reverts). The working copy is not rewritten.
 pub fn renormalize(ctx: &mut Ctx, args: &RenormalizeArgs) -> Result<ExitCode> {
-    // What it reports as renormalized is judged under the lock too (BUG-1125).
     let _wc = ctx.lock_dir(None)?;
     let ps: Vec<VPath> = args.paths.iter().map(|p| ctx.repo_path(p)).collect::<Result<_>>()?;
     let select = |p: &VPath| ps.is_empty() || ps.iter().any(|q| p.starts_with(q));
@@ -285,15 +280,10 @@ pub fn renormalize(ctx: &mut Ctx, args: &RenormalizeArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-// ---- device-local drivers -------------------------------------------------------------------
-
 /// The configuration file holding driver definitions.
 pub const CONFIG_FILE: &str = "config.toml";
-/// How long a driver may run.
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Most bytes a driver's output may have.
 const MAX_OUTPUT: u64 = 256 << 20;
-/// Most arguments and bytes per argument of a definition.
 const MAX_ARGS: usize = 64;
 const MAX_ARG: usize = 4096;
 
@@ -357,9 +347,6 @@ impl LocalDrivers {
         }
     }
 
-    /// Run `argv` (placeholders already substituted), feeding `stdin`;
-    /// `(exit success, stdout)`, or `None` if it could not run or timed
-    /// out.
     fn run(&self, argv: &[String], stdin: Option<&[u8]>, capture: bool) -> Option<(bool, Vec<u8>)> {
         let path = clean_path(&self.root);
         let program = resolve_program(&self.root, &argv[0], &path)?;
@@ -374,7 +361,6 @@ impl LocalDrivers {
         cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
         cmd.stdout(if capture { Stdio::piped() } else { Stdio::null() });
         cmd.stderr(Stdio::inherit());
-        // In `vl`'s own process group: Ctrl-C stops the driver with `vl`.
         let mut child = cmd.spawn().ok()?;
         let writer = stdin.map(|d| d.to_vec()).and_then(|data| {
             child.stdin.take().map(|mut s| {
@@ -415,7 +401,6 @@ impl LocalDrivers {
     }
 }
 
-/// `PATH` without relative entries or entries inside the project.
 fn clean_path(root: &Path) -> OsString {
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
     let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|p| p.is_absolute() && !inside(root, p)).collect();
@@ -428,8 +413,6 @@ fn inside(root: &Path, p: &Path) -> bool {
     canon.starts_with(&canon_root) || p.starts_with(root)
 }
 
-/// The program a definition names: an absolute path or a name on `PATH`,
-/// never a file inside the project.
 fn resolve_program(root: &Path, name: &str, path: &OsString) -> Option<PathBuf> {
     let found = if name.starts_with('/') {
         Some(PathBuf::from(name)).filter(|p| p.is_file())

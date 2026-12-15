@@ -29,7 +29,6 @@
 //! command's process group and SIGTERM and SIGHUP to the command, through a
 //! pidfd.
 
-// Elsewhere the run is unconfined: building the command line goes unused.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::{
@@ -101,20 +100,13 @@ pub const DEFAULT_ALLOW: &[&str] = &[
     ".gemini",
 ];
 
-/// Credential files of cargo's home (`~/.cargo`, `$CARGO_HOME`) that stay
-/// hidden when an allowed folder holds them.
 const MASKED: &[&str] = &["credentials", "credentials.toml"];
 
-/// What `vl` says when there is no `bwrap`.
 const INSTALL: &str = "install bubblewrap (`apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`)";
-/// The computer's folders the sandbox shows read-only (and what bwrap makes
-/// of `/proc` and `/dev`): nothing can be mounted inside them.
 const READ_ONLY: [&str; 11] = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix", "/sys"];
 
-/// What `vl` says when `--private-ports` finds no `pasta`.
 const INSTALL_PASTA: &str =
     "--private-ports needs pasta (from passt), which is not installed: install passt (`apt install passt`, `dnf install passt` or `pacman -S passt`); nothing was run";
-/// The opt-out, as offered in errors.
 const OPT_OUT: &str =
     "or run with --unconfined (the command can then read and change everything your user can)";
 
@@ -127,10 +119,6 @@ struct Config {
     limits: BTreeMap<String, String>,
 }
 
-/// `[exec.confine]` and `[exec.limits]` from `$VEIL_HOME/config.toml`, then
-/// `.veil/local/config.toml` (whose limits win). Nothing tracked in the
-/// repository is read. A file that cannot be read or parsed is an error:
-/// a limit or a hidden path is never silently dropped.
 fn load_config(root: &Path, home: Option<&Path>) -> Result<Config> {
     let mut c = Config::default();
     let files = [
@@ -193,7 +181,6 @@ fn load_config(root: &Path, home: Option<&Path>) -> Result<Config> {
     Ok(c)
 }
 
-/// `~` and `~/x` against `home`; otherwise only an absolute path.
 fn expand_home(s: &str, home: Option<&Path>) -> Option<PathBuf> {
     if s == "~" {
         return home.map(Path::to_path_buf);
@@ -205,7 +192,6 @@ fn expand_home(s: &str, home: Option<&Path>) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
-/// `p` without `.` components; `None` if it has `..` or is not absolute.
 fn normal(p: &Path) -> Option<PathBuf> {
     if !p.is_absolute() {
         return None;
@@ -221,8 +207,6 @@ fn normal(p: &Path) -> Option<PathBuf> {
     }
     Some(out)
 }
-
-// ---- file identity & mount-table aliases (BUG-1519) ------------------------
 
 /// Unix file identity: `(st_dev, st_ino)`.
 #[cfg(unix)]
@@ -243,7 +227,10 @@ fn file_id(p: &Path) -> Option<FileId> {
 fn symlink_file_id(p: &Path) -> Option<(FileId, u64, bool)> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(p).ok()?;
-    Some((FileId { dev: m.dev(), ino: m.ino() }, m.nlink(), m.file_type().is_file()))
+    let ft = m.file_type();
+    // Track regular files, Unix domain sockets (e.g. daemon.sock), FIFOs, etc. — anything hard-linkable that isn't a dir or symlink.
+    let non_dir_leaf = !ft.is_dir() && !ft.is_symlink();
+    Some((FileId { dev: m.dev(), ino: m.ino() }, m.nlink(), non_dir_leaf))
 }
 
 fn join_rel(base: &Path, rel: &Path) -> PathBuf {
@@ -254,10 +241,6 @@ fn join_rel(base: &Path, rel: &Path) -> PathBuf {
     }
 }
 
-/// Deepest existing ancestor of `p`, resolved with `canonicalize()`, plus the
-/// remaining non-existent tail components (empty when `p` exists). Follows
-/// dangling symlinks up to 40 hops so a symlink to a not-yet-created Veil
-/// folder resolves to its real parent too.
 fn split_existing(p: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut cur = p.to_path_buf();
     let mut tail: Vec<OsString> = Vec::new();
@@ -286,8 +269,6 @@ fn split_existing(p: &Path) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-/// `(dev, ino)` of `p` (or its deepest existing ancestor) and every ancestor
-/// directory up to `/`.
 #[cfg(unix)]
 fn ancestor_ids(p: &Path) -> HashSet<FileId> {
     let mut out = HashSet::new();
@@ -314,8 +295,7 @@ fn make_dev(maj: u32, min: u32) -> u64 {
 }
 
 #[cfg(unix)]
-fn unescape_mountinfo(raw: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
+fn unescape_mountinfo_bytes(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -333,7 +313,13 @@ fn unescape_mountinfo(raw: &[u8]) -> PathBuf {
             i += 1;
         }
     }
-    PathBuf::from(OsString::from_vec(out))
+    out
+}
+
+#[cfg(unix)]
+fn unescape_mountinfo(raw: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(OsString::from_vec(unescape_mountinfo_bytes(raw)))
 }
 
 #[cfg(unix)]
@@ -342,7 +328,7 @@ fn split_escaped_colons(raw: &[u8]) -> Vec<Vec<u8>> {
     let mut cur = Vec::new();
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'\\' && i + 1 < raw.len() && (raw[i + 1] == b':' || raw[i + 1] == b'\\') {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
             cur.push(raw[i + 1]);
             i += 2;
         } else if raw[i] == b':' {
@@ -367,6 +353,10 @@ struct MountEntry {
     /// upperdir, or `fuse.*` whose mount source is an absolute directory path,
     /// such as `fuse.bindfs`).
     backing: Vec<PathBuf>,
+    /// True for FUSE mounts (`fuse.*`) that can traverse into submounts beneath
+    /// `backing`; false for `overlay`, whose layers stay within each layer's
+    /// single vfsmount.
+    crosses_mounts: bool,
 }
 
 /// Mounts of the current mount namespace (from `/proc/self/mountinfo` on
@@ -383,7 +373,13 @@ impl MountTable {
         #[cfg(target_os = "linux")]
         {
             let raw = std::fs::read("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
-            Ok(Self::parse(&raw, |p| p.is_dir()))
+            Ok(Self::parse(&raw, |p, is_fuse| {
+                if is_fuse {
+                    p.canonicalize().ok().filter(|c| c.is_dir())
+                } else {
+                    p.canonicalize().ok().or_else(|| normal(p)).or_else(|| Some(p.to_path_buf()))
+                }
+            }))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -391,7 +387,7 @@ impl MountTable {
         }
     }
 
-    fn parse(raw: &[u8], source_is_dir: impl Fn(&Path) -> bool) -> MountTable {
+    fn parse(raw: &[u8], resolve_backing: impl Fn(&Path, bool) -> Option<PathBuf>) -> MountTable {
         let mut entries = Vec::new();
         for line in raw.split(|&b| b == b'\n') {
             if line.is_empty() {
@@ -412,77 +408,87 @@ impl MountTable {
             let mount_source = fields[sep + 2];
             let super_opts = fields[sep + 3];
             let mut backing = Vec::new();
+            let mut crosses_mounts = false;
             if fs_type == b"overlay" {
+                use std::os::unix::ffi::OsStringExt;
                 for opt in super_opts.split(|&b| b == b',') {
                     if let Some(val) = opt.strip_prefix(b"lowerdir=") {
-                        for part in split_escaped_colons(val) {
-                            let p = unescape_mountinfo(&part);
+                        let unescaped = unescape_mountinfo_bytes(val);
+                        for part in split_escaped_colons(&unescaped) {
+                            let p = PathBuf::from(OsString::from_vec(part));
                             if p.is_absolute() {
-                                backing.push(p);
+                                if let Some(r) = resolve_backing(&p, false) {
+                                    backing.push(r);
+                                }
                             }
                         }
-                    } else if let Some(val) = opt.strip_prefix(b"upperdir=") {
+                    } else if let Some(val) = opt
+                        .strip_prefix(b"lowerdir+=")
+                        .or_else(|| opt.strip_prefix(b"datadir+="))
+                        .or_else(|| opt.strip_prefix(b"upperdir="))
+                    {
                         let p = unescape_mountinfo(val);
                         if p.is_absolute() {
-                            backing.push(p);
+                            if let Some(r) = resolve_backing(&p, false) {
+                                backing.push(r);
+                            }
                         }
                     }
                 }
             } else if fs_type.starts_with(b"fuse.") && mount_source.starts_with(b"/") {
                 let p = unescape_mountinfo(mount_source);
-                if source_is_dir(&p) {
-                    backing.push(p);
+                if let Some(r) = resolve_backing(&p, true) {
+                    backing.push(r);
+                    crosses_mounts = true;
                 }
             }
-            entries.push(MountEntry { dev, root, mount_point, backing });
+            entries.push(MountEntry { dev, root, mount_point, backing, crosses_mounts });
         }
         MountTable { entries }
     }
 
-    fn active_mount(&self, path: &Path, dev: Option<u64>) -> Option<&MountEntry> {
-        let pick = |match_dev: bool| {
-            let mut best: Option<&MountEntry> = None;
-            let mut best_len = 0usize;
-            for m in &self.entries {
-                if match_dev && dev.is_some_and(|d| m.dev != d) {
-                    continue;
-                }
-                if !path.starts_with(&m.mount_point) {
-                    continue;
-                }
-                let len = m.mount_point.as_os_str().len();
-                if best.is_none() || len >= best_len {
-                    best = Some(m);
-                    best_len = len;
-                }
+    fn active_mount_idx(&self, path: &Path) -> Option<usize> {
+        // Always pick the topmost (last) mount at the deepest (longest) matching `mount_point`.
+        // Stacked mounts in `/proc/self/mountinfo` are ordered bottom-to-top, and VFS path lookup
+        // always resolves to the topmost mount regardless of overlayfs `st_dev` reporting.
+        let mut best: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, m) in self.entries.iter().enumerate() {
+            if !path.starts_with(&m.mount_point) {
+                continue;
             }
-            best
-        };
-        pick(true).or_else(|| pick(false))
+            let len = m.mount_point.as_os_str().len();
+            if best.is_none() || len >= best_len {
+                best = Some(idx);
+                best_len = len;
+            }
+        }
+        best
     }
 
-    /// Every path under which `target` appears across the mount table, split
-    /// into `(exact, subtrees)`: `exact` are full views of `target` (always
-    /// including `target` itself), and `subtrees` are mount points of strict
-    /// subdirectories or files bind-mounted from inside `target`.
     fn aliases(&self, target: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let Some((ex, rem)) = split_existing(target) else {
             return (normal(target).into_iter().collect(), Vec::new());
         };
-        self.aliases_with(&ex, &rem, |p| file_id(p).map(|id| id.dev))
+        self.aliases_for(&ex, &rem)
     }
 
-    fn aliases_with(&self, ex: &Path, rem: &Path, dev_of: impl Fn(&Path) -> Option<u64>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    fn aliases_for(&self, ex: &Path, rem: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        const MAX_BACKING_DEPTH: usize = 8;
+        const MAX_ALIASES: usize = 4096;
         let initial = join_rel(ex, rem);
         let mut exact = vec![initial.clone()];
         let mut subtrees = Vec::new();
         let mut seen_exact: HashSet<PathBuf> = HashSet::from([initial.clone()]);
         let mut seen_sub: HashSet<PathBuf> = HashSet::new();
         let mut seen_fs: HashSet<(u64, PathBuf, bool)> = HashSet::new();
-        // `(path, dev, is_subtree)`
-        let mut queue: VecDeque<(PathBuf, Option<u64>, bool)> = VecDeque::from([(initial, dev_of(ex), false)]);
-        while let Some((cur_full, cur_dev, is_sub)) = queue.pop_front() {
-            let mut push = |alias: PathBuf, dev: Option<u64>, sub: bool| {
+        let mut queue: VecDeque<(PathBuf, bool, Vec<usize>)> = VecDeque::from([(initial, false, Vec::new())]);
+        while let Some((cur_full, is_sub, used_backing)) = queue.pop_front() {
+            let cur_m0_idx = self.active_mount_idx(&cur_full);
+            let mut push = |alias: PathBuf, sub: bool, used: Vec<usize>| {
+                if seen_exact.len() + seen_sub.len() >= MAX_ALIASES {
+                    return;
+                }
                 let inserted = if sub {
                     seen_sub.insert(alias.clone()) && !seen_exact.contains(&alias)
                 } else {
@@ -494,38 +500,78 @@ impl MountTable {
                     } else {
                         exact.push(alias.clone());
                     }
-                    queue.push_back((alias, dev, sub));
+                    queue.push_back((alias, sub, used));
                 }
             };
-            // Always check backing-directory mounts (`overlay`, `fuse.bindfs`)
-            // against every discovered alias path.
-            for m in &self.entries {
-                for b in &m.backing {
-                    if let Ok(sub) = cur_full.strip_prefix(b) {
-                        push(join_rel(&m.mount_point, sub), Some(m.dev), is_sub);
-                    } else if *b != cur_full && b.starts_with(&cur_full) {
-                        push(m.mount_point.clone(), Some(m.dev), true);
+            if used_backing.len() < MAX_BACKING_DEPTH {
+                for (m_idx, m) in self.entries.iter().enumerate() {
+                    if m.backing.is_empty() || used_backing.contains(&m_idx) || cur_m0_idx == Some(m_idx) {
+                        continue;
+                    }
+                    let m_root_rel = m.root.strip_prefix("/").unwrap_or(&m.root);
+                    for b in &m.backing {
+                        let eff_b = join_rel(b, m_root_rel);
+                        if let Ok(sub) = cur_full.strip_prefix(&eff_b) {
+                            if !m.crosses_mounts && cur_m0_idx != self.active_mount_idx(b) {
+                                continue;
+                            }
+                            let alias = join_rel(&m.mount_point, sub);
+                            if self.active_mount_idx(&alias) == Some(m_idx) {
+                                let mut next_used = used_backing.clone();
+                                next_used.push(m_idx);
+                                push(alias, is_sub, next_used);
+                            }
+                        } else if eff_b != cur_full && eff_b.starts_with(&cur_full) {
+                            let alias = m.mount_point.clone();
+                            if self.active_mount_idx(&alias) == Some(m_idx) {
+                                let mut next_used = used_backing.clone();
+                                next_used.push(m_idx);
+                                push(alias, true, next_used);
+                            }
+                        }
                     }
                 }
             }
-            let Some(m0) = self.active_mount(&cur_full, cur_dev) else { continue };
+            let Some(m0_idx) = cur_m0_idx else { continue };
+            let m0 = &self.entries[m0_idx];
             let Ok(rel_full) = cur_full.strip_prefix(&m0.mount_point) else { continue };
             let fs_path = join_rel(&m0.root, rel_full);
             if seen_fs.insert((m0.dev, fs_path.clone(), is_sub)) {
-                for m in &self.entries {
+                for (m_idx, m) in self.entries.iter().enumerate() {
                     if m.dev != m0.dev {
                         continue;
                     }
                     if let Ok(sub) = fs_path.strip_prefix(&m.root) {
-                        push(join_rel(&m.mount_point, sub), Some(m.dev), is_sub);
+                        let alias = join_rel(&m.mount_point, sub);
+                        if self.active_mount_idx(&alias) == Some(m_idx) {
+                            push(alias, is_sub, used_backing.clone());
+                        }
                     } else if m.root != fs_path && m.root.starts_with(&fs_path) {
-                        // A bind mount of a subdirectory or file inside `target`.
-                        push(m.mount_point.clone(), Some(m.dev), true);
+                        let alias = m.mount_point.clone();
+                        if self.active_mount_idx(&alias) == Some(m_idx) {
+                            push(alias, true, used_backing.clone());
+                        }
                     }
                 }
-                for b in &m0.backing {
-                    let back = join_rel(b, rel_full);
-                    push(back.clone(), dev_of(&back), is_sub);
+                if used_backing.len() < MAX_BACKING_DEPTH && !used_backing.contains(&m0_idx) {
+                    let fs_rel = fs_path.strip_prefix("/").unwrap_or(&fs_path);
+                    for b in &m0.backing {
+                        let b_idx = self.active_mount_idx(b);
+                        if b_idx == Some(m0_idx) {
+                            continue;
+                        }
+                        let back = join_rel(b, fs_rel);
+                        let back_idx = self.active_mount_idx(&back);
+                        if back_idx == Some(m0_idx) {
+                            continue;
+                        }
+                        if !m0.crosses_mounts && back_idx != b_idx {
+                            continue;
+                        }
+                        let mut next_used = used_backing.clone();
+                        next_used.push(m0_idx);
+                        push(back, is_sub, next_used);
+                    }
                 }
             }
         }
@@ -536,6 +582,52 @@ impl MountTable {
         let (mut exact, subtrees) = self.aliases(target);
         exact.extend(subtrees);
         exact
+    }
+
+    /// Expand `src` to all of its own aliases plus the backing roots of any active overlay/FUSE mounts
+    /// mounted strictly underneath a directory alias (bounded BFS), so hard-link walks inspect backing layers.
+    fn hardlink_walk_roots(&self, src: &Path) -> Vec<PathBuf> {
+        const MAX_BACKING_DEPTH: usize = 8;
+        const MAX_ROOTS: usize = 4096;
+        let mut out = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+        for a in self.all_aliases(src) {
+            if seen.insert(a.clone()) {
+                out.push(a.clone());
+                queue.push_back((a, 0));
+            }
+        }
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= MAX_BACKING_DEPTH || out.len() >= MAX_ROOTS {
+                continue;
+            }
+            for (m_idx, m) in self.entries.iter().enumerate() {
+                if m.backing.is_empty() || m.mount_point == cur || !m.mount_point.starts_with(&cur) {
+                    continue;
+                }
+                if self.active_mount_idx(&m.mount_point) != Some(m_idx) {
+                    continue;
+                }
+                let m_root_rel = m.root.strip_prefix("/").unwrap_or(&m.root);
+                for b in &m.backing {
+                    let eff_b = join_rel(b, m_root_rel);
+                    if !m.crosses_mounts && self.active_mount_idx(&eff_b) != self.active_mount_idx(b) {
+                        continue;
+                    }
+                    for a in self.all_aliases(&eff_b) {
+                        if out.len() >= MAX_ROOTS {
+                            break;
+                        }
+                        if seen.insert(a.clone()) {
+                            out.push(a.clone());
+                            queue.push_back((a, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -574,16 +666,10 @@ impl ProtectedDir {
         self.exact.iter().chain(self.subtrees.iter())
     }
 
-    /// Is `src` equal to or inside this protected directory (by path, mount
-    /// alias, subtree bind mount, or `(st_dev, st_ino)` ancestor walk)?
     fn contains_path(&self, src: &Path, src_ancestors: &HashSet<FileId>) -> bool {
         self.all_paths().any(|a| src.starts_with(a)) || self.self_id.is_some_and(|id| src_ancestors.contains(&id))
     }
 
-    /// Does `(dest, src)` hold this protected directory (by path, mount alias,
-    /// or `(st_dev, st_ino)` ancestor identity)? When `include_subtrees` is
-    /// true, holding a bind mount of a strict subdirectory/file inside this
-    /// protected directory also matches.
     fn held_by(&self, dest: &Path, src: &Path, src_id: Option<FileId>, include_subtrees: bool) -> Option<PathBuf> {
         if let Some(a) = self.exact.iter().find(|a| a.starts_with(src)) {
             return Some(a.clone());
@@ -624,35 +710,65 @@ struct HardLinkedSecrets {
 
 #[cfg(unix)]
 impl HardLinkedSecrets {
-    fn collect(veil_dirs: &[PathBuf], cred_paths: &[PathBuf]) -> HardLinkedSecrets {
+    fn collect(veil_dirs: &[PathBuf], cred_paths: &[PathBuf], mounts: &MountTable) -> HardLinkedSecrets {
         let mut veil_files = HashMap::new();
         let mut veil_hardlinked = HashMap::new();
         let vh = crate::ctx::veil_home();
-        let daemon_run = crate::daemon::paths().run;
-        for dir in veil_dirs {
-            // Walk `veil_home` and `daemon::run` (tiny directories: identity,
-            // device keys, socket/pid). Skip `daemon::store` (may hold 100k+
-            // hash-addressed blobs).
-            if *dir != vh && *dir != daemon_run {
-                continue;
+        let dp = crate::daemon::paths();
+        // Skip the bounded daemon object store (up to 500k cached objects) while protecting veil_home, daemon run (daemon.sock), and daemon state metadata.
+        let store_roots: Vec<PathBuf> = mounts
+            .all_aliases(&dp.store)
+            .into_iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
+        let is_in_store = |p: &Path| store_roots.iter().any(|s| p == s || p.starts_with(s));
+        let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for dir in veil_dirs.iter().chain([&vh, &dp.run, &dp.state]) {
+            for alias in mounts.all_aliases(dir) {
+                let Ok(real) = alias.canonicalize() else { continue };
+                if is_in_store(&real) {
+                    continue;
+                }
+                if roots.iter().any(|(_, existing)| *existing == real || real.starts_with(existing)) {
+                    continue;
+                }
+                roots.retain(|(_, existing)| !existing.starts_with(&real));
+                roots.push((dir.clone(), real));
             }
-            let Ok(real) = dir.canonicalize() else { continue };
+        }
+        let mut seen_dirs: HashSet<FileId> = HashSet::new();
+        for (label, real) in roots {
+            if let Some((did, _, _)) = symlink_file_id(&real) {
+                if !seen_dirs.insert(did) {
+                    continue;
+                }
+            }
             let mut stack = vec![(real, 0usize)];
             while let Some((d, depth)) = stack.pop() {
                 if depth > 8 {
                     continue;
                 }
+                if is_in_store(&d) {
+                    continue;
+                }
                 let Ok(rd) = std::fs::read_dir(&d) else { continue };
                 for entry in rd.flatten() {
                     let p = entry.path();
+                    if is_in_store(&p) {
+                        continue;
+                    }
                     let Ok(ft) = entry.file_type() else { continue };
                     if ft.is_dir() {
-                        stack.push((p, depth + 1));
-                    } else if ft.is_file() {
+                        if let Some((did, _, _)) = symlink_file_id(&p) {
+                            if seen_dirs.insert(did) {
+                                stack.push((p, depth + 1));
+                            }
+                        }
+                    } else if !ft.is_symlink() {
                         if let Some((id, nlink, true)) = symlink_file_id(&p) {
-                            veil_files.insert(id, dir.clone());
+                            veil_files.insert(id, label.clone());
                             if nlink > 1 {
-                                veil_hardlinked.insert(id, dir.clone());
+                                veil_hardlinked.insert(id, label.clone());
                             }
                         }
                     }
@@ -662,11 +778,13 @@ impl HardLinkedSecrets {
         let mut cred_files = HashSet::new();
         let mut cred_hardlinked = HashSet::new();
         for p in cred_paths {
-            if let Ok(c) = p.canonicalize() {
-                if let Some((id, nlink, true)) = symlink_file_id(&c) {
-                    cred_files.insert(id);
-                    if nlink > 1 {
-                        cred_hardlinked.insert(id);
+            for alias in mounts.all_aliases(p) {
+                if let Ok(c) = alias.canonicalize() {
+                    if let Some((id, nlink, true)) = symlink_file_id(&c) {
+                        cred_files.insert(id);
+                        if nlink > 1 {
+                            cred_hardlinked.insert(id);
+                        }
                     }
                 }
             }
@@ -678,23 +796,21 @@ impl HardLinkedSecrets {
         devs.contains(&dir_dev) || mounts.entries.iter().any(|m| devs.contains(&m.dev) && m.mount_point.starts_with(dir))
     }
 
-    /// If `src` (file or directory) is or holds a hard link to a file in
-    /// `veil_home()` / `daemon::run`, returns `(owning_veil_dir, linked_path)`.
-    fn find_veil_link(&self, src: &Path, mounts: &MountTable) -> Option<(PathBuf, PathBuf)> {
-        let (id, _, is_file) = symlink_file_id(src)?;
-        if is_file {
-            return self.veil_files.get(&id).map(|v| (v.clone(), src.to_path_buf()));
+    fn walk_hardlinked(
+        &self,
+        src: &Path,
+        root_id: FileId,
+        mounts: &MountTable,
+        devs: &HashSet<u64>,
+        visited: &mut HashSet<FileId>,
+        mut on_link: impl FnMut(FileId, PathBuf) -> bool,
+    ) {
+        if !visited.insert(root_id) || !self.device_reachable_under(src, root_id.dev, mounts, devs) {
+            return;
         }
-        if self.veil_hardlinked.is_empty() {
-            return None;
-        }
-        let devs: HashSet<u64> = self.veil_hardlinked.keys().map(|k| k.dev).collect();
-        if !self.device_reachable_under(src, id.dev, mounts, &devs) {
-            return None;
-        }
-        let mut stack = vec![(src.to_path_buf(), id.dev)];
+        let mut stack = vec![(src.to_path_buf(), root_id.dev)];
         while let Some((d, dev)) = stack.pop() {
-            if !self.device_reachable_under(&d, dev, mounts, &devs) {
+            if !self.device_reachable_under(&d, dev, mounts, devs) {
                 continue;
             }
             let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -704,79 +820,124 @@ impl HardLinkedSecrets {
                 if ft.is_symlink() {
                     continue;
                 }
-                if ft.is_file() {
-                    if let Some((fid, nlink, true)) = symlink_file_id(&p) {
-                        if nlink > 1 {
-                            if let Some(v) = self.veil_hardlinked.get(&fid) {
-                                return Some((v.clone(), p));
-                            }
+                if ft.is_dir() {
+                    if let Some((did, _, _)) = symlink_file_id(&p) {
+                        if visited.insert(did) {
+                            stack.push((p, did.dev));
                         }
                     }
-                } else if ft.is_dir() {
-                    if let Some((did, _, _)) = symlink_file_id(&p) {
-                        stack.push((p, did.dev));
+                } else if let Some((fid, nlink, true)) = symlink_file_id(&p) {
+                    if nlink > 1 && on_link(fid, p) {
+                        return;
                     }
                 }
+            }
+        }
+    }
+
+    fn find_veil_link(&self, src: &Path, mounts: &MountTable) -> Option<(PathBuf, PathBuf)> {
+        if self.veil_files.is_empty() {
+            return None;
+        }
+        if self.veil_hardlinked.is_empty() {
+            if let Some((_, _, true)) = symlink_file_id(src) {
+                for alias in mounts.all_aliases(src) {
+                    if let Some((id, _, true)) = symlink_file_id(&alias) {
+                        if let Some(v) = self.veil_files.get(&id) {
+                            return Some((v.clone(), alias));
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let devs: HashSet<u64> = self.veil_hardlinked.keys().map(|k| k.dev).collect();
+        let mut visited: HashSet<FileId> = HashSet::new();
+        for alias in mounts.hardlink_walk_roots(src) {
+            let Some((id, _, is_file)) = symlink_file_id(&alias) else { continue };
+            if is_file {
+                if let Some(v) = self.veil_files.get(&id) {
+                    return Some((v.clone(), alias));
+                }
+                continue;
+            }
+            let mut found = None;
+            self.walk_hardlinked(&alias, id, mounts, &devs, &mut visited, |fid, p| {
+                if let Some(v) = self.veil_hardlinked.get(&fid) {
+                    found = Some((v.clone(), p));
+                    return true;
+                }
+                false
+            });
+            if found.is_some() {
+                return found;
             }
         }
         None
     }
 
-    /// Every path under `dest` (shown from `src`) that is a hard link to a
-    /// masked credential file.
-    fn find_cred_links(&self, dest: &Path, src: &Path, mounts: &MountTable) -> Vec<PathBuf> {
+    /// Return host paths of hard-linked credential files reachable under `src` (including backing mount layers and submounts; callers expand mount aliases via `aliases(&host, true)` so sibling bind mounts are masked too).
+    fn find_cred_link_hosts(&self, src: &Path, mounts: &MountTable) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        let Some((id, _, is_file)) = symlink_file_id(src) else { return out };
-        if is_file {
-            if self.cred_files.contains(&id) {
-                out.push(dest.to_path_buf());
-            }
+        if self.cred_files.is_empty() {
             return out;
         }
         if self.cred_hardlinked.is_empty() {
+            if let Some((_, _, true)) = symlink_file_id(src) {
+                for alias in mounts.all_aliases(src) {
+                    if let Some((id, _, true)) = symlink_file_id(&alias) {
+                        if self.cred_files.contains(&id) {
+                            out.push(alias);
+                        }
+                    }
+                }
+            }
             return out;
         }
         let devs: HashSet<u64> = self.cred_hardlinked.iter().map(|k| k.dev).collect();
-        if !self.device_reachable_under(src, id.dev, mounts, &devs) {
-            return out;
-        }
-        let mut stack = vec![(src.to_path_buf(), id.dev)];
-        while let Some((d, dev)) = stack.pop() {
-            if !self.device_reachable_under(&d, dev, mounts, &devs) {
+        let mut visited: HashSet<FileId> = HashSet::new();
+        for alias in mounts.hardlink_walk_roots(src) {
+            let Some((id, _, is_file)) = symlink_file_id(&alias) else { continue };
+            if is_file {
+                if self.cred_files.contains(&id) {
+                    out.push(alias);
+                }
                 continue;
             }
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for entry in rd.flatten() {
-                let p = entry.path();
-                let Ok(ft) = entry.file_type() else { continue };
-                if ft.is_symlink() {
-                    continue;
+            self.walk_hardlinked(&alias, id, mounts, &devs, &mut visited, |fid, p| {
+                if self.cred_hardlinked.contains(&fid) {
+                    out.push(p);
                 }
-                if ft.is_file() {
-                    if let Some((fid, nlink, true)) = symlink_file_id(&p) {
-                        if nlink > 1 && self.cred_hardlinked.contains(&fid) {
-                            if let Ok(rel) = p.strip_prefix(src) {
-                                out.push(join_rel(dest, rel));
-                            }
-                        }
-                    }
-                } else if ft.is_dir() {
-                    if let Some((did, _, _)) = symlink_file_id(&p) {
-                        stack.push((p, did.dev));
-                    }
-                }
-            }
+                false
+            });
         }
         out
     }
 }
 
-/// One `--seed SRC:DEST`, checked: `SRC` an existing directory of its own,
-/// never the whole machine, the home or anything holding it, the Veil home
-/// or the project (inside or holding them, by path, file identity, mount
-/// alias, or hard link); `DEST` an absolute path without `..`, never `/` and
-/// never where the sandbox appears.
+#[cfg(test)]
 fn seed(spec: &str, root: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    #[cfg(unix)]
+    {
+        let mounts = MountTable::load()?;
+        let private_dirs = crate::ctx::veil_private_dirs();
+        let hardlinks = HardLinkedSecrets::collect(&private_dirs, &[], &mounts);
+        seed_with(spec, root, home, &mounts, &private_dirs, &hardlinks)
+    }
+    #[cfg(not(unix))]
+    {
+        seed_with(spec, root, home)
+    }
+}
+
+fn seed_with(
+    spec: &str,
+    root: &Path,
+    home: Option<&Path>,
+    #[cfg(unix)] mounts: &MountTable,
+    #[cfg(unix)] private_dirs: &[PathBuf],
+    #[cfg(unix)] hardlinks: &HardLinkedSecrets,
+) -> Result<(PathBuf, PathBuf)> {
     let shown = safe(spec);
     let (src, dest) = match spec.split(':').collect::<Vec<_>>()[..] {
         [s, d] if !s.is_empty() && !d.is_empty() => (Path::new(s), Path::new(d)),
@@ -795,27 +956,24 @@ fn seed(spec: &str, root: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBu
     }
     #[cfg(unix)]
     {
-        let mounts = MountTable::load()?;
         let src_id = file_id(&src);
         let src_ancestors = ancestor_ids(&src);
         if let Some(h) = home {
-            let ph = ProtectedDir::new(h, &mounts);
+            let ph = ProtectedDir::new(h, mounts);
             if ph.held_by(&src, &src, src_id, false).is_some() {
                 bail!("--seed {shown}: SRC is your home, or holds it (keys, other projects); seed a directory of its own");
             }
         }
-        let private_dirs = crate::ctx::veil_private_dirs();
-        for vh in &private_dirs {
-            let pv = ProtectedDir::new(vh, &mounts);
+        for vh in private_dirs {
+            let pv = ProtectedDir::new(vh, mounts);
             if pv.contains_path(&src, &src_ancestors) || pv.held_by(&src, &src, src_id, true).is_some() {
                 bail!("--seed {shown}: SRC is the Veil home or the Veil daemon's folder, inside one, or holds one");
             }
         }
-        let hardlinks = HardLinkedSecrets::collect(&private_dirs, &[]);
-        if hardlinks.find_veil_link(&src, &mounts).is_some() {
+        if hardlinks.find_veil_link(&src, mounts).is_some() {
             bail!("--seed {shown}: SRC holds a hard link to a file in the Veil home or the Veil daemon's folder");
         }
-        let pr = ProtectedDir::new(root, &mounts);
+        let pr = ProtectedDir::new(root, mounts);
         if pr.contains_path(&src, &src_ancestors) || pr.held_by(&src, &src, src_id, true).is_some() {
             bail!("--seed {shown}: SRC is the project, inside it, or holds it; the sandbox already shows the project's files");
         }
@@ -842,7 +1000,6 @@ fn seed(spec: &str, root: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBu
     if dest.starts_with(root) || root.starts_with(&dest) {
         bail!("--seed {shown}: DEST is where the sandbox shows the project, inside it, or holds it");
     }
-    // Nothing can be made there (BUG-1364).
     if let Some(ro) = READ_ONLY.iter().chain(&["/proc", "/dev"]).find(|r| dest.starts_with(r)) {
         bail!(
             "--seed {shown}: DEST is inside {ro}, which the sandbox shows read-only (or as the system's): give a place such as /tmp/NAME, /srv/NAME or ~/NAME"
@@ -850,8 +1007,6 @@ fn seed(spec: &str, root: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBu
     }
     Ok((src, dest))
 }
-
-// ---- limits ----------------------------------------------------------------
 
 /// One limit: its value, and how the user wrote it (for messages).
 #[derive(Clone, Debug)]
@@ -872,7 +1027,6 @@ struct Limits {
 }
 
 impl Limits {
-    /// The flags, else the configuration.
     fn new(a: &ConfineArgs, cfg: &BTreeMap<String, String>) -> Result<Limits> {
         let pick = |flag: &Option<String>, key: &str| flag.clone().or_else(|| cfg.get(key).cloned());
         fn parsed<T>(v: Option<String>, what: &str, f: fn(&str) -> Option<T>) -> Result<Option<Limit<T>>> {
@@ -904,13 +1058,11 @@ impl Limits {
         self.memory.is_some() || self.cpus.is_some() || self.cpu_time.is_some() || self.pids.is_some() || self.timeout.is_some()
     }
 
-    /// Limits only the kernel, through a cgroup, enforces hard.
     fn wants_cgroup(&self) -> bool {
         self.memory.is_some() || self.cpus.is_some() || self.pids.is_some()
     }
 }
 
-/// `4G`, `512M`, `64KiB`, `1048576`: bytes (1024-based units).
 fn parse_size(s: &str) -> Option<u64> {
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (n, unit) = s.split_at(digits);
@@ -929,7 +1081,6 @@ fn parse_size(s: &str) -> Option<u64> {
     (v > 0).then_some(v)
 }
 
-/// `90s`, `30m`, `2h`, `500ms`, `45` (seconds).
 fn parse_duration(s: &str) -> Option<Duration> {
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (n, unit) = s.split_at(digits);
@@ -963,8 +1114,6 @@ fn show_size(n: u64) -> String {
     }
 }
 
-// ---- preparing a confined run ----------------------------------------------
-
 /// How the kernel-enforced limits are applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Backend {
@@ -997,10 +1146,6 @@ pub struct Confine {
 /// Whether this build confines `vl ws exec` at all.
 pub const BUILT: bool = cfg!(target_os = "linux");
 
-/// What a `vl ws exec` is told where confinement isn't built (every system
-/// but Linux, `BUILT`): a confinement flag or a limit is refused; else the
-/// run is unconfined, and says so as `--unconfined` does (BUG-2455: on macOS
-/// it ran unconfined without a word).
 fn unbuilt(a: &ConfineArgs) -> Result<&'static str> {
     let asked = !a.allow.is_empty() || a.no_network || a.private_ports || !a.seed.is_empty() || Limits::new(a, &BTreeMap::new())?.any();
     if asked {
@@ -1042,7 +1187,24 @@ impl Confine {
         }
         allow.extend(cfg.allow.into_iter().map(|p| (p, true)));
         allow.extend(default_allow(home.as_deref()));
-        let seeds = a.seed.iter().map(|s| seed(s, &root, home.as_deref())).collect::<Result<Vec<_>>>()?;
+        let seeds = if a.seed.is_empty() {
+            Vec::new()
+        } else {
+            #[cfg(unix)]
+            {
+                let mounts = MountTable::load()?;
+                let private_dirs = crate::ctx::veil_private_dirs();
+                let hardlinks = HardLinkedSecrets::collect(&private_dirs, &[], &mounts);
+                a.seed
+                    .iter()
+                    .map(|s| seed_with(s, &root, home.as_deref(), &mounts, &private_dirs, &hardlinks))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            #[cfg(not(unix))]
+            {
+                a.seed.iter().map(|s| seed_with(s, &root, home.as_deref())).collect::<Result<Vec<_>>>()?
+            }
+        };
         for (i, (_, d)) in seeds.iter().enumerate() {
             if let Some((_, e)) = seeds[..i].iter().find(|(_, e)| d.starts_with(e) || e.starts_with(d)) {
                 bail!("--seed: {} and {} overlap; give each seed a place of its own", d.display(), e.display());
@@ -1050,9 +1212,6 @@ impl Confine {
         }
         let home = home.unwrap_or_else(|| PathBuf::from("/tmp/home"));
         let bwrap = find_program("bwrap", Some(&root)).ok_or_else(|| anyhow!("confinement needs bubblewrap, which is not installed: {INSTALL}, {OPT_OUT}"))?;
-        // Looked for before anything is touched: without it the run would
-        // either have no network or share the host's loopback, and neither
-        // is what was asked.
         let pasta = match a.private_ports {
             true => Some(find_program("pasta", Some(&root)).ok_or_else(|| anyhow!(INSTALL_PASTA))?),
             false => None,
@@ -1091,8 +1250,6 @@ impl Confine {
         }
     }
 
-    /// The whole command line for running `command` with `sandbox` at the
-    /// project's path: `(program, args)`.
     fn argv(&self, mounts: Vec<OsString>, sandbox: &Path, command: &[String], unit: &str) -> (PathBuf, Vec<OsString>) {
         let dir = self.start_dir(sandbox);
         let mut args: Vec<OsString> = Vec::new();
@@ -1115,7 +1272,6 @@ impl Confine {
                     prop(format!("CPUQuota={}%", (c.value * 100.0).round().max(1.0) as u64));
                 }
                 if let Some(p) = &self.limits.pids {
-                    // `bwrap` itself is two of the scope's tasks.
                     prop(format!("TasksMax={}", p.value + 2));
                 }
                 args.push("--".into());
@@ -1183,9 +1339,6 @@ impl Confine {
     }
 }
 
-/// A suggestion of narrower `--allow`s for allowed folder `dest` (resolved:
-/// `src`) that holds Veil's private folders (by path or mount alias): up to
-/// three of its other entries.
 fn narrower(dest: &Path, src: &Path, private_aliases: &[PathBuf]) -> String {
     let blocked: Vec<OsString> = private_aliases
         .iter()
@@ -1207,22 +1360,16 @@ fn narrower(dest: &Path, src: &Path, private_aliases: &[PathBuf]) -> String {
     }
 }
 
-/// The default allow-list under `home`, as `(path, explicit)`. None
-/// without a usable `HOME`: the stand-in `/tmp/home` is anyone's to create.
 fn default_allow(home: Option<&Path>) -> Vec<(PathBuf, bool)> {
     home.map(|h| DEFAULT_ALLOW.iter().map(|d| (h.join(d), false)).collect()).unwrap_or_default()
 }
 
-/// `$HOME`, when it is a usable absolute path.
 fn home_dir() -> Option<PathBuf> {
     let h = PathBuf::from(std::env::var_os("HOME")?);
     let h = normal(&h)?;
     (h != Path::new("/")).then_some(h)
 }
 
-/// `name` in `$PATH`: absolute entries only, and never inside the project
-/// at `root` (a repository cannot supply its own `bwrap`, as for hooks and
-/// drivers).
 fn find_program(name: &str, root: Option<&Path>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let inside = |p: &Path| {
@@ -1315,16 +1462,10 @@ pub fn layers_dir(workspace_id: Option<&str>) -> String {
     }
 }
 
-/// The longest any step of setting up a confined run may take (a `bwrap`
-/// probe, copying an allowed file): a hung filesystem must not hang `vl`
-/// while it holds the workspace's lock.
 const SETUP_WAIT: Duration = Duration::from_secs(30);
 
-/// Copies of allowed files are made under this prefix, then renamed.
 const COPY_PREFIX: &str = ".copy-";
 
-/// The name of the layer of the allowed path `dest` in a layers directory:
-/// its last component, readable, and a hash of the whole path.
 fn layer_name(dest: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let last = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1341,19 +1482,11 @@ fn layer_name(dest: &Path) -> String {
     format!("{name}-{}", &hash.to_hex()[..16])
 }
 
-/// The mode of a copy of `src`: `0700` if it is executable, else `0600`.
 fn copy_mode(src: &std::fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     if src.permissions().mode() & 0o100 != 0 { 0o700 } else { 0o600 }
 }
 
-/// A private copy of the real file `src` at `at` (mode [`copy_mode`],
-/// applied again at every run): kept if `keep` and it is already a regular
-/// file, else made afresh. Never written through a link: whatever is at
-/// `at` is removed first, and the copy is created exclusively, then renamed
-/// into place. Only a regular file is copied: it is opened without
-/// blocking (a FIFO swapped in is never waited on) and checked; the copy
-/// gives up after [`SETUP_WAIT`].
 fn file_copy(src: &Path, at: &Path, keep: bool) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if keep && std::fs::symlink_metadata(at).is_ok_and(|m| m.is_file()) {
@@ -1388,8 +1521,6 @@ fn file_copy(src: &Path, at: &Path, keep: bool) -> Result<()> {
 }
 
 impl Mounts {
-    /// The `bwrap` arguments, with writes to the allow-list going to
-    /// `layers` (whose directories and copies this makes).
     fn args(&self, layers: &Layers<'_>) -> Result<Vec<OsString>> {
         let mut a = self.head.clone();
         for al in &self.allowed {
@@ -1418,11 +1549,6 @@ impl Mounts {
                 for d in [&at, &upper, &work] {
                     veil_core::vfs::private_dir(d).with_context(|| format!("creating {}", d.display()))?;
                 }
-                // Whatever an earlier run left at a masked path (a folder,
-                // a link, a FIFO where the real file has appeared since)
-                // goes: the mask then lies on the real entry, whatever its
-                // shape, and always mounts (BUG-1030). Links are removed,
-                // never followed.
                 for h in self.hidden.iter().filter(|h| h.parent() == Some(al.dest.as_path())) {
                     if let Some(name) = h.file_name() {
                         let entry = upper.join(name);
@@ -1432,11 +1558,6 @@ impl Mounts {
                 a.extend(["--overlay-src".into(), src, "--overlay".into(), upper.into_os_string(), work.into_os_string(), dest]);
             }
         }
-        // Seeds: the source is the lower layer of an overlay whose upper
-        // layer is a tmpfs of this run's own mount namespace, so the source
-        // is never written, no other run sees the layer, and nothing of it
-        // outlives the run (whatever kills it). Mounted before the masks,
-        // which cover what they show too.
         for (src, dest) in &self.seeds {
             a.extend(["--overlay-src".into(), src.as_os_str().to_owned(), "--tmp-overlay".into(), dest.as_os_str().to_owned()]);
         }
@@ -1444,22 +1565,11 @@ impl Mounts {
         Ok(a)
     }
 
-    /// Does any allowed path take writes?
     fn any_layer(&self) -> bool {
         self.allowed.iter().any(|a| a.layer)
     }
 }
 
-/// The namespaces and every mount but the sandbox's. `allow`: `(path,
-/// explicit)`; a missing default is skipped, a missing explicit entry is an
-/// error. `root`: the project's canonical path, where the sandbox appears.
-///
-/// The Veil home, the real project (its `.veil`: the store and the other
-/// workspaces' sandboxes) and cargo's credentials stay hidden whatever the
-/// allow-list holds: under their own names, and under every other name an
-/// allowed link gives them (an allowed `~/src` that links to the disk
-/// holding the project). An allowed path inside the Veil home or the
-/// project is refused.
 fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds: &[(PathBuf, PathBuf)], no_network: bool) -> Result<Mounts> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |items: &[&std::ffi::OsStr]| a.extend(items.iter().map(|s| s.to_os_string()));
@@ -1478,7 +1588,6 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
     if no_network {
         push(&["--unshare-net".as_ref()]);
     }
-    // The computer's tools, read-only.
     for d in READ_ONLY {
         match std::fs::symlink_metadata(d) {
             Ok(m) if m.file_type().is_symlink() => {
@@ -1493,20 +1602,23 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
     for f in [["--proc", "/proc"], ["--dev", "/dev"], ["--tmpfs", "/tmp"], ["--tmpfs", "/var/tmp"], ["--dir", "/run"]] {
         push(&[f[0].as_ref(), f[1].as_ref()]);
     }
-    // DNS: `/etc/resolv.conf` often points into `/run`.
     if let Ok(t) = std::fs::read_link("/etc/resolv.conf") {
         let t = Path::new("/etc").join(t);
-        if let Some(dir) = t.canonicalize().ok().and_then(|t| t.parent().map(Path::to_path_buf)) {
-            if dir.starts_with("/run/") {
-                push(&["--ro-bind".as_ref(), dir.as_os_str(), dir.as_os_str()]);
+        if let Ok(real) = t.canonicalize() {
+            if let Some(dir) = real.parent() {
+                if dir.starts_with("/run") {
+                    if dir == Path::new("/run") || dir.starts_with("/run/user") || dir.starts_with("/run/veil") {
+                        if real.is_file() {
+                            push(&["--ro-bind".as_ref(), real.as_os_str(), real.as_os_str()]);
+                        }
+                    } else {
+                        push(&["--ro-bind".as_ref(), dir.as_os_str(), dir.as_os_str()]);
+                    }
+                }
             }
         }
     }
     push(&["--tmpfs".as_ref(), home.as_os_str()]);
-    // Veil's own state (the Veil home, the daemon's folders: one list,
-    // `ctx::veil_private_dirs`), checked by name, symlink, file identity
-    // `(st_dev, st_ino)`, mount-table aliases (`/proc/self/mountinfo` on
-    // Linux), and hard links (BUG-1516, BUG-1519).
     let vh = crate::ctx::veil_home();
     let veil_dirs = crate::ctx::veil_private_dirs();
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).filter(|c| c.is_absolute());
@@ -1525,16 +1637,13 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
     #[cfg(unix)]
     let protected_root: Option<ProtectedDir> = root.map(|r| ProtectedDir::new(r, &mounts));
     #[cfg(unix)]
-    let hardlinks = HardLinkedSecrets::collect(&veil_dirs, &cred_paths);
+    let hardlinks = HardLinkedSecrets::collect(&veil_dirs, &cred_paths, &mounts);
 
     let named: Vec<(PathBuf, Option<PathBuf>)> =
         veil_dirs.iter().map(|v| (v.clone(), v.canonicalize().ok().filter(|r| r != Path::new("/")))).collect();
     let private: Vec<(PathBuf, PathBuf)> = named.iter().filter_map(|(v, r)| Some((v.clone(), r.clone().filter(|r| r.is_dir())?))).collect();
-    // `(dest, src)`: where each allowed path appears, and what it shows.
     let mut bound: Vec<(PathBuf, PathBuf)> = Vec::new();
     'allow: for (p, explicit) in allow {
-        // Where it appears: the path as given (a symlinked `~/.local/bin`
-        // stays where `PATH` names it), else resolved (`..`).
         let dest = match normal(p).or_else(|| p.canonicalize().ok()) {
             Some(d) if d != Path::new("/") => d,
             Some(_) if *explicit => bail!("--allow {}: that is the whole machine", safe(&p.to_string_lossy())),
@@ -1565,11 +1674,6 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
                     false => continue 'allow,
                 }
             }
-            // A folder that holds one of Veil's own, as named, resolved, by
-            // file identity `(st_dev, st_ino)`, or via a mount-table alias, is
-            // never shown (BUG-1516, BUG-1519): a mask covers a folder as it is
-            // at the start, and one removed and made again during the run (the
-            // daemon's, in a cleared `~/.cache`) would show through.
             for (v, pv) in &protected_veil {
                 if pv.held_by(&dest, &src, src_id, true).is_none() {
                     continue;
@@ -1635,10 +1739,6 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
         }
         bound.push((dest, src));
     }
-    // Every name under which the sandbox shows `real` (canonical) or any of
-    // its mount aliases: through the allow-list, through every seed, and
-    // through `READ_ONLY`. The masks below apply to every way a host path
-    // enters the sandbox (BUG-1363, BUG-1519).
     let shown: Vec<(PathBuf, PathBuf)> = bound.iter().cloned().chain(seeds.iter().map(|(src, dest)| (dest.clone(), src.clone()))).collect();
     let aliases = |real: &Path, expect_file: bool| -> Vec<PathBuf> {
         #[cfg(unix)]
@@ -1665,13 +1765,7 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
         out
     };
     let mut masks: Vec<(&str, PathBuf)> = Vec::new();
-    // Credential files, as named and wherever an allowed path, seed, bind
-    // mount, or hard link shows them.
     for p in &cred_paths {
-        // A link (a dotfiles manager's) is never bound over: `bwrap` would
-        // follow it to where the sandbox shows nothing and fail (BUG-1369).
-        // Its target is masked wherever the sandbox shows it (below); where
-        // it does not, the link leads nowhere inside.
         let linked = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
         if !linked && bound.iter().any(|(d, _)| p.starts_with(d)) {
             masks.push(("/dev/null", p.clone()));
@@ -1682,10 +1776,13 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
     }
     #[cfg(unix)]
     for (dest, src) in &shown {
-        masks.extend(hardlinks.find_cred_links(dest, src, &mounts).into_iter().map(|a| ("/dev/null", a)));
+        for host in hardlinks.find_cred_link_hosts(src, &mounts) {
+            if let Ok(rel) = host.strip_prefix(src) {
+                masks.push(("/dev/null", join_rel(dest, rel)));
+            }
+            masks.extend(aliases(&host, true).into_iter().map(|a| ("/dev/null", a)));
+        }
     }
-    // The Veil identity and keys, the daemon's store and socket, and the
-    // real project.
     for (vh, v) in &private {
         masks.extend(normal(vh).into_iter().chain([v.clone()]).chain(aliases(v, false)).map(|v| ("", v)));
     }
@@ -1723,8 +1820,6 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
     Ok(Mounts { head: a, allowed, masks: hide, hidden: done, seeds: seeds.to_vec() })
 }
 
-/// Run the confinement once with `true`: a missing or unusable `bwrap`
-/// fails here, before the sandbox is touched.
 fn probe(bwrap: &Path, base: &[OsString]) -> Result<()> {
     match try_true(bwrap, base) {
         Ok(Ok(())) => Ok(()),
@@ -1739,8 +1834,6 @@ fn probe(bwrap: &Path, base: &[OsString]) -> Result<()> {
     }
 }
 
-/// `bwrap ARGS -- true`: `Err` if it cannot be run, `Ok(Err(first line of
-/// its error))` if it fails or outlives [`SETUP_WAIT`] (then it is killed).
 fn try_true(bwrap: &Path, args: &[OsString]) -> std::io::Result<std::result::Result<(), String>> {
     use std::process::Stdio;
     let mut child = std::process::Command::new(bwrap)
@@ -1767,17 +1860,9 @@ fn try_true(bwrap: &Path, args: &[OsString]) -> std::io::Result<std::result::Res
     Ok(Err(err.lines().find(|l| !l.trim().is_empty()).unwrap_or("it failed without a message").trim().to_string()))
 }
 
-/// What a read-only allow-list breaks, for the warning when overlayfs does
-/// not work.
 const READ_ONLY_BREAKS: &str = "cargo cannot download crates, and coding agents cannot save their settings or sessions";
 
 impl Confine {
-    /// The mounts of a run: writes to the allow-list are kept in the
-    /// layers directory `state` (a persistent sandbox's [`layers_dir`]; the
-    /// caller holds its lock), or thrown away after the run (`None`), with
-    /// the throwaway directory of file copies. Where the layers cannot be
-    /// mounted, the allow-list is read-only, and `vl` says why and what
-    /// that breaks.
     fn layered(&self, state: Option<&Path>) -> Result<(Vec<OsString>, Option<crate::sandbox::Sandbox>)> {
         let read_only = || self.mounts.args(&Layers::ReadOnly);
         if !self.mounts.any_layer() {
@@ -1788,7 +1873,6 @@ impl Confine {
             Some(dir) => veil_core::vfs::private_dir(dir)
                 .with_context(|| format!("creating {}", dir.display()))
                 .and_then(|()| {
-                    // Copies a timed-out copy left behind.
                     for e in std::fs::read_dir(dir)?.flatten() {
                         if e.file_name().to_string_lossy().starts_with(COPY_PREFIX) {
                             let _ = veil_core::vfs::remove_tree(&e.path());
@@ -1807,7 +1891,6 @@ impl Confine {
         let why = match layered {
             Ok(args) => match try_true(&self.bwrap, &args) {
                 Ok(Ok(())) => return Ok((args, copies)),
-                // Say which: overlayfs itself, or these layers.
                 Ok(Err(e)) if !self.overlay_works() => format!("overlayfs does not work here: {e}"),
                 Ok(Err(e)) => match state {
                     Some(dir) => format!("the workspace's layers could not be mounted: {e}; deleting {} starts them over", dir.display()),
@@ -1824,21 +1907,16 @@ impl Confine {
         Ok((read_only()?, None))
     }
 
-    /// Does an overlay of a folder every machine has mount here?
     fn overlay_works(&self) -> bool {
         overlay_probe(&self.bwrap, self.mounts.head.clone()).is_ok_and(|r| r.is_ok())
     }
 }
 
-/// `bwrap` with `head` and a throwaway overlay of `/usr`: does overlayfs
-/// work here at all?
 fn overlay_probe(bwrap: &Path, mut head: Vec<OsString>) -> std::io::Result<std::result::Result<(), String>> {
     head.extend(["--overlay-src", "/usr", "--tmp-overlay", "/usr"].map(OsString::from));
     try_true(bwrap, &head)
 }
 
-/// The mechanism for `limits` (`VEIL_EXEC_LIMITS_BACKEND=systemd|poll`
-/// forces one, for tests).
 fn backend(limits: &Limits, root: &Path) -> Result<Backend> {
     let forced = std::env::var("VEIL_EXEC_LIMITS_BACKEND").ok();
     match forced.as_deref() {
@@ -1856,12 +1934,8 @@ fn backend(limits: &Limits, root: &Path) -> Result<Backend> {
     }
 }
 
-/// How long a `systemd-run` or `systemctl` call may take before `vl` gives
-/// up on it: a user manager that does not answer must not hang `vl`.
 const SYSTEMD_WAIT: Duration = Duration::from_secs(5);
 
-/// `cmd`'s output (stdin closed, stderr dropped), or `None` if it cannot
-/// run or outlives `limit`, when it is killed.
 fn output_within(cmd: &mut std::process::Command, limit: Duration) -> Option<std::process::Output> {
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
@@ -1879,8 +1953,6 @@ fn output_within(cmd: &mut std::process::Command, limit: Duration) -> Option<std
     }
 }
 
-/// A working systemd user manager: `systemd-run --user --scope` runs `true`
-/// in time.
 fn systemd(root: Option<&Path>) -> Option<Backend> {
     let run = find_program("systemd-run", root)?;
     let ctl = find_program("systemctl", root)?;
@@ -1897,7 +1969,6 @@ fn systemd(root: Option<&Path>) -> Option<Backend> {
     Some(Backend::Systemd { run, ctl, verbatim })
 }
 
-/// `(soft, unavailable)` limit names with `backend`.
 fn weak_limits(l: &Limits, backend: &Backend) -> (Vec<&'static str>, Vec<&'static str>) {
     let (mut soft, mut none) = (Vec::new(), Vec::new());
     if *backend == Backend::Poll {
@@ -1943,7 +2014,6 @@ pub fn doctor(root: Option<&Path>) -> Vec<(bool, String, Vec<String>)> {
                 Ok(()) => out.push((true, format!("confinement works ({}): `vl ws exec` runs confined", safe(&version)), Vec::new())),
                 Err(e) => out.push((false, "confinement does not work here".into(), vec![safe(&e.to_string()).into_owned()])),
             }
-            // Writes to the allow-list: an overlay of a folder every machine has.
             if let Ok(b) = base {
                 match overlay_probe(&bwrap, b) {
                     Ok(Ok(())) => out.push((true, "allow-list: writable, each workspace's writes kept in its own layer (overlayfs)".into(), Vec::new())),
@@ -1967,8 +2037,6 @@ pub fn doctor(root: Option<&Path>) -> Vec<(bool, String, Vec<String>)> {
     }
     out
 }
-
-// ---- running ---------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 pub use run::{run, stop_leftovers};
@@ -2034,14 +2102,10 @@ mod run {
     use super::{show_size, Backend, Confine};
     use crate::render::{dim, warn};
 
-    /// Signals `vl` forwards to a confined command.
     const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP];
-    /// How often limits are checked.
     const TICK: Duration = Duration::from_millis(100);
-    /// From SIGTERM to SIGKILL when a limit stops the sandbox.
     const GRACE: Duration = Duration::from_secs(10);
 
-    /// The write end of the pipe the signal handler writes to (-1: none).
     static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 
     extern "C" fn on_signal(sig: libc::c_int) {
@@ -2076,7 +2140,6 @@ mod run {
             let mut s = Signals { read: fds[0], write: fds[1], old: Vec::new(), child: Vec::new() };
             for sig in SIGNALS {
                 // SAFETY: plain sigaction(2) calls on zeroed structs; the
-                // handler only calls write(2).
                 unsafe {
                     let mut prev: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(sig, std::ptr::null(), &mut prev) != 0 {
@@ -2099,7 +2162,6 @@ mod run {
             Ok(s)
         }
 
-        /// The signals received since the last call.
         fn take(&self) -> Vec<libc::c_int> {
             let mut buf = [0u8; 64];
             let mut out = Vec::new();
@@ -2159,7 +2221,6 @@ mod run {
         }
     }
 
-    /// The children of `pid` (every thread's).
     fn children(pid: i32) -> Vec<i32> {
         let mut out = Vec::new();
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return out };
@@ -2171,7 +2232,6 @@ mod run {
         out
     }
 
-    /// `pid` and its descendants, with their parents.
     fn tree(pid: i32) -> Vec<(i32, i32)> {
         let mut out = vec![(pid, 0)];
         let mut i = 0;
@@ -2183,19 +2243,16 @@ mod run {
         out
     }
 
-    /// The fields of `/proc/<pid>/stat` after the command name (field 3 on).
     fn stat(pid: i32) -> Option<Vec<i64>> {
         let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let rest = &s[s.rfind(')')? + 1..];
         Some(rest.split_whitespace().skip(1).map(|f| f.parse().unwrap_or(0)).collect())
     }
 
-    /// `pid`'s parent (`stat` field 4).
     fn parent(pid: i32) -> Option<i32> {
         stat(pid)?.first().map(|p| *p as i32)
     }
 
-    /// Signal `pid` if it is still `parent`'s child.
     fn signal_checked(pid: i32, parent_pid: i32, sig: libc::c_int) {
         if let Some(p) = Pinned::open(pid) {
             if parent(pid) == Some(parent_pid) {
@@ -2204,8 +2261,6 @@ mod run {
         }
     }
 
-    /// The command: the child of the namespace's init whose pid in the
-    /// namespace is 2.
     fn find_command(outer: i32) -> Option<Pinned> {
         let init = *children(outer).first()?;
         for c in children(init) {
@@ -2218,9 +2273,6 @@ mod run {
         None
     }
 
-    /// Does `cmdline` (`/proc/<pid>/cmdline`) start a confined run of
-    /// `sandbox` (`want`: its canonical path)? Our `bwrap` (or the
-    /// `systemd-run` that execs it) binds it read-write, and only it.
     fn runs_sandbox(cmdline: &[u8], sandbox: &Path, want: Option<&Path>) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
@@ -2252,7 +2304,6 @@ mod run {
                 if pid as u32 == me || !runs_sandbox(&cmdline(pid), sandbox, want.as_deref()) {
                     continue;
                 }
-                // Pinned first, then checked again: never a reused pid.
                 if let Some(p) = Pinned::open(pid).filter(|_| runs_sandbox(&cmdline(pid), sandbox, want.as_deref())) {
                     found |= p.signal(libc::SIGKILL);
                 }
@@ -2282,8 +2333,6 @@ mod run {
             }
             u.tasks += std::fs::read_dir(format!("/proc/{pid}/task")).map(|d| d.count() as u64).unwrap_or(0);
             if let Some(f) = stat(pid) {
-                // utime, stime, cutime, cstime: fields 14 to 17 (`stat`
-                // starts at field 4).
                 let ticks: i64 = f.get(10..14).map(|x| x.iter().sum()).unwrap_or(0);
                 u.cpu += Duration::from_millis(ticks.max(0) as u64 * 1000 / hz);
             }
@@ -2291,7 +2340,6 @@ mod run {
         u
     }
 
-    /// The scope's cgroup directory, once `systemd-run` has moved into it.
     fn cgroup_of(pid: i32, unit: &str) -> Option<std::path::PathBuf> {
         let s = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
         let path = s.lines().find_map(|l| l.strip_prefix("0::"))?;
@@ -2299,7 +2347,6 @@ mod run {
             .then(|| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
     }
 
-    /// A counter from a cgroup `*.events` or `*.stat` file.
     fn cgroup_value(dir: &Path, file: &str, key: &str) -> Option<u64> {
         let s = std::fs::read_to_string(dir.join(file)).ok()?;
         s.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
@@ -2314,10 +2361,7 @@ mod run {
     /// signal); a limit that stopped it is reported.
     pub fn run(c: &Confine, sandbox: &Path, command: &[String], env: &[(&str, OsString)], state: Option<&Path>, socket: Option<&Path>) -> Result<i32> {
         let unit = format!("veil-exec-{}-{}", std::process::id(), hex::encode(veil_core::crypto::random_bytes::<4>()));
-        // The throwaway file copies live until the command has exited.
         let (mut mounts, _copies) = c.layered(state)?;
-        // `--private-ports`: `bwrap` says the sandbox's pid on one pipe and
-        // waits on another until `pasta` has given it its network.
         let mut net = match &c.pasta {
             Some(_) => Some(super::net::Pending::new()?),
             None => None,
@@ -2326,9 +2370,6 @@ mod run {
             mounts.extend(n.bwrap_args());
         }
         if let Some(sock) = socket {
-            // The socket, and this `vl` (read-only) first on `PATH`, so the
-            // command's `vl` is one that talks to the socket wherever `vl`
-            // is installed.
             let inside = std::path::Path::new(crate::ws_socket::INSIDE);
             let dir = inside.parent().expect("an absolute path");
             let bin = dir.join("bin");
@@ -2367,7 +2408,6 @@ mod run {
         let vl = std::process::id() as libc::pid_t;
         let keep: Vec<libc::c_int> = net.as_ref().map(|n| n.child_fds()).unwrap_or_default();
         // SAFETY: only prctl(2), getppid(2), signal(2), setrlimit(2) and
-        // fcntl(2), which are async-signal-safe, between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
                 for fd in &keep {
@@ -2375,9 +2415,6 @@ mod run {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                // `vl` dying at any moment kills `systemd-run` or `bwrap`
-                // (and so the sandbox): `bwrap`'s own `--die-with-parent`
-                // only holds once it has started. It survives both execs.
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 || libc::getppid() != vl {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
@@ -2392,9 +2429,6 @@ mod run {
             });
         }
         let mut child = cmd.spawn().with_context(|| format!("failed to run {}", program.display()))?;
-        // The run's own network, before the command starts; any failure
-        // stops the sandbox before its command ran (never a run on the
-        // host's network).
         let _network = match net.take() {
             Some(n) => match n.start(c.pasta.as_deref().expect("pasta with a pending network"), &mut child) {
                 Ok(d) => Some(d),
@@ -2443,7 +2477,6 @@ mod run {
             }
             // SAFETY: polls our own descriptors.
             unsafe {
-                // Without a pidfd (Linux before 5.3) the exit is noticed by polling.
                 let ms = match (&pidfd, ms) {
                     (Some(_), ms) => ms,
                     (None, ms) if ms < 0 => 50,
@@ -2459,7 +2492,6 @@ mod run {
                 if let Some(t) = &target {
                     for sig in pending.drain(..) {
                         match sig {
-                            // As the terminal would: the command's process group.
                             libc::SIGINT | libc::SIGQUIT => {
                                 if let Some(pg) = stat(t.pid).and_then(|f| f.get(1).copied()).filter(|g| *g > 1) {
                                     // SAFETY: kill(2) of the sandbox's process group.
@@ -2478,7 +2510,6 @@ mod run {
             if scoped && cgroup.is_none() {
                 cgroup = cgroup_of(outer, &unit);
             }
-            // Limits.
             let now = Instant::now();
             if stopped.is_none() {
                 let mut reason = None;
@@ -2522,18 +2553,13 @@ mod run {
                     stopped = Some(r);
                 }
             } else if kill_at.is_some_and(|k| now >= k) {
-                // Killing `bwrap` takes its whole pid namespace with it.
                 let _ = child.kill();
                 kill_at = None;
             }
         };
         drop(signals);
         if let (Backend::Systemd { ctl, .. }, true) = (&c.backend, scoped) {
-            // A scope the kernel's OOM killer stopped stays, failed, for
-            // systemd to say why: read it, then clear it.
             if status.signal().is_some() || status.code().is_some_and(|c| c > 128) {
-                // systemd learns of the OOM kill a moment after `vl` sees the
-                // exit: wait (up to a second) for the scope to settle.
                 let deadline = Instant::now() + super::SYSTEMD_WAIT;
                 let show = || {
                     let mut c = Command::new(ctl);
@@ -2568,8 +2594,6 @@ mod run {
                 }
             }
         }
-        // `RLIMIT_CPU`: SIGXCPU, then SIGKILL a second later (`bwrap` passes
-        // the command's signal on as 128 + n).
         let sig = status.signal().or_else(|| status.code().filter(|c| *c > 128).map(|c| c - 128));
         if let (Some(t), None, Some(libc::SIGXCPU | libc::SIGKILL)) = (&l.cpu_time, &stopped, sig) {
             if rlimit_cpu.is_some() {
@@ -2616,12 +2640,8 @@ mod net {
 
     use anyhow::{anyhow, bail, Context, Result};
 
-    /// The address the run's `resolv.conf` names: `pasta` forwards DNS
-    /// sent to it to the host's resolver.
     const DNS: &str = "169.254.1.1";
-    /// The longest setting the network up may take.
     const WAIT: Duration = Duration::from_secs(20);
-    /// `ioctl(NS_GET_USERNS)`: the user namespace owning a namespace.
     const NS_GET_USERNS: libc::c_ulong = 0xb701;
 
     fn pipe() -> Result<(OwnedFd, OwnedFd)> {
@@ -2646,9 +2666,6 @@ mod net {
     impl Pending {
         pub fn new() -> Result<Pending> {
             let dir = crate::sandbox::Sandbox::create("net")?;
-            // Where `/etc/resolv.conf` leads (often into `/run`, which the
-            // sandbox binds read-only): over it, a file naming `pasta`'s
-            // forwarder, with the host's search domains and options.
             let resolv = match std::fs::read_to_string("/etc/resolv.conf") {
                 Ok(text) => {
                     let mut out = format!("nameserver {DNS}\n");
@@ -2712,7 +2729,6 @@ mod net {
         }
     }
 
-    /// The sandbox's pid, from `bwrap --info-fd`.
     fn sandbox_pid(info: OwnedFd, bwrap: &mut Child) -> Result<i32> {
         let mut f = std::fs::File::from(info);
         let mut text = String::new();
@@ -2743,21 +2759,17 @@ mod net {
         }
     }
 
-    /// `"child-pid": N` in `bwrap`'s info document.
     fn child_pid(text: &str) -> Option<i32> {
         let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
         let pid = v.get("child-pid")?.as_i64()?;
         (pid > 1).then_some(pid as i32)
     }
 
-    /// The holder: this binary, in the user namespace `owner`, until its
-    /// stdin closes.
     fn hold(owner: &OwnedFd) -> Result<Child> {
         let fd = owner.as_raw_fd();
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(super::HOLD_ARG).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         // SAFETY: setns(2) and prctl(2) are async-signal-safe; the forked
-        // child is single-threaded, as setns into a user namespace needs.
         unsafe {
             cmd.pre_exec(move || {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -2770,9 +2782,6 @@ mod net {
         cmd.spawn().context("joining the sandbox's user namespace")
     }
 
-    /// `pasta`, joined to the sandbox's network: it configures the network
-    /// and goes to the background (its pid in `pid_file`, what it says in
-    /// `log`).
     fn run_pasta(pasta: &Path, holder: u32, sandbox: i32, pid_file: &Path, log: &Path) -> Result<()> {
         let err = std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
         let mut cmd = Command::new(pasta);
@@ -2815,10 +2824,7 @@ mod net {
 
     impl Drop for Network {
         fn drop(&mut self) {
-            // `pasta` also quits by itself once the sandbox is gone; this
-            // stops it at once, and only if that pid is still our `pasta`.
             if let Some((pid, pasta)) = &self.pasta {
-                // (`pasta` may run itself again as `pasta.avx2`.)
                 let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
                 let ours = exe.is_some_and(|e| {
                     pasta.canonicalize().is_ok_and(|p| {
@@ -2848,9 +2854,6 @@ mod net {
 mod tests {
     use super::*;
 
-    /// BUG-2455: where confinement isn't built, a run without confinement
-    /// flags is told it is unconfined (it ran without a word on macOS), and
-    /// one asking for confinement or a limit is refused.
     #[test]
     fn bug_2455_a_run_without_a_sandbox_says_it_is_unconfined() {
         let said = unbuilt(&ConfineArgs::default()).expect("a plain run goes ahead, unconfined");
@@ -2929,25 +2932,11 @@ mod tests {
             "27 20 0:99 / /tmp/bindfs_home rw - fuse.bindfs /home/alice rw\n",
             "28 20 0:100 / /tmp/ov rw - overlay overlay lowerdir=/data/alice/.config:/var/empty,upperdir=/tmp/up\n",
         );
-        let table = MountTable::parse(raw.as_bytes(), |p| p == Path::new("/home/alice"));
-        let dev_disk = make_dev(8, 1);
-        let dev_of = |p: &Path| {
-            if p.starts_with("/tmp/bindfs_home") {
-                Some(make_dev(0, 99))
-            } else if p.starts_with("/tmp/ov") {
-                Some(make_dev(0, 100))
-            } else if p.starts_with("/tmp/space dir/cfg") {
-                Some(dev_disk)
-            } else if p.starts_with("/tmp/space dir") {
-                Some(make_dev(0, 44))
-            } else {
-                Some(dev_disk)
-            }
-        };
+        let table = MountTable::parse(raw.as_bytes(), |p, is_fuse| {
+            (!is_fuse || p == Path::new("/home/alice")).then(|| p.to_path_buf())
+        });
 
-        // 1. Reverse bind mount (/data/alice -> /home/alice), double-mounted disk,
-        //    submount inside tmpfs with space in path, subtree bind mount, bindfs, and overlay.
-        let (exact, subtrees) = table.aliases_with(Path::new("/home/alice/.config/veil"), Path::new(""), dev_of);
+        let (exact, subtrees) = table.aliases_for(Path::new("/home/alice/.config/veil"), Path::new(""));
         for expected in [
             "/home/alice/.config/veil",
             "/data/alice/.config/veil",
@@ -2962,14 +2951,139 @@ mod tests {
             );
         }
         assert!(subtrees.iter().any(|a| a == Path::new("/tmp/subkeys")), "missing subtree alias in {subtrees:?}");
-        // Safe sibling bind mount must NOT appear as an alias of veil.
         assert!(!exact.iter().chain(&subtrees).any(|a| a.starts_with("/tmp/safe_pip")), "false positive alias: {exact:?} {subtrees:?}");
 
-        // 2. Non-existent daemon folder under ~/.cache resolves through reverse mount too.
-        let (daemon_exact, daemon_sub) = table.aliases_with(Path::new("/home/alice/.cache"), Path::new("veil/daemon"), dev_of);
+        let (daemon_exact, daemon_sub) = table.aliases_for(Path::new("/home/alice/.cache"), Path::new("veil/daemon"));
         assert!(daemon_exact.iter().any(|a| a == Path::new("/data/alice/.cache/veil/daemon")), "{daemon_exact:?}");
         assert!(daemon_exact.iter().any(|a| a == Path::new("/tmp/bindfs_home/.cache/veil/daemon")), "{daemon_exact:?}");
         assert!(!daemon_exact.iter().chain(&daemon_sub).any(|a| a.starts_with("/tmp/safe_pip")), "{daemon_exact:?} {daemon_sub:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_table_aliases_terminates_on_shadowing_and_cyclic_mounts() {
+        let keep_ov = |p: &Path, is_fuse: bool| (!is_fuse).then(|| p.to_path_buf());
+
+        // 1. Subdirectory bind-mounted over ancestor (`mount --bind /a/b /a`).
+        let raw_bind = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 8:1 /a/b /a rw - ext4 /dev/sda1 rw\n",
+        );
+        let t1 = MountTable::parse(raw_bind.as_bytes(), keep_ov);
+        let (e1, _) = t1.aliases_for(Path::new("/a/c"), Path::new(""));
+        assert_eq!(e1, vec![PathBuf::from("/a/c")]);
+
+        // 2. Overlay / fuse mount whose mount_point is inside its own backing dir.
+        let raw_fwd = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 0:100 / /tmp/ov rw - overlay overlay lowerdir=/,upperdir=/tmp/up\n",
+        );
+        let t2 = MountTable::parse(raw_fwd.as_bytes(), keep_ov);
+        let (e2, _) = t2.aliases_for(Path::new("/home/alice/.config/veil"), Path::new(""));
+        assert!(e2.iter().any(|a| a == Path::new("/tmp/ov/home/alice/.config/veil")), "{e2:?}");
+        assert!(e2.len() <= 4, "unexpected alias explosion: {e2:?}");
+
+        // 3. Overlay mount whose backing dir is inside its own mount_point.
+        let raw_back = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 0:100 / /tmp/x rw - overlay overlay lowerdir=/tmp/x/lower,upperdir=/tmp/up\n",
+        );
+        let t3 = MountTable::parse(raw_back.as_bytes(), keep_ov);
+        let (e3, _) = t3.aliases_for(Path::new("/tmp/x/veil"), Path::new(""));
+        assert_eq!(e3, vec![PathBuf::from("/tmp/x/veil"), PathBuf::from("/tmp/up/veil")]);
+
+        // 4. 2-mount expanding backing cycle.
+        let raw_cyc = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 0:101 / /mnt/a rw - overlay overlay lowerdir=/mnt/b/sub,upperdir=/tmp/u1\n",
+            "22 20 0:102 / /mnt/b rw - overlay overlay lowerdir=/mnt/a/sub,upperdir=/tmp/u2\n",
+        );
+        let t4 = MountTable::parse(raw_cyc.as_bytes(), keep_ov);
+        let (e4, _) = t4.aliases_for(Path::new("/mnt/a/veil"), Path::new(""));
+        assert!(e4.len() <= 8, "cyclic mounts should terminate cleanly: {e4:?}");
+
+        // 5. Overlay root `/` backed by separate submounts under `/media/...`.
+        let raw_ov_root = concat!(
+            "20 1 0:100 / / rw - overlay overlay lowerdir=/media/root-ro,upperdir=/media/root-rw/overlay\n",
+            "21 20 8:1 / /media/root-ro ro - ext4 /dev/sda1 ro\n",
+            "22 20 0:44 / /media/root-rw rw - tmpfs tmpfs rw\n",
+        );
+        let t5 = MountTable::parse(raw_ov_root.as_bytes(), keep_ov);
+        let (e5, _) = t5.aliases_for(Path::new("/home/alice/.config/veil"), Path::new(""));
+        assert!(e5.iter().any(|a| a == Path::new("/media/root-ro/home/alice/.config/veil")), "{e5:?}");
+        assert!(e5.iter().any(|a| a == Path::new("/media/root-rw/overlay/home/alice/.config/veil")), "{e5:?}");
+        let (e5_fwd, _) = t5.aliases_for(Path::new("/media/root-ro/home/alice/.config/veil"), Path::new(""));
+        assert!(e5_fwd.iter().any(|a| a == Path::new("/home/alice/.config/veil")), "{e5_fwd:?}");
+
+        // 6. Subdirectory bind mount of overlay (`m.root = /sub`).
+        let raw_ov_sub = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "28 20 0:100 /sub /mnt/ov_sub rw - overlay overlay lowerdir=/data,upperdir=/up\n",
+        );
+        let t6 = MountTable::parse(raw_ov_sub.as_bytes(), keep_ov);
+        let (e6_fwd, _) = t6.aliases_for(Path::new("/data/sub/veil"), Path::new(""));
+        assert!(e6_fwd.iter().any(|a| a == Path::new("/mnt/ov_sub/veil")), "{e6_fwd:?}");
+        let (e6_other, _) = t6.aliases_for(Path::new("/data/other/veil"), Path::new(""));
+        assert!(!e6_other.iter().any(|a| a.starts_with("/mnt/ov_sub")), "false positive: {e6_other:?}");
+        let (e6_back, _) = t6.aliases_for(Path::new("/mnt/ov_sub/veil"), Path::new(""));
+        assert!(e6_back.iter().any(|a| a == Path::new("/data/sub/veil")), "{e6_back:?}");
+        assert!(e6_back.iter().any(|a| a == Path::new("/up/sub/veil")), "{e6_back:?}");
+
+        // 7. Many overlapping overlay mounts sharing `lowerdir=/` stay linear O(k) (no k! blowup).
+        let mut raw_many = String::from("20 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+        for i in 1..=12 {
+            raw_many.push_str(&format!(
+                "{} 20 0:{} / /tmp/ov{i} rw - overlay overlay lowerdir=/,upperdir=/tmp/u{i}\n",
+                20 + i,
+                100 + i
+            ));
+        }
+        let t7 = MountTable::parse(raw_many.as_bytes(), keep_ov);
+        let (e7, _) = t7.aliases_for(Path::new("/home/alice/.config/veil"), Path::new(""));
+        assert_eq!(e7.len(), 13, "expected 1 + 12 linear aliases, got {}", e7.len());
+
+        // 8. OverlayFS stacked over another mount at the exact same mount_point still resolves topmost overlay.
+        let raw_stacked = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 8:1 /orig /mnt/x rw - ext4 /dev/sda1 rw\n",
+            "22 21 0:100 / /mnt/x rw - overlay overlay lowerdir=/data,upperdir=/tmp/up\n",
+            "23 20 0:100 / /mnt/x2 rw - overlay overlay lowerdir=/data,upperdir=/tmp/up\n",
+        );
+        let t8 = MountTable::parse(raw_stacked.as_bytes(), keep_ov);
+        let (e8, _) = t8.aliases_for(Path::new("/mnt/x/cargo/credentials.toml"), Path::new(""));
+        assert!(e8.iter().any(|a| a == Path::new("/data/cargo/credentials.toml")), "{e8:?}");
+        assert!(e8.iter().any(|a| a == Path::new("/mnt/x2/cargo/credentials.toml")), "{e8:?}");
+        assert!(!e8.iter().any(|a| a.starts_with("/orig")), "overmounted bottom entry must not win: {e8:?}");
+
+        // 9. Overlay `lowerdir=`, `lowerdir+=`, `datadir+=`, and escaped colons/backslashes/commas.
+        let raw_esc = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 0:100 / /mnt/ov rw - overlay overlay lowerdir=/tmp/a\\134:b:/tmp/c\\134\\134d:/tmp/e\\134\\054f,lowerdir+=/tmp/new_lo,datadir+=/tmp/new_data,upperdir=/tmp/up\n",
+        );
+        let t9 = MountTable::parse(raw_esc.as_bytes(), keep_ov);
+        for expected in ["/tmp/a:b", "/tmp/c\\d", "/tmp/e,f", "/tmp/new_lo", "/tmp/new_data", "/tmp/up"] {
+            assert!(t9.entries[1].backing.contains(&PathBuf::from(expected)), "missing {expected} in {:?}", t9.entries[1].backing);
+        }
+
+        // 10. Subdirectory overlay bind mount does not match a separate submount under `lowerdir`.
+        let raw_submnt = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 8:2 / /data/sub rw - ext4 /dev/sdb1 rw\n",
+            "22 20 0:100 /sub /mnt/ov_sub rw - overlay overlay lowerdir=/data,upperdir=/tmp/up\n",
+        );
+        let t10 = MountTable::parse(raw_submnt.as_bytes(), keep_ov);
+        let (e10, _) = t10.aliases_for(Path::new("/data/sub/veil"), Path::new(""));
+        assert!(!e10.iter().any(|a| a.starts_with("/mnt/ov_sub")), "overlay must not cross into /data/sub submount: {e10:?}");
+
+        // 11. `hardlink_walk_roots` expands active overlay submounts underneath a directory.
+        let raw_hl = concat!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            "21 20 0:100 / /tmp/work/ov rw - overlay overlay lowerdir=/tmp/shared,upperdir=/tmp/up\n",
+        );
+        let t11 = MountTable::parse(raw_hl.as_bytes(), keep_ov);
+        let roots = t11.hardlink_walk_roots(Path::new("/tmp/work"));
+        assert!(roots.contains(&PathBuf::from("/tmp/shared")), "{roots:?}");
+        assert!(roots.contains(&PathBuf::from("/tmp/up")), "{roots:?}");
     }
 
     #[cfg(target_os = "linux")]
@@ -2991,8 +3105,6 @@ mod tests {
             let alias_pip = base.join("alias-pip");
             let alias_proj_parent = base.join("alias-proj-parent");
 
-            // (a) Ancestor bind mount holding Veil home & daemon dir: refused by allow & seed,
-            //     and `narrower` must not suggest subdirectories holding Veil's folders.
             let e = base_args(&home, Some(&proj), &[(alias_root.clone(), true)], &[], false).unwrap_err();
             let msg = format!("{e:#}");
             assert!(msg.contains("holds the Veil"), "{msg}");
@@ -3000,25 +3112,20 @@ mod tests {
             let se = seed(&format!("{}:/tmp/s", alias_root.display()), &proj, Some(&home)).unwrap_err();
             assert!(format!("{se:#}").contains("Veil") || format!("{se:#}").contains("home"), "{se:#}");
 
-            // (b) Bind mount of Veil home itself: refused.
             let e = base_args(&home, Some(&proj), &[(alias_veil.clone(), true)], &[], false).unwrap_err();
             assert!(format!("{e:#}").contains("Veil home or the Veil daemon's folders"), "{e:#}");
 
-            // (c) Bind mount of a subdirectory inside Veil home: refused.
             let e = base_args(&home, Some(&proj), &[(alias_sub.clone(), true)], &[], false).unwrap_err();
             assert!(format!("{e:#}").contains("Veil home or the Veil daemon's folders"), "{e:#}");
 
-            // (d) File bind mount of identity.json: both the file and its parent directory refused.
             let e = base_args(&home, Some(&proj), &[(alias_file.clone(), true)], &[], false).unwrap_err();
             assert!(format!("{e:#}").contains("Veil home"), "{e:#}");
             let e = base_args(&home, Some(&proj), &[(alias_file_dir.clone(), true)], &[], false).unwrap_err();
             assert!(format!("{e:#}").contains("holds the Veil"), "{e:#}");
 
-            // (e) Bind mount of ~/.cache when daemon folder does not exist yet: refused.
             let e = base_args(&home, Some(&proj), &[(alias_cache.clone(), true)], &[], false).unwrap_err();
             assert!(format!("{e:#}").contains("holds the Veil daemon's folder"), "{e:#}");
 
-            // (f) Bind mount of ~/.cargo: allowed, and credentials.toml is masked through the alias.
             let m = base_args(&home, Some(&proj), &[(alias_cargo.clone(), true)], &[], false).unwrap();
             assert!(
                 m.hidden.iter().any(|h| h == &alias_cargo.join("credentials.toml")),
@@ -3026,8 +3133,6 @@ mod tests {
                 m.hidden
             );
 
-            // (g) Bind mount of the project root: refused by allow & seed; bind mount of a
-            //     parent holding ONLY the project (no Veil dir) masks the project alias.
             let e = base_args(&home, Some(&proj), &[(alias_proj.clone(), true)], &[], false).unwrap_err();
             assert!(format!("{e:#}").contains("inside the project"), "{e:#}");
             let se = seed(&format!("{}:/tmp/s", alias_proj.display()), &proj, Some(&home)).unwrap_err();
@@ -3039,7 +3144,6 @@ mod tests {
                 m.hidden
             );
 
-            // (h) Bind mount of a safe sibling directory: allowed by both allow and seed.
             base_args(&home, Some(&proj), &[(alias_pip.clone(), true)], &[], false).unwrap();
             seed(&format!("{}:/tmp/s", alias_pip.display()), &proj, Some(&home)).unwrap();
             return;

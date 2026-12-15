@@ -1,30 +1,4 @@
 //! Embargoes and visibility normalisation.
-//!
-//! # Embargoes are permissions, not encryption
-//!
-//! An embargoed merge (`vl merge --embargo`) is an ordinary merge whose
-//! snapshot names an embargo ([`crate::object::Snapshot::embargo`]) with a
-//! plain record: the groups that see it now and an optional deadline
-//! ([`crate::keychain::Keychain::create_embargo`]). Nothing is encrypted:
-//! only secret files ever are (`docs/VISIBILITY.md`). Until the embargo is
-//! released (by `vl embargo release`, or at its deadline) the merge, the
-//! history it brings in and anything built on it never leave this
-//! repository for any receiver (`remote::embargo_withheld`), and the
-//! Veil server refuses embargoed merges until it enforces them as
-//! permissions (`docs/HUB.md` §13.8).
-//!
-//! Embargoes never overlap (Veil 1.0): a new embargoed merge of, or into, a
-//! line that carries an unreleased embargo is refused before anything is
-//! recorded (`Repo::merge`). Combining two embargoed lines otherwise (a
-//! merge, a rebase) is allowed: the result builds on both, so it is
-//! withheld until both are released.
-//!
-//! # Normalisation
-//!
-//! [`normalize_tree`] re-derives the sealing of secret files after a merge.
-//! It may seal a file the merged policy makes a secret, but it never moves
-//! a sealed secret to a wider or different audience: the destination's
-//! sealing wins, and a secret is never published by a merge.
 
 use std::sync::Arc;
 
@@ -39,14 +13,11 @@ use crate::{
     vpath::VPath,
 };
 
-// ---- normalisation after a merge -------------------------------------------
-
 /// Inputs of [`normalize_tree`].
 pub struct NormalizeOptions<'a> {
     /// Policy of the merge result.
     pub policy: &'a Policy,
-    /// Policy of the destination before the merge (rules the member already
-    /// lives under).
+    /// Policy of the destination before the merge (rules the member already lives under).
     pub dest_policy: &'a Policy,
     /// The destination's tree.
     pub dest_tree: ObjectId,
@@ -59,8 +30,7 @@ pub struct NormalizeReport {
     pub kept_sealed: Vec<(VPath, String)>,
 }
 
-/// Re-derive the sealing of secret files after merging. See the module
-/// documentation for the rules.
+/// Re-derive the sealing of secret files after merging. See the module documentation for the rules.
 pub fn normalize_tree(store: &ObjectStore, tree: &ObjectId, opts: &NormalizeOptions, report: &mut NormalizeReport) -> Result<ObjectId> {
     let dest = Some(opts.dest_tree);
     normalize_dir(store, tree, dest, &VPath::root(), opts, report)
@@ -105,8 +75,6 @@ fn normalize_frame(store: &ObjectStore, tree: &ObjectId, dest: Option<ObjectId>,
     })
 }
 
-/// Iterative (tree depth is not trusted): a frame per directory being
-/// normalised, resumed when its subdirectory is done.
 fn normalize_dir(
     store: &ObjectStore,
     tree: &ObjectId,
@@ -120,10 +88,8 @@ fn normalize_dir(
     loop {
         let depth = stack.len();
         let f = stack.last_mut().expect("never empty here");
-        // Entry `next - 1` is a directory whose normalisation just finished.
         if let Some(id) = done.take() {
             let e = f.t.entries[f.next - 1].clone();
-            // Everything in it was quarantined: no empty directory.
             let emptied = id != e.id && store.tree(&id)?.is_empty();
             let ne = if emptied { None } else { Some(TreeEntry { id, ..e.clone() }) };
             settle(f, &e, ne);
@@ -154,8 +120,6 @@ fn normalize_dir(
                 let sub_dest = de.filter(|x| x.kind == EntryKind::Dir).map(|x| x.id);
                 match normalize_frame(store, &e.id, sub_dest, path) {
                     Ok(child) => stack.push(child),
-                    // A folder the server refuses (BUG-1508) is kept by id,
-                    // as it is: never emptied, its secrets never resealed.
                     Err(err) if crate::tree::refused_tree(store, &err) => settle(f, &e, Some(e.clone())),
                     Err(err) => return Err(err),
                 }
@@ -164,9 +128,6 @@ fn normalize_dir(
                 let ne = normalize_file(store, &e, de.as_ref(), &path, opts, report)?;
                 settle(f, &e, ne);
             }
-            // A conflict is never resealed by a merge: each of its
-            // versions keeps the sealing it has, and its resolution is
-            // sealed by the builder's rules for edits.
             EntryKind::Conflict => settle(f, &e, Some(e.clone())),
         }
     }
@@ -186,7 +147,6 @@ fn too_deep(path: &VPath) -> VeilError {
     VeilError::Corrupt(path.to_string(), format!("directory nesting exceeds {MAX_TREE_DEPTH} levels"))
 }
 
-/// The normalised entry for file `e` (`None`: left out of the merge).
 fn normalize_file(
     store: &ObjectStore,
     e: &TreeEntry,
@@ -198,15 +158,10 @@ fn normalize_file(
     let path = path.clone();
     let unchanged_from_dest = de.is_some_and(|x| x.same_content(e));
     let desired = desired_visibility(opts.policy, &path);
-    let differs_from_dest_seal = |e: &TreeEntry, de: Option<&TreeEntry>| {
-        de.is_some_and(|d| d.kind.holds_blob() && matches!(d.visibility, Visibility::Cloaked { .. }) && d.visibility != e.visibility)
-    };
-    // Labels are claims (BUG-103). Whenever this entry may be resealed, or
-    // resealed for the destination's audience, both labels are checked
-    // against their objects first, and the decision is taken on what the
-    // objects really are. A label that cannot be verified is left exactly
-    // as it is: no new content is sealed on its word.
-    let acts = desired.as_ref().is_some_and(|w| *w != e.visibility) || (!unchanged_from_dest && differs_from_dest_seal(e, de));
+    let involves_seal = !unchanged_from_dest
+        && (matches!(e.visibility, Visibility::Cloaked { .. })
+            || de.is_some_and(|d| d.kind.holds_blob() && matches!(d.visibility, Visibility::Cloaked { .. })));
+    let acts = desired.as_ref().is_some_and(|w| *w != e.visibility) || involves_seal;
     if !acts {
         return Ok(Some(e.clone()));
     }
@@ -234,7 +189,6 @@ fn normalize_file(
                 };
                 Some(&checked_d)
             }
-            // The destination's sealing cannot be checked: keep its entry.
             Sealing::Unverifiable => {
                 report.kept_sealed.push((
                     path.clone(),
@@ -251,28 +205,31 @@ fn normalize_file(
     let mut ne = Some(e.clone());
     let dest_sealed = de.filter(|d| d.kind.holds_blob() && matches!(d.visibility, Visibility::Cloaked { .. }));
     match (&e.visibility, desired) {
-        // The destination holds this secret sealed and the merged side
-        // would widen or move its audience: keep the destination's
-        // audience, with the merged content if we can read it.
         (v, _) if !unchanged_from_dest && dest_sealed.is_some_and(|d| d.visibility != *v) => {
             let d = dest_sealed.expect("checked");
-            // Content sealed for another scope is never resealed for the
-            // destination's (BUG-123): that would hand one scope's secret
-            // to the other's members. The destination keeps its version.
             let resealed = match store.read_blob(&e.id) {
                 Ok(_) if matches!(v, Visibility::Cloaked { .. }) => None,
-                Ok(data) => Some(TreeEntry {
-                    id: store.store_file(&data, &d.visibility)?,
-                    size: data.len() as u64,
-                    visibility: d.visibility.clone(),
-                    ..e.clone()
-                }),
+                Ok(data) => match store.store_file(&data, &d.visibility) {
+                    Ok(id) => Some(TreeEntry {
+                        id,
+                        size: data.len() as u64,
+                        visibility: d.visibility.clone(),
+                        ..e.clone()
+                    }),
+                    Err(err) if err.is_unreadable() => None,
+                    Err(err) => return Err(err),
+                },
                 Err(err) if err.is_unreadable() => None,
                 Err(err) => return Err(err),
             };
             let why = match (&resealed, v) {
                 (None, Visibility::Cloaked { .. }) => format!(
                     "keeps the destination's version, {}: the merged side holds it sealed as {}, and a merge never moves a secret from one scope to another; reconcile them deliberately",
+                    d.visibility.label(),
+                    v.label()
+                ),
+                (None, Visibility::Public) => format!(
+                    "keeps the destination's version, {}: the merged side would make it {}, and this device lacks the key to re-seal the merged edit",
                     d.visibility.label(),
                     v.label()
                 ),
@@ -288,8 +245,6 @@ fn normalize_file(
         (_, None) => {}
         (v, Some(want)) if *v == want => {}
         (Visibility::Public, Some(want)) => {
-            // Sealing is never a downgrade. Without the key the entry
-            // stays as it was in its source.
             if let Ok(data) = store.read_entry(e) {
                 if let Ok(id) = store.store_file(&data, &want) {
                     ne = Some(TreeEntry {
@@ -317,16 +272,15 @@ fn normalize_file(
     Ok(ne)
 }
 
-/// Sealed secrets of `tree` whose audience a change from `old` to `new`
-/// policy would widen or move: `(path, current visibility, new visibility)`.
+/// Sealed secrets of `tree` whose audience a change from `old` to `new` policy would widen or move: `(path, current visibility, new visibility)`.
 pub fn policy_rekeys(store: &ObjectStore, tree: &ObjectId, old: &Policy, new: &Policy) -> Result<Vec<(VPath, Visibility, Visibility)>> {
+    if old.accepted().is_none() && new.accepted().is_none() && old.same_rules(new) {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
-    // A folder the server refuses (BUG-1508) is carried as it is: its
-    // secrets keep their audience, never rekeyed by someone who cannot read
-    // them.
     for (path, e) in crate::tree::walk_files_hiding(store, tree)?.0 {
         let Visibility::Cloaked { .. } = &e.visibility else { continue };
-        if old.classify(&path, false) == new.classify(&path, false) {
+        if !new.classify(&path, false).reclassifies_from(&old.classify(&path, false)) {
             continue;
         }
         if let Some(want) = desired_visibility(new, &path) {
@@ -338,10 +292,7 @@ pub fn policy_rekeys(store: &ObjectStore, tree: &ObjectId, old: &Policy, new: &P
     Ok(out)
 }
 
-// ---- hidden embargo lines & `vl embargo follow` (milestone S22) ------------
-
-/// Prefix of hidden server branches that hold an unreleased embargo's line
-/// (`docs/HUB.md` §13.31, phase-4 decision 8).
+/// Prefix of hidden server branches that hold an unreleased embargo's line (`docs/HUB.md` §13.31, phase-4 decision 8).
 pub const EMBARGO_BRANCH_PREFIX: &str = "embargo/";
 
 /// The hidden branch name for embargo `id`.
@@ -354,9 +305,7 @@ pub fn embargo_id_of_branch(branch: &str) -> Option<&str> {
     branch.strip_prefix(EMBARGO_BRANCH_PREFIX).filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
-/// What a push is told of a release the server holds for approval
-/// (BUG-1861): the embargo stays unreleased until it is approved. `vl` reads
-/// it back with [`held_release`] to record the hold (BUG-1894).
+/// What a push is told of a release the server holds for approval (BUG-1861): the embargo stays unreleased until it is approved. `vl` reads it back with [`held_release`] to record the hold (BUG-1894).
 pub fn held_release_warning(id: &str, why: &str) -> String {
     format!("embargo {id} is not released: it waits for approval, and releases once it is approved ({why})")
 }
@@ -409,7 +358,7 @@ pub fn active_embargoes(repo: &crate::repo::Repo) -> Result<Vec<String>> {
     for id in ids {
         let branch = embargo_branch(&id);
         let has_tag = repo.view().tags.contains_key(&branch)
-            || repo.view().remote_tags.keys().any(|k| k.ends_with(&format!("/{branch}")));
+            || repo.view().remote_tags.keys().any(|k| k.split_once('/').is_some_and(|(_, name)| name == branch));
         let has_merge = visible_merges.iter().any(|m| {
             repo.snapshot(m).ok().and_then(|s| s.embargo.clone()).as_deref() == Some(id.as_str())
         });
@@ -420,10 +369,7 @@ pub fn active_embargoes(repo: &crate::repo::Repo) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Follow embargo `id`: rebase its hidden line (`embargo/<id>`) onto the
-/// newest tip of `target_branch` when `target_branch` moved ahead of the
-/// embargoed merge's first parent, and (when `switch_wc` is true) attach
-/// workspace `ws` to the embargo line.
+/// Follow embargo `id`: rebase its hidden line (`embargo/<id>`) onto the newest tip of `target_branch` when `target_branch` moved ahead of the embargoed merge's first parent, and (when `switch_wc` is true) attach workspace `ws` to the embargo line.
 pub fn follow(
     repo: &mut crate::repo::Repo,
     ws: &str,
@@ -433,45 +379,46 @@ pub fn follow(
 ) -> Result<FollowResult> {
     use crate::oplog::Tag;
 
-    if repo.keys().embargo_released(id) {
+    let mut tx = repo.transaction(format!("follow embargo {id}"))?;
+    if tx.repo().keys().embargo_released(id) {
         return Err(VeilError::Policy(format!("embargo {id} is already released")));
     }
     let branch = embargo_branch(id);
-    let tip = if let Some(t) = repo.view().tags.get(&branch) {
+    let tip = if let Some(t) = tx.view.tags.get(&branch) {
         t.target
-    } else if let Some(t) = repo
-        .view()
+    } else if let Some(t) = tx
+        .view
         .remote_tags
         .iter()
-        .find_map(|(k, v)| k.ends_with(&format!("/{branch}")).then_some(*v))
+        .find_map(|(k, v)| k.split_once('/').is_some_and(|(_, name)| name == branch).then_some(*v))
     {
         t
     } else {
         let mut found = None;
-        for m in repo.exact().visible_embargoed()? {
-            if repo.snapshot(&m)?.embargo.as_deref() == Some(id) {
+        for m in tx.repo().exact().visible_embargoed()? {
+            if tx.repo().snapshot(&m)?.embargo.as_deref() == Some(id) {
                 found = Some(m);
                 break;
             }
         }
         let m = found.ok_or_else(|| VeilError::NotFound(format!("embargo '{id}'")))?;
-        match repo.view().tags.get(target_branch) {
-            Some(t) if t.target == m || repo.is_ancestor(&m, &t.target)? => t.target,
+        match tx.view.tags.get(target_branch) {
+            Some(t) if t.target == m || tx.repo().is_ancestor(&m, &t.target)? => t.target,
             _ => m,
         }
     };
     let mut cur = tip;
     let merge_id = loop {
-        let s = repo.snapshot(&cur)?;
+        let s = tx.repo().snapshot(&cur)?;
         if s.embargo.as_deref() == Some(id) {
             break cur;
         }
         match s.parents.first() {
-            Some(p) if *p != repo.root_id() => cur = *p,
+            Some(p) if *p != tx.repo().root_id() => cur = *p,
             _ => {
                 let mut found = None;
-                for cand in repo.exact().embargoed_among([tip])? {
-                    if repo.snapshot(&cand)?.embargo.as_deref() == Some(id) {
+                for cand in tx.repo().exact().embargoed_among([tip])? {
+                    if tx.repo().snapshot(&cand)?.embargo.as_deref() == Some(id) {
                         found = Some(cand);
                         break;
                     }
@@ -480,22 +427,28 @@ pub fn follow(
             }
         }
     };
-    let merge_snap = repo.snapshot(&merge_id)?;
+    let merge_snap = tx.repo().snapshot(&merge_id)?;
     let old_base = *merge_snap
         .parents
         .first()
         .ok_or_else(|| VeilError::Corrupt(merge_id.hex(), "embargoed merge has no parents".into()))?;
-    let remote_main = repo.view().remote_tags.get(&format!("origin/{target_branch}")).copied();
-    let local_main = repo.view().tags.get(target_branch).map(|t| t.target);
+    let remote_mains: Vec<ObjectId> = tx
+        .view
+        .remote_tags
+        .iter()
+        .filter_map(|(k, v)| k.split_once('/').is_some_and(|(_, name)| name == target_branch).then_some(*v))
+        .collect();
+    let local_main = tx.view.tags.get(target_branch).map(|t| t.target);
+    let withheld = crate::remote::embargo_withheld(tx.repo())?;
     let mut main_tip = old_base;
-    for cand in [remote_main, local_main].into_iter().flatten() {
-        if repo.carried_embargo(&cand)?.is_none()
-            && (cand == main_tip || repo.is_ancestor(&main_tip, &cand)?)
+    for cand in remote_mains.into_iter().chain(local_main) {
+        if withheld.of_snapshot(tx.repo(), &cand)?.is_none()
+            && (cand == main_tip || tx.repo().is_ancestor(&main_tip, &cand)?)
         {
             main_tip = cand;
         }
     }
-    let rec = repo.keys().load_embargo(id)?.unwrap_or(crate::keychain::EmbargoRecord {
+    let rec = tx.repo().keys().load_embargo(id)?.unwrap_or(crate::keychain::EmbargoRecord {
         format: crate::keychain::EMBARGO_FORMAT,
         id: id.to_string(),
         scope: "team".to_string(),
@@ -506,10 +459,9 @@ pub fn follow(
         reason: None,
     });
 
-    let mut tx = repo.transaction(format!("follow embargo {id}"))?;
     tx.view.tags.insert(branch.clone(), Tag { target: tip, annotation: None });
     if let Some(lm) = local_main {
-        if tx.repo().carried_embargo(&lm)?.as_deref() == Some(id) && tx.repo().carried_embargo(&main_tip)?.is_none() {
+        if withheld.of_snapshot(tx.repo(), &lm)?.as_deref() == Some(id) && withheld.of_snapshot(tx.repo(), &main_tip)?.is_none() {
             tx.view.tags.insert(target_branch.to_string(), Tag { target: main_tip, annotation: None });
         }
     }
@@ -531,16 +483,50 @@ pub fn follow(
         rebased = new_merge_id != merge_id;
     }
     let new_tip = tx.view.tags.get(&branch).map(|t| t.target).unwrap_or(new_merge_id);
-    let mut conflicts = tx.repo().snapshot(&new_merge_id)?.conflicts.clone();
-    for c in &tx.repo().snapshot(&new_tip)?.conflicts {
-        if !conflicts.contains(c) {
-            conflicts.push(c.clone());
+    let mut visited: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
+    let mut stack = vec![new_tip];
+    let mut nodes: Vec<(u64, ObjectId)> = Vec::new();
+    while let Some(c) = stack.pop() {
+        if !visited.insert(c) {
+            continue;
+        }
+        if c != new_merge_id && !tx.repo().is_ancestor(&new_merge_id, &c)? {
+            continue;
+        }
+        let s = tx.repo().snapshot(&c)?;
+        let gen = tx.repo().exact().generation(&c)?.unwrap_or(s.timestamp.max(0) as u64);
+        nodes.push((gen, c));
+        if c != new_merge_id {
+            for &p in &s.parents {
+                if !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    if !visited.contains(&new_merge_id) {
+        let s = tx.repo().snapshot(&new_merge_id)?;
+        let gen = tx.repo().exact().generation(&new_merge_id)?.unwrap_or(s.timestamp.max(0) as u64);
+        nodes.push((gen, new_merge_id));
+    }
+    nodes.sort();
+    let mut conflicts = Vec::new();
+    let mut first_conflicted = None;
+    for (_, cid) in &nodes {
+        let cs = &tx.repo().snapshot(cid)?.conflicts;
+        if !cs.is_empty() && first_conflicted.is_none() {
+            first_conflicted = Some(*cid);
+        }
+        for p in cs {
+            if !conflicts.contains(p) {
+                conflicts.push(p.clone());
+            }
         }
     }
     let wc = if switch_wc {
-        if !conflicts.is_empty() {
-            tx.set_workspace_wc(ws, new_merge_id)?;
-            new_merge_id
+        if let Some(target) = first_conflicted {
+            tx.set_workspace_wc(ws, target)?;
+            target
         } else {
             let cur_wc = tx.view.workspace(ws)?.wc;
             let cur_s = tx.repo().snapshot(&cur_wc)?;

@@ -50,8 +50,6 @@ use crate::object::Object;
 pub const PACK_MAGIC: &[u8; 8] = b"VEILPAK1";
 pub const IDX_MAGIC: &[u8; 8] = b"VEILIDX1";
 
-/// A later pack or index version (`VEILPAK2`, `VEILIDX2`, …): written by a
-/// newer vl, so "unsupported", not "corrupt".
 fn newer_magic(found: &[u8], ours: &[u8; 8]) -> Option<VeilError> {
     let v = *found.get(7)?;
     (found.len() >= 8 && found[..7] == ours[..7] && v.is_ascii_digit() && v > ours[7]).then(|| {
@@ -64,7 +62,6 @@ fn newer_magic(found: &[u8], ours: &[u8; 8]) -> Option<VeilError> {
     })
 }
 
-/// Entry kinds reserved for later pack versions.
 const RESERVED_KINDS: std::ops::RangeInclusive<u8> = 3..=15;
 const HEADER_LEN: usize = 12;
 const SUM_LEN: usize = 32;
@@ -73,65 +70,35 @@ const IDX_ENTRY_LEN: usize = 32 + 8 + 8;
 
 /// Longest delta chain the writer produces. Bounds read amplification.
 pub const MAX_DELTA_DEPTH: u32 = 10;
-/// Longest chain a reader follows before declaring the pack corrupt (also
-/// protects against cycles in a damaged pack).
 const MAX_READ_CHAIN: usize = 64;
-/// Objects larger than this are decompressed by streaming instead of into a
-/// pre-sized buffer, so a corrupt length can never trigger a huge allocation.
-/// They are decoded twice: once into a hash (in [`STREAM_CHUNK`]s), and
-/// only once that matched the id into memory, so a frame that inflates to
-/// gigabytes of anything else costs time but never memory (BUG-490).
 const BULK_LIMIT: u64 = 64 << 20;
-/// Output buffer of a streamed decode.
 const STREAM_CHUNK: usize = 1 << 20;
-/// The most [`Pack::head`] reads of an entry: its header, its frame's
-/// header and the frame's first block (a block is at most 128 KiB).
 #[cfg(feature = "os")]
 const HEAD_READ: usize = 41 + 18 + 3 + (128 << 10);
 
-/// Largest object a pack entry may hold by default: the ceiling one file
-/// read from an SFTP remote has (`VEIL_SFTP_MAX_FILE`), and the Veil Hub's
-/// object limit. `VEIL_MAX_OBJECT` (bytes, or a `K`/`M`/`G` suffix)
-/// overrides it. An entry declaring more is refused before anything is
-/// decoded (BUG-490).
+/// Largest object a pack entry may hold by default: the ceiling one file read from an SFTP remote has (`VEIL_SFTP_MAX_FILE`), and the Veil Hub's object limit. `VEIL_MAX_OBJECT` (bytes, or a `K`/`M`/`G` suffix) overrides it. An entry declaring more is refused before anything is decoded (BUG-490).
 pub const DEFAULT_MAX_OBJECT: u64 = 4 << 30;
 
-/// Most entries one pack may hold: far more than any pack vl writes (sync
-/// packs close at about 128 MiB, see `remote.rs`), so an index claiming
-/// more is damaged or hostile.
+/// Most entries one pack may hold: far more than any pack vl writes (sync packs close at about 128 MiB, see `remote.rs`), so an index claiming more is damaged or hostile.
 pub const MAX_PACK_ENTRIES: usize = 1 << 25;
 
-/// The largest object a pack entry may declare in this process:
-/// `VEIL_MAX_OBJECT`, or [`DEFAULT_MAX_OBJECT`] (also when the setting
-/// does not parse).
+/// The largest object a pack entry may declare in this process: `VEIL_MAX_OBJECT`, or [`DEFAULT_MAX_OBJECT`] (also when the setting does not parse).
 pub fn max_object_size() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VEIL_MAX_OBJECT").ok().and_then(|v| crate::vfs::parse_size(&v)).unwrap_or(DEFAULT_MAX_OBJECT)
     })
 }
-/// Deltas are only tried for objects at least this large.
 #[cfg(feature = "zstd")]
 const MIN_DELTA_SIZE: usize = 64;
 
 pub const DEFAULT_LEVEL: i32 = 3;
 
-/// After this many ranged reads from one pack, a process loads the whole pack
-/// into memory (if it is at most [`SLURP_LIMIT`] bytes): bulk readers (log,
-/// diff, push, checkout) stop paying several syscalls per object, while
-/// short commands still only read the entries they need.
 const SLURP_AFTER: usize = 64;
-/// The largest pack held whole in memory: a quarter of [`SLURP_BUDGET`],
-/// so that several hot packs fit at once instead of evicting each other on
-/// every read. Larger packs are always read by range.
 const SLURP_LIMIT: u64 = (SLURP_BUDGET / 4) as u64;
-/// What all the packs held whole take together, in this process (BUG-800:
-/// the limit used to be per pack, so a history walk ended up holding the
-/// whole store). The least recently used goes first.
+/// What all the packs held whole take together, in this process (BUG-800: the limit used to be per pack, so a history walk ended up holding the whole store). The least recently used goes first.
 pub const SLURP_BUDGET: usize = 64 << 20;
 
-/// The packs held whole, by backend, path and checksum (one budget for
-/// every store of the process).
 fn slurped() -> &'static LruCache<Arc<Vec<u8>>> {
     static CACHE: OnceLock<LruCache<Arc<Vec<u8>>>> = OnceLock::new();
     CACHE.get_or_init(|| LruCache::new(SLURP_BUDGET))
@@ -185,8 +152,6 @@ pub fn name_from_index_file(file: &str) -> Option<&str> {
     let name = file.strip_prefix("pack-")?.strip_suffix(".idx")?;
     (name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())).then_some(name)
 }
-
-// ---- index ------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct PackIndex {
@@ -289,8 +254,7 @@ impl PackIndex {
         })
     }
 
-    /// The size of the pack data file this index describes: its header,
-    /// every entry and the checksum (a pack vl writes has no gaps).
+    /// The size of the pack data file this index describes: its header, every entry and the checksum (a pack vl writes has no gaps).
     pub fn pack_len(&self) -> u64 {
         let end = self.offsets.iter().zip(&self.lens).map(|(o, l)| o.saturating_add(*l)).max().unwrap_or(HEADER_LEN as u64);
         end.saturating_add(SUM_LEN as u64)
@@ -321,10 +285,7 @@ impl PackIndex {
     }
 }
 
-// ---- reading ----------------------------------------------------------------
-
-/// One pack entry as stored: copied into another pack without decoding
-/// by maintenance (`maintenance.rs`: merging, pruning).
+/// One pack entry as stored: copied into another pack without decoding by maintenance (`maintenance.rs`: merging, pruning).
 pub(crate) struct Entry {
     pub(crate) kind: EntryKind,
     pub(crate) raw_len: u64,
@@ -347,8 +308,7 @@ pub struct Pack {
 }
 
 impl Pack {
-    /// Open a pack by name, validating the index and cross-checking it against
-    /// the pack's header, size and trailing checksum.
+    /// Open a pack by name, validating the index and cross-checking it against the pack's header, size and trailing checksum.
     pub fn open(backend: &dyn StorageBackend, dir: &VPath, name: &str) -> Result<Pack> {
         let what = || format!("pack {}", &name[..name.len().min(12)]);
         let index_path = index_file(dir, name);
@@ -395,8 +355,7 @@ impl Pack {
         })
     }
 
-    /// The same pack, refusing entries that declare more than `bytes`
-    /// (instead of [`max_object_size`]).
+    /// The same pack, refusing entries that declare more than `bytes` (instead of [`max_object_size`]).
     pub fn with_max_object(mut self, bytes: u64) -> Pack {
         self.max_object = bytes;
         self
@@ -439,8 +398,7 @@ impl Pack {
         }
     }
 
-    /// The ids of this pack's entries in the order they are stored (a
-    /// delta's base comes before it in packs vl writes).
+    /// The ids of this pack's entries in the order they are stored (a delta's base comes before it in packs vl writes).
     pub(crate) fn ids_in_pack_order(&self) -> Vec<ObjectId> {
         let mut order: Vec<usize> = (0..self.index.len()).collect();
         order.sort_by_key(|&i| self.index.offsets[i]);
@@ -457,15 +415,10 @@ impl Pack {
         self.index.lens.iter().sum()
     }
 
-    /// The whole pack, once it has been read often enough to be worth it
-    /// and while it is among the packs held whole ([`SLURP_BUDGET`]).
     fn whole(&self, backend: &dyn StorageBackend) -> Result<Option<Arc<Vec<u8>>>> {
         if self.size > SLURP_LIMIT {
             return Ok(None);
         }
-        // Per backend and path, not by checksum alone: a store reads its
-        // own copy (`--full` walks must read the remote's bytes, never a
-        // local copy of the same pack).
         let backend_at = backend as *const dyn StorageBackend as *const () as usize;
         let mut k = Vec::with_capacity(64 + self.path.as_str().len());
         k.extend_from_slice(&backend_at.to_le_bytes());
@@ -534,20 +487,7 @@ impl Pack {
         })
     }
 
-    /// The first bytes (at most `want`) of the canonical encoding of `id`
-    /// and its length, from the head of its entry: a ranged read of at most
-    /// [`HEAD_READ`] bytes and the first block of its frame, never the
-    /// whole object (BUG-1461). `None` when this pack lacks it or its head
-    /// cannot be told this way: read it whole then. Nothing here is
-    /// checked against the id: good for a decision that every read of the
-    /// object checks again, never for content.
-    ///
-    /// A delta's frame is decoded against a stand-in for its base: as long
-    /// as the base, starting with the base's own head (found the same way)
-    /// and zeros after it. A byte of the result that is not zero is then
-    /// the object's own (a literal of the frame, or a copy of one of the
-    /// base's bytes this holds); a zero may stand for a byte of the base
-    /// this does not hold. So a delta's head ends before its first zero.
+    /// The first bytes (at most `want`) of the canonical encoding of `id` and its length, from the head of its entry: a ranged read of at most [`HEAD_READ`] bytes and the first block of its frame, never the whole object (BUG-1461). `None` when this pack lacks it or its head cannot be told this way: read it whole then. Nothing here is checked against the id: good for a decision that every read of the object checks again, never for content.
     #[cfg(feature = "os")]
     pub(crate) fn head(&self, backend: &dyn StorageBackend, id: &ObjectId, want: usize) -> Option<(u64, Vec<u8>)> {
         self.head_at(backend, self.index.find(id)?, want, 0)
@@ -582,8 +522,7 @@ impl Pack {
         Some((raw_len, head))
     }
 
-    /// The canonical encoding of `id`, or `None` if this pack lacks it.
-    /// Delta bases met on the way are cached in `bases`.
+    /// The canonical encoding of `id`, or `None` if this pack lacks it. Delta bases met on the way are cached in `bases`.
     pub fn get(
         &self,
         backend: &dyn StorageBackend,
@@ -593,7 +532,6 @@ impl Pack {
         let Some(mut i) = self.index.find(id) else {
             return Ok(None);
         };
-        // Walk down the delta chain until a full object or a cached base.
         let mut chain: Vec<(ObjectId, Entry)> = Vec::new();
         let mut cur = *id;
         let mut base: Arc<Vec<u8>> = loop {
@@ -660,11 +598,6 @@ impl Pack {
     }
 }
 
-/// The first bytes (at most `want`) of the content of the zstd frame
-/// `data` starts with, decoding no further than the block that holds them;
-/// `data` may end before the frame does (fewer bytes then, if its first
-/// block is not whole). `base`, for a delta: its base's length and head
-/// (see [`Pack::head`]).
 #[cfg(all(feature = "os", feature = "zstd"))]
 fn frame_head(data: &[u8], base: Option<(u64, &[u8])>, want: usize) -> Option<Vec<u8>> {
     use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
@@ -692,15 +625,11 @@ fn frame_head(data: &[u8], base: Option<(u64, &[u8])>, want: usize) -> Option<Ve
     Some(out)
 }
 
-/// Without the C library nothing is decoded by its head.
 #[cfg(all(feature = "os", not(feature = "zstd")))]
 fn frame_head(_data: &[u8], _base: Option<(u64, &[u8])>, _want: usize) -> Option<Vec<u8>> {
     None
 }
 
-/// `len` bytes that start with `head` and are zeros after it, in a mapping
-/// of its own: the zeros take no memory, whatever `len`, as nothing ever
-/// writes them.
 #[cfg(all(feature = "zstd", feature = "os", unix))]
 struct StandIn {
     at: *mut libc::c_void,
@@ -715,21 +644,18 @@ impl StandIn {
             return None;
         }
         // SAFETY: a new private anonymous mapping, at an address the kernel
-        // chooses; the value returned owns it and unmaps it when dropped.
         let at = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
         if at == libc::MAP_FAILED {
             return None;
         }
         let s = StandIn { at, len };
         // SAFETY: `head.len() <= len`, the mapping is writable and nothing
-        // else refers to it yet.
         unsafe { std::ptr::copy_nonoverlapping(head.as_ptr(), s.at.cast::<u8>(), head.len()) };
         Some(s)
     }
 
     fn bytes(&self) -> &[u8] {
         // SAFETY: `len` readable bytes mapped in `new`, alive as long as
-        // `self`, and not written after `new`.
         unsafe { std::slice::from_raw_parts(self.at.cast::<u8>(), self.len) }
     }
 }
@@ -742,7 +668,6 @@ impl Drop for StandIn {
     }
 }
 
-/// Elsewhere a delta is not decoded by its head.
 #[cfg(all(feature = "zstd", feature = "os", not(unix)))]
 struct StandIn;
 
@@ -757,8 +682,7 @@ impl StandIn {
     }
 }
 
-/// Verify one zstd frame of `raw_len` bytes (optionally against `dict`)
-/// against `id` by streaming into BLAKE3 without materializing the output.
+/// Verify one zstd frame of `raw_len` bytes (optionally against `dict`) against `id` by streaming into BLAKE3 without materializing the output.
 pub(crate) fn verify_zstd(data: &[u8], raw_len: u64, dict: Option<&[u8]>, id: &ObjectId) -> std::result::Result<(), String> {
     let mut hasher = blake3::Hasher::new();
     stream(data, raw_len, dict, &mut |chunk| {
@@ -770,11 +694,7 @@ pub(crate) fn verify_zstd(data: &[u8], raw_len: u64, dict: Option<&[u8]>, id: &O
     Ok(())
 }
 
-/// Decode one zstd frame of exactly `raw_len` bytes (optionally against
-/// `dict`) that must hash to `id`. Small objects are decoded into a buffer
-/// of their size at once; above [`BULK_LIMIT`] the frame is first streamed
-/// into the hash only, and decoded into memory once that matched (BUG-490).
-/// Neither pass ever produces more than `raw_len` bytes.
+/// Decode one zstd frame of exactly `raw_len` bytes (optionally against `dict`) that must hash to `id`. Small objects are decoded into a buffer of their size at once; above [`BULK_LIMIT`] the frame is first streamed into the hash only, and decoded into memory once that matched (BUG-490). Neither pass ever produces more than `raw_len` bytes.
 pub(crate) fn decompress(data: &[u8], raw_len: u64, dict: Option<&[u8]>, id: &ObjectId) -> std::result::Result<Vec<u8>, String> {
     if raw_len <= BULK_LIMIT {
         return decompress_bulk(data, raw_len, dict);
@@ -786,8 +706,7 @@ pub(crate) fn decompress(data: &[u8], raw_len: u64, dict: Option<&[u8]>, id: &Ob
     Ok(out)
 }
 
-/// [`decompress`] for an encoding already checked against `id`: decodes into a
-/// buffer of `raw_len` in a single bulk pass without streaming into BLAKE3 first.
+/// [`decompress`] for an encoding already checked against `id`: decodes into a buffer of `raw_len` in a single bulk pass without streaming into BLAKE3 first.
 pub(crate) fn decompress_trusted(data: &[u8], raw_len: u64, dict: Option<&[u8]>) -> std::result::Result<Vec<u8>, String> {
     decompress_bulk(data, raw_len, dict)
 }
@@ -798,9 +717,6 @@ fn decompress_bulk(data: &[u8], raw_len: u64, dict: Option<&[u8]>) -> std::resul
     if frame_len.map(|n| n as u64) != Some(raw_len) {
         return Err("compressed frame does not match the recorded length".into());
     }
-    // Creating a zstd context per object dominates small reads; reuse
-    // one per thread. The output buffer is `raw_len` bytes: decoding fails
-    // rather than grow it.
     thread_local! {
         static DCTX: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
             const { std::cell::RefCell::new(None) };
@@ -826,9 +742,7 @@ fn decompress_bulk(data: &[u8], raw_len: u64, dict: Option<&[u8]>) -> std::resul
     Ok(out)
 }
 
-/// The content size `data`, one whole zstd frame, declares: `None` if it
-/// declares none, or is not exactly one frame (trailing bytes, a second
-/// or skippable frame).
+/// The content size `data`, one whole zstd frame, declares: `None` if it declares none, or is not exactly one frame (trailing bytes, a second or skippable frame).
 #[cfg(feature = "zstd")]
 pub(crate) fn frame_content_size(data: &[u8]) -> Option<u64> {
     if zstd::zstd_safe::find_frame_compressed_size(data).ok()? != data.len() {
@@ -837,16 +751,12 @@ pub(crate) fn frame_content_size(data: &[u8]) -> Option<u64> {
     zstd::zstd_safe::get_frame_content_size(data).ok()?
 }
 
-/// Without the C library (WASM: frames from the server only) the size the
-/// frame's header declares; data after the frame is never decoded.
+/// Without the C library (WASM: frames from the server only) the size the frame's header declares; data after the frame is never decoded.
 #[cfg(not(feature = "zstd"))]
 pub(crate) fn frame_content_size(data: &[u8]) -> Option<u64> {
     pure::frame_content_size(data)
 }
 
-/// Stream the frame's content to `sink` in chunks of at most
-/// [`STREAM_CHUNK`] bytes: exactly `raw_len` bytes, or an error as soon as
-/// it would be more (or ends short).
 #[cfg(feature = "zstd")]
 fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
     use std::io::Read;
@@ -858,7 +768,6 @@ fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&
         None => zstd::stream::read::Decoder::with_buffer(data),
     }
     .map_err(|e| e.to_string())?;
-    // One frame only: data after it is not this object's.
     dec = dec.single_frame();
     dec.window_log_max(MAX_DELTA_WINDOW_LOG).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; STREAM_CHUNK];
@@ -890,30 +799,12 @@ fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&
     pure::stream(data, raw_len, dict, sink)
 }
 
-// Without the zstd C library, every entry is read with the pure-Rust
-// decoder (identical results: the content is re-hashed either way).
-
-/// Reading zstd frames with `ruzstd`, the pure-Rust decoder (no C library:
-/// builds without `zstd`, such as WASM). With both features the C library
-/// reads, and this is only tested against it.
+/// Reading zstd frames with `ruzstd`, the pure-Rust decoder (no C library: builds without `zstd`, such as WASM). With both features the C library reads, and this is only tested against it.
 #[cfg(feature = "ruzstd")]
 #[cfg_attr(feature = "zstd", allow(dead_code))]
 pub(crate) mod pure {
     use ruzstd::decoding::{BlockDecodingStrategy, Dictionary, FrameDecoder};
 
-    /// The header of a *formatted* zstd dictionary: magic, id 1, entropy
-    /// tables and the default repeat offsets 1, 4, 8.
-    ///
-    /// Delta entries are compressed against their base as a *raw-content*
-    /// dictionary (or prefix), which `ruzstd` cannot load directly: it only
-    /// parses formatted dictionaries. A formatted dictionary is entropy
-    /// tables, the starting repeat offsets and then raw content, so this
-    /// header followed by the base is the same history. The tables (cut
-    /// from a dictionary trained by `zstd --train`) are never used: a frame
-    /// compressed against raw content has no tables to repeat, so its first
-    /// block always describes its own, and the repeat offsets are exactly
-    /// the ones a raw-content dictionary starts with. Whatever the tables,
-    /// a wrong result would fail the re-hash, never return wrong content.
     const DICT_HEADER: [u8; 112] = [
         0x37, 0xa4, 0x30, 0xec, 0x01, 0x00, 0x00, 0x00, 0x14, 0x10, 0xe8, 0x0a, 0xd3, 0x01, 0x00, 0x00, //
         0x00, 0x00, 0xc0, 0x8a, 0x29, 0x49, 0x99, 0x52, 0xda, 0x03, 0x94, 0x42, 0x48, 0xf3, 0x03, 0x00, //
@@ -925,14 +816,9 @@ pub(crate) mod pure {
     ];
     const DICT_ID: u32 = 1;
 
-    /// Largest window accepted: what the writer may use for a delta
-    /// (`MAX_DELTA_WINDOW_LOG`), and libzstd's default limit.
     const MAX_WINDOW: u64 = 1 << super::MAX_DELTA_WINDOW_LOG;
 
-    /// Decode one zstd frame of exactly `raw_len` bytes, optionally against
-    /// `dict` as raw-content history. Same checks as the libzstd path: the
-    /// frame must declare `raw_len`, and decoding stops as soon as the
-    /// output would exceed it.
+    /// Decode one zstd frame of exactly `raw_len` bytes, optionally against `dict` as raw-content history. Same checks as the libzstd path: the frame must declare `raw_len`, and decoding stops as soon as the output would exceed it.
     #[cfg_attr(feature = "zstd", allow(dead_code))]
     pub(crate) fn decompress(data: &[u8], raw_len: u64, dict: Option<&[u8]>) -> std::result::Result<Vec<u8>, String> {
         let limit = usize::try_from(raw_len).map_err(|_| "object too large for this platform".to_string())?;
@@ -941,10 +827,7 @@ pub(crate) mod pure {
         Ok(out)
     }
 
-    /// Stream the frame's content to `sink` in chunks of about
-    /// [`super::STREAM_CHUNK`] bytes: exactly `raw_len` bytes, or an error
-    /// as soon as it would be more (or ends short). The decoder holds at
-    /// most its window ([`MAX_WINDOW`]) besides.
+    /// Stream the frame's content to `sink` in chunks of about [`super::STREAM_CHUNK`] bytes: exactly `raw_len` bytes, or an error as soon as it would be more (or ends short). The decoder holds at most its window ([`MAX_WINDOW`]) besides.
     pub(crate) fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
         let mut d = FrameDecoder::new();
         d.set_max_window_size(MAX_WINDOW);
@@ -957,8 +840,6 @@ pub(crate) mod pure {
         }
         let mut src = data;
         d.init(&mut src).map_err(|e| e.to_string())?;
-        // A frame always records its size (the writer compresses whole
-        // buffers); one that does not, or records another, is not ours.
         if d.content_size() != raw_len || (raw_len == 0 && !frame_declares_size(data)) {
             return Err("compressed frame does not match the recorded length".into());
         }
@@ -1000,40 +881,18 @@ pub(crate) mod pure {
         frame_declares_size(data).then(|| d.content_size())
     }
 
-    /// Does the frame header carry a content size? (`content_size()` is 0
-    /// both for "empty" and for "not recorded".)
     fn frame_declares_size(data: &[u8]) -> bool {
-        // Frame_Header_Descriptor: Frame_Content_Size_flag (bits 7-6) and
-        // Single_Segment_flag (bit 5); either one means a size is present.
         data.get(4).is_some_and(|fhd| fhd >> 6 != 0 || fhd & 0x20 != 0)
     }
 }
 
-// ---- writing ----------------------------------------------------------------
-
-/// Above this much base plus object, a delta is compressed with the base
-/// as a *prefix* and long-distance matching (see [`delta_compress`]).
 #[cfg(feature = "zstd")]
 const LONG_DELTA: usize = 2 << 20;
 
-/// Largest zstd window a delta may use: 2^27 (128 MiB) is the most every
-/// zstd decoder accepts by default, so packs stay readable by every vl.
+/// Largest zstd window a delta may use: 2^27 (128 MiB) is the most every zstd decoder accepts by default, so packs stay readable by every vl.
 #[cfg_attr(not(feature = "zstd"), allow(dead_code))]
 pub(crate) const MAX_DELTA_WINDOW_LOG: u32 = 27;
 
-/// zstd-compress `raw` against `base` (a delta entry; read back with
-/// `base` as a raw-content dictionary).
-///
-/// A dictionary is only indexed as far as the compression level's tables
-/// reach: at the default level its matches stop a few MiB back, so for a
-/// large file a small edit compressed no better than the file alone
-/// (BUG-290). For large inputs the base is therefore referenced as a prefix
-/// (what `zstd --patch-from` does): the window is sized to cover base and
-/// object (up to [`MAX_DELTA_WINDOW_LOG`]) and long-distance matching finds
-/// matches anywhere in it. Decoding is unchanged: a prefix and a raw-content
-/// dictionary are the same history to the decoder. Memory stays bounded by
-/// the window cap: the long-distance table adds a few MiB per delta being
-/// compressed, on top of the base and object already in memory.
 #[cfg(feature = "zstd")]
 fn delta_compress(level: i32, base: &[u8], raw: &[u8]) -> std::io::Result<Vec<u8>> {
     if base.len() + raw.len() <= LONG_DELTA {
@@ -1063,14 +922,7 @@ pub struct PackStats {
     pub pack_bytes: u64,
 }
 
-/// Accumulates objects into a pack in memory, then writes it out (small
-/// packs; [`PackWriter`] streams large ones).
-///
-/// Objects are written in insertion order; a delta base must have been added
-/// before the objects that use it.
-///
-/// Without the `zstd` feature (WASM builds) every entry is *stored* (kind
-/// 0): packs are then larger, but the same format, readable by every vl.
+/// Accumulates objects into a pack in memory, then writes it out (small packs; [`PackWriter`] streams large ones).
 pub struct PackBuilder {
     #[cfg_attr(not(feature = "zstd"), allow(dead_code))]
     level: i32,
@@ -1120,10 +972,7 @@ impl PackBuilder {
         self.entries.is_empty()
     }
 
-    /// Add one object (its canonical encoding). `base` is an optional delta
-    /// candidate that is already in this pack; the delta is kept only if it is
-    /// smaller than plain compression. Sealed objects are stored as they are:
-    /// ciphertext does not compress.
+    /// Add one object (its canonical encoding). `base` is an optional delta candidate that is already in this pack; the delta is kept only if it is smaller than plain compression. Sealed objects are stored as they are: ciphertext does not compress.
     pub fn add(&mut self, id: ObjectId, raw: &[u8], base: Option<(&ObjectId, &[u8])>) -> Result<()> {
         if self.contains(&id) {
             return Ok(());
@@ -1151,10 +1000,7 @@ impl PackBuilder {
         Ok(())
     }
 
-    /// Add an entry as another pack stored it (no decoding, no new
-    /// delta). A delta is added only if its base is already in this pack
-    /// and the chain stays within the depth limit: `Ok(false)` otherwise,
-    /// and the caller adds the object decoded instead.
+    /// Add an entry as another pack stored it (no decoding, no new delta). A delta is added only if its base is already in this pack and the chain stays within the depth limit: `Ok(false)` otherwise, and the caller adds the object decoded instead.
     pub(crate) fn add_entry(&mut self, id: ObjectId, e: &Entry) -> Result<bool> {
         if self.contains(&id) {
             return Ok(true);
@@ -1186,7 +1032,6 @@ impl PackBuilder {
         Ok(true)
     }
 
-    /// The entry for `raw`: (kind, data, delta base, delta depth).
     #[cfg(feature = "zstd")]
     fn encode(&mut self, raw: &[u8], base: Option<(&ObjectId, &[u8])>) -> Result<(EntryKind, Vec<u8>, Option<ObjectId>, u32)> {
         let zerr = |e: std::io::Error| VeilError::repo(format!("zstd: {e}"));
@@ -1206,7 +1051,6 @@ impl PackBuilder {
                 && Object::sealed_scope(braw).is_none();
             if usable {
                 let delta = delta_compress(self.level, braw, raw).map_err(zerr)?;
-                // Worth a dependency only if clearly smaller.
                 if delta.len() + 32 + delta.len() / 8 < best.1.len() {
                     best = (EntryKind::Delta, delta, Some(*bid), bdepth.unwrap() + 1);
                 }
@@ -1215,14 +1059,12 @@ impl PackBuilder {
         Ok(best)
     }
 
-    /// Without zstd: every entry stored as it is.
     #[cfg(not(feature = "zstd"))]
     fn encode(&mut self, raw: &[u8], _base: Option<(&ObjectId, &[u8])>) -> Result<(EntryKind, Vec<u8>, Option<ObjectId>, u32)> {
         Ok((EntryKind::Stored, raw.to_vec(), None, 0))
     }
 
-    /// Write `pack-<sum>.pack` and then `pack-<sum>.idx` into `dir`. Returns
-    /// the pack name, or `None` if no objects were added.
+    /// Write `pack-<sum>.pack` and then `pack-<sum>.idx` into `dir`. Returns the pack name, or `None` if no objects were added.
     pub fn finish(mut self, backend: &dyn StorageBackend, dir: &VPath) -> Result<Option<(String, PackStats)>> {
         if self.entries.is_empty() {
             return Ok(None);
@@ -1240,11 +1082,7 @@ impl PackBuilder {
     }
 }
 
-/// The pack entries of `objects` (canonical encodings, each checked
-/// against its id), each compressed as [`PackBuilder::add`] would without
-/// a delta base (sealed objects stored), on up to `threads` threads: for a
-/// transaction that writes many new objects at once (an import), whose
-/// pack is then assembled from them with [`PackWriter::add_entry`].
+/// The pack entries of `objects` (canonical encodings, each checked against its id), each compressed as [`PackBuilder::add`] would without a delta base (sealed objects stored), on up to `threads` threads: for a transaction that writes many new objects at once (an import), whose pack is then assembled from them with [`PackWriter::add_entry`].
 pub(crate) fn encode_entries(objects: &[(ObjectId, Vec<u8>)], level: i32, threads: usize) -> Result<Vec<Entry>> {
     #[cfg(not(feature = "zstd"))]
     let _ = level;
@@ -1298,21 +1136,9 @@ pub(crate) fn encode_entries(objects: &[(ObjectId, Vec<u8>)], level: i32, thread
     Ok(out)
 }
 
-/// What a [`PackWriter`] hands its stream at a time.
 const WRITE_CHUNK: usize = 1 << 20;
 
-/// Writes a pack as objects are added (BUG-800): the same bytes as
-/// [`PackBuilder`], streamed through [`StorageBackend::create_stream`], so
-/// memory holds the `(id, offset, length)` table, the delta depths and at
-/// most about 1 MiB of pack data (plus the object being added),
-/// whatever the pack's size.
-///
-/// The header's object count is patched in by `finish`, and the trailer's
-/// BLAKE3 is computed while streaming (`StreamHash`): nothing is read
-/// back. Publishing is as [`PackBuilder::finish`]'s: the `.pack` under its
-/// name, then the `.idx` through `backend.write`, so a reader (who finds
-/// packs by their index) never sees part of one. A writer dropped before
-/// `finish` publishes nothing.
+/// Writes a pack as objects are added (BUG-800): the same bytes as [`PackBuilder`], streamed through [`StorageBackend::create_stream`], so memory holds the `(id, offset, length)` table, the delta depths and at most about 1 MiB of pack data (plus the object being added), whatever the pack's size.
 pub struct PackWriter<'a> {
     b: PackBuilder,
     out: Box<dyn StreamWriter + 'a>,
@@ -1320,9 +1146,7 @@ pub struct PackWriter<'a> {
 }
 
 impl<'a> PackWriter<'a> {
-    /// Start a pack written to `out`: a durable stream
-    /// ([`StorageBackend::create_stream`]) in the directory `finish` is
-    /// given.
+    /// Start a pack written to `out`: a durable stream ([`StorageBackend::create_stream`]) in the directory `finish` is given.
     pub fn new(out: Box<dyn StreamWriter + 'a>, level: i32) -> Result<PackWriter<'a>> {
         Ok(PackWriter {
             b: PackBuilder::new(level)?,
@@ -1366,15 +1190,11 @@ impl<'a> PackWriter<'a> {
         self.out.write_all(&self.b.buf)?;
         self.b.flushed += self.b.buf.len() as u64;
         self.b.buf.clear();
-        // A large object grew the buffer: give that back.
         self.b.buf.shrink_to(2 * WRITE_CHUNK);
         Ok(())
     }
 
-    /// Write the rest, the count and the checksum, publish the `.pack`,
-    /// then write the `.idx` into `dir` (the stream's directory) of
-    /// `backend`. Returns the pack name, or `None` (and publishes nothing)
-    /// if no objects were added.
+    /// Write the rest, the count and the checksum, publish the `.pack`, then write the `.idx` into `dir` (the stream's directory) of `backend`. Returns the pack name, or `None` (and publishes nothing) if no objects were added.
     pub fn finish(mut self, backend: &dyn StorageBackend, dir: &VPath) -> Result<Option<(String, PackStats)>> {
         if self.b.entries.is_empty() {
             return Ok(None);
@@ -1394,14 +1214,6 @@ impl<'a> PackWriter<'a> {
     }
 }
 
-/// BLAKE3 of a stream whose first [`blake3::CHUNK_LEN`] bytes may still
-/// change (a pack's header, whose count is known last). Those are kept;
-/// everything after them is hashed as it comes, into the subtrees
-/// BLAKE3's tree has at any final length: `[C, 2C)`, `[2C, 4C)`, `[4C,
-/// 8C)`, … (`C` = one chunk). At the end, with the head known, the left
-/// spine is merged and joined with the last, partial, subtree (the right
-/// child of the root: `left_subtree_len` of the length is always where the
-/// last subtree starts).
 #[derive(Default)]
 struct StreamHash {
     head: Vec<u8>,
@@ -1422,7 +1234,6 @@ impl StreamHash {
             data = &data[n..];
         }
         while !data.is_empty() {
-            // Subtree k starts at C·2^k and is as long as its offset.
             let start = (c as u64) << self.done.len();
             let h = self.cur.get_or_insert_with(|| {
                 let mut h = blake3::Hasher::new();
@@ -1440,16 +1251,12 @@ impl StreamHash {
         }
     }
 
-    /// Change bytes of the head (`at + bytes.len()` within what was hashed
-    /// and within the first chunk).
     fn patch(&mut self, at: usize, bytes: &[u8]) {
         self.head[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     fn finalize(&self) -> [u8; 32] {
         use blake3::hazmat::{merge_subtrees_non_root, merge_subtrees_root, HasherExt, Mode};
-        // The root's right child: the partial subtree, or else the last
-        // complete one (the length ends on a power-of-two boundary).
         let (spine, right) = match (&self.cur, self.done.split_last()) {
             (Some(h), _) => (&self.done[..], h.finalize_non_root()),
             (None, Some((last, rest))) => (rest, *last),
@@ -1495,9 +1302,6 @@ mod tests {
         assert!(PackIndex::decode(&enc[..enc.len() - 1]).is_err());
     }
 
-    /// The checksum computed while streaming is BLAKE3's, at every length
-    /// around the tree's boundaries and however the input is split, with
-    /// the head patched late.
     #[test]
     fn stream_hash_is_blake3() {
         let c = blake3::CHUNK_LEN;
@@ -1527,11 +1331,8 @@ mod tests {
         }
     }
 
-    /// A streamed pack is byte for byte the pack `PackBuilder` writes, and
-    /// one dropped before `finish` publishes nothing.
     #[test]
     fn pack_writer_matches_pack_builder() {
-        // Noise, in groups of three near-identical versions (deltas).
         let objects: Vec<(ObjectId, Vec<u8>)> = (0..600u32)
             .map(|i| {
                 let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(i / 3);
@@ -1575,8 +1376,6 @@ mod tests {
         assert!(pw.finish(&fc, &dir).unwrap().is_none());
     }
 
-    /// BUG-290: a small edit of a large file is stored as a small delta,
-    /// and reads back.
     #[cfg(feature = "zstd")]
     #[test]
     fn large_deltas_are_small() {
@@ -1631,13 +1430,9 @@ mod tests {
         pack.verify(&fs).unwrap();
     }
 
-    /// BUG-1461: the first bytes of an object are told from the head of its
-    /// entry, whatever its kind, by a read of at most `HEAD_READ` bytes of
-    /// the pack; what a head gives is always the object's own first bytes.
     #[cfg(all(feature = "zstd", feature = "os", unix))]
     #[test]
     fn heads_are_read_without_the_object() {
-        /// The reads of the pack file, by length.
         #[derive(Debug)]
         struct Counting(MemoryBackend, std::sync::Mutex<Vec<usize>>);
         impl StorageBackend for Counting {
@@ -1689,10 +1484,6 @@ mod tests {
                 })
                 .collect()
         };
-        // Plain text (a zstd entry), noise (stored: it does not compress),
-        // a sealed secret (stored), and deltas: a small edit of the noise
-        // far from its start, an edit of that (a chain), and one that
-        // differs from its base from the first byte of the content.
         let text = blob(&(0..400_000).flat_map(|i| format!("line {i}\n").into_bytes()).collect::<Vec<u8>>());
         let random = noise(6 << 20);
         let base = blob(&random);
@@ -1703,8 +1494,6 @@ mod tests {
         let twice = blob(&edit);
         edit[..64].copy_from_slice(&noise(64));
         let other_start = blob(&edit);
-        // And one that starts where its base goes on a megabyte in: its
-        // first bytes are copied from where the stand-in holds zeros.
         let later = blob(&random[1 << 20..]);
         let sealed_raw = [&b"veil:seal\n\x00\x04team"[..], &noise(3 << 20)[..]].concat();
         let sealed = (ObjectId::hash(&sealed_raw), sealed_raw);
@@ -1734,8 +1523,6 @@ mod tests {
             let (len, head) = pack.head(&fs, id, 64).unwrap_or_else(|| panic!("{what}: no head"));
             assert_eq!(len, raw.len() as u64, "{what}");
             assert!(raw.starts_with(&head), "{what}: {head:?} is not how the object starts");
-            // A whole entry's head is all that was asked for; a delta's
-            // holds at least the tag, which has no zero byte.
             match whole {
                 true => assert_eq!(head.len(), 64, "{what}"),
                 false => assert!(head.starts_with(b"veil:blob\n"), "{what}: {head:?}"),
@@ -1744,7 +1531,6 @@ mod tests {
         let reads = fs.1.lock().unwrap().clone();
         assert!(!reads.is_empty() && reads.iter().all(|n| *n <= HEAD_READ), "a head read more than {HEAD_READ} bytes at once: {reads:?}");
         assert!(reads.iter().sum::<usize>() < 2 << 20, "{reads:?}");
-        // An absent object has no head.
         assert!(pack.head(&fs, &ObjectId::hash(b"absent"), 64).is_none());
     }
 
@@ -1756,8 +1542,6 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]
 
-            /// Whatever the base and the edits, a head is the object's own
-            /// first bytes (never a byte of the stand-in for its base).
             #[test]
             fn a_head_is_how_the_object_starts(
                 seed in any::<u64>(),
@@ -1772,15 +1556,10 @@ mod tests {
                     0 => b"some text, again and again\n"[i % 27],
                     _ => { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 24) as u8 }
                 }).collect();
-                // Content that itself starts with zeros: a head may stop
-                // there, but never says anything else.
                 for b in content.iter_mut().take(zeros) {
                     *b = 0;
                 }
                 let base = blob(&content);
-                // Bytes put in and taken out, and the start cut off: the
-                // edited object then starts with bytes from further on in
-                // its base, which the stand-in does not hold.
                 for (at, b, insert) in edits {
                     let at = at as usize % content.len();
                     match insert || content.len() < 2 {
@@ -1807,7 +1586,6 @@ mod tests {
         }
     }
 
-    /// Without zstd, a pack holds stored entries only, which every vl reads.
     #[cfg(not(feature = "zstd"))]
     #[test]
     fn without_zstd_every_entry_is_stored() {
@@ -1827,10 +1605,6 @@ mod tests {
         pack.verify(&fs).unwrap();
     }
 
-    /// The pure-Rust decoder (the WASM build's) against what the zstd C
-    /// library writes: plain frames at several levels, dictionary deltas
-    /// and prefix deltas with long-distance matching (BUG-290), and every
-    /// kind of damage.
     #[cfg(all(feature = "zstd", feature = "ruzstd"))]
     mod pure_decoder {
         use proptest::prelude::*;
@@ -1866,9 +1640,6 @@ mod tests {
             }
         }
 
-        /// The content size the pure decoder reads from a frame's header
-        /// (the WASM build's check of a server's compressed object, S27)
-        /// is libzstd's; a frame that declares none has none.
         #[test]
         fn frame_content_sizes_match_libzstd() {
             use std::io::Write;
@@ -1882,7 +1653,6 @@ mod tests {
                 let undeclared = e.finish().unwrap();
                 assert_eq!(super::super::frame_content_size(&undeclared), None);
                 assert_eq!(pure::frame_content_size(&undeclared), None);
-                // libzstd refuses bytes after the frame.
                 let mut t = z.clone();
                 t.push(0);
                 assert_eq!(super::super::frame_content_size(&t), None);
@@ -1892,7 +1662,6 @@ mod tests {
 
         #[test]
         fn dictionary_and_prefix_deltas_decode() {
-            // Below LONG_DELTA: the base as a raw-content dictionary.
             let base = text(200_000);
             let mut edited = base.clone();
             edited.splice(5000..5000, b"an inserted line\n".iter().copied());
@@ -1902,8 +1671,6 @@ mod tests {
             assert!(d.len() < 2000, "a real delta: {}", d.len());
             assert_eq!(pure::decompress(&d, edited.len() as u64, Some(&base)).unwrap(), edited);
 
-            // Above: the base as a prefix, long-distance matching, a window
-            // covering both.
             let base = noise(6 << 20, 0x9e37_79b9_7f4a_7c15);
             let mut edited = base.clone();
             for b in &mut edited[1000..1064] {
@@ -1925,15 +1692,12 @@ mod tests {
             assert!(pure::decompress(&z[..z.len() / 2], n, None).is_err(), "truncated");
             assert!(pure::decompress(b"not zstd at all", n, None).is_err());
             assert!(pure::decompress(&[], 0, None).is_err());
-            // A delta without (or with the wrong) base never yields the content.
             let base = text(100_000);
             let d = delta_compress(DEFAULT_LEVEL, &base, &raw).unwrap();
             assert!(pure::decompress(&d, n, None).map_or(true, |out| out != raw));
             assert!(pure::decompress(&d, n, Some(&noise(100_000, 9))).map_or(true, |out| out != raw));
         }
 
-        /// A zstd frame declaring `size` bytes of RLE blocks (4 bytes per
-        /// 128 KiB), producing `size + extra`.
         fn rle_frame(size: u64, extra: u64) -> Vec<u8> {
             let mut f = vec![0x28, 0xb5, 0x2f, 0xfd, 0xc0, 7 << 3];
             f.extend_from_slice(&size.to_le_bytes());
@@ -1948,9 +1712,6 @@ mod tests {
             f
         }
 
-        /// BUG-490 in the pure-Rust decoder: a bomb streams in bounded
-        /// chunks, stops at the declared size, and one that is not its
-        /// object is refused by the hash pass, before anything is kept.
         #[test]
         fn bombs_stream_in_bounded_chunks_and_stop_at_the_declared_size() {
             let size = 96u64 << 20;
@@ -1972,7 +1733,6 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]
 
-            /// Both decoders agree on every delta the writer makes.
             #[test]
             fn deltas_agree(seed in any::<u64>(), len in 64usize..20_000, edits in prop::collection::vec((any::<u16>(), any::<u8>()), 0..20)) {
                 let base = if seed % 2 == 0 { text(len) } else { noise(len, seed | 1) };
@@ -1987,8 +1747,6 @@ mod tests {
                 prop_assert_eq!(pure::decompress(&z, edited.len() as u64, None).unwrap(), edited);
             }
 
-            /// Damaged frames are errors or (caught by the re-hash) other
-            /// bytes, never a panic or a runaway allocation.
             #[test]
             fn damaged_frames_never_panic(seed in any::<u64>(), flips in prop::collection::vec((any::<u32>(), any::<u8>()), 1..8), declared in prop::option::of(0u64..1 << 40)) {
                 let raw = if seed % 2 == 0 { text(5000) } else { noise(5000, seed | 1) };

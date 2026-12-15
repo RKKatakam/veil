@@ -73,37 +73,19 @@ use crate::{
     Hub,
 };
 
-/// The name and version of the derived history in `derive_progress` (the
-/// three indexes are derived together).
+/// The name and version of the derived history in `derive_progress` (the three indexes are derived together).
 pub const INDEX: (&str, i32) = ("history", 1);
-/// Snapshots derived between two writes to the database.
 const FLUSH_EVERY: usize = 512;
-/// Rows per insert statement: small enough that one stays well inside the
-/// statement timeout on a busy YugabyteDB.
 const ROWS_PER_STATEMENT: usize = 1_000;
-/// Path keys per `file_history` `CROSS JOIN LATERAL` lookup (BUG-1068): each
-/// key is a separate index range scan (and on YugabyteDB a DocDB read RPC), so
-/// 1,000 keys in one statement can exceed `STATEMENT_TIMEOUT` under load.
 const HISTORY_KEYS_PER_STATEMENT: usize = 250;
-/// How long a deriver waits for another server's deriver of the same
-/// project; after that the other one (or the next landing) derives it.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
-/// Retries of one statement on a retryable error (a statement timeout
-/// included). The deriver works in the background, so it may wait out a
-/// busy database longer than a request does.
 const STATEMENT_DEADLINE: Duration = Duration::from_secs(120);
-/// The advisory lock of project `p` is `LOCK_BASE ^ p`.
 const LOCK_BASE: i64 = 0x7665_696c_6472_0000; // "veildr"
-/// Most runs deriving at once in one server process (BUG-911); the others
-/// wait their turn, holding no connection.
+/// Most runs deriving at once in one server process (BUG-911); the others wait their turn, holding no connection.
 pub const DERIVERS: usize = 4;
-/// Connections of the deriver's own pool: each run holds the project
-/// lock's and at most one statement's at a time.
+/// Connections of the deriver's own pool: each run holds the project lock's and at most one statement's at a time.
 pub const DERIVE_CONNECTIONS: u32 = 2 * DERIVERS as u32;
-/// Default coalescing delay before a background [`landed`] run acquires the
-/// project advisory lock and derives (`VEIL_DERIVE_DEBOUNCE_MS`). Rapid
-/// pushes/landings on the same project fold into one derive transaction;
-/// on-demand [`ensure`] stays synchronous and never waits.
+/// Default coalescing delay before a background [`landed`] run acquires the project advisory lock and derives (`VEIL_DERIVE_DEBOUNCE_MS`). Rapid pushes/landings on the same project fold into one derive transaction; on-demand [`ensure`] stays synchronous and never waits.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(250);
 
 fn default_debounce_ms() -> u64 {
@@ -115,21 +97,15 @@ fn default_debounce_ms() -> u64 {
 
 /// The derive workers' state in one server process.
 pub struct Workers {
-    /// The deriver's own pool ([`DERIVE_CONNECTIONS`]), apart from the
-    /// requests' (BUG-911).
+    /// The deriver's own pool ([`DERIVE_CONNECTIONS`]), apart from the requests' (BUG-911).
     pub db: PgPool,
-    /// Fair per-project permit pool ([`DERIVERS`] concurrent runs, at most 1
-    /// per project at once so one noisy project cannot starve others).
+    /// Fair per-project permit pool ([`DERIVERS`] concurrent runs, at most 1 per project at once so one noisy project cannot starve others).
     permits: Arc<crate::limits::fair::FairPool<i64>>,
     /// Projects being derived here, with the branches landed on meanwhile.
     active: Mutex<HashMap<i64, BTreeSet<String>>>,
     /// Graph rows by `(project, snapshot)` (rows never change).
     rows: LruCache<Arc<GraphRow>>,
-    /// By `(project, x)`: a snapshot `x` was found not to be below
-    /// (`graph::Graph::is_below`, BUG-2221). History never changes, so
-    /// this stays true (even when the graph rows are dropped, or the
-    /// project's graph made again); a later walk from a newer tip stops
-    /// there.
+    /// By `(project, x)`: a snapshot `x` was found not to be below (`graph::Graph::is_below`, BUG-2221). History never changes, so this stays true (even when the graph rows are dropped, or the project's graph made again); a later walk from a newer tip stops there.
     not_below: LruCache<ObjectId>,
     /// Derive tasks currently running on this server ([`stop`]).
     at_work: std::sync::atomic::AtomicUsize,
@@ -159,19 +135,12 @@ impl Workers {
         Duration::from_millis(self.debounce_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Override the background coalescing delay for [`landed`].
-    pub fn set_debounce(&self, delay: Duration) {
-        self.debounce_ms
-            .store(delay.as_millis().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// A snapshot `x` of `project` is not below, if one is known.
     pub(crate) fn not_below(&self, project: i64, x: &ObjectId) -> Option<ObjectId> {
         self.not_below.get(&not_below_key(project, x))
     }
 
-    /// `x` of `project` is not below `y` (never forgotten wrongly: only
-    /// forgotten, the oldest first).
+    /// `x` of `project` is not below `y` (never forgotten wrongly: only forgotten, the oldest first).
     pub(crate) fn set_not_below(&self, project: i64, x: &ObjectId, y: ObjectId) {
         self.not_below.insert_scoped(not_below_key(project, x), project, y, 1);
     }
@@ -180,8 +149,7 @@ impl Workers {
         self.permits.acquire(project).await
     }
 
-    /// Forget the cached graph rows, as a restarted server would (the
-    /// tests' crash and resume).
+    /// Forget the cached graph rows, as a restarted server would (the tests' crash and resume).
     pub fn clear_cache(&self) {
         self.rows.clear();
     }
@@ -204,8 +172,6 @@ impl Drop for AtWork {
     }
 }
 
-/// A stopping server (`landing::stop` has said so) starts no new derive work
-/// and cuts in-flight background derive tasks at their next step (BUG-2635).
 fn stopping(hub: &Hub) -> Result<()> {
     match hub.landing.stopping() {
         true => Err(Error::Other(anyhow::anyhow!("the server is stopping: derived history resumes at next start"))),
@@ -213,12 +179,9 @@ fn stopping(hub: &Hub) -> Result<()> {
     }
 }
 
-/// How long a clean stop waits for background derive tasks to exit.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Wait for every active background derive task (`landed`, `resume`, `landing`,
-/// `catch_up`) on `hub` to exit after `landing::stop` has flagged shutdown
-/// (BUG-2635).
+/// Wait for every active background derive task (`landed`, `resume`, `landing`, `catch_up`) on `hub` to exit after `landing::stop` has flagged shutdown (BUG-2635).
 pub async fn stop(hub: &Arc<Hub>) {
     let until = tokio::time::Instant::now() + STOP_WAIT;
     loop {
@@ -236,8 +199,6 @@ pub async fn stop(hub: &Arc<Hub>) {
     }
 }
 
-/// How many "not below" facts one server remembers (`Workers::not_below`):
-/// about 30 MB at most.
 const NOT_BELOW_ENTRIES: usize = 1 << 18;
 
 fn not_below_key(project: i64, id: &ObjectId) -> ObjectId {
@@ -257,12 +218,9 @@ fn row_key(project: i64, id: &ObjectId) -> ObjectId {
 }
 
 thread_local! {
-    /// Set on the thread of a derive run ([`locked`]): its statements go to
-    /// the deriver's pool.
     static DERIVING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Run `f` as a derive run on this thread ([`DERIVING`]).
 fn deriving<T>(f: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
@@ -293,8 +251,7 @@ impl Cx {
         self.src.project
     }
 
-    /// The pool of this thread's statements: the deriver's own in a derive
-    /// run, the requests' in a query's read (BUG-911).
+    /// The pool of this thread's statements: the deriver's own in a derive run, the requests' in a query's read (BUG-911).
     pub fn pool(&self) -> &PgPool {
         if DERIVING.get() {
             &self.hub().derive.db
@@ -357,8 +314,7 @@ impl Cx {
         Ok(Some(r))
     }
 
-    /// The stored rows of `ids`, read in one statement and cached: the ids
-    /// that have one.
+    /// The stored rows of `ids`, read in one statement and cached: the ids that have one.
     pub fn stored_rows(&self, ids: &[ObjectId]) -> Result<HashSet<ObjectId>> {
         type Row = (String, i64, i64, String, String, i32, String, Option<String>);
         let pool = self.pool();
@@ -389,9 +345,7 @@ impl Cx {
         Ok(found)
     }
 
-    /// The changed paths of a snapshot whose row says `changed`; `None`
-    /// for `many` and `withheld` (queries walk the trees, or wait for the
-    /// release).
+    /// The changed paths of a snapshot whose row says `changed`; `None` for `many` and `withheld` (queries walk the trees, or wait for the release).
     pub fn changed(&self, changed: &str) -> Result<Option<Changed>> {
         match changed {
             NONE => Ok(Some(Changed {
@@ -423,21 +377,13 @@ fn cx(hub: &Arc<Hub>, project: i64) -> Cx {
     }
 }
 
-/// Read derived data of `project` on a blocking thread (the internal reads
-/// for S13's queries and the tests): `f` gets the project's graph.
+/// Read derived data of `project` on a blocking thread (the internal reads for S13's queries and the tests): `f` gets the project's graph.
 pub async fn read<T: Send + 'static>(hub: &Arc<Hub>, project: i64, f: impl FnOnce(&Graph) -> Result<T> + Send + 'static) -> Result<T> {
     let cx = cx(hub, project);
     tokio::task::spawn_blocking(move || f(&Graph::new(&cx))).await.map_err(|e| Error::Other(e.into()))?
 }
 
-/// A landing moved `branches` of `project`: derive them in the background.
-/// The caller never waits; landings on `project` within `hub.derive.debounce()`
-/// (default [`DEFAULT_DEBOUNCE`], 250 ms) coalesce into one derive run and one
-/// advisory-lock acquisition, and a landing while this project is being derived
-/// here schedules one more coalesced pass for the branches it moved. On-demand
-/// [`ensure`] stays synchronous and never waits on this delay. Only moved
-/// branches are touched (BUG-870): the work of a landing never grows with how
-/// many branches the project has.
+/// A landing moved `branches` of `project`: derive them in the background. The caller never waits; landings on `project` within `hub.derive.debounce()` (default [`DEFAULT_DEBOUNCE`], 250 ms) coalesce into one derive run and one advisory-lock acquisition, and a landing while this project is being derived here schedules one more coalesced pass for the branches it moved. On-demand [`ensure`] stays synchronous and never waits on this delay. Only moved branches are touched (BUG-870): the work of a landing never grows with how many branches the project has.
 pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
     if branches.is_empty() || hub.landing.stopping() {
         return;
@@ -503,8 +449,7 @@ pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
     });
 }
 
-/// What [`landed`] runs for the branches a landing moved: derive them, then
-/// memoise their tips' projections for every view key.
+/// What [`landed`] runs for the branches a landing moved: derive them, then memoise their tips' projections for every view key.
 pub async fn landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> Result<Stats> {
     let _at_work = AtWork::new(hub);
     stopping(hub)?;
@@ -518,9 +463,6 @@ pub async fn landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> Res
     .await
     .map_err(|e| Error::Other(e.into()))??;
     stopping(hub)?;
-    // The project's record of its last valid `.veilrules` (S21, BUG-1259),
-    // kept current at each landing on the default branch; a failure here is
-    // only a longer walk at the next PR request.
     if let Err(e) = crate::prs::landed(hub, project, &moved).await {
         if !hub.landing.stopping() {
             eprintln!("veil-server: recording the review rules of project {project}: {e:?}");
@@ -529,7 +471,11 @@ pub async fn landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> Res
     Ok(stats)
 }
 
-async fn locked_landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> Result<Stats> {
+async fn with_derive_lock<F, Fut>(hub: &Arc<Hub>, project: i64, work: F) -> Result<Stats>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Stats>>,
+{
     let key = LOCK_BASE ^ project;
     let deadline = tokio::time::Instant::now() + LOCK_WAIT;
     let (permit, mut c) = loop {
@@ -555,10 +501,7 @@ async fn locked_landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> 
         }
         drop((c, permit));
         if tokio::time::Instant::now() >= deadline {
-            return Ok(Stats {
-                skipped: true,
-                ..Stats::default()
-            });
+            return Ok(Stats { skipped: true, ..Stats::default() });
         }
         tokio::select! {
             biased;
@@ -566,26 +509,25 @@ async fn locked_landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> 
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
     };
-    let r = if hub.landing.stopping() {
-        Err(stopping(hub).unwrap_err())
-    } else {
-        let cx = cx(hub, project);
-        let scope = Scope::Branches(branches);
-        let prep = tokio::task::spawn_blocking(move || deriving(|| prepare_landing_run(&cx, scope)))
-            .await
-            .map_err(|e| Error::Other(e.into()));
-        match prep {
-            Ok(Ok(p)) => finish_landing_run(hub, project, p).await,
-            Ok(Err(e)) => Err(e),
-            Err(e) => Err(e),
-        }
-    };
+    let r = if hub.landing.stopping() { Err(stopping(hub).unwrap_err()) } else { work().await };
     let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)").bind(key).fetch_one(&mut *c).await;
     if !matches!(unlocked, Ok(true)) {
         let _ = sqlx::Connection::close(c.detach()).await;
     }
     drop(permit);
     r
+}
+
+async fn locked_landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> Result<Stats> {
+    with_derive_lock(hub, project, || async move {
+        let cx = cx(hub, project);
+        let scope = Scope::Branches(branches);
+        let prep = tokio::task::spawn_blocking(move || deriving(|| prepare_landing_run(&cx, scope)))
+            .await
+            .map_err(|e| Error::Other(e.into()))??;
+        finish_landing_run(hub, project, prep).await
+    })
+    .await
 }
 
 struct PreparedLanding {
@@ -640,15 +582,10 @@ fn prepare_landing_run(cx: &Cx, scope: Scope) -> Result<PreparedLanding> {
     }
     b.stats.branches = names.clone();
     stopping(cx.hub())?;
-    // Upload derived changed-path objects before opening the transaction.
     let mut writes = std::mem::take(&mut b.writes);
     let objects = std::mem::take(&mut writes.objects);
     upload_objects(&cx.src.rt, cx.hub(), cx.project(), objects)?;
     stopping(cx.hub())?;
-    // Prepare the search index update while `b.graph.pending` holds the newly
-    // derived rows, unless this run derived a large batch (such as a 60,000-file
-    // initial push), which is indexed in the background without holding the
-    // deriver lock.
     let search = if writes.history.len() <= 64 && writes.graph.len() <= 16 {
         crate::search::index::prepare_for_landing(cx, &b.graph, &b.lines, &reached_tips).unwrap_or(None)
     } else {
@@ -763,9 +700,7 @@ async fn finish_landing_run(hub: &Arc<Hub>, project: i64, p: PreparedLanding) ->
     Ok(p.stats)
 }
 
-/// At start-up: resume every project (or only `project`) with a branch
-/// whose derived tip is not its target (a landing skipped, failed or cut
-/// by a restart), one project at a time, in the background (BUG-982).
+/// At start-up: resume every project (or only `project`) with a branch whose derived tip is not its target (a landing skipped, failed or cut by a restart), one project at a time, in the background (BUG-982).
 pub async fn resume(hub: Arc<Hub>, project: Option<i64>) {
     let _at_work = AtWork::new(&hub);
     if hub.landing.stopping() {
@@ -807,8 +742,7 @@ pub async fn resume(hub: Arc<Hub>, project: Option<i64>) {
     }
 }
 
-/// Derive `snapshot` of `project` (committed history) and everything below
-/// it now, for a query that needs it.
+/// Derive `snapshot` of `project` (committed history) and everything below it now, for a query that needs it.
 pub async fn ensure(hub: &Arc<Hub>, project: i64, snapshot: ObjectId) -> Result<Stats> {
     if snapshot != root_snapshot_id() {
         let known: Option<String> = sqlx::query_scalar("SELECT id FROM snapshots WHERE project_id = $1 AND id = $2")
@@ -826,8 +760,7 @@ pub async fn ensure(hub: &Arc<Hub>, project: i64, snapshot: ObjectId) -> Result<
 /// What one run derived.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Branches whose tips the run derived (and recorded in
-    /// `derive_progress`).
+    /// Branches whose tips the run derived (and recorded in `derive_progress`).
     pub branches: Vec<String>,
     /// Snapshots derived.
     pub snapshots: usize,
@@ -842,9 +775,7 @@ pub struct Stats {
 pub enum Scope {
     /// Every branch: a full catch-up.
     All,
-    /// These branches (what a landing moved), and any branch whose derived
-    /// tip is not its target (a landing skipped, failed or cut short:
-    /// BUG-982); the others are not touched.
+    /// These branches (what a landing moved), and any branch whose derived tip is not its target (a landing skipped, failed or cut short: BUG-982); the others are not touched.
     Branches(Vec<String>),
     /// One snapshot of committed history and what is below it (on demand).
     Snapshot(ObjectId),
@@ -859,9 +790,7 @@ pub async fn catch_up_project(hub: &Arc<Hub>, project: i64) -> Result<Stats> {
     Ok(stats)
 }
 
-/// Derive what `scope` reaches and is not derived yet, under the project's
-/// lock. Runs in its own task: a caller that stops waiting (a request whose
-/// client went away) never leaves the lock held on a pooled connection.
+/// Derive what `scope` reaches and is not derived yet, under the project's lock. Runs in its own task: a caller that stops waiting (a request whose client went away) never leaves the lock held on a pooled connection.
 pub async fn catch_up(hub: &Arc<Hub>, project: i64, scope: Scope) -> Result<Stats> {
     stopping(hub)?;
     let hub = hub.clone();
@@ -875,81 +804,24 @@ pub async fn catch_up(hub: &Arc<Hub>, project: i64, scope: Scope) -> Result<Stat
 }
 
 async fn locked(hub: &Arc<Hub>, project: i64, scope: Scope) -> Result<Stats> {
-    let key = LOCK_BASE ^ project;
-    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
-    // A permit, then a connection of the deriver's pool, held only while
-    // the lock is (BUG-911): a run waiting for another server's deriver
-    // gives both back between tries.
-    let (permit, mut c) = loop {
-        stopping(hub)?;
-        // Derive work is shed second under load (S24): it waits a little.
-        tokio::select! {
-            biased;
-            _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            _ = hub.limits.derive_turn() => {}
-        }
-        let permit = tokio::select! {
-            biased;
-            _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            p = hub.derive.permit(project) => p,
-        };
-        let mut c = tokio::select! {
-            biased;
-            _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            c = hub.derive.db.acquire() => c?,
-        };
-        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(key).fetch_one(&mut *c).await?;
-        if got {
-            break (permit, c);
-        }
-        drop((c, permit));
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(Stats {
-                skipped: true,
-                ..Stats::default()
-            });
-        }
-        tokio::select! {
-            biased;
-            _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    };
-    let r = if hub.landing.stopping() {
-        Err(stopping(hub).unwrap_err())
-    } else {
+    with_derive_lock(hub, project, || async move {
         let cx = cx(hub, project);
         tokio::task::spawn_blocking(move || deriving(|| run(&cx, scope)))
             .await
-            .map_err(|e| Error::Other(e.into()))
-            .and_then(|res| res)
-    };
-    // The lock is the session's: release it, or close the connection so
-    // that the lock never goes back into the pool.
-    let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)").bind(key).fetch_one(&mut *c).await;
-    if !matches!(unlocked, Ok(true)) {
-        let _ = sqlx::Connection::close(c.detach()).await;
-    }
-    drop(permit);
-    r
+            .map_err(|e| Error::Other(e.into()))?
+    })
+    .await
 }
 
-/// The snapshot that last changed `path` along `at`'s first parents (`at`
-/// included): where `path`'s file history at `at` starts. `at` must be
-/// derived.
+/// The snapshot that last changed `path` along `at`'s first parents (`at` included): where `path`'s file history at `at` starts. `at` must be derived.
 pub fn last_change(cx: &Cx, path: &str, at: ObjectId) -> Result<Option<ObjectId>> {
     let mut b = Batch::new(cx)?;
     Ok(b.last_changes(&[(path.to_string(), at)])?.pop().flatten())
 }
 
-/// Most rows (`file_history` and `rule_history`) and object bytes a batch
-/// queues before writing (BUG-867): what one batch holds in memory stays
-/// bounded whatever its snapshots changed. A single snapshot's own rows are
-/// queued whole (its change list is in memory anyway).
 const MAX_QUEUED_ROWS: usize = 100_000;
 const MAX_QUEUED_BYTES: usize = 64 << 20;
 
-/// Rows waiting to be written.
 #[derive(Default)]
 struct Writes {
     objects: Vec<(ObjectId, Bytes)>,
@@ -963,7 +835,6 @@ struct Writes {
 }
 
 impl Writes {
-    /// Time to write: by snapshots, rows or bytes, whichever comes first.
     fn full(&self) -> bool {
         self.graph.len() >= FLUSH_EVERY || self.history.len() + self.rules.len() >= MAX_QUEUED_ROWS || self.bytes >= MAX_QUEUED_BYTES
     }
@@ -978,19 +849,12 @@ pub struct Batch<'a> {
     history: HashMap<String, Vec<(i64, ObjectId)>>,
     writes: Writes,
     pub stats: Stats,
-    /// Read ahead for the snapshots about to be derived (BUG-2361): what
-    /// each changed against its first parent, and the deepest
-    /// [`HISTORY_AHEAD`] stored `file_history` rows of each path they
-    /// change (updated in place when a flush commits, pruned to the next
-    /// chunk's needed paths: BUG-1068).
+    /// Read ahead for the snapshots about to be derived (BUG-2361): what each changed against its first parent, and the deepest [`HISTORY_AHEAD`] stored `file_history` rows of each path they change (updated in place when a flush commits, pruned to the next chunk's needed paths: BUG-1068).
     ahead_trees: HashMap<ObjectId, TreeChanges>,
     ahead_history: HashMap<String, Vec<(i64, ObjectId)>>,
 }
 
-/// Stored `file_history` rows of a path read ahead ([`Batch::read_ahead`]):
-/// as many as `last_changes` reads first.
 const HISTORY_AHEAD: usize = 8;
-/// Snapshots read ahead at once, and threads reading their trees.
 const AHEAD: usize = 512;
 const AHEAD_THREADS: usize = 8;
 
@@ -1054,10 +918,6 @@ impl<'a> Batch<'a> {
         })
     }
 
-    /// Make the lists the accepted policy needs complete before deriving
-    /// anything under it: a line whose paths changed gets its list built
-    /// from every derived snapshot's changed paths (design §3.4, "Policy
-    /// changes"). Lists the policy no longer has stop being kept.
     fn prepare_lists(&mut self) -> Result<()> {
         let cx = self.cx;
         let pool = cx.pool();
@@ -1105,7 +965,6 @@ impl<'a> Batch<'a> {
                 let keys = match changed.as_str() {
                     NONE | WITHHELD => continue,
                     MANY => {
-                        // Not listed: walk the trees again.
                         let id = ObjectId::from_hex(&snap).map_err(bad)?;
                         let parents: Vec<ObjectId> = serde_json::from_str(&parents).map_err(bad)?;
                         let (ch, dirs) = self.tree_changes(id, &parents)?;
@@ -1141,7 +1000,6 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// The lists the sides of `changes`, and the folders `dirs`, belong to.
     fn keys_of(&self, changes: &[Change], dirs: &[String]) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for c in changes {
@@ -1155,9 +1013,6 @@ impl<'a> Batch<'a> {
         out
     }
 
-    /// What snapshot `id` (with `parents`) changed against its first parent:
-    /// the leaves, and the folders that changed with no leaf below them
-    /// ([`changes::diff`]).
     fn tree_changes(&mut self, id: ObjectId, parents: &[ObjectId]) -> Result<TreeChanges> {
         match self.ahead_trees.remove(&id) {
             Some(c) => Ok(c),
@@ -1165,8 +1020,6 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Derive, parents first, every snapshot `roots` reach that has no
-    /// value yet.
     fn derive_from(&mut self, roots: &[ObjectId]) -> Result<()> {
         let order = self.underived(roots)?;
         let mut at = 0;
@@ -1195,13 +1048,6 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Every snapshot `roots` reach that has no value yet, parents first.
-    /// Whether a snapshot is derived is asked of the database once for up
-    /// to [`AHEAD`] of them down its first parents (BUG-2361: once for each,
-    /// a statement for every snapshot landed, that found nothing), first
-    /// for every root's line together (BUG-2480: once for each root, a
-    /// statement for every branch moved): only the project's deriver, which
-    /// holds its lock, writes rows.
     fn underived(&mut self, roots: &[ObjectId]) -> Result<Vec<ObjectId>> {
         let mut order = Vec::new();
         let mut done: HashSet<ObjectId> = HashSet::new();
@@ -1240,16 +1086,6 @@ impl<'a> Batch<'a> {
         Ok(order)
     }
 
-    /// Ask the database whether each of `xs` and up to [`AHEAD`] snapshots
-    /// down its first parents are derived, unless one is known to be (in
-    /// the batch or the rows' cache), [`AHEAD`] of them a statement: the
-    /// rows found are cached, the others added to `absent`. The lines are
-    /// walked together, a snapshot of each at a time, read
-    /// [`AHEAD_THREADS`] at once, and asked about once [`AHEAD`] are
-    /// waiting, so a line stops at a row just found (BUG-2480: one line
-    /// after another, a statement for each and a storage round trip for
-    /// each snapshot the object cache no longer held, a burst of pushes to
-    /// 1,000 branches left the deriver minutes behind).
     fn ask_rows(&mut self, xs: &[ObjectId], absent: &mut HashSet<ObjectId>) -> Result<()> {
         let src = &self.cx.src;
         let known = |y: &ObjectId| {
@@ -1264,8 +1100,6 @@ impl<'a> Batch<'a> {
             Ok(())
         };
         let mut ids = Vec::new();
-        // What `ids` and `step` hold (once asked about, a snapshot is known
-        // or absent).
         let mut seen = HashSet::new();
         let mut step: Vec<ObjectId> = xs.iter().copied().filter(|y| !known(y) && !absent.contains(y) && seen.insert(*y)).collect();
         for _ in 0..AHEAD {
@@ -1276,7 +1110,6 @@ impl<'a> Batch<'a> {
             if ids.len() >= AHEAD {
                 ask(&mut ids, absent)?;
                 seen.clear();
-                // A derived snapshot's line is derived below it.
                 step.retain(|y| absent.contains(y));
             }
             step = first_parents(src, &step)?
@@ -1288,15 +1121,6 @@ impl<'a> Batch<'a> {
         ask(&mut ids, absent)
     }
 
-    /// Read ahead for `chunk` (about to be derived in this order): what each
-    /// changed, on [`AHEAD_THREADS`] threads (each read is an object read,
-    /// some from disk), and the stored history of every path changed by
-    /// snapshots within [`changes::MAX_PATHS`], in one statement per
-    /// [`HISTORY_KEYS_PER_STATEMENT`] paths instead of one for each snapshot
-    /// (BUG-2361, BUG-1068). It reads the first snapshots of `chunk` until
-    /// they changed [`MAX_QUEUED_ROWS`] paths (BUG-2380: what 512 snapshots
-    /// changed is unbounded, as a batch's rows were before BUG-867's fix):
-    /// how many it read, at least one.
     fn read_ahead(&mut self, chunk: &[ObjectId]) -> Result<usize> {
         let src = &self.cx.src;
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1307,8 +1131,6 @@ impl<'a> Batch<'a> {
                     crate::spawn_scoped(sc, || {
                         deriving(|| {
                             let mut out = Vec::new();
-                            // Every index taken is read: those read are a
-                            // prefix of `chunk`.
                             while held.load(std::sync::atomic::Ordering::SeqCst) < MAX_QUEUED_ROWS {
                                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let Some(x) = chunk.get(i) else { break };
@@ -1327,10 +1149,6 @@ impl<'a> Batch<'a> {
         for r in read {
             self.ahead_trees.extend(r?);
         }
-        // Only snapshots within `MAX_PATHS` ask `last_changes` for their paths
-        // (`many` snapshots write no changed-paths object: BUG-1068). Retain
-        // any cached history still needed by this chunk and drop the rest so
-        // memory stays bounded.
         let needed: HashSet<String> = self
             .ahead_trees
             .values()
@@ -1361,9 +1179,6 @@ impl<'a> Batch<'a> {
                 let snap = ObjectId::from_hex(&snap).map_err(bad)?;
                 self.ahead_history.get_mut(&keys[n as usize - 1]).expect("every key").push((d, snap));
             }
-            // The statement's order (`depth DESC, snapshot DESC`), whatever
-            // order the join returned them in. `ObjectId`'s byte order matches
-            // its lowercase hex order.
             for k in keys {
                 self.ahead_history
                     .get_mut(k)
@@ -1374,7 +1189,6 @@ impl<'a> Batch<'a> {
         Ok(next.into_inner().min(chunk.len()))
     }
 
-    /// Compute and queue every value of `x`, whose parents are derived.
     fn derive_one(&mut self, x: ObjectId) -> Result<()> {
         let src = &self.cx.src;
         let s = src.snapshot(&x)?;
@@ -1383,6 +1197,29 @@ impl<'a> Batch<'a> {
             prows.push((*p, self.graph.get(p)?));
         }
         let mut row = GraphRow::compute(&s, &prows);
+        if row.flags & FLAG_EMBARGO_LINE == 0 && !s.attempts.is_empty() {
+            let root = crate::sync::root_snapshot_id();
+            let mut seen: HashSet<ObjectId> = HashSet::new();
+            let mut stack: Vec<ObjectId> = s.attempts.clone();
+            while let Some(a) = stack.pop() {
+                if a == root || !seen.insert(a) {
+                    continue;
+                }
+                if let Some(r) = self.graph.row(&a)? {
+                    if r.flags & FLAG_EMBARGO_LINE != 0 {
+                        row.flags |= FLAG_EMBARGO_LINE;
+                        break;
+                    }
+                    continue;
+                }
+                let asnap = src.snapshot(&a)?;
+                if asnap.embargo.is_some() {
+                    row.flags |= FLAG_EMBARGO_LINE;
+                    break;
+                }
+                stack.extend(asnap.parents.iter().chain(&asnap.attempts).copied());
+            }
+        }
         let hex = x.hex();
         if row.flags & FLAG_EMBARGO_LINE != 0 {
             row.changed = Some(WITHHELD.into());
@@ -1391,20 +1228,14 @@ impl<'a> Batch<'a> {
             for k in self.keys_of(&ch, &dirs) {
                 self.writes.rules.push((k, row.generation, hex.clone()));
             }
-            // `none` only when the tree is the first parent's (BUG-871): a
-            // tree that changed with no leaf changed (an empty folder) is
-            // listed under the lines deciding its folders, like any change.
             if ch.is_empty() && dirs.is_empty() {
                 row.changed = Some(NONE.into());
             } else {
-                // Every changed path has its file history row, `many` or not
-                // (BUG-868): only the object is capped.
                 for c in &ch {
                     let key = changes::path_key(&c.path);
                     self.writes.history.push((key.clone(), row.depth, hex.clone()));
                     self.history.entry(key).or_default().push((row.depth, x));
                 }
-                // Folders count against the cap too (BUG-981).
                 if ch.len() + dirs.len() > changes::MAX_PATHS {
                     row.changed = Some(MANY.into());
                 } else {
@@ -1438,12 +1269,7 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// For each `(path, at)`: the snapshot that last changed `path` along
-    /// `at`'s first parents (`at` itself included), i.e. the one that
-    /// introduced `at`'s version of it. Candidates are the path's
-    /// `file_history` rows at or above `at`'s depth, deepest first (every
-    /// changed path has one, `many` snapshots included); the first on
-    /// `at`'s first-parent line is the answer.
+    /// For each `(path, at)`: the snapshot that last changed `path` along `at`'s first parents (`at` itself included), i.e. the one that introduced `at`'s version of it. Candidates are the path's `file_history` rows at or above `at`'s depth, deepest first (every changed path has one, `many` snapshots included); the first on `at`'s first-parent line is the answer.
     pub fn last_changes(&mut self, wants: &[(String, ObjectId)]) -> Result<Vec<Option<ObjectId>>> {
         let mut out: Vec<Option<ObjectId>> = vec![None; wants.len()];
         let mut ask: Vec<usize> = Vec::new();
@@ -1451,8 +1277,6 @@ impl<'a> Batch<'a> {
         for (i, (path, at)) in wants.iter().enumerate() {
             let d = self.graph.get(at)?.depth;
             depth_of.push(d);
-            // A row of this batch on `at`'s line is final: anything deeper on
-            // that line was derived after it, so is in this batch too.
             let mut mine: Vec<(i64, ObjectId)> = self
                 .history
                 .get(&changes::path_key(path))
@@ -1472,10 +1296,6 @@ impl<'a> Batch<'a> {
                 ask.push(i);
             }
         }
-        // The rows read ahead are the deepest stored ones of the path; those
-        // at or above `at`'s depth begin the list the database would give,
-        // in its order: a hit there is its answer, and with fewer than it
-        // reads first there is nothing more to find.
         let mut still = Vec::with_capacity(ask.len());
         for i in ask {
             let Some(rows) = self.ahead_history.get(&changes::path_key(&wants[i].0)) else {
@@ -1500,9 +1320,6 @@ impl<'a> Batch<'a> {
         if ask.is_empty() {
             return Ok(out);
         }
-        // One query per [`HISTORY_KEYS_PER_STATEMENT`] paths: the deepest few
-        // rows of each. (One query for all of a snapshot's 100,000 paths ran
-        // past the statement timeout on a busy YugabyteDB: BUG-912, BUG-1068.)
         const FIRST: usize = 8;
         const NEXT: i64 = 64;
         let keys: Vec<String> = ask.iter().map(|&i| changes::path_key(&wants[i].0)).collect();
@@ -1543,7 +1360,6 @@ impl<'a> Batch<'a> {
                 if hit.is_some() || !full {
                     break hit.map(|(_, c)| c);
                 }
-                // Every row so far is on another line: the next rows.
                 let (ld, ls) = page.last().cloned().unwrap();
                 let key = &keys[j];
                 page = self.cx.db(|| {
@@ -1564,8 +1380,6 @@ impl<'a> Batch<'a> {
         Ok(out)
     }
 
-    /// Write what is queued: objects, file history and list rows, then the
-    /// graph rows that mark the snapshots derived.
     fn flush(&mut self) -> Result<()> {
         self.flush_with_progress(None)
     }
@@ -1591,12 +1405,6 @@ impl<'a> Batch<'a> {
             })?;
         }
         cache_derive_rows(cx.hub(), project, &w);
-        // Written rows are read from the cache or the database from now on.
-        // Only this deriver (holding the project's lock) writes `file_history`,
-        // so merging what was just committed into the already-cached entries
-        // keeps their exact top `HISTORY_AHEAD` stored rows without re-querying
-        // the database on every flush (BUG-1068). Keys not already cached stay
-        // absent because earlier stored rows for them are unknown.
         self.graph.pending.clear();
         let written_history = std::mem::take(&mut self.history);
         for (key, added) in written_history {
@@ -1611,12 +1419,8 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// The leaves a snapshot changed, and the folders that changed with no leaf
-/// below them.
 type TreeChanges = (Vec<Change>, Vec<String>);
 
-/// The first parent of each of `ids` (`None` for a first snapshot), their
-/// snapshots read on up to [`AHEAD_THREADS`] threads.
 fn first_parents(src: &Source, ids: &[ObjectId]) -> Result<Vec<Option<ObjectId>>> {
     let first = |x: &ObjectId| -> Result<Option<ObjectId>> { Ok(src.snapshot(x)?.parents.first().copied()) };
     if ids.len() <= 1 {
@@ -1635,8 +1439,6 @@ fn first_parents(src: &Source, ids: &[ObjectId]) -> Result<Vec<Option<ObjectId>>
     })
 }
 
-/// What snapshot `id` (with `parents`) changed against its first parent
-/// ([`changes::diff`]).
 fn tree_changes(src: &Source, id: ObjectId, parents: &[ObjectId]) -> Result<TreeChanges> {
     let tree = src.snapshot(&id)?.tree;
     let base = match parents.first() {
@@ -1654,9 +1456,6 @@ fn upload_objects(rt: &tokio::runtime::Handle, hub: &Arc<Hub>, project: i64, obj
     rt.block_on(async {
         let mut set = tokio::task::JoinSet::new();
         let mut it = objects.into_iter();
-        // As many at once as the store takes (BUG-2361: 32 at a time, a
-        // flush of 512 snapshots waited for 16 rounds of a local store's
-        // journal).
         let at_once = hub.objects.blob_store().writes_at_once().max(1);
         loop {
             while set.len() < at_once {
@@ -1749,20 +1548,12 @@ fn cache_derive_rows(hub: &Hub, project: i64, w: &Writes) {
     }
 }
 
-/// Project the tips of `branches` of `project` for each view key of its
-/// people and of anyone on Earth, so that their next pull finds the
-/// projection memoised (phase 4 §4.5), and extend each view key's graph
-/// (admins' included) for the query API (S13): both by the view key's fill,
-/// queued here and run in the background (`query::graph::prefill`). Only
-/// the branches named (a landing's) are touched (BUG-870).
+/// Project the tips of `branches` of `project` for each view key of its people and of anyone on Earth, so that their next pull finds the projection memoised (phase 4 §4.5), and extend each view key's graph (admins' included) for the query API (S13): both by the view key's fill, queued here and run in the background (`query::graph::prefill`). Only the branches named (a landing's) are touched (BUG-870).
 pub async fn memo_tips(hub: &Arc<Hub>, project_id: i64, branches: &[String]) -> Result<()> {
     fill_tips(hub, project_id, branches, false).await
 }
 
-/// [`memo_tips`], each view key's rows first (`query::graph::prefill_rows`):
-/// what a push of many snapshots runs at once, beside the derived data and
-/// not after it (BUG-1943). The rows cost a read of each new snapshot; the
-/// file history, queued behind them, a diff of each.
+/// [`memo_tips`], each view key's rows first (`query::graph::prefill_rows`): what a push of many snapshots runs at once, beside the derived data and not after it (BUG-1943). The rows cost a read of each new snapshot; the file history, queued behind them, a diff of each.
 pub async fn rows_of_tips(hub: &Arc<Hub>, project_id: i64, branches: &[String]) -> Result<()> {
     fill_tips(hub, project_id, branches, true).await
 }
@@ -1783,11 +1574,6 @@ async fn fill_tips(hub: &Arc<Hub>, project_id: i64, branches: &[String], rows_fi
         if !view.sees_anything() || !keys.insert(view.key()) {
             continue;
         }
-        // Queue the fill that memoises the projections and extends the
-        // viewer's graph (`query::graph::prefill`: the one fill of this
-        // view key's file history, with the rows it finds missing; or,
-        // rows first, the two fills one after the other). Never waited
-        // for here: the deriver holds nothing while fills run (BUG-911).
         let queued = match rows_first {
             true => crate::query::graph::prefill_rows(hub, &project, &v, &tips).await,
             false => crate::query::graph::prefill(hub, &project, &v, &tips).await,
@@ -1798,7 +1584,6 @@ async fn fill_tips(hub: &Arc<Hub>, project_id: i64, branches: &[String], rows_fi
             }
         }
     }
-    // What view keys no viewer has now keep is dropped (BUG-1413).
     if let Err(e) = crate::query::files::sweep_keys(hub, project_id).await {
         if failed.is_ok() {
             failed = Err(e);
@@ -1807,8 +1592,6 @@ async fn fill_tips(hub: &Arc<Hub>, project_id: i64, branches: &[String], rows_fi
     failed
 }
 
-/// The project `project_id` and its viewers: anyone on Earth, each person
-/// in one of its groups or named by a rule (not an admin), and the admins.
 async fn viewers_of(hub: &Hub, project_id: i64) -> Result<Option<(crate::perm::Project, Vec<crate::perm::Viewer>)>> {
     let mut c = hub.db.acquire().await?;
     let name: Option<String> = sqlx::query_scalar("SELECT name FROM projects WHERE id = $1").bind(project_id).fetch_optional(&mut *c).await?;
@@ -1847,7 +1630,6 @@ async fn viewers_of(hub: &Hub, project_id: i64) -> Result<Option<(crate::perm::P
             });
         }
     }
-    // The admins' graph of the query API too (S13): it holds real history.
     viewers.push(crate::perm::Viewer {
         admin: true,
         ..Default::default()
@@ -1855,8 +1637,7 @@ async fn viewers_of(hub: &Hub, project_id: i64) -> Result<Option<(crate::perm::P
     Ok(Some((project, viewers)))
 }
 
-/// The view keys of `project_id`'s viewers now (those who see anything):
-/// the keys whose per-key rows the query API keeps (BUG-1413).
+/// The view keys of `project_id`'s viewers now (those who see anything): the keys whose per-key rows the query API keeps (BUG-1413).
 pub async fn view_keys(hub: &Hub, project_id: i64) -> Result<HashSet<String>> {
     let Some((project, viewers)) = viewers_of(hub, project_id).await? else { return Ok(HashSet::new()) };
     Ok(viewers

@@ -1,57 +1,4 @@
 //! The directories `vl ws exec` runs commands in.
-//!
-//! **A named workspace** has one persistent sandbox,
-//! `.veil/local/sandboxes/<ws>/files` ([`veil_core::sandbox`]): kept between
-//! runs, synced to the workspace's tree before each run (only what changed
-//! is rewritten, by copy-on-write clones where the filesystem has them) and
-//! removed by `vl ws rm`. A run holds the sandbox's lock from start to end:
-//! a second `vl ws exec` in the same workspace waits for it.
-//!
-//! **No failure deletes the command's output.** Just before the command
-//! starts, the manifest says (durably) that the files hold unrecorded
-//! output ([`Pending`]). Whatever happens next (recording fails because the
-//! repository is busy, `vl` is killed, the machine restarts), the files
-//! stay: the next run, or `vl ws exec NAME --record-only`, records them
-//! first. A sandbox that must be rebuilt keeps its unrecorded work
-//! ([`core::set_aside`]). Ctrl-C, Ctrl-\, SIGTERM and SIGHUP reach the
-//! command only (`vl` forwards the last two to it); `vl` then records what
-//! it left, like any other exit.
-//!
-//! **`--ephemeral`** gets a throwaway directory under `$TMPDIR`, removed
-//! when `vl` exits:
-//!
-//! * The directory is created `0700` under `$TMPDIR` (an exclusive create:
-//!   nobody can pre-plant it), and before the command runs everything in it
-//!   is restricted to the user (directories and executables `0700`, files
-//!   `0600`).
-//! * As a last resort (reaper killed as well, power loss), every `ws exec`
-//!   first sweeps throwaway sandboxes of the same user whose owning `vl`
-//!   process no longer exists. The owner's pid is part of the directory
-//!   name; liveness is `/proc/<pid>` on Linux and `kill(pid, 0)` on macOS
-//!   ([`veil_core::lock::process_alive`]). `vl doctor` lists them too.
-//!
-//! On macOS `$TMPDIR` is a per-user directory under `/var/folders` (which
-//! the system cleans after three days without access) rather than `/tmp`.
-//!
-//! Both hold plaintext: cloaked files, and with `--with-isolated` the
-//! isolated secrets from the vault. A tiny **reaper** process (this binary,
-//! re-executed with [`REAPER_ARG`]) watches a pipe whose only writer is this
-//! process. When `vl` exits for any reason, `kill -9` included, the kernel
-//! closes the pipe; unless `vl` said it finished cleanly, the reaper stops
-//! what the confined run left running ([`stop_dead_run`]), then removes
-//! the throwaway directory, or, for a persistent sandbox whose run injected
-//! secrets, takes the injected files that are still unchanged out again
-//! (it never deletes anything else: the rest is the command's output). It
-//! runs in its own process group, so a Ctrl-C aimed at the command does not
-//! kill it too.
-//!
-//! **Background processes** a command leaves running (a dev server, a
-//! watcher) are not killed when it exits: that is often the point. They
-//! can keep writing into the sandbox. A sandbox that was ever given
-//! injected secrets keeps its guard ([`core::Guard`]) and applies it to
-//! every later recording, and checks every file changed since for copies
-//! of them ([`core::scrub`]), so nothing such a process writes can be
-//! recorded or stay for a later command to read.
 
 use std::{
     io::{Read, Write},
@@ -83,12 +30,8 @@ use crate::{
 
 /// Hidden first argument that turns `vl` into a sandbox reaper.
 pub const REAPER_ARG: &str = "__veil-sandbox-reaper";
-/// Reaper mode for a persistent sandbox: `REAPER_ARG --persistent <dir> <run>`.
 const PERSISTENT_ARG: &str = "--persistent";
-/// What `vl` writes to the reaper when the run finished cleanly.
 const KEEP: u8 = b'K';
-/// First byte of the line telling a persistent run's reaper what it
-/// injected ([`tell_reaper`]).
 const INJECTED: u8 = b'I';
 
 const PREFIX: &str = "veil-ws-";
@@ -111,10 +54,6 @@ pub struct Exec<'a> {
     pub command: &'a [String],
 }
 
-/// The `--only` paths as a set of `tree` (`what` names it in errors):
-/// repository paths by the CLI's rules (relative to the current directory,
-/// never outside the repository), each naming something in `tree`. `None`
-/// for none, or for one that is the whole tree.
 fn sparse_set(ctx: &Ctx, only: &[String], tree: &ObjectId, what: &str) -> Result<Option<SparseSet>> {
     let mut paths = Vec::new();
     for user in only {
@@ -131,7 +70,6 @@ fn sparse_set(ctx: &Ctx, only: &[String], tree: &ObjectId, what: &str) -> Result
     Ok(SparseSet::new(paths))
 }
 
-/// How a sparse set is shown: `src, tests/unit.rs`.
 fn show_set(set: Option<&SparseSet>) -> String {
     match set {
         Some(s) => s.paths().iter().map(|p| safe(p.as_str()).into_owned()).collect::<Vec<_>>().join(", "),
@@ -139,14 +77,10 @@ fn show_set(set: Option<&SparseSet>) -> String {
     }
 }
 
-/// Does `safe(s)` leave `s` unchanged (no control or bidirectional characters)?
 fn verbatim(s: &str) -> bool {
     safe(s).as_ref() == s
 }
 
-/// `word` as a shell takes it for one argument: as it is when it holds
-/// nothing a shell (including zsh's leading `=`) reads, in single quotes
-/// otherwise.
 fn shell_word(word: &str) -> String {
     let plain = !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-@%+:,".contains(&b));
     match plain {
@@ -155,8 +89,6 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-/// Workspace `name` as an argument to `vl ws exec`: `--workspace=NAME` when
-/// `name` starts with `-` so clap never reads it as an option.
 fn ws_exec_arg(name: &str) -> String {
     match name.starts_with('-') {
         true => format!("--workspace={}", shell_word(name)),
@@ -164,8 +96,6 @@ fn ws_exec_arg(name: &str) -> String {
     }
 }
 
-/// A sparse set as `--only` takes it at the workspace root: `src tests/unit.rs`,
-/// with `./` before any path starting with `-`.
 fn set_args(set: Option<&SparseSet>) -> String {
     set.map(|s| {
         s.paths()
@@ -183,8 +113,6 @@ fn set_args(set: Option<&SparseSet>) -> String {
     .unwrap_or_default()
 }
 
-/// Say which files the command wrote outside the `--only` paths (they are
-/// not recorded).
 fn warn_strays(set: &SparseSet, strays: &[VPath], removed: bool) {
     if strays.is_empty() {
         return;
@@ -203,10 +131,6 @@ fn warn_strays(set: &SparseSet, strays: &[VPath], removed: bool) {
     ));
 }
 
-/// Name the directories that could not be listed for what the command
-/// wrote outside the `--only` paths (`chmod 000`): the run is recorded all
-/// the same, and whatever they hold is not (BUG-2200). `fate`: what
-/// becomes of it.
 fn warn_unlisted(set: &SparseSet, unlisted: &[(VPath, veil_core::VeilError)], fate: &str) {
     for (dir, e) in unlisted {
         warn(&format!(
@@ -218,12 +142,6 @@ fn warn_unlisted(set: &SparseSet, unlisted: &[(VPath, veil_core::VeilError)], fa
     }
 }
 
-/// The exit status of a `vl ws exec` whose command exited `code` and whose
-/// recording left out the files `left` as secrets (BUG-2171): the
-/// command's own status, but [`QUARANTINE_STATUS`] for a 0, so a harness
-/// that checks it notices; the files are named on standard error either
-/// way, with `hint` (where they are and how to resolve them; `until`: the
-/// next run exits 3 while they are there).
 fn exec_status(code: i32, left: &[LeftOut], hint: &str, until: bool) -> ExitCode {
     if left.is_empty() {
         return ExitCode::from(code.clamp(0, 255) as u8);
@@ -235,7 +153,6 @@ fn exec_status(code: i32, left: &[LeftOut], hint: &str, until: bool) -> ExitCode
     }
 }
 
-/// Where a persistent sandbox's quarantined files are, and how to resolve them.
 fn persistent_hint(name: &str, paths: &SandboxPaths) -> String {
     format!(
         "they stay in the sandbox of workspace {n} ({}), on this machine only, and are never recorded or pushed. Fix a \
@@ -247,8 +164,6 @@ fn persistent_hint(name: &str, paths: &SandboxPaths) -> String {
 }
 
 pub fn exec(ctx: &mut Ctx, a: &Exec<'_>) -> Result<ExitCode> {
-    // Checked before anything is touched: a run that cannot be confined
-    // fails here, with the sandbox and its manifest as they were.
     let confine = |ctx: &Ctx| match a.record_only {
         true => Ok(None),
         false => Confine::prepare(&ctx.root, a.confine),
@@ -276,14 +191,6 @@ pub fn exec(ctx: &mut Ctx, a: &Exec<'_>) -> Result<ExitCode> {
     exec_persistent(ctx, name, a, c.as_ref())
 }
 
-// ---- mounted sandboxes ------------------------------------------------------
-
-/// `vl ws exec --mount`: the command runs over a mount of the workspace
-/// (at the project's path when confined). Nothing is checked out: a file is
-/// read, and in a thin clone fetched, when the command reads it. The
-/// mount's overlay sees every write, so what is recorded afterwards is
-/// exactly what the command changed. The sandbox's lock is held throughout,
-/// as for a checked-out run.
 fn exec_mounted(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Confine>) -> Result<ExitCode> {
     let paths = SandboxPaths::new(&ctx.root, name);
     let base_dir = core::sandboxes_dir(&ctx.root);
@@ -322,9 +229,16 @@ fn exec_mounted(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Confin
     let before = ctx.repo.workspace_wc(name)?;
     print_running(a.command, &mount.dir, confine);
     let layers_dir = paths.dir.join(crate::confine::layers_dir(core::workspace_id(&ctx.repo, name).as_deref()));
-    // From here on the mount is recorded (and, if this run made it,
-    // unmounted) whatever happens.
-    let server = match crate::ws_socket::Server::start(&ctx.root, name, &mount.dir, None, Box::new(crate::ws_socket::Mounted)) {
+    let server = match crate::ws_socket::Server::start(
+        &ctx.root,
+        name,
+        &mount.dir,
+        None,
+        Box::new(crate::ws_socket::Mounted {
+            root: ctx.root.clone(),
+            ws: name.to_string(),
+        }),
+    ) {
         Ok(s) => s,
         Err(e) => {
             if let Err(f) = mount.finish() {
@@ -360,15 +274,6 @@ fn exec_mounted(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Confin
     Ok(exec_status(code?, &left, &hint, true))
 }
 
-// ---- persistent sandboxes --------------------------------------------------
-
-/// A run of a persistent sandbox: holds its lock, and the reaper of a run
-/// that injected secrets. Dropped without [`PersistentRun::finish`] (an
-/// error, a panic), it deletes nothing: the manifest says what is left to
-/// do (`running`: the sync did not finish, the next run rebuilds keeping
-/// unrecorded work; `pending`: the command's output is not recorded yet,
-/// the next run records it), and the reaper only takes injected files
-/// that are still unchanged out again.
 struct PersistentRun {
     reaper: Option<Child>,
     lock: Option<SandboxLock>,
@@ -388,7 +293,6 @@ impl PersistentRun {
 
 impl Drop for PersistentRun {
     fn drop(&mut self) {
-        // Lock first: the reaper takes it before cleaning up.
         self.lock = None;
         if let Some(mut r) = self.reaper.take() {
             drop(r.stdin.take());
@@ -396,7 +300,6 @@ impl Drop for PersistentRun {
     }
 }
 
-/// Restricts the files created while it lives to the user (`umask 077`).
 struct PrivateUmask(#[cfg(unix)] libc::mode_t);
 
 impl PrivateUmask {
@@ -439,10 +342,6 @@ fn vault_files(repo: &Repo) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// Did this process's `vl ws exec` fail on the server's refusal of its
-/// workspace's tree, before its command ran or its sandbox was written?
-/// Only then is a `vl ws exec` run again after the clone moved to its
-/// person's current view (BUG-1573).
 static NOT_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn refused_before_its_command() -> bool {
@@ -450,7 +349,6 @@ pub fn refused_before_its_command() -> bool {
 }
 
 fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Confine>) -> Result<ExitCode> {
-    // Throwaway sandboxes of dead `vl` processes may hold secrets.
     sweep_stale(&std::env::temp_dir());
     let started = core::now_ns();
     let paths = SandboxPaths::new(&ctx.root, name);
@@ -466,7 +364,6 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
     })
     .with_context(|| format!("locking {}", paths.lock.display()))?;
     let mut run = PersistentRun { reaper: None, lock: Some(lock) };
-    // The workspace may have moved, or gone, while we waited.
     ctx.repo.reload()?;
     ctx.repo.workspace_wc(name)?;
 
@@ -484,7 +381,6 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
                 Loaded::Found(m) if m.pending.is_some() => format!(
                     "it cannot be recorded ({why}); the next run keeps its files aside, whole"
                 ),
-                // Whether it holds a run cannot be told (BUG-1574).
                 Loaded::Corrupt(_) => format!("{why}, so whether it holds an unrecorded run cannot be told; the next run keeps its files aside, whole"),
                 _ => "it holds no unrecorded run".to_string(),
             };
@@ -529,8 +425,6 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
         true,
     )
     .with_forbidden_targets(std::iter::once(ctx.root.clone()).chain(crate::ctx::veil_private_dirs()));
-    // The output of an earlier run that was never recorded (`vl` was
-    // killed, or recording it failed) is recorded first, as it is.
     let recovered = m.pending.is_some();
     if recovered {
         eprintln!(
@@ -552,22 +446,11 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
 
     let base = ctx.repo.workspace_wc(name)?;
     let synced = ctx.repo.snapshot(&base)?.tree;
-    // The tree's root, before anything is written or run: one the server
-    // refuses is of a view this person no longer has (the workspace stands
-    // on a snapshot this thin clone never fetched). The command has not
-    // run and nothing names a run, so after the clone's move it runs, once,
-    // on the current view (BUG-1573); never in a sandbox of no files.
     if let Err(e) = ctx.repo.store().tree(&synced) {
         NOT_RUN.store(veil_core::tree::refused_tree(ctx.repo.store(), &e), std::sync::atomic::Ordering::SeqCst);
         return Err(e.into());
     }
     let set = sparse_set(ctx, a.only, &synced, &format!("workspace '{}'", safe(name)))?;
-    // What an earlier command left in a directory it made unlistable
-    // outside its `--only` paths is not the workspace's, and could not be
-    // removed (BUG-2200). Beside such a directory only a run with exactly
-    // the paths that run had at or below it starts (BUG-2651): it removes
-    // what it can list there. Any other would record that output, or
-    // could add its own where nothing tells it from the sandbox's.
     m.shut_by_command.retain(|d| VPath::new(&d.dir).is_ok_and(|p| !matches!(fs.metadata(&p), Ok(None))));
     if let Some(shut) = m.shut_by_command.iter().find(|d| d.refuses(set.as_ref())) {
         let only_set = shut.only_set();
@@ -671,17 +554,10 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
             }
             m.quarantined = quarantined.clone();
         }
-        // Files outside the set before the command runs are not its output:
-        // edits made in the sandbox by hand, or kept by a narrower set
-        // because they held something else. They stay (unrecorded).
         let kept = match &set {
             Some(s) => {
                 let pin = core::PolicyPin::new(&fs, ctx.repo.store(), &synced)?;
                 let mut kept = core::strays(&fs, s, &[&Policy::load_or_accepted(&pin, None)?.0])?;
-                // Except below a directory an earlier command left
-                // unlistable: what is there is that command's output outside
-                // its paths, which could not be removed then, and is, like
-                // this command's, once it can be listed (BUG-2200).
                 kept.files.retain(|f| !m.shut_by_command.iter().any(|d| d.covers(f)));
                 kept.unlisted.retain(|(u, _)| !m.shut_by_command.iter().any(|d| d.covers(u)));
                 kept
@@ -692,9 +568,6 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
             true => {
                 let files = vault_files(&ctx.repo)?;
                 let mut inj = core::plan_injection(&fs, &files)?;
-                // Durably, before anything is written: the guard every later
-                // recording of this sandbox applies, and what the injection
-                // replaces (for a cleanup after `vl` dies).
                 let mut guard = paths.load_guard(&ctx.repo)?.unwrap_or_default();
                 guard.try_add(&files)?;
                 guard.try_secrets()?;
@@ -711,8 +584,6 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
         };
         (co, kept, injection)
     };
-    // From here on the files are the command's output: never wiped, recorded
-    // by this run or, if it cannot, by the next one.
     m.pending = Some(Pending {
         run: run_id,
         base,
@@ -737,15 +608,8 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
     }
 
     print_running(a.command, &paths.files, confine);
-    // What the command writes to the allow-list stays for the workspace's
-    // later runs (this very workspace's: an earlier one of the same name
-    // has its own), unless it was given secrets: then nothing it wrote
-    // outside its files outlives it.
     let layers_dir = paths.dir.join(crate::confine::layers_dir(core::workspace_id(&ctx.repo, name).as_deref()));
     let layers = injection.is_none().then_some(layers_dir.as_path());
-    // The command's own `vl` asks this one (the workspace socket); before
-    // each of its commands the sandbox's files are recorded, so the record
-    // on disk, not `m`, is the run's from here on.
     if let Err(e) = paths.save_cache(&mut cache) {
         warn(&format!("could not save the sandbox's stat cache: {e}"));
     }
@@ -762,20 +626,11 @@ fn exec_persistent(ctx: &mut Ctx, name: &str, a: &Exec<'_>, confine: Option<&Con
         m = *saved;
     }
     cache = paths.load_cache();
-    // Nothing may have run (the command was not found): recording finds no
-    // change and the injected files are taken out as after any run.
     let left = finish(ctx, name, &paths, &mut m, &mut cache, &fs, injection.as_ref(), Some(&kept))?;
     run.finish();
     Ok(exec_status(code?, &left, &persistent_hint(name, &paths), true))
 }
 
-/// The workspace socket's recording of a checked-out sandbox while its
-/// command runs: before each command from inside, the sandbox's files are
-/// recorded into the workspace, as the run's end would (the policy, the
-/// secret scanner and the guard of injected secrets apply), and the run's
-/// record is moved on to what was recorded; after it, a working copy that
-/// moved to the same tree (`vl commit`, `vl new`, `vl describe`) is what
-/// the run continues from.
 struct MidRun {
     root: std::path::PathBuf,
     name: String,
@@ -854,8 +709,6 @@ impl crate::ws_socket::Around for MidRun {
         let Ok((ctx, paths, _wc)) = self.open() else { return };
         let Loaded::Found(mut m) = paths.load_manifest() else { return };
         let (Some(p), Some(tree), Ok(wc)) = (m.pending.as_mut(), m.tree, ctx.repo.workspace_wc(&self.name)) else { return };
-        // Only a move to the very tree the files hold: anything else is
-        // a move from outside, which the run's end deals with.
         if wc != p.base && ctx.repo.snapshot(&wc).is_ok_and(|s| s.tree == tree) {
             p.base = wc;
             m.snapshot = Some(wc);
@@ -864,10 +717,6 @@ impl crate::ws_socket::Around for MidRun {
     }
 }
 
-/// In a thin clone, fetch what syncing the sandbox from tree `from` to `to`
-/// reads, in batches (as a checkout of the project directory does), and
-/// only within the sparse set: a lost server fails here, before the sandbox
-/// is touched, and a large sandbox is not fetched a file per request.
 fn prefetch_sync(repo: &Repo, from: Option<&ObjectId>, to: &ObjectId, set: Option<&SparseSet>) -> Result<()> {
     let store = repo.store();
     if !store.is_partial() {
@@ -894,7 +743,6 @@ fn prefetch_sync(repo: &Repo, from: Option<&ObjectId>, to: &ObjectId, set: Optio
     Ok(store.prefetch_at(to, &files)?)
 }
 
-/// The error of a run whose output could not be recorded: it stays.
 fn not_recorded(name: &str, paths: &SandboxPaths, e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(
         "the command's output was not recorded: {e}. It stays in the sandbox ({}); the next `vl ws exec {n}` records it \
@@ -904,16 +752,6 @@ fn not_recorded(name: &str, paths: &SandboxPaths, e: impl std::fmt::Display) -> 
     )
 }
 
-/// Record the command's output ([`Manifest::pending`]) and clean up after
-/// it: injected files and every copy of an injected value taken out,
-/// files written outside a sparse set removed. `injection`: the run's own
-/// (else the one the guard file saved, for a run that died); `kept`: the
-/// files outside the set before the command, and the directories that
-/// could not be listed then (else the manifest's).
-///
-/// Never deletes unrecorded output: whatever fails, the manifest still
-/// says `pending` (recorded or not), and the next run, or
-/// `vl ws exec --record-only`, finishes the job.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     ctx: &mut Ctx,
@@ -926,8 +764,6 @@ fn finish(
     kept: Option<&core::Strays>,
 ) -> Result<Vec<LeftOut>> {
     let p = m.pending.clone().expect("a pending run");
-    // One recorder of the workspace at a time, and its operations are the
-    // workspace's (`vl undo` there undoes them).
     let _wc = veil_core::lock::WcLock::acquire(&veil_core::repo::state_dir(&ctx.root), name)?;
     let attached = ctx.repo.command_workspace().map(str::to_string);
     ctx.repo.set_command_workspace(Some(name.to_string()));
@@ -936,9 +772,6 @@ fn finish(
     res
 }
 
-/// Absorb any sealed entries of `tree` into `guard` (creating one only if
-/// `tree` actually yields sealed files), persisting `guard.bin` when changed;
-/// returns whether `guard.files` gained a new secret file (BUG-2650).
 fn absorb_into_guard(
     repo: &Repo,
     paths: &SandboxPaths,
@@ -990,7 +823,6 @@ fn finish_recording(
 
     let pin = core::PolicyPin::new(fs, &store, &synced)?;
     let (recorded, recorded_tree, report, outcome) = {
-        // Sparse: everything outside the set is recorded as `synced` has it.
         let view = set.as_ref().map(|s| SparseView::new(&pin, store.clone(), synced, s));
         let recorded_fs: &dyn StorageBackend = match &view {
             Some(v) => v,
@@ -1009,22 +841,16 @@ fn finish_recording(
                             injected: secrets.as_ref(),
                             materialised: Some(&m.materialised),
                             expected_wc: Some(p.base),
-                            // The command edited the files, not the member
-                            // (BUG-560).
                             policy_from_command: true,
                             ..Default::default()
                         },
                     )
                     .map_err(|e| not_recorded(name, paths, e))?;
                 let (recorded, report, outcome) = if out.superseded {
-                    // Someone moved the workspace while the command ran:
-                    // recording the sandbox now would revert what they did.
-                    // Keep the result as a change of its own, on top of what
-                    // the command started from.
                     let desc = if p.message.is_empty() { "`vl ws exec` result" } else { p.message.as_str() };
                     let (id, report) = ctx
                         .repo
-                        .commit_fs_as_child_with(p.base, recorded_fs, desc, secrets.as_ref(), None, &[], true)
+                        .commit_fs_as_child_with(p.base, recorded_fs, desc, secrets.as_ref(), Some(&m.materialised), &[], true)
                         .map_err(|e| not_recorded(name, paths, e))?;
                     (id, report, Outcome::Saved)
                 } else {
@@ -1032,7 +858,6 @@ fn finish_recording(
                     (out.snapshot, out.report, outcome)
                 };
                 let tree = ctx.repo.snapshot(&recorded)?.tree;
-                // Durably recorded: from here on only the cleanup is left.
                 if let Some(pp) = &mut m.pending {
                     pp.recorded = Some((recorded, tree));
                 }
@@ -1085,7 +910,6 @@ fn finish_recording(
         }
     }
 
-    // Injected paths (skipped by the scrub) and the copies taken out.
     let mut scrub: Option<(Vec<VPath>, Vec<String>)> = None;
     if let (Some(g), Some(_)) = (&mut guard, &secrets) {
         let saved;
@@ -1124,8 +948,6 @@ fn finish_recording(
         }
     }
 
-    // Quarantined files of earlier runs that are now outside the set stay
-    // (they are in no snapshot), and so does `vl ws rm`'s guard for them.
     let mut quarantined: Vec<String> = match (&set, &report) {
         (_, None) => m.quarantined.clone(),
         (Some(set), _) => m
@@ -1137,16 +959,9 @@ fn finish_recording(
         (None, _) => Vec::new(),
     };
     if let Some(set) = &set {
-        // What the command wrote outside the set is not the workspace's.
-        // Ignored or isolated under the policy it started with or the one
-        // it left: not its output to remove (BUG-549).
         let before = Policy::load_or_accepted(&TreeView::new(store.clone(), synced), None)?.0;
         let after = Policy::load_or_accepted(&pin, None)?.0;
         let paths = |l: &[String]| -> Vec<VPath> { l.iter().filter_map(|k| VPath::new(k).ok()).collect() };
-        // What a directory that could not be listed before the command
-        // held is not known to be its output: it stays, as `kept` does
-        // (neither names anything below a directory an earlier command
-        // left unlistable).
         let (kept_before, unlisted_before): (Vec<VPath>, Vec<VPath>) = match kept {
             Some(k) => (k.files.clone(), k.unlisted.iter().map(|(d, _)| d.clone()).collect()),
             None => (paths(&p.kept), paths(&p.unlisted)),
@@ -1167,17 +982,12 @@ fn finish_recording(
             ));
         }
         let failed = core::remove_strays(fs, set, &strays, cache);
-        // An injected file outside the set, put back as recorded, is ours.
         let by_command: Vec<VPath> = strays
             .into_iter()
             .filter(|q| !injection.is_some_and(|i| i.paths.contains(q)))
             .collect();
         warn_strays(set, &by_command, true);
         warn_unlisted(set, &found.unlisted, "stays in the sandbox");
-        // The directories a command left unlistable, this one or an
-        // earlier one: the next sparse run removes what it can list there.
-        // An entry that stays keeps its paths (this run's are the same at
-        // or below it, or it had not started); a new one takes this run's.
         m.shut_by_command = found
             .unlisted
             .iter()
@@ -1195,8 +1005,6 @@ fn finish_recording(
         }
     }
     if let (Some((skip, mut copies)), Some(secrets)) = (scrub, &secrets) {
-        // Copies the builder never saw: ignored and isolated files, outside
-        // a sparse set, written after an earlier injected run (BUG-546/547).
         let since = m.guard_checked.map_or(p.started, |g| g.min(p.started));
         let found = core::scrub(fs, since, secrets, cache, &skip);
         let c = core::clean_copies(&store, fs, &recorded_tree, secrets, &found.found, cache);
@@ -1242,8 +1050,6 @@ fn finish_recording(
     drop(pin);
 
     m.tree = Some(recorded_tree);
-    // After a superseded run the files are the saved change's: the next run
-    // syncs them to the workspace.
     m.snapshot = Some(match outcome {
         Outcome::Saved => recorded,
         _ => ctx.repo.workspace_wc(name)?,
@@ -1267,7 +1073,6 @@ fn finish_recording(
         warn(&format!("could not save the sandbox's stat cache: {e}"));
     }
 
-    // stderr: stdout belongs to the sandboxed command.
     match outcome {
         Outcome::Saved => eprintln!("Saved {}", one_line(&ctx.repo, &recorded)),
         Outcome::Recorded => eprintln!("Recorded {}", one_line(&ctx.repo, &ctx.repo.workspace_wc(name)?)),
@@ -1277,7 +1082,6 @@ fn finish_recording(
     Ok(report.as_ref().map(|r| left_out(r, true)).unwrap_or_default())
 }
 
-/// What recording a run did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
     Recorded,
@@ -1297,9 +1101,7 @@ fn print_sync(r: &CheckoutReport, fs: &SandboxFs) {
     print_checkout_problems(r);
 }
 
-/// `vl ws rm`: the workspace's sandbox goes with it. Refused while a
-/// `vl ws exec` runs in it, and (without `force`) while it holds files the
-/// builder quarantined, which are in no snapshot.
+/// `vl ws rm`: the workspace's sandbox goes with it. Refused while a `vl ws exec` runs in it, and (without `force`) while it holds files the builder quarantined, which are in no snapshot.
 pub fn remove_workspace(ctx: &mut Ctx, name: &str, force: bool) -> Result<bool> {
     let paths = SandboxPaths::new(&ctx.root, name);
     let exists = std::fs::symlink_metadata(&paths.dir).is_ok();
@@ -1361,22 +1163,11 @@ pub fn remove_workspace(ctx: &mut Ctx, name: &str, force: bool) -> Result<bool> 
     Ok(exists)
 }
 
-// ---- running the command ---------------------------------------------------
-
 fn print_running(command: &[String], dir: &Path, confine: Option<&Confine>) {
     let how = confine.map(|c| format!(" ({})", c.describe(dir))).unwrap_or_default();
     eprintln!("{} {} in {}{how}", dim("running"), command.join(" "), dir.display());
 }
 
-/// Run `command` in `dir` and return its exit status (128 + n for a
-/// signal). Git never looks above `ceiling` for a repository (the sandbox
-/// lives inside the project directory). Ctrl-C and Ctrl-\ go to the command
-/// only, and SIGTERM and SIGHUP sent to `vl` (an IDE stopping a task, a
-/// closed terminal) are forwarded to it: `vl` waits for it and records what
-/// it left (BUG-550). With `confine`, `dir` appears at the project's path
-/// inside the confinement ([`crate::confine`], which forwards the signals),
-/// and the allow-list's writes are kept in the layers directory `layers` (a
-/// persistent sandbox's) or thrown away (`None`).
 fn run_command(dir: &Path, ceiling: &Path, command: &[String], confine: Option<&Confine>, layers: Option<&Path>, socket: Option<&crate::ws_socket::Server>) -> Result<i32> {
     let mut ceilings = ceiling.as_os_str().to_owned();
     if let Some(old) = std::env::var_os("GIT_CEILING_DIRECTORIES").filter(|v| !v.is_empty()) {
@@ -1415,10 +1206,8 @@ fn run_command(dir: &Path, ceiling: &Path, command: &[String], confine: Option<&
     Ok(status.code().unwrap_or(1))
 }
 
-/// The command a SIGTERM or SIGHUP to `vl` is forwarded to (0: none).
 #[cfg(unix)]
 static FORWARD_TO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// The last signal forwarded (or received before the command started).
 #[cfg(unix)]
 static FORWARDED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
@@ -1435,9 +1224,6 @@ extern "C" fn forward_signal(sig: libc::c_int) {
     }
 }
 
-/// While it lives, `vl` ignores SIGINT and SIGQUIT (the terminal sends them
-/// to the command too) and forwards SIGTERM and SIGHUP to the command; the
-/// child gets the dispositions `vl` had.
 struct Interrupts {
     #[cfg(unix)]
     old: Vec<(libc::c_int, libc::sigaction)>,
@@ -1458,7 +1244,6 @@ impl Interrupts {
             let mut restore = Vec::new();
             for sig in IGNORED.into_iter().chain(FORWARDED_SIGNALS) {
                 // SAFETY: plain sigaction(2) calls on a zeroed struct; the
-                // handler only touches atomics and calls kill(2).
                 unsafe {
                     let mut new: libc::sigaction = std::mem::zeroed();
                     new.sa_sigaction = if IGNORED.contains(&sig) {
@@ -1470,8 +1255,6 @@ impl Interrupts {
                     libc::sigemptyset(&mut new.sa_mask);
                     let mut prev: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(sig, &new, &mut prev) == 0 {
-                        // A handler does not survive exec anyway: the child
-                        // gets SIG_IGN if `vl` had it (`nohup`), else the default.
                         let child = if prev.sa_sigaction == libc::SIG_IGN { libc::SIG_IGN } else { libc::SIG_DFL };
                         restore.push((sig, child));
                         old.push((sig, prev));
@@ -1479,7 +1262,6 @@ impl Interrupts {
                 }
             }
             // SAFETY: the closure only calls signal(2), which is
-            // async-signal-safe, between fork and exec.
             unsafe {
                 cmd.pre_exec(move || {
                     for (sig, disp) in &restore {
@@ -1497,8 +1279,6 @@ impl Interrupts {
         }
     }
 
-    /// The command runs as `pid` (0: it has exited): forward to it, and
-    /// pass on a signal that came before it started.
     fn started(&self, pid: u32) {
         #[cfg(unix)]
         {
@@ -1532,8 +1312,6 @@ impl Drop for Interrupts {
     }
 }
 
-// ---- ephemeral sandboxes ---------------------------------------------------
-
 fn exec_ephemeral(ctx: &mut Ctx, a: &Exec<'_>, confine: Option<&Confine>) -> Result<ExitCode> {
     let base_snapshot = ctx.rev(a.rev)?;
     let tree = ctx.repo.snapshot(&base_snapshot)?.tree;
@@ -1541,8 +1319,6 @@ fn exec_ephemeral(ctx: &mut Ctx, a: &Exec<'_>, confine: Option<&Confine>) -> Res
     let sb = Sandbox::create("ephemeral")?;
     let dir = sb.path().to_path_buf();
     let sandbox = SandboxFs::new(&dir, None, false).with_forbidden_targets(std::iter::once(ctx.root.clone()).chain(crate::ctx::veil_private_dirs()));
-    // What the recording left out as a secret, and where it was moved to:
-    // named even if a later step fails (BUG-2171).
     let mut kept: (Vec<LeftOut>, String) = Default::default();
     let result = (|| -> Result<i32> {
         let to = match &set {
@@ -1560,9 +1336,6 @@ fn exec_ephemeral(ctx: &mut Ctx, a: &Exec<'_>, confine: Option<&Confine>) -> Res
             false => None,
         };
         let mut injected = (!guard.files.is_empty()).then(|| guard.try_secrets()).transpose()?;
-        // What could not be materialised (a link the sandbox refuses, a
-        // file it cannot hold) is recorded as such, so recording the run
-        // carries it instead of deleting it.
         let mut record = veil_core::checkout::Materialised::default();
         let checked_out = ctx.repo.checkout_tree_recorded(&sandbox, None, &to, &mut record, None)?;
         crate::ctx::print_failed(&checked_out.failed);
@@ -1577,7 +1350,6 @@ fn exec_ephemeral(ctx: &mut Ctx, a: &Exec<'_>, confine: Option<&Confine>) -> Res
         sb.make_private()?;
         print_running(a.command, &dir, confine);
         let code = run_command(&dir, &dir, a.command, confine, None, None)?;
-        // A deleted or unreadable `.veilpolicy` keeps the recorded one.
         let pin = core::PolicyPin::new(&sandbox, ctx.repo.store(), &tree)?;
         let view = set.as_ref().map(|s| SparseView::new(&pin, ctx.repo.store().clone(), tree, s));
         let recorded_fs: &dyn StorageBackend = match &view {
@@ -1587,9 +1359,6 @@ fn exec_ephemeral(ctx: &mut Ctx, a: &Exec<'_>, confine: Option<&Confine>) -> Res
         let (id, report) = ctx
             .repo
             .commit_fs_as_child_with(base_snapshot, recorded_fs, a.message, injected.as_ref(), Some(&record), &[], true)?;
-        // What the recording left out as a secret goes with the throwaway
-        // directory unless it is moved out first, before any later step
-        // can fail (BUG-2171).
         let left = left_out(&report, true);
         if !left.is_empty() {
             kept.1 = keep_left_out(&ctx.root, &dir, &left, &one_line(&ctx.repo, &id));
@@ -1634,16 +1403,9 @@ fn exec_ephemeral(ctx: &mut Ctx, a: &Exec<'_>, confine: Option<&Confine>) -> Res
     }
 }
 
-/// `.veil/local/ephemeral-kept`: the files `--ephemeral` runs left out as
-/// secrets, one directory per run (BUG-2171). Local, like the vault: never
-/// recorded, synced or pushed; `vl doctor` lists what is there.
+/// `.veil/local/ephemeral-kept`: the files `--ephemeral` runs left out as secrets, one directory per run (BUG-2171). Local, like the vault: never recorded, synced or pushed; `vl doctor` lists what is there.
 pub const EPHEMERAL_KEPT_DIR: &str = ".veil/local/ephemeral-kept";
 
-/// Move the files `left` out of the throwaway sandbox `dir` into a new
-/// directory of [`EPHEMERAL_KEPT_DIR`], each at its path in the sandbox and
-/// with its permissions, and say where (the hint of the run's message;
-/// `change`: the change recorded without them). A file that cannot be
-/// moved is named as lost with the sandbox.
 fn keep_left_out(root: &Path, dir: &Path, left: &[LeftOut], change: &str) -> String {
     let mut to = root.to_path_buf();
     to.extend(EPHEMERAL_KEPT_DIR.split('/'));
@@ -1670,15 +1432,12 @@ fn keep_left_out(root: &Path, dir: &Path, left: &[LeftOut], change: &str) -> Str
     )
 }
 
-/// Move `path` of the sandbox `dir` to the same path under `to`: renamed,
-/// or copied (with its permissions) across filesystems, then synced.
 fn keep_one(dir: &Path, to: &Path, path: &VPath) -> std::io::Result<()> {
     let rel: PathBuf = path.as_str().split('/').collect();
     let (from, dest) = (dir.join(&rel), to.join(&rel));
     if !std::fs::symlink_metadata(&from)?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    // Only a file inside the sandbox: never one a link in its path leads to.
     let parent = from.parent().map(std::fs::canonicalize).transpose()?;
     if !parent.is_some_and(|p| std::fs::canonicalize(dir).is_ok_and(|d| p.starts_with(d))) {
         return Err(std::io::Error::other("its path leads out of the sandbox"));
@@ -1786,10 +1545,6 @@ fn restrict(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---- the reaper ------------------------------------------------------------
-
-/// Did a run of the sandbox `loaded` describes not finish (its `vl`
-/// died, or failed, after the run started)?
 fn dead_run(loaded: &Loaded) -> bool {
     match loaded {
         Loaded::Found(m) => m.pending.is_some() || m.running.is_some(),
@@ -1798,18 +1553,11 @@ fn dead_run(loaded: &Loaded) -> bool {
     }
 }
 
-/// Stop what a dead `vl` left of a confined run in `files`: the command,
-/// if `vl` was killed while `bwrap` started the sandbox, and its systemd
-/// scope (BUG-852). Only under the sandbox's lock, or for a throwaway
-/// sandbox whose owner is gone: no live run is ever touched.
 fn stop_dead_run(files: &Path) {
     crate::confine::stop_leftovers(files);
     crate::confine::clear_dead_scopes();
 }
 
-/// Start a reaper with `args` (after [`REAPER_ARG`]). Best effort: without
-/// it, cleanup still happens in-process, through [`sweep_stale`] and, for
-/// persistent sandboxes, at the next run.
 fn spawn_reaper(args: &[&std::ffi::OsStr]) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
@@ -1826,9 +1574,6 @@ fn spawn_reaper(args: &[&std::ffi::OsStr]) -> Option<Child> {
     cmd.spawn().ok()
 }
 
-/// Is `dir` one of our throwaway sandboxes (a `veil-ws-*` directory
-/// directly in the temp directory)? The reaper and the sweep never remove
-/// anything else.
 fn is_sandbox_path(dir: &Path) -> bool {
     dir.parent() == Some(std::env::temp_dir().as_path())
         && dir
@@ -1837,8 +1582,6 @@ fn is_sandbox_path(dir: &Path) -> bool {
             .is_some_and(|n| n.starts_with(PREFIX))
 }
 
-/// Is `dir` a persistent sandbox (`<repo>/.veil/local/sandboxes/<ws>`, a
-/// real directory of ours)? The reaper never wipes anything else.
 fn is_persistent_sandbox(dir: &Path) -> bool {
     let shape = dir.parent().is_some_and(core::is_sandboxes_dir)
         && dir
@@ -1861,9 +1604,6 @@ fn is_persistent_sandbox(dir: &Path) -> bool {
     }
 }
 
-/// Tell the reaper of a persistent run which files it injected (one line
-/// on its pipe, before the files are written): if `vl` dies, it takes out
-/// those that still hold what was injected, putting back what they replaced.
 fn tell_reaper(r: &mut Child, inj: &core::Injection, files: &[(String, Vec<u8>)]) {
     let entries: Vec<serde_json::Value> = inj
         .paths
@@ -1882,7 +1622,6 @@ fn tell_reaper(r: &mut Child, inj: &core::Injection, files: &[(String, Vec<u8>)]
     }
 }
 
-/// The injected files a reaper was told about ([`tell_reaper`]).
 fn reaper_entries(line: &[u8]) -> Vec<core::ReaperEntry> {
     let Ok(v) = serde_json::from_slice::<Vec<serde_json::Value>>(line) else { return Vec::new() };
     v.iter()
@@ -1898,8 +1637,7 @@ fn reaper_entries(line: &[u8]) -> Vec<core::ReaperEntry> {
         .collect()
 }
 
-/// Body of the reaper process: wait for the parent to go away, then clean
-/// up unless it said it finished cleanly.
+/// Body of the reaper process: wait for the parent to go away, then clean up unless it said it finished cleanly.
 pub fn reaper_main(args: Vec<std::ffi::OsString>) -> ExitCode {
     let mut all = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut all);
@@ -1924,7 +1662,6 @@ pub fn reaper_main(args: Vec<std::ffi::OsString>) -> ExitCode {
         }
         [dir] => {
             let dir = Path::new(dir);
-            // A run that ended removed its directory itself.
             if is_sandbox_path(dir) && std::fs::symlink_metadata(dir).is_ok() {
                 stop_dead_run(dir);
                 let _ = veil_core::vfs::remove_tree(dir);
@@ -1935,11 +1672,6 @@ pub fn reaper_main(args: Vec<std::ffi::OsString>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The run `run` of the sandbox in `dir`, which injected `injected`, died
-/// (or failed): stop what it left running, then take the injected files
-/// that are unchanged out again, unless a later run has already taken the
-/// sandbox over (it cleans up itself). Nothing else is touched: the rest is
-/// the command's output, which the next run records (under the guard).
 fn reap_persistent(dir: &Path, run: &str, injected: &[core::ReaperEntry]) {
     let paths = SandboxPaths::at(dir.to_path_buf());
     let Ok(_lock) = SandboxLock::acquire(&paths.lock, || {}) else { return };
@@ -1955,16 +1687,14 @@ fn reap_persistent(dir: &Path, run: &str, injected: &[core::ReaperEntry]) {
     }
 }
 
-/// A throwaway sandbox directory left behind by a `vl` process that no
-/// longer runs.
+/// A throwaway sandbox directory left behind by a `vl` process that no longer runs.
 #[derive(Debug)]
 pub struct StaleSandbox {
     pub path: PathBuf,
     pub pid: u32,
 }
 
-/// Sandboxes in `base` owned by this user whose owning `vl` process is gone
-/// (only where that can be told: a Unix with a working pid check).
+/// Sandboxes in `base` owned by this user whose owning `vl` process is gone (only where that can be told: a Unix with a working pid check).
 pub fn stale_sandboxes(base: &Path) -> Vec<StaleSandbox> {
     let mut out = Vec::new();
     #[cfg(unix)]
@@ -1994,7 +1724,6 @@ pub fn stale_sandboxes(base: &Path) -> Vec<StaleSandbox> {
     out
 }
 
-/// Remove sandboxes of this user whose owning `vl` process is gone.
 fn sweep_stale(base: &Path) {
     for s in stale_sandboxes(base) {
         stop_dead_run(&s.path);
@@ -2002,8 +1731,7 @@ fn sweep_stale(base: &Path) {
     }
 }
 
-/// What `vl doctor` says about the persistent sandboxes of the repository
-/// at `root`: `(problem, line)` per sandbox.
+/// What `vl doctor` says about the persistent sandboxes of the repository at `root`: `(problem, line)` per sandbox.
 pub fn persistent_status(root: &Path, repo: Option<&Repo>) -> Vec<(bool, String)> {
     let mut out = Vec::new();
     for (ws, paths) in core::list(root) {

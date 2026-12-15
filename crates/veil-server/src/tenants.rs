@@ -1,12 +1,6 @@
 //! Multitenant organizations, quotas, and storage usage accounting.
-//!
-//! Every project belongs to a tenant (`projects.tenant_id`, defaulting to `0`
-//! for the built-in unlimited `default` tenant). Tenants can set optional
-//! `max_projects`, `max_storage_bytes`, and `max_rate_per_second` quotas to
-//! isolate noisy organizations on a shared Hub cluster.
-//!
-//! Visibility follows `docs/VISIBILITY.md`: non-members receive `404` on
-//! tenant routes so tenant slugs are never an existence oracle.
+
+use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
@@ -18,12 +12,12 @@ use sqlx::PgConnection;
 
 use crate::{
     auth::Caller,
+    db::{transaction, transaction_untracked, Isolation},
     error::{Error, Result},
     Hub, HubState,
 };
 
-/// Built-in default tenant ID (unlimited by default; every project without an
-/// explicit tenant belongs here).
+/// Built-in default tenant ID (unlimited by default; every project without an explicit tenant belongs here).
 pub const DEFAULT_TENANT_ID: i64 = 0;
 
 /// Valid tenant slug: 1 to 64 lowercase ASCII letters, digits, `-` or `_`.
@@ -158,8 +152,6 @@ pub async fn create_route(
     Ok(Json(TenantInfo { id, slug: req.slug, created_at: now, quotas }))
 }
 
-/// Load a tenant and verify that `person_id` is a member (returning `404` if
-/// the tenant does not exist OR the caller is not a member).
 async fn open_tenant(hub: &Hub, slug: &str, person_id: i64) -> Result<(TenantInfo, String)> {
     if !valid_slug(slug) {
         return Err(not_found(slug));
@@ -212,14 +204,39 @@ pub async fn update_quotas_route(
     if role != "admin" {
         return Err(Error::forbidden("only a tenant admin may change tenant quotas"));
     }
-    sqlx::query(
-        "UPDATE tenants SET max_projects = $1, max_storage_bytes = $2, max_rate_per_second = $3 WHERE id = $4",
-    )
-    .bind(quotas.max_projects)
-    .bind(quotas.max_storage_bytes)
-    .bind(quotas.max_rate_per_second)
-    .bind(info.id)
-    .execute(&hub.db)
+    let tenant_id = info.id;
+    let me_id = me.id;
+    let max_projects = quotas.max_projects;
+    let max_storage_bytes = quotas.max_storage_bytes;
+    let max_rate_per_second = quotas.max_rate_per_second;
+    transaction(&hub.db, Isolation::ReadCommitted, move |c| {
+        Box::pin(async move {
+            sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+                .bind(tenant_id)
+                .fetch_optional(&mut *c)
+                .await?;
+            let caller_role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM tenant_members WHERE tenant_id = $1 AND person_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(me_id)
+            .fetch_optional(&mut *c)
+            .await?;
+            if caller_role.as_deref() != Some("admin") {
+                return Err(Error::forbidden("only a tenant admin may change tenant quotas"));
+            }
+            sqlx::query(
+                "UPDATE tenants SET max_projects = $1, max_storage_bytes = $2, max_rate_per_second = $3 WHERE id = $4",
+            )
+            .bind(max_projects)
+            .bind(max_storage_bytes)
+            .bind(max_rate_per_second)
+            .bind(tenant_id)
+            .execute(&mut *c)
+            .await?;
+            Ok(())
+        })
+    })
     .await?;
     hub.caches.put_tenant_quota(info.id, quotas.max_rate_per_second, quotas.max_storage_bytes);
     info.quotas = quotas;
@@ -227,8 +244,7 @@ pub async fn update_quotas_route(
     Ok(Json(info))
 }
 
-/// `GET /v1/tenants/{slug}/usage`: aggregate project count and stored bytes
-/// across all projects owned by this tenant (members only).
+/// `GET /v1/tenants/{slug}/usage`: aggregate project count and stored bytes across all projects owned by this tenant (members only).
 pub async fn usage_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -253,8 +269,7 @@ pub async fn usage_route(
     }))
 }
 
-/// `POST /v1/tenants/{slug}/members`: add or update a member's role (tenant
-/// admins only).
+/// `POST /v1/tenants/{slug}/members`: add or update a member's role (tenant admins only).
 pub async fn add_member_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -276,22 +291,57 @@ pub async fn add_member_route(
     let Some(person_id) = person_id else {
         return Err(Error::not_found(format!("no person named '{}'", req.person)));
     };
-    sqlx::query(
-        "INSERT INTO tenant_members (tenant_id, person_id, role, added_at) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (tenant_id, person_id) DO UPDATE SET role = EXCLUDED.role",
-    )
-    .bind(info.id)
-    .bind(person_id)
-    .bind(&req.role)
-    .bind(veil_core::now_millis())
-    .execute(&hub.db)
+    let tenant_id = info.id;
+    let me_id = me.id;
+    let new_role = req.role.clone();
+    transaction(&hub.db, Isolation::ReadCommitted, move |c| {
+        let new_role = new_role.clone();
+        Box::pin(async move {
+            sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+                .bind(tenant_id)
+                .fetch_optional(&mut *c)
+                .await?;
+            let caller_role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM tenant_members WHERE tenant_id = $1 AND person_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(me_id)
+            .fetch_optional(&mut *c)
+            .await?;
+            if caller_role.as_deref() != Some("admin") {
+                return Err(Error::forbidden("only a tenant admin may manage tenant members"));
+            }
+            if new_role == "member" {
+                let other_admins: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM tenant_members WHERE tenant_id = $1 AND role = 'admin' AND person_id <> $2",
+                )
+                .bind(tenant_id)
+                .bind(person_id)
+                .fetch_one(&mut *c)
+                .await?;
+                if other_admins == 0 {
+                    return Err(Error::bad_request("cannot demote the last admin of a tenant"));
+                }
+            }
+            sqlx::query(
+                "INSERT INTO tenant_members (tenant_id, person_id, role, added_at) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (tenant_id, person_id) DO UPDATE SET role = EXCLUDED.role",
+            )
+            .bind(tenant_id)
+            .bind(person_id)
+            .bind(&new_role)
+            .bind(veil_core::now_millis())
+            .execute(&mut *c)
+            .await?;
+            Ok(())
+        })
+    })
     .await?;
     crate::audit(&hub.db, None, Some(me.id), "add tenant member", &format!("{slug}:{}", req.person)).await;
     Ok(Json(serde_json::json!({ "tenant": slug, "person": req.person, "role": req.role })))
 }
 
-/// Resolve and authorize the tenant for `create_project`, checking the
-/// tenant's `max_projects` quota inside the project-creation transaction.
+/// Resolve and authorize the tenant for `create_project`, checking the tenant's `max_projects` quota inside the project-creation transaction.
 pub(crate) async fn resolve_for_new_project(
     c: &mut PgConnection,
     person_id: i64,
@@ -305,7 +355,21 @@ pub(crate) async fn resolve_for_new_project(
             .bind(DEFAULT_TENANT_ID)
             .fetch_optional(&mut *c)
             .await?;
-            row.unwrap_or((DEFAULT_TENANT_ID, None))
+            match row {
+                Some((id, Some(_))) => {
+                    // Lock the default tenant row only when a project limit is configured,
+                    // serializing concurrent project creation against `max_projects`.
+                    let locked: Option<(i64, Option<i64>)> = sqlx::query_as(
+                        "SELECT id, max_projects FROM tenants WHERE id = $1 FOR UPDATE",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                    locked.unwrap_or((DEFAULT_TENANT_ID, None))
+                }
+                Some(r) => r,
+                None => (DEFAULT_TENANT_ID, None),
+            }
         }
         Some(slug) => {
             if !valid_slug(slug) {
@@ -314,7 +378,8 @@ pub(crate) async fn resolve_for_new_project(
             let row: Option<(i64, Option<i64>)> = sqlx::query_as(
                 "SELECT t.id, t.max_projects FROM tenants t \
                  JOIN tenant_members m ON m.tenant_id = t.id \
-                 WHERE t.slug = $1 AND m.person_id = $2",
+                 WHERE t.slug = $1 AND m.person_id = $2 \
+                 FOR UPDATE OF t",
             )
             .bind(slug)
             .bind(person_id)
@@ -341,16 +406,96 @@ pub(crate) async fn resolve_for_new_project(
     Ok(tenant_id)
 }
 
-/// Check whether adding `incoming_bytes` to `project_id` would exceed its
-/// tenant's `max_storage_bytes` quota. Returns `Ok(())` in O(1) without DB I/O
-/// when the tenant's cached quota is unlimited (`None`).
-pub(crate) async fn check_storage_quota(hub: &Hub, project_id: i64, incoming_bytes: i64) -> Result<()> {
-    if incoming_bytes <= 0 {
-        return Ok(());
+/// An active storage quota reservation for a pending upload or inline change.
+/// If dropped without calling [`Self::commit`], any pre-reserved bytes are automatically released.
+pub(crate) struct StorageReservation {
+    hub: Arc<Hub>,
+    project_id: i64,
+    reserved_bytes: i64,
+    reserved_objects: i64,
+    committed: bool,
+}
+
+impl StorageReservation {
+    /// Finalize storage accounting with the actual newly stored bytes/objects (reconciling any pre-reserved delta).
+    /// Runs on a spawned task so client disconnect / request cancellation cannot drop the DB update mid-`.await`.
+    pub(crate) async fn commit(mut self, actual_bytes: i64, actual_objects: i64) {
+        self.committed = true;
+        let delta_bytes = actual_bytes.max(0) - self.reserved_bytes;
+        let delta_objects = actual_objects.max(0) - self.reserved_objects;
+        if delta_bytes != 0 || delta_objects != 0 {
+            let db = self.hub.db.clone();
+            let pid = self.project_id;
+            let _ = tokio::spawn(async move {
+                adjust_storage(&db, pid, delta_bytes, delta_objects).await;
+            })
+            .await;
+        }
     }
-    let (tenant_id, limit) = match hub.caches.project_tenant_storage_limit(project_id) {
-        Some((tid, Some(limit))) => (tid, limit),
-        Some((_, None)) => return Ok(()),
+
+    /// Synchronously release a pre-reservation on an error path before returning (so outer `retry_requests` retries never double-count).
+    /// Runs on a spawned task so request cancellation cannot abandon the release mid-`.await`.
+    pub(crate) async fn release(mut self) {
+        self.committed = true;
+        if self.reserved_bytes > 0 || self.reserved_objects > 0 {
+            let db = self.hub.db.clone();
+            let pid = self.project_id;
+            let bytes = -self.reserved_bytes;
+            let objects = -self.reserved_objects;
+            let _ = tokio::spawn(async move {
+                adjust_storage(&db, pid, bytes, objects).await;
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for StorageReservation {
+    fn drop(&mut self) {
+        if !self.committed && (self.reserved_bytes > 0 || self.reserved_objects > 0) {
+            let db = self.hub.db.clone();
+            let pid = self.project_id;
+            let bytes = -self.reserved_bytes;
+            let objects = -self.reserved_objects;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    adjust_storage(&db, pid, bytes, objects).await;
+                });
+            }
+        }
+    }
+}
+
+/// Atomically check and reserve `incoming_bytes` against `project_id`'s tenant `max_storage_bytes` quota.
+/// Returns in O(1) without DB I/O when the tenant's cached quota is unlimited (`None`).
+pub(crate) async fn reserve_storage(
+    hub: &Arc<Hub>,
+    project_id: i64,
+    incoming_bytes: i64,
+    incoming_objects: i64,
+) -> Result<StorageReservation> {
+    let incoming_bytes = incoming_bytes.max(0);
+    let incoming_objects = incoming_objects.max(0);
+    if incoming_bytes <= 0 {
+        return Ok(StorageReservation {
+            hub: hub.clone(),
+            project_id,
+            reserved_bytes: 0,
+            reserved_objects: 0,
+            committed: false,
+        });
+    }
+    let tenant_id = match hub.caches.project_tenant_storage_limit(project_id) {
+        Some((tid, Some(_))) => tid,
+        Some((_, None)) => {
+            return Ok(StorageReservation {
+                hub: hub.clone(),
+                project_id,
+                reserved_bytes: 0,
+                reserved_objects: 0,
+                committed: false,
+            });
+        }
         None => {
             let row: Option<(i64, Option<i32>, Option<i64>)> = sqlx::query_as(
                 "SELECT p.tenant_id, t.max_rate_per_second, t.max_storage_bytes \
@@ -359,52 +504,120 @@ pub(crate) async fn check_storage_quota(hub: &Hub, project_id: i64, incoming_byt
             .bind(project_id)
             .fetch_optional(&hub.db)
             .await?;
-            let Some((tid, rate, limit)) = row else { return Ok(()) };
+            let Some((tid, rate, limit)) = row else {
+                return Ok(StorageReservation {
+                    hub: hub.clone(),
+                    project_id,
+                    reserved_bytes: 0,
+                    reserved_objects: 0,
+                    committed: false,
+                });
+            };
             hub.caches.put_project_tenant(project_id, tid);
             hub.caches.put_tenant_quota(tid, rate, limit);
-            match limit {
-                Some(limit) => (tid, limit),
-                None => return Ok(()),
+            if limit.is_none() {
+                return Ok(StorageReservation {
+                    hub: hub.clone(),
+                    project_id,
+                    reserved_bytes: 0,
+                    reserved_objects: 0,
+                    committed: false,
+                });
             }
+            tid
         }
     };
-    let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(u.stored_bytes), 0)::BIGINT \
-         FROM projects p LEFT JOIN project_usage u ON u.project_id = p.id \
-         WHERE p.tenant_id = $1",
-    )
-    .bind(tenant_id)
-    .fetch_one(&hub.db)
+    // Lock the tenant row and reserve bytes atomically so concurrent uploads cannot race past `max_storage_bytes`.
+    // Uses `transaction_untracked` so this reversible pre-reservation does not disable outer `retry_requests` middleware.
+    let now = veil_core::now_millis();
+    let reserved = transaction_untracked(&hub.db, Isolation::ReadCommitted, move |c| {
+        Box::pin(async move {
+            let limit: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT max_storage_bytes FROM tenants WHERE id = $1 FOR UPDATE",
+            )
+            .bind(tenant_id)
+            .fetch_optional(&mut *c)
+            .await?
+            .flatten();
+            let Some(limit) = limit else {
+                return Ok(false);
+            };
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(u.stored_bytes), 0)::BIGINT \
+                 FROM projects p LEFT JOIN project_usage u ON u.project_id = p.id \
+                 WHERE p.tenant_id = $1",
+            )
+            .bind(tenant_id)
+            .fetch_one(&mut *c)
+            .await?;
+            if used.saturating_add(incoming_bytes) > limit {
+                return Err(quota_exceeded(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("tenant storage quota exceeded ({used} + {incoming_bytes} > {limit} bytes)"),
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO project_usage (project_id, stored_bytes, object_count, updated_at) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (project_id) DO UPDATE SET \
+                     stored_bytes = GREATEST(0, project_usage.stored_bytes + EXCLUDED.stored_bytes), \
+                     object_count = GREATEST(0, project_usage.object_count + EXCLUDED.object_count), \
+                     updated_at = EXCLUDED.updated_at",
+            )
+            .bind(project_id)
+            .bind(incoming_bytes)
+            .bind(incoming_objects)
+            .bind(now)
+            .execute(&mut *c)
+            .await?;
+            Ok(true)
+        })
+    })
     .await?;
-    if used.saturating_add(incoming_bytes) > limit {
-        return Err(quota_exceeded(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("tenant storage quota exceeded ({used} + {incoming_bytes} > {limit} bytes)"),
-        ));
-    }
-    Ok(())
+    Ok(StorageReservation {
+        hub: hub.clone(),
+        project_id,
+        reserved_bytes: if reserved { incoming_bytes } else { 0 },
+        reserved_objects: if reserved { incoming_objects } else { 0 },
+        committed: false,
+    })
 }
 
-/// Record newly stored bytes/objects for `project_id` in `project_usage`.
-/// Best-effort: storage accounting errors never fail an already-committed upload.
-pub(crate) async fn record_storage(hub: &Hub, project_id: i64, added_bytes: i64, added_objects: i64) {
-    if added_bytes <= 0 && added_objects <= 0 {
+pub(crate) async fn adjust_storage(db: &sqlx::PgPool, project_id: i64, delta_bytes: i64, delta_objects: i64) {
+    if delta_bytes == 0 && delta_objects == 0 {
         return;
     }
-    let _ = sqlx::query(
-        "INSERT INTO project_usage (project_id, stored_bytes, object_count, updated_at) \
-         VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (project_id) DO UPDATE SET \
-             stored_bytes = project_usage.stored_bytes + EXCLUDED.stored_bytes, \
-             object_count = project_usage.object_count + EXCLUDED.object_count, \
-             updated_at = EXCLUDED.updated_at",
-    )
-    .bind(project_id)
-    .bind(added_bytes.max(0))
-    .bind(added_objects.max(0))
-    .bind(veil_core::now_millis())
-    .execute(&hub.db)
-    .await;
+    let now = veil_core::now_millis();
+    for attempt in 1u32..=6 {
+        let res = sqlx::query(
+            "INSERT INTO project_usage (project_id, stored_bytes, object_count, updated_at) \
+             VALUES ($1, GREATEST(0, $2), GREATEST(0, $3), $4) \
+             ON CONFLICT (project_id) DO UPDATE SET \
+                 stored_bytes = GREATEST(0, project_usage.stored_bytes + $2), \
+                 object_count = GREATEST(0, project_usage.object_count + $3), \
+                 updated_at = EXCLUDED.updated_at",
+        )
+        .bind(project_id)
+        .bind(delta_bytes)
+        .bind(delta_objects)
+        .bind(now)
+        .execute(db)
+        .await;
+        match res {
+            Ok(_) => return,
+            Err(e) => {
+                let err = Error::from(e);
+                if err.is_retryable() && attempt < 6 {
+                    let cap = 5u64 << attempt.min(5);
+                    let jitter = u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>()));
+                    tokio::time::sleep(std::time::Duration::from_millis(cap / 2 + jitter % cap)).await;
+                } else {
+                    eprintln!("veil-server: project_usage adjust failed for project {project_id}: {err:?}");
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

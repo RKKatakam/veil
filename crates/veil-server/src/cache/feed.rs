@@ -1,22 +1,4 @@
-//! The server's side of the regional caches: `POST /v1/cache/epochs`, the
-//! access-epoch feed they poll (`docs/HUB.md` §13.18).
-//!
-//! A cache serves an object under a read grant only while the grant's two
-//! epochs (its project's, and the person's of the device it names) are the
-//! current ones (`veil_core::hub::grant`). It learns them here, about once a
-//! second, for every project and device whose grants it has seen: the
-//! answer holds each one's current epoch, the same values
-//! `grant::Grants::current` reads for the server's own check, and leaves out
-//! a project that does not exist and a device that is removed or not yet
-//! confirmed, which voids their grants alike. It also names the grant key.
-//!
-//! **Only the server's own caches may ask** (they are inside its trust
-//! boundary, `phase-2-thin-clients.md` §6): the request carries the token in
-//! `<data>/hub-cache-token` (made at the first start, 0600), which the
-//! operator gives each cache. Epochs are random values compared only for
-//! equality (BUG-1081), but they still tell who had an access change, so
-//! nobody else reads them for other people: a person's session reads only
-//! their own (`GET /v1/epochs`).
+//! The server's side of the regional caches: `POST /v1/cache/epochs`, the access-epoch feed they poll (`docs/HUB.md` §13.18).
 
 use std::collections::BTreeMap;
 
@@ -30,8 +12,7 @@ use crate::{
 
 /// The header that carries the caches' token.
 pub const TOKEN_HEADER: &str = "veil-cache-token";
-/// Most keys (projects and devices together) one request names; a cache
-/// with more asks in several requests.
+/// Most keys (projects and devices together) one request names; a cache with more asks in several requests.
 pub const FEED_KEYS: usize = 50_000;
 
 /// `POST /v1/cache/epochs`: the keys whose epochs the cache relies on.
@@ -46,9 +27,7 @@ pub struct FeedRequest {
     pub devices: Vec<String>,
 }
 
-/// The answer: each project's epoch, and each device's person's epoch. A
-/// key left out has no grant that holds (no such project; a device removed
-/// or pending).
+/// The answer: each project's epoch, and each device's person's epoch. A key left out has no grant that holds (no such project; a device removed or pending).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FeedAnswer {
     /// The server's grant key (hex).
@@ -57,9 +36,7 @@ pub struct FeedAnswer {
     pub devices: BTreeMap<String, i64>,
 }
 
-/// Load or create the caches' token in `data_dir` (`hub-cache-token`, 32
-/// random bytes in hex, 0600); its hash. Servers sharing the data directory
-/// accept the same token.
+/// Load or create the caches' token in `data_dir` (`hub-cache-token`, 32 random bytes in hex, 0600); its hash. Servers sharing the data directory accept the same token.
 pub fn load_token(data_dir: &std::path::Path) -> anyhow::Result<blake3::Hash> {
     let path = data_dir.join("hub-cache-token");
     if !path.exists() {
@@ -71,11 +48,8 @@ pub fn load_token(data_dir: &std::path::Path) -> anyhow::Result<blake3::Hash> {
     Ok(blake3::hash(token.as_bytes()))
 }
 
-/// `POST /v1/cache/epochs` (the caches' token only): the current epochs of
-/// the projects and devices named. Two statements of index lookups,
-/// whatever the number of keys.
+/// `POST /v1/cache/epochs` (the caches' token only): the current epochs of the projects and devices named. Two statements of index lookups, whatever the number of keys.
 pub async fn epochs(State(hub): State<HubState>, headers: HeaderMap, body: Bytes) -> Result<Json<FeedAnswer>> {
-    // `blake3::Hash` compares in constant time.
     let token = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(|t| blake3::hash(t.trim().as_bytes()));
     if token != Some(hub.cache_token) {
         return Err(Error::unauthorized("this route is for the server's regional caches"));

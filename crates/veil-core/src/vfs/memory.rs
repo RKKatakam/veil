@@ -21,13 +21,7 @@ enum Node {
     Link { target: Arc<Vec<u8>>, stamp: u64 },
 }
 
-/// A pure in-memory file tree. Cloning file contents is avoided by sharing
-/// `Arc` buffers; [`MemoryBackend::fork`] produces an independent copy in
-/// O(n) pointer copies.
-///
-/// Every file write takes a fresh value from a monotonic generation counter
-/// and reports it as `Metadata::mtime`, so stat caches work in memory with
-/// no racy window.
+/// A pure in-memory file tree. Cloning file contents is avoided by sharing `Arc` buffers; [`MemoryBackend::fork`] produces an independent copy in O(n) pointer copies.
 #[derive(Debug, Default)]
 pub struct MemoryBackend {
     nodes: RwLock<BTreeMap<VPath, Node>>,
@@ -56,7 +50,6 @@ impl MemoryBackend {
         }
     }
 
-    /// A new, strictly larger write generation.
     fn next_stamp(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -81,7 +74,6 @@ impl MemoryBackend {
         nodes.contains_key(path) || Self::descendants(&nodes, path).next().is_some()
     }
 
-    /// Strict descendants of `path`, in order.
     fn descendants<'a>(
         nodes: &'a BTreeMap<VPath, Node>,
         path: &VPath,
@@ -128,7 +120,6 @@ impl StorageBackend for MemoryBackend {
         match self.nodes.read().unwrap().get(path) {
             Some(Node::File { data, .. }) => Ok(data.as_ref().clone()),
             Some(Node::Dir) => Err(VeilError::InvalidPath(format!("{path} is a directory"))),
-            // Never followed (as on disk).
             Some(Node::Link { .. }) | None => Err(VeilError::NotFound(path.to_string())),
         }
     }
@@ -182,7 +173,6 @@ impl StorageBackend for MemoryBackend {
         let executable = match nodes.get(path) {
             Some(Node::Dir) => return Err(VeilError::InvalidPath(format!("{path} is a directory"))),
             Some(Node::File { executable, .. }) => *executable,
-            // Replaced (never written through).
             Some(Node::Link { .. }) | None => false,
         };
         nodes.insert(

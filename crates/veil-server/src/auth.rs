@@ -1,28 +1,4 @@
-//! Signing in (`docs/HUB.md` §4.3): challenge-response with the device's
-//! Ed25519 identity key, then a session token.
-//!
-//! * A challenge is 32 random bytes, valid for [`CHALLENGE_TTL_MS`], and
-//!   **single use**: login deletes it in the same statement that checks it,
-//!   so a replayed login finds nothing.
-//! * The device signs `hub ‖ 0 ‖ challenge` under the `hub-login` context.
-//!   `hub` is the server's name as the client dialled it. It must be a name
-//!   this server's TLS certificate is valid for (the client checked that
-//!   before signing), and equal the request's `Host`: a signature made for
-//!   another server (one relaying our challenges) is refused. The `Host`
-//!   header alone proves nothing, as the relaying server writes it.
-//! * The token is 32 random bytes; the database keeps only its BLAKE3
-//!   hash, with an expiry and the device. A removed device's sessions stop
-//!   at once.
-//! * An unknown key may register as a new person, under a name nobody has.
-//!   Under a name somebody has, it becomes one of their **pending**
-//!   devices: no session until one of their devices vouches for it
-//!   (`docs/HUB.md` §13.11). A pending device lasts [`PENDING_TTL_MS`]
-//!   (signing in again renews it) and is looked up by its fingerprint, so
-//!   pending devices someone else makes under the name never hide it
-//!   (§13.12). A person has at most [`PENDING_PER_PERSON`] pending devices:
-//!   a new one pushes out the oldest, except one whose fingerprint the
-//!   person's `vl identity confirm` looked for (`device_expected`, for
-//!   [`EXPECTED_TTL_MS`]), which nobody else can push out.
+//! Signing in (`docs/HUB.md` §4.3): challenge-response with the device's Ed25519 identity key, then a session token.
 
 use axum::{
     extract::{FromRequestParts, State},
@@ -51,16 +27,13 @@ use crate::{
 pub const CHALLENGE_TTL_MS: i64 = 60_000;
 /// How long a pending device waits to be confirmed.
 pub const PENDING_TTL_MS: i64 = 24 * 3600 * 1000;
-/// The most pending devices a person has: anyone can make them under the
-/// name, so the table stays bounded.
+/// The most pending devices a person has: anyone can make them under the name, so the table stays bounded.
 pub const PENDING_PER_PERSON: i64 = 32;
-/// How long a fingerprint the person looked for is kept for them: its
-/// device, signing in again, is never pushed out by the bound.
+/// How long a fingerprint the person looked for is kept for them: its device, signing in again, is never pushed out by the bound.
 pub const EXPECTED_TTL_MS: i64 = 3600 * 1000;
 /// The most fingerprints a person waits for at once.
 pub const EXPECTED_PER_PERSON: i64 = 8;
-/// Pending devices listed in `Devices::pending` (the newest; for display).
-/// Confirming one looks it up by fingerprint instead.
+/// Pending devices listed in `Devices::pending` (the newest; for display). Confirming one looks it up by fingerprint instead.
 pub const LISTED_PENDING: i64 = 8;
 
 /// The code of the answer to a pending device's login.
@@ -81,8 +54,7 @@ fn pending(name: &str) -> Error {
 #[derive(Clone, Debug)]
 pub struct Caller {
     pub person: Option<Person>,
-    /// The access epochs this request read: cached permissions are used
-    /// only if they were built under exactly these (`caches`).
+    /// The access epochs this request read: cached permissions are used only if they were built under exactly these (`caches`).
     pub epochs: Epochs,
 }
 
@@ -92,27 +64,21 @@ pub struct Person {
     pub name: String,
     /// The signed-in device's Ed25519 key (hex).
     pub device_key: String,
-    /// Set when the session is an agent session (`docs/HUB.md` §13.27):
-    /// every request is checked as the person's, then narrowed.
+    /// Set when the session is an agent session (`docs/HUB.md` §13.27): every request is checked as the person's, then narrowed.
     pub agent: Option<Arc<AgentGrant>>,
 }
 
-/// What an agent session is: made from its person's own session, for one
-/// project, maybe narrowed, with the attribution its commits through the
-/// API carry.
+/// What an agent session is: made from its person's own session, for one project, maybe narrowed, with the attribution its commits through the API carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentGrant {
     pub session_hash: String,
     pub project: i64,
-    /// The session's stored hash (`session_hash`), for its rate-limit bucket
-    /// and its landing queue share and bound (S24 part B).
+    /// The session's stored hash (`session_hash`), for its rate-limit bucket and its landing queue share and bound (S24 part B).
     pub session: String,
-    /// `--only`: the paths its files are narrowed to (`None`: all its
-    /// person sees).
+    /// `--only`: the paths its files are narrowed to (`None`: all its person sees).
     pub only: Option<Arc<Vec<String>>>,
     pub attribution: Attribution,
-    /// A CI runner session: reads what its grant allows and writes only
-    /// check results.
+    /// A CI runner session: reads what its grant allows and writes only check results.
     pub runner: bool,
 }
 
@@ -136,11 +102,7 @@ pub fn token_hash(token: &str) -> String {
 /// What an agent session's token starts with.
 pub const AGENT_TOKEN_PREFIX: &str = "agent-";
 
-/// The hash a session is kept under: a person's under [`token_hash`], an
-/// agent session's (its token starts with [`AGENT_TOKEN_PREFIX`]) under a
-/// derived key of its own, and a web session's (`web-`) under
-/// `HUB_WEB_SESSION`, which a server that predates that milestone never
-/// computes, so it never finds one (BUG-1376).
+/// The hash a session is kept under: a person's under [`token_hash`], an agent session's (its token starts with [`AGENT_TOKEN_PREFIX`]) under a derived key of its own, and a web session's (`web-`) under `HUB_WEB_SESSION`, which a server that predates that milestone never computes, so it never finds one (BUG-1376).
 pub fn session_hash(token: &str) -> String {
     if token.starts_with(AGENT_TOKEN_PREFIX) {
         blake3::Hasher::new_derive_key(veil_core::crypto::domains::HUB_AGENT_SESSION)
@@ -197,8 +159,6 @@ pub async fn challenge(State(hub): State<HubState>, Json(req): Json<ChallengeReq
     }
     let now = veil_core::now_millis();
     let challenge = hex::encode(veil_core::crypto::random_bytes::<32>());
-    // Sweep expired challenges at most once every 30s instead of issuing a
-    // table-wide DELETE on every single login challenge.
     static LAST_CHALLENGE_SWEEP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let prev = LAST_CHALLENGE_SWEEP.load(std::sync::atomic::Ordering::Relaxed);
     if now.saturating_sub(prev) >= 30_000
@@ -225,7 +185,6 @@ pub async fn challenge(State(hub): State<HubState>, Json(req): Json<ChallengeReq
     }))
 }
 
-/// `host[:port]` without the default port, for comparing names.
 fn normal_host(h: &str) -> String {
     h.trim().trim_end_matches(":443").to_ascii_lowercase()
 }
@@ -242,16 +201,11 @@ pub async fn login(State(hub): State<HubState>, headers: HeaderMap, Json(req): J
     }))
 }
 
-/// The device `key` answered a single-use challenge of this server (named
-/// `named`, as the device dialled it) under `context`: what proves a request
-/// comes from the holder of a device's identity key (`vl login`, and `vl
-/// web`'s enrollment code).
 async fn answered_challenge(hub: &HubState, headers: &HeaderMap, key: &str, context: &str, named: &str, challenge: &str, signature: &str) -> Result<()> {
     let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or_default();
     if normal_host(host) != normal_host(named) || !crate::tls::names(&hub.certificate, named) {
         return Err(Error::unauthorized("the signature names another server"));
     }
-    // Single use: the challenge is gone whatever happens next.
     let found: Option<String> =
         sqlx::query_scalar("DELETE FROM challenges WHERE challenge = $1 AND signing_key = $2 AND expires_at > $3 RETURNING challenge")
             .bind(challenge)
@@ -281,29 +235,18 @@ async fn finish_login(
     }
     answered_challenge(hub, headers, &req.key, SIG_CONTEXT_HUB_LOGIN, &req.hub, &req.challenge, &req.signature).await?;
     let now = veil_core::now_millis();
-    // The full identity must be this key's, with a valid binding.
     let ident = veil_core::identity::parse_public_identity(&req.identity).map_err(|_| Error::bad_request("invalid public identity"))?;
     if ident.signing_hex().as_deref() != Some(req.key.as_str()) || ident.is_unbound() {
         return Err(Error::bad_request("the public identity does not belong to this key, or has no binding"));
     }
-    let public_identity = req.identity.clone();
+    let public_identity = match (ident.signing_hex(), ident.binding_hex()) {
+        (Some(sk), Some(b)) => format!("{}{}{}", ident.member_id(), sk, b),
+        _ => return Err(Error::bad_request("the public identity does not belong to this key, or has no binding")),
+    };
     let fingerprint = veil_core::hub::wire::device_fingerprint(&ident).unwrap_or_default();
     let key = req.key.clone();
     let name = req.name.clone();
     let expires_at = now + ttl_ms;
-    // The session is written in the same transaction as the device: a
-    // request that committed is never run again (`db::retry_requests`),
-    // and its challenge is spent.
-    //
-    // READ COMMITTED, not SERIALIZABLE (BUG-847): a new sign-up looks up a
-    // device by `signing_key` and a person by `name` and finds neither, and
-    // on YugabyteDB a SERIALIZABLE read that finds no row through a unique
-    // secondary index locks its whole table; every concurrent sign-up then
-    // inserted into a table another one held, and they deadlocked. The only
-    // races sign-in has are decided by those unique keys anyway: two
-    // sign-ups of one name, or one key signing in twice. The loser's insert
-    // fails on the key (`23505`), and the transaction runs again: it then
-    // finds the person (a pending device) or the device.
     let mut attempt = 0;
     let outcome = loop {
         attempt += 1;
@@ -343,9 +286,6 @@ async fn finish_login(
     Ok((person_name, expires_at))
 }
 
-/// The device signing in with `key` (registering `name` for a new person,
-/// or a pending device of an existing one): `Ok((device, person, name))`,
-/// or `Err(name)` for a device still waiting to be confirmed.
 async fn signed_in(
     c: &mut sqlx::PgConnection,
     key: &str,
@@ -365,7 +305,6 @@ async fn signed_in(
             return Err(Error::unauthorized("browser devices sign in with a passkey in the web client"));
         }
         if pending {
-            // Signing in again renews the wait.
             sqlx::query("UPDATE devices SET created_at = $1 WHERE id = $2").bind(veil_core::now_millis()).bind(device).execute(&mut *c).await?;
             return Ok(Err(name));
         }
@@ -382,9 +321,6 @@ async fn signed_in(
     let now = veil_core::now_millis();
     let taken: Option<i64> = sqlx::query_scalar("SELECT id FROM people WHERE name = $1").bind(&name).fetch_optional(&mut *c).await?;
     if let Some(person) = taken {
-        // One of their devices may vouch for it; until then it is nothing
-        // (no session, its signatures not accepted). The bound on pending
-        // devices is kept after the transaction ([`prune_pending`]).
         sqlx::query(
             "INSERT INTO devices (person_id, signing_key, public_identity, created_at, pending, fingerprint) \
              VALUES ($1, $2, $3, $4, TRUE, $5)",
@@ -415,11 +351,6 @@ async fn signed_in(
     Ok(Ok((device, person, name)))
 }
 
-/// Keep `name`'s pending devices bounded (§13.12): the expired ones go, then
-/// all but the newest [`PENDING_PER_PERSON`], never one the person is
-/// waiting for (`device_expected`). Best effort and idempotent, outside the
-/// sign-in's transaction: its scans of other tables would make every
-/// concurrent sign-in conflict with it on YugabyteDB.
 async fn prune_pending(db: &sqlx::PgPool, name: &str) {
     let now = veil_core::now_millis();
     let unreferenced = "NOT EXISTS (SELECT 1 FROM sessions s WHERE s.device_id = d.id) \
@@ -455,10 +386,6 @@ async fn prune_pending(db: &sqlx::PgPool, name: &str) {
 impl FromRequestParts<HubState> for Caller {
     type Rejection = Error;
 
-    /// The session, checked on every request against the person's access
-    /// epoch, which is read in the same statement as the project's (when the
-    /// path names a project this server knows): a session ended or a device
-    /// removed on any server is refused here (`caches`).
     async fn from_request_parts(parts: &mut Parts, hub: &HubState) -> Result<Caller> {
         authenticate_parts(parts, hub, true).await
     }
@@ -477,6 +404,9 @@ pub(crate) async fn authenticate_parts(parts: &mut Parts, hub: &HubState, enforc
             .ok_or_else(|| Error::unauthorized("expected a bearer token"))?;
         (tok, false)
     } else if let Some(tok) = cookie_token(&parts.headers) {
+        if !tok.starts_with(veil_core::hub::web::WEB_TOKEN_PREFIX) {
+            return Err(Error::unauthorized("session expired or unknown; sign in again"));
+        }
         (tok, true)
     } else {
         let epochs = match project {
@@ -503,8 +433,6 @@ pub(crate) async fn authenticate_parts(parts: &mut Parts, hub: &HubState, enforc
             }
         }
         stats.session_misses.fetch_add(1, Ordering::Relaxed);
-        // The session and the person's epoch in one statement: the entry is
-        // never tagged with an epoch newer than what it was read with.
         type Row = (i64, String, String, i64, i64, i64, Option<String>, Option<i64>, Option<String>, bool);
         let row: Option<Row> = sqlx::query_as(
             "SELECT p.id, p.name, d.signing_key, s.expires_at, \
@@ -541,14 +469,15 @@ pub(crate) async fn authenticate_parts(parts: &mut Parts, hub: &HubState, enforc
                     epochs: Epochs {
                         person: person_epoch,
                         project: project.map(|p| (p, project_epoch)),
-                        // Not read here: the routes ask (`embargo::is_withheld_in`, `embargoes_for_at`).
                         embargoes: None,
                         any_embargo: None,
                     },
                 }
             }
-            // Never downgraded to anonymous: the client signs in again.
-            None => return Err(Error::unauthorized("session expired or unknown; sign in again")),
+            None => {
+                hub.caches.remove_session(&hash);
+                return Err(Error::unauthorized("session expired or unknown; sign in again"));
+            }
         }
     };
 
@@ -583,13 +512,9 @@ pub(crate) fn agent_grant(session_hash: String, agent: Option<String>, project: 
     })))
 }
 
-/// An agent session's record: its attribution, project, narrowing and
-/// whether it is a CI runner.
 type AgentRow = (Option<String>, Option<i64>, Option<String>, bool);
 
-/// Load an active agent session (`session_hash`) for `person_id` in
-/// `project_id`, verifying that neither it, its parent session, nor its device
-/// has expired or been revoked.
+/// Load an active agent session (`session_hash`) for `person_id` in `project_id`, verifying that neither it, its parent session, nor its device has expired or been revoked.
 pub async fn load_agent_session<'c>(
     c: impl sqlx::PgExecutor<'c>,
     session_hash: &str,
@@ -619,9 +544,7 @@ pub async fn load_agent_session<'c>(
     }
 }
 
-/// Verify a batch of active agent sessions for `project_id` in one query
-/// (used inside the hot landing commit transaction to avoid N sequential
-/// round trips per batch).
+/// Verify a batch of active agent sessions for `project_id` in one query (used inside the hot landing commit transaction to avoid N sequential round trips per batch).
 pub async fn verify_agent_sessions_batch<'c>(
     c: impl sqlx::PgExecutor<'c>,
     project_id: i64,
@@ -662,22 +585,17 @@ impl Caller {
         self.person.as_ref().ok_or_else(|| Error::unauthorized("sign in first (`vl login`)"))
     }
 
-    /// True when the request is known to be a browser/web request (web UI
-    /// route, cookie auth, browser fetch/origin headers, or a `web-` session
-    /// token): what a web-only thing asks.
+    /// True when the request is known to be a browser/web request (web UI route, cookie auth, browser fetch/origin headers, or a `web-` session token): what a web-only thing asks.
     pub fn is_web(&self) -> bool {
         crate::web::current_is_web()
     }
 
-    /// True when the web client's restrictions apply: a browser/web request,
-    /// or one whose context is not known (`web::current_may_be_web`).
+    /// True when the web client's restrictions apply: a browser/web request, or one whose context is not known (`web::current_may_be_web`).
     pub fn may_be_web(&self) -> bool {
         crate::web::current_may_be_web()
     }
 
-    /// Refuse an action that S25's no-secrets web client may never perform
-    /// (secret key rings, secret shares, raw object streams, device/invite
-    /// management, or minting child sessions).
+    /// Refuse an action that S25's no-secrets web client may never perform (secret key rings, secret shares, raw object streams, device/invite management, or minting child sessions).
     pub fn not_web(&self) -> Result<()> {
         if self.may_be_web() {
             return Err(Error::new(
@@ -689,9 +607,7 @@ impl Caller {
         Ok(())
     }
 
-    /// [`Caller::signed_in`], refusing a CI runner session: a runner reads
-    /// what it tests and writes only check results, never objects, branches,
-    /// changes or landings.
+    /// [`Caller::signed_in`], refusing a CI runner session: a runner reads what it tests and writes only check results, never objects, branches, changes or landings.
     pub fn not_runner(&self) -> Result<&Person> {
         let p = self.signed_in()?;
         if p.agent.as_ref().is_some_and(|a| a.runner) {
@@ -704,10 +620,7 @@ impl Caller {
         Ok(p)
     }
 
-    /// [`Caller::signed_in`], refusing an agent session: changes of who
-    /// has access, of devices, invites, key rings, shares, new projects and
-    /// new sessions are the person's own, never an agent's (an agent session
-    /// could otherwise make something that outlives it).
+    /// [`Caller::signed_in`], refusing an agent session: changes of who has access, of devices, invites, key rings, shares, new projects and new sessions are the person's own, never an agent's (an agent session could otherwise make something that outlives it).
     pub fn person_only(&self) -> Result<&Person> {
         let p = self.signed_in()?;
         if p.agent.is_some() {
@@ -726,11 +639,7 @@ impl Caller {
     }
 }
 
-/// `POST /v1/sessions/agent`: an agent session from the caller's own
-/// session (`docs/HUB.md` §13.27). It lasts at most 12 hours and never past
-/// the session it is made from, works in one project the person can see,
-/// and is never wider than its person: narrowing only takes away. Nothing
-/// is shown to anyone but the caller, and only the token's hash is kept.
+/// `POST /v1/sessions/agent`: an agent session from the caller's own session (`docs/HUB.md` §13.27). It lasts at most 12 hours and never past the session it is made from, works in one project the person can see, and is never wider than its person: narrowing only takes away. Nothing is shown to anyone but the caller, and only the token's hash is kept.
 pub async fn agent_session(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -773,8 +682,6 @@ pub async fn agent_session(
     let token = format!("{AGENT_TOKEN_PREFIX}{}", hex::encode(veil_core::crypto::random_bytes::<32>()));
     let attribution = serde_json::to_string(&req.attribution).map_err(|e| Error::Other(e.into()))?;
     let only_json = (!only.is_empty()).then(|| serde_json::to_string(&only)).transpose().map_err(|e| Error::Other(e.into()))?;
-    // The parent's device and expiry are read in the insert itself: a
-    // parent that ended (its device removed) makes nothing.
     let expires_at: Option<i64> = sqlx::query_scalar(
         "INSERT INTO sessions (token_hash, device_id, person_id, expires_at, agent, agent_project, agent_only, agent_runner, parent_hash) \
          SELECT $1, s.device_id, s.person_id, LEAST(s.expires_at, $2), $3, $4, $5, $6, s.token_hash \
@@ -809,10 +716,7 @@ pub async fn agent_session(
     }))
 }
 
-/// `POST /v1/sessions/web`: mint a short-lived `web-` session derived from a
-/// person's device session (`docs/HUB.md` §13.39). Lasts at most 4 hours and
-/// never past its parent session; ending the parent session or removing the
-/// device ends it immediately across all servers.
+/// `POST /v1/sessions/web`: mint a short-lived `web-` session derived from a person's device session (`docs/HUB.md` §13.39). Lasts at most 4 hours and never past its parent session; ending the parent session or removing the device ends it immediately across all servers.
 pub async fn web_session(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -870,8 +774,7 @@ pub async fn web_session(
     }))
 }
 
-/// `POST /v1/sessions/web-enroll`: mint a short-lived single-use browser
-/// enrollment code from a person's confirmed `vl` device (`docs/HUB.md` §13.40).
+/// `POST /v1/sessions/web-enroll`: mint a short-lived single-use browser enrollment code from a person's confirmed `vl` device (`docs/HUB.md` §13.40).
 pub async fn web_enroll_session(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -896,8 +799,6 @@ pub async fn web_enroll_session(
         .and_then(|a| a.strip_prefix("Bearer "))
         .map(token_hash)
         .ok_or_else(|| Error::unauthorized("expected a bearer token"))?;
-    // A passkey outlives this session: the device's identity key signs for
-    // it, as it does to sign in. A session token alone mints no code.
     if req.signature.is_empty() || req.challenge.is_empty() {
         return Err(Error::unauthorized("an enrollment code is asked for with the device's signature (`vl web`)"));
     }

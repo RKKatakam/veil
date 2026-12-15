@@ -1,38 +1,4 @@
-//! Choosing part of a change: the files, hunks and executable-bit changes
-//! `vl split` and `vl squash` move (ARCHITECTURE §5, "Shaping history").
-//!
-//! A change is listed as **units** ([`Unit`]): one per changed file, or one
-//! per file/directory swap (a file replaced by a directory of the same name,
-//! or the reverse, is one unit: its halves cannot be taken apart). Each unit
-//! is either **text**, whose hunks ([`crate::hunks`]) and executable-bit
-//! change can be chosen one by one, or **whole**, taken or left as it is
-//! ([`Whole`] says why). From a [`Selection`], [`halves`] builds two trees
-//! on the change's base: the base with what was chosen, and the base with
-//! the rest.
-//!
-//! **Audiences** (ARCHITECTURE §4 rule 5). Choosing never changes who can
-//! read anything (one case is decided when a half is written, not here: a
-//! renamed secret, sealed at an ordinary path, whose half no longer holds
-//! the deletion of its old name is recorded as the ordinary file it then
-//! is, `Transaction::reconcile_sealing`, BUG-1911):
-//!
-//! * a whole unit's halves are its entries exactly as recorded (same
-//!   object, same sealing): no content is read or sealed;
-//! * a text unit is offered by hunk only when this reader can read both
-//!   versions (a version it cannot read makes the file whole: a reader
-//!   cannot choose lines it cannot see), when both labels are verified
-//!   against their objects (`builder::verify_sealing`), and when the new version's audience holds the old
-//!   one's (the old one public, or sealed exactly as the new one). A file in
-//!   between holds lines of both versions; it is sealed exactly as the new
-//!   version (its scope). Lines of a version sealed for `s`
-//!   therefore never end up in a file readable by anyone outside `s`.
-//!   A version moved to a wider or another audience (an exposure, a
-//!   re-key) is whole;
-//! * a half that comes out equal to one of the versions is that version's
-//!   entry itself, so a file is never resealed when nothing in it changed;
-//! * conflicts (format 4 entries, and older marker conflicts listed on the
-//!   snapshot) are whole, and so is `.veilpolicy` (a policy in between,
-//!   never written by anyone, would decide audiences).
+//! Choosing part of a change: the files, hunks and executable-bit changes `vl split` and `vl squash` move (ARCHITECTURE §5, "Shaping history").
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -52,25 +18,23 @@ use crate::{
 /// Why a unit can only be taken whole.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whole {
-    /// A file is replaced by a directory, or the reverse.
+    /// A file is replaced by a directory or symbolic link, or the reverse.
     TypeChange,
+    /// A symbolic link.
+    Symlink,
     /// Binary content (a NUL byte) on either side.
     Binary,
     /// Not UTF-8 text.
     NotText,
     /// A version this reader cannot read: sealed for this scope.
     Unreadable(String),
-    /// A version whose content is not in this repository (withheld by a
-    /// public remote, or removed).
+    /// A version whose content is not in this repository (withheld by a public remote, or removed).
     Missing,
-    /// A file in between would be sealed for this scope, and this reader
-    /// holds no current key for it (a revoked member reading an older key
-    /// generation).
+    /// A file in between would be sealed for this scope, and this reader holds no current key for it (a revoked member reading an older key generation).
     NoSealingKey(String),
     /// An unresolved conflict on either side.
     Conflict,
-    /// The versions have different audiences (exposed, cloaked or
-    /// re-keyed by this change).
+    /// The versions have different audiences (exposed, cloaked or re-keyed by this change).
     Audience,
     /// A label that does not match its object.
     Unverified,
@@ -87,6 +51,7 @@ impl Whole {
     pub fn word(&self) -> &'static str {
         match self {
             Whole::TypeChange => "type_change",
+            Whole::Symlink => "symlink",
             Whole::Binary => "binary",
             Whole::NotText => "not_text",
             Whole::Unreadable(_) => "unreadable",
@@ -104,7 +69,8 @@ impl Whole {
     /// Why, for people.
     pub fn why(&self) -> String {
         match self {
-            Whole::TypeChange => "a file and a directory swap places".into(),
+            Whole::TypeChange => "a file, directory, or symbolic link changes kind".into(),
+            Whole::Symlink => "symbolic link".into(),
             Whole::Binary => "binary".into(),
             Whole::NotText => "not UTF-8 text".into(),
             Whole::Unreadable(s) => format!("sealed for '{s}', which you cannot read"),
@@ -144,15 +110,13 @@ pub struct TextUnit {
 pub struct Unit {
     /// The file, or for a swap the name both kinds share.
     pub path: VPath,
-    /// The file-level changes it covers (one, except for a swap), in
-    /// [`diff_trees`](crate::tree::diff_trees) order.
+    /// The file-level changes it covers (one, except for a swap), in [`diff_trees`](crate::tree::diff_trees) order.
     pub changes: Vec<TreeChange>,
     pub content: Content,
 }
 
 impl Unit {
-    /// `A`, `D` or `M`, as `vl status` shows the unit's own path (a swap is
-    /// `M`).
+    /// `A`, `D` or `M`, as `vl status` shows the unit's own path (a swap is `M`).
     pub fn status(&self) -> char {
         match self.changes.as_slice() {
             [c] => c.status(),
@@ -201,20 +165,11 @@ pub struct Pick {
 /// What is chosen, by unit path. Units not named are left.
 pub type Selection = BTreeMap<VPath, Pick>;
 
-/// The file-level changes from `from` to `to`, as units, without reading
-/// any content (every unit [`Content::Pending`], or whole for a
-/// file/directory swap; see [`classify`]).
-/// Also the folders whose tree the server refuses (BUG-1508): never units,
-/// each kept where it is, a whole by id (a split's first change has the
-/// base's, its second the change's; a squash's rest is a merge in which
-/// only one side changed it), unless a choice names a path in it
-/// ([`check_hidden`], BUG-1529).
+/// The file-level changes from `from` to `to`, as units, without reading any content (every unit [`Content::Pending`], or whole for a file/directory swap; see [`classify`]). Also the folders whose tree the server refuses (BUG-1508): never units, each kept where it is, a whole by id (a split's first change has the base's, its second the change's; a squash's rest is a merge in which only one side changed it), unless a choice names a path in it ([`check_hidden`], BUG-1529).
 pub fn units(store: &ObjectStore, from: &ObjectId, to: &ObjectId) -> Result<(Vec<Unit>, Vec<VPath>)> {
     let (changes, hidden) = crate::tree::diff_trees_hiding(store, Some(from), Some(to))?;
     let hidden: Vec<VPath> = hidden.into_iter().map(|h| h.path).collect();
     let file_paths: BTreeSet<VPath> = changes.iter().map(|c| c.path.clone()).collect();
-    // The highest changed path that is a proper ancestor of `p`: `p` is
-    // part of that file/directory swap.
     let swap_of = |p: &VPath| -> Option<VPath> {
         let mut cur = p.parent();
         let mut found = None;
@@ -252,9 +207,7 @@ pub fn units(store: &ObjectStore, from: &ObjectId, to: &ObjectId) -> Result<(Vec
     Ok((out, hidden))
 }
 
-/// A choice that names a path in (or above) a folder the server refuses
-/// needs that folder's content: refused, naming it (BUG-1529). Any other
-/// choice leaves the folder where it is.
+/// A choice that names a path in (or above) a folder the server refuses needs that folder's content: refused, naming it (BUG-1529). Any other choice leaves the folder where it is.
 pub fn check_hidden(hidden: &[VPath], specs: &[Spec]) -> Result<()> {
     for s in specs {
         if let Some(h) = hidden.iter().find(|h| s.path.starts_with(h) || h.starts_with(&s.path)) {
@@ -264,9 +217,7 @@ pub fn check_hidden(hidden: &[VPath], specs: &[Spec]) -> Result<()> {
     Ok(())
 }
 
-/// Decide how `unit` can be chosen, reading its versions if needed (see
-/// the module documentation). `conflicted` lists the paths the change
-/// records as conflicted (marker conflicts of older formats).
+/// Decide how `unit` can be chosen, reading its versions if needed (see the module documentation). `conflicted` lists the paths the change records as conflicted (marker conflicts of older formats).
 pub fn classify(store: &ObjectStore, unit: &mut Unit, conflicted: &[String]) -> Result<()> {
     if matches!(unit.content, Content::Whole(Whole::TypeChange)) {
         return Ok(());
@@ -284,6 +235,14 @@ fn classify_change(store: &ObjectStore, c: &TreeChange, conflicted: &[String]) -
     if sides.iter().flatten().any(|e| e.kind == EntryKind::Conflict) || conflicted.iter().any(|p| p == c.path.as_str()) {
         return whole(Whole::Conflict);
     }
+    if let (Some(o), Some(n)) = (&c.old, &c.new) {
+        if o.kind != n.kind {
+            return whole(Whole::TypeChange);
+        }
+    }
+    if sides.iter().flatten().any(|e| e.kind == EntryKind::Symlink) {
+        return whole(Whole::Symlink);
+    }
     for e in sides.iter().flatten() {
         if !matches!(verify_sealing(store, e)?, Sealing::Verified) {
             return whole(Whole::Unverified);
@@ -294,7 +253,6 @@ fn classify_change(store: &ObjectStore, c: &TreeChange, conflicted: &[String]) -
             return whole(Whole::Audience);
         }
     }
-    // The object itself: the lines chosen must be the version's own.
     let read = |e: Option<&TreeEntry>| -> Result<Result<Vec<u8>, Whole>> {
         let Some(e) = e else { return Ok(Ok(Vec::new())) };
         match store.read_blob(&e.id) {
@@ -317,8 +275,6 @@ fn classify_change(store: &ObjectStore, c: &TreeChange, conflicted: &[String]) -
     let (Ok(old), Ok(new)) = (String::from_utf8(old), String::from_utf8(new)) else {
         return whole(Whole::NotText);
     };
-    // A file in between is sealed as the new version (the old one, for a
-    // deletion): this reader must be able to seal for that scope now.
     if let Some(Visibility::Cloaked { scope }) = c.new.as_ref().or(c.old.as_ref()).map(|e| &e.visibility) {
         if store.keys.sealing_key(scope).is_err() {
             return whole(Whole::NoSealingKey(scope.clone()));
@@ -335,8 +291,7 @@ fn classify_change(store: &ObjectStore, c: &TreeChange, conflicted: &[String]) -
     Ok(Content::Text(TextUnit { old, new, diff, mode }))
 }
 
-/// The two halves of a change from `base`: the base with what `sel`
-/// chooses, and the base with the rest.
+/// The two halves of a change from `base`: the base with what `sel` chooses, and the base with the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Halves {
     pub chosen: ObjectId,
@@ -347,17 +302,12 @@ pub struct Halves {
     pub all: bool,
 }
 
-/// Build the [`Halves`] of the change from `base` to `tree` that `units`
-/// lists. `sel` should come from [`select`] (or a picker) over `units`. When
-/// everything (or nothing) is chosen, the halves are `tree` and `base`
-/// themselves.
+/// Build the [`Halves`] of the change from `base` to `tree` that `units` lists. `sel` should come from [`select`] (or a picker) over `units`. When everything (or nothing) is chosen, the halves are `tree` and `base` themselves.
 pub fn halves(store: &ObjectStore, base: &ObjectId, tree: &ObjectId, units: &[Unit], sel: &Selection) -> Result<Halves> {
     halves_hiding(store, base, tree, units, &[], sel)
 }
 
-/// [`halves`] of a change that also changes the folders `hidden`, whose
-/// tree the server refuses (BUG-1529): never chosen, each stays with the
-/// rest as the change has it, by id; the chosen half has the base's.
+/// [`halves`] of a change that also changes the folders `hidden`, whose tree the server refuses (BUG-1529): never chosen, each stays with the rest as the change has it, by id; the chosen half has the base's.
 pub fn halves_hiding(store: &ObjectStore, base: &ObjectId, tree: &ObjectId, units: &[Unit], hidden: &[VPath], sel: &Selection) -> Result<Halves> {
     let none = Pick::default();
     let picks: Vec<&Pick> = units.iter().map(|u| sel.get(&u.path).unwrap_or(&none)).collect();
@@ -374,8 +324,8 @@ pub fn halves_hiding(store: &ObjectStore, base: &ObjectId, tree: &ObjectId, unit
         if h.is_root() {
             return Err(crate::tree::no_access(h, "the change cannot be divided without it"));
         }
-        rest.push((h.clone(), crate::tree::lookup(store, tree, h)?));
     }
+    let hidden_conflict = |p: &VPath| hidden.iter().find(|h| p.starts_with(h) || h.starts_with(p));
     for (u, pick) in units.iter().zip(picks) {
         let (to_chosen, to_rest) = if u.is_all(pick) {
             (true, false)
@@ -384,6 +334,9 @@ pub fn halves_hiding(store: &ObjectStore, base: &ObjectId, tree: &ObjectId, unit
         } else {
             let t = u.text().expect("a partial pick is of a text unit");
             let c = &u.changes[0];
+            if let Some(h) = hidden_conflict(&c.path) {
+                return Err(crate::tree::no_access(h, &format!("{} is asked for", c.path)));
+            }
             let complement: BTreeSet<BlockId> = t.diff.all_blocks().difference(&pick.blocks).copied().collect();
             chosen.push((c.path.clone(), part(store, c, t, &pick.blocks, pick.mode)?));
             rest.push((c.path.clone(), part(store, c, t, &complement, t.mode.is_some() && !pick.mode)?));
@@ -391,19 +344,22 @@ pub fn halves_hiding(store: &ObjectStore, base: &ObjectId, tree: &ObjectId, unit
         };
         for c in &u.changes {
             if to_chosen {
+                if let Some(h) = hidden_conflict(&c.path) {
+                    return Err(crate::tree::no_access(h, &format!("{} is asked for", c.path)));
+                }
                 chosen.push((c.path.clone(), c.new.clone()));
             }
-            if to_rest {
+            if to_rest && !hidden.iter().any(|h| c.path == *h || c.path.starts_with(h)) {
                 rest.push((c.path.clone(), c.new.clone()));
             }
         }
     }
+    for h in hidden {
+        rest.push((h.clone(), crate::tree::lookup(store, tree, h)?));
+    }
     Ok(Halves { chosen: edit_tree(store, base, chosen)?, rest: edit_tree(store, base, rest)?, any, all })
 }
 
-/// The file between the two versions of `c` that has `blocks` (and the
-/// executable-bit change if `mode`) applied to the old one; `None` for no
-/// file.
 fn part(store: &ObjectStore, c: &TreeChange, t: &TextUnit, blocks: &BTreeSet<BlockId>, mode: bool) -> Result<Option<TreeEntry>> {
     let data = apply(&t.old, &t.diff, |id| blocks.contains(&id));
     let n_blocks = t.diff.all_blocks().len();
@@ -415,7 +371,6 @@ fn part(store: &ObjectStore, c: &TreeChange, t: &TextUnit, blocks: &BTreeSet<Blo
         (Some(o), Some(n)) => (n, if mode { n.executable } else { o.executable }),
         (None, None) => return Ok(None),
     };
-    // Equal to a version: that version's entry (its object, its sealing).
     for (e, text) in [(&c.old, &t.old), (&c.new, &t.new)] {
         if let Some(e) = e {
             if data == *text {
@@ -423,8 +378,6 @@ fn part(store: &ObjectStore, c: &TreeChange, t: &TextUnit, blocks: &BTreeSet<Blo
             }
         }
     }
-    // Lines of both versions, sealed exactly as the new one (`classify`
-    // allowed this only where that audience holds the old one's).
     let id = store.store_file(data.as_bytes(), &template.visibility)?;
     Ok(Some(TreeEntry {
         name: template.name.clone(),
@@ -436,8 +389,7 @@ fn part(store: &ObjectStore, c: &TreeChange, t: &TextUnit, blocks: &BTreeSet<Blo
     }))
 }
 
-/// `tree` with each path set to its entry (removed for `None`; directories
-/// are created as needed, and left empty, removed).
+/// `tree` with each path set to its entry (removed for `None`; directories are created as needed, and left empty, removed).
 pub fn edit_tree(store: &ObjectStore, tree: &ObjectId, edits: Vec<(VPath, Option<TreeEntry>)>) -> Result<ObjectId> {
     let mut list = Vec::with_capacity(edits.len());
     for (p, e) in edits {
@@ -460,8 +412,6 @@ fn edit_dir(store: &ObjectStore, dir: Option<&ObjectId>, edits: &[Edit]) -> Resu
         Some(id) => (*store.tree(id)?).clone(),
         None => Tree::default(),
     };
-    // Per child name: the entry set at that name itself, and the edits
-    // below it.
     let mut by_name: BTreeMap<&str, (Option<&Option<TreeEntry>>, Vec<Edit>)> = BTreeMap::new();
     for (comps, e) in edits {
         let slot = by_name.entry(comps[0].as_str()).or_default();
@@ -508,8 +458,7 @@ pub struct Spec {
     pub hunks: Option<Vec<HunkRef>>,
 }
 
-/// One choice inside a file: hunk `N` (1-based), block `M` of hunk `N`
-/// (`N.M`), or the executable-bit change (`mode`).
+/// One choice inside a file: hunk `N` (1-based), block `M` of hunk `N` (`N.M`), or the executable-bit change (`mode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HunkRef {
     Hunk(usize),
@@ -543,11 +492,7 @@ impl std::fmt::Display for HunkRef {
     }
 }
 
-/// Turn what the caller named into a [`Selection`] over `units`. A path
-/// with no hunks takes every unit at or below it (a directory names all
-/// its files); a path with hunks must be one text unit. Anything that
-/// names nothing, or a hunk a unit does not have, is an error, so a script
-/// never splits differently from what it asked.
+/// Turn what the caller named into a [`Selection`] over `units`. A path with no hunks takes every unit at or below it (a directory names all its files); a path with hunks must be one text unit. Anything that names nothing, or a hunk a unit does not have, is an error, so a script never splits differently from what it asked.
 pub fn select(units: &[Unit], specs: &[Spec]) -> Result<Selection> {
     let mut sel = Selection::new();
     for s in specs {
@@ -558,7 +503,6 @@ pub fn select(units: &[Unit], specs: &[Spec]) -> Result<Selection> {
                 found = true;
             }
             if !found {
-                // Inside a file/directory swap: only the swap as a whole.
                 if let Some(u) = units.iter().find(|u| s.path.starts_with(&u.path)) {
                     return Err(VeilError::repo(format!(
                         "{} is part of a file/directory swap at {}: choose {} as a whole",

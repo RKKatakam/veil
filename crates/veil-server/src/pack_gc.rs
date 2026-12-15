@@ -1,22 +1,4 @@
 //! Staged upload container sweeping (`docs/HUB.md` §13.37).
-//!
-//! Veil v1 storage is **append-only** with **no garbage collection** of
-//! unreachable history and **no online pack merging**:
-//!
-//! * New objects are written under their own keys (`p/<project>/ab/cdef…`,
-//!   [`crate::store::ObjectLayout::Objects`]). Existing `LISTED` packs written
-//!   by older servers remain readable indefinitely.
-//! * Uploads (`POST …/objects`) still land in temporary staged upload
-//!   containers (`packs` rows with `state = STAGED`) so nothing an upload
-//!   carried is visible before its push or API commit passes every check, and
-//!   any unread plain-text secret beside a landing or refused push is
-//!   discarded immediately.
-//! * This module sweeps **only** uncommitted staged upload containers past
-//!   [`DEFAULT_STAGED_GRACE_MS`] (abandoned uploads, or legacy interrupted
-//!   `person_id IS NULL` staged packs) and `DISCARDED` upload containers past
-//!   [`DEFAULT_PACK_GRACE_MS`] (containers whose immediate storage delete
-//!   failed or was interrupted by a crash). It never touches `LISTED` packs or
-//!   loose project objects.
 
 use std::{
     collections::HashMap,
@@ -32,52 +14,30 @@ use crate::{
     Hub,
 };
 
-/// Advisory lock namespace for per-project upload-container sweeps
-/// (`"veilpkgc"` ^ `project_id`).
 const LOCK_BASE: i64 = 0x7665_696c_706b_6763;
 
-/// Storage deletes issued at once by [`sweep_discarded`].
 const AT_ONCE: usize = 32;
 
-/// Maximum `DISCARDED` upload containers swept in one pass.
 const MAX_SWEEP_PER_PASS: usize = 256;
 
-/// Default grace period before a `DISCARDED` container's storage object and
-/// row are swept (15 minutes).
+/// Default grace period before a `DISCARDED` container's storage object and row are swept (15 minutes).
 pub const DEFAULT_PACK_GRACE_MS: i64 = 900_000;
 
-/// Default grace period before an uncommitted `STAGED` upload container is
-/// considered abandoned and discarded (1 hour).
+/// Default grace period before an uncommitted `STAGED` upload container is considered abandoned and discarded (1 hour).
 pub const DEFAULT_STAGED_GRACE_MS: i64 = 3_600_000;
 
-/// Longest wait between sweeper checks while a project still has unlisted
-/// containers pending their grace window, or after a skipped pass.
+/// Longest wait between sweeper checks while a project still has unlisted containers pending their grace window, or after a skipped pass.
 pub const SWEEP_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How often [`sweep_scan`] looks for projects with staged/discarded
-/// containers to sweep, starting once at server start-up.
+/// How often [`sweep_scan`] looks for projects with staged/discarded containers to sweep, starting once at server start-up.
 pub const SWEEP_SCAN: std::time::Duration = std::time::Duration::from_secs(600);
-
-/// Async test hook (used by `embargo::State::before_review`).
-#[derive(Clone)]
-pub struct SwitchHook(
-    pub Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>,
-);
-
-impl std::fmt::Debug for SwitchHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SwitchHook(..)")
-    }
-}
 
 /// Options controlling one staged/discarded container sweep pass on a project.
 #[derive(Clone, Copy, Debug)]
 pub struct SweepOptions {
-    /// Grace window in milliseconds before an abandoned `STAGED` upload
-    /// container is discarded.
+    /// Grace window in milliseconds before an abandoned `STAGED` upload container is discarded.
     pub staged_grace_ms: i64,
-    /// Grace window in milliseconds before a `DISCARDED` container's storage
-    /// object and row are deleted.
+    /// Grace window in milliseconds before a `DISCARDED` container's storage object and row are deleted.
     pub pack_grace_ms: i64,
     /// Simulated clock offset in milliseconds (for tests).
     pub now_offset_ms: i64,
@@ -112,12 +72,9 @@ pub struct SweepReport {
 
 /// Per-server background upload-container sweeper state on [`Hub`].
 pub struct State {
-    /// Projects with a sweeper task on this server ([`schedule_sweep`]),
-    /// each with whether it was asked again since it last looked.
+    /// Projects with a sweeper task on this server ([`schedule_sweep`]), each with whether it was asked again since it last looked.
     sweeping: Mutex<HashMap<i64, bool>>,
-    /// Dedicated fair permit pool for upload-container sweeping (decoupled
-    /// from `hub.derive.permits` so sweeping never starves history
-    /// derivation).
+    /// Dedicated fair permit pool for upload-container sweeping (decoupled from `hub.derive.permits` so sweeping never starves history derivation).
     permits: Arc<crate::limits::fair::FairPool<i64>>,
     /// Sweeper tasks currently running on this server ([`stop`]).
     at_work: std::sync::atomic::AtomicUsize,
@@ -159,11 +116,9 @@ impl Drop for AtWork {
     }
 }
 
-/// How long a clean stop waits for background upload-container sweepers to exit.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Wait for every active background upload-container sweeper task on `hub` to
-/// exit after `landing::stop` has flagged shutdown (BUG-2635).
+/// Wait for every active background upload-container sweeper task on `hub` to exit after `landing::stop` has flagged shutdown (BUG-2635).
 pub async fn stop(hub: &Arc<Hub>) {
     let until = tokio::time::Instant::now() + STOP_WAIT;
     loop {
@@ -181,9 +136,7 @@ pub async fn stop(hub: &Arc<Hub>) {
     }
 }
 
-/// Sweep `project`'s abandoned `STAGED` and `DISCARDED` upload containers as
-/// each becomes due, until none is left. Non-blocking; at most one task per
-/// project on this server.
+/// Sweep `project`'s abandoned `STAGED` and `DISCARDED` upload containers as each becomes due, until none is left. Non-blocking; at most one task per project on this server.
 pub fn schedule_sweep(hub: &Arc<Hub>, project: i64) {
     if hub.landing.stopping() {
         return;
@@ -247,16 +200,12 @@ pub fn schedule_sweep(hub: &Arc<Hub>, project: i64) {
     });
 }
 
-/// When `project` next has an unlisted container to sweep ([`schedule_sweep`]),
-/// in milliseconds since the epoch; `None` if none remain.
 async fn sweep_due(hub: &Hub, project: i64) -> Result<Option<i64>> {
     const _: () = assert!(LISTED == 1);
     let (discarded, jobs, upload): (Option<i64>, i64, Option<i64>) = sqlx::query_as(
         "SELECT min(discarded_at) FILTER (WHERE state = $2), count(*) FILTER (WHERE state = $3 AND person_id IS NULL), \
          min(created_at) FILTER (WHERE state = $3 AND person_id IS NOT NULL) FROM packs WHERE project_id = $1 AND state <> 1",
     )
-    // `state <> 1` (LISTED) is written literally so the partial index
-    // `packs_unlisted` (migration 40) serves it under a generic plan too.
     .bind(project)
     .bind(DISCARDED)
     .bind(STAGED)
@@ -273,9 +222,7 @@ async fn sweep_due(hub: &Hub, project: i64) -> Result<Option<i64>> {
     .min())
 }
 
-/// Every [`SWEEP_SCAN`], starting at server start-up, start a sweeper
-/// ([`schedule_sweep`]) on every project with abandoned staged uploads or
-/// discarded containers to sweep.
+/// Every [`SWEEP_SCAN`], starting at server start-up, start a sweeper ([`schedule_sweep`]) on every project with abandoned staged uploads or discarded containers to sweep.
 pub async fn sweep_scan(hub: Arc<Hub>, mut stop: tokio::sync::watch::Receiver<bool>) {
     loop {
         if hub.landing.stopping() {
@@ -293,9 +240,7 @@ pub async fn sweep_scan(hub: Arc<Hub>, mut stop: tokio::sync::watch::Receiver<bo
     }
 }
 
-/// Projects [`sweep_scan`] starts a sweeper on: those with a `DISCARDED`
-/// container, a legacy `person_id IS NULL` staged pack, or a `STAGED` upload
-/// container older than [`DEFAULT_STAGED_GRACE_MS`].
+/// Projects [`sweep_scan`] starts a sweeper on: those with a `DISCARDED` container, a legacy `person_id IS NULL` staged pack, or a `STAGED` upload container older than [`DEFAULT_STAGED_GRACE_MS`].
 pub async fn projects_to_sweep(hub: &Hub) -> Result<Vec<i64>> {
     let cutoff = veil_core::now_millis().saturating_sub(DEFAULT_STAGED_GRACE_MS);
     const _: () = assert!(LISTED == 1);
@@ -310,9 +255,7 @@ pub async fn projects_to_sweep(hub: &Hub) -> Result<Vec<i64>> {
     .await?)
 }
 
-/// Run one bounded sweep of abandoned `STAGED` upload containers and
-/// `DISCARDED` containers on `project`. Never touches `LISTED` packs or
-/// project objects.
+/// Run one bounded sweep of abandoned `STAGED` upload containers and `DISCARDED` containers on `project`. Never touches `LISTED` packs or project objects.
 pub async fn sweep_project(hub: &Arc<Hub>, project: i64, opts: SweepOptions) -> Result<SweepReport> {
     if hub.landing.stopping() {
         return Ok(SweepReport {
@@ -396,8 +339,6 @@ pub async fn sweep_project(hub: &Arc<Hub>, project: i64, opts: SweepOptions) -> 
     .map_err(|e| Error::Other(e.into()))?
 }
 
-/// Discard and delete any stale uncommitted `STAGED` upload containers older
-/// than `staged_grace_ms` (and any legacy `person_id IS NULL` staged packs).
 async fn sweep_staged(
     hub: &Arc<Hub>,
     project: i64,
@@ -422,8 +363,6 @@ async fn sweep_staged(
     Ok(())
 }
 
-/// Delete storage objects and `packs` rows of `DISCARDED` containers whose
-/// `discarded_at` timestamp is at or before `now_ms - pack_grace_ms`.
 async fn sweep_discarded(
     hub: &Arc<Hub>,
     project: i64,

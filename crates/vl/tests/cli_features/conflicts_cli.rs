@@ -1,14 +1,8 @@
-//! First-class conflicts from the command line: `vl merge` records a
-//! conflict entry, the working copy shows markers, `vl status`, `vl log`,
-//! `vl ls`, `vl diff` and `vl show` say so, `vl resolve` lists and resolves,
-//! editing the markers away resolves, and `vl undo` brings a conflict back.
 
 use crate::adversarial_support;
 
 use adversarial_support::*;
 
-/// A project whose `a.txt` conflicts after `vl merge other@` (ours edits
-/// line 2 one way, the workspace `other` another way).
 fn conflicted(env: &Env) -> std::path::PathBuf {
     let proj = env.project("alice", "proj", &[("a.txt", "one\ntwo\nthree\n"), ("b.txt", "b\n")]);
     env.ok("alice", &proj, &["ws", "new", "other", "-r", "main"]);
@@ -50,11 +44,9 @@ fn a_conflict_is_listed_everywhere_and_resolved_by_editing() {
     let cat = env.stdout("alice", &proj, &["cat", "a.txt"]);
     assert_eq!(cat, file);
 
-    // Edited, markers left: still a conflict.
     write(&proj, "a.txt", &file.replace("one\n", "ONE\n"));
     let st = env.stdout("alice", &proj, &["status"]);
     assert!(st.contains("C a.txt"), "{st}");
-    // Markers gone: resolved.
     write(&proj, "a.txt", "ONE\nBOTH\nthree\n");
     let st = env.stdout("alice", &proj, &["status"]);
     assert!(!st.contains("Unresolved conflicts"), "{st}");
@@ -87,9 +79,6 @@ fn resolve_keeps_a_side_and_undo_brings_the_conflict_back() {
     assert!(!out.status.success() && text(&out).contains("no conflict"), "{}", text(&out));
 }
 
-/// A conflict whose other side is sealed for `team`, as Bob sees it when he
-/// is not in `team`: redacted, and he cannot resolve it by editing. (A
-/// secret file, sealed on one line and exposed with `--force` on the other.)
 #[test]
 fn an_outsider_sees_a_sealed_side_redacted_and_cannot_resolve_it() {
     let env = Env::new();

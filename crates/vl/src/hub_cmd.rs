@@ -1,6 +1,4 @@
-//! The `vl` commands that talk to a Veil server: `login`, `clone` of a
-//! server project, `push`/`pull` to one, `group` and `access`
-//! (`docs/HUB.md`, `docs/VISIBILITY.md`).
+//! The `vl` commands that talk to a Veil server: `login`, `clone` of a server project, `push`/`pull` to one, `group` and `access` (`docs/HUB.md`, `docs/VISIBILITY.md`).
 
 use std::{
     path::{Path, PathBuf},
@@ -98,8 +96,7 @@ pub fn web(server: Option<&str>, label: Option<&str>, json: bool) -> Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
-/// The server a device command is for: `server`, or the only one this
-/// device is signed in to. `(authority, who this device is there)`.
+/// The server a device command is for: `server`, or the only one this device is signed in to. `(authority, who this device is there)`.
 pub fn resolve_server(server: Option<&str>) -> Result<(String, String)> {
     let servers = hub::signed_in_servers()?;
     Ok(match server {
@@ -118,17 +115,7 @@ pub fn resolve_server(server: Option<&str>) -> Result<(String, String)> {
     })
 }
 
-/// `vl identity confirm FINGERPRINT`: vouch, with this device's key, for
-/// the device of this person's with that fingerprint (`docs/HUB.md`
-/// §13.11). The fingerprint is read off the new device by its owner, so
-/// the server cannot substitute another device; it is looked up by that
-/// fingerprint, so pending devices others make under the name cannot hide
-/// it (§13.12). In a clone of a project, this device then shares its keys
-/// with the new one at once.
-///
-/// In a clone of a project, a fingerprint that is the project's (the
-/// server's `team` ring has it) confirms the project instead: this device
-/// then trusts its key rings (BUG-845).
+/// `vl identity confirm FINGERPRINT`: vouch, with this device's key, for the device of this person's with that fingerprint (`docs/HUB.md` §13.11). The fingerprint is read off the new device by its owner, so the server cannot substitute another device; it is looked up by that fingerprint, so pending devices others make under the name cannot hide it (§13.12). In a clone of a project, this device then shares its keys with the new one at once.
 pub fn confirm_device(fingerprint: &str, server: Option<&str>) -> Result<()> {
     let fp = veil_core::hub::wire::normalize_fingerprint(fingerprint)
         .ok_or_else(|| anyhow!("a fingerprint is 20 hex digits, as `vl identity show` prints it (4F2A-9C1E-…)"))?;
@@ -137,8 +124,6 @@ pub fn confirm_device(fingerprint: &str, server: Option<&str>) -> Result<()> {
         if let Some(mut ctx) = crate::hub_keys::clone_here() {
             in_clone = true;
             let (client, _) = client_for(&ctx, "origin")?;
-            // A probe: if the server's `team` ring cannot be read here, the
-            // fingerprint may still be a device's.
             if crate::hub_keys::confirm_project(Some(ctx.repo.keys()), &client, &fp).unwrap_or(false) {
                 println!(
                     "Confirmed the fingerprint {} of project {}: this device trusts its secret keys",
@@ -181,8 +166,7 @@ pub fn confirm_device(fingerprint: &str, server: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `thin`: a thin clone with this cache bound (S3), or `None` for a full
-/// clone (`--full`).
+/// `thin`: a thin clone with this cache bound (S3), or `None` for a full clone (`--full`).
 pub fn clone(url: &HubUrl, dest: Option<&Path>, only: Option<&str>, thin: Option<u64>) -> Result<ExitCode> {
     if url.project.is_empty() {
         bail!("give a project: veil://host[:port]/project");
@@ -228,13 +212,6 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
     let client = Client::new(url, identity.clone())?;
     let fs = Arc::new(DiskBackend::new(dest));
     crate::ctx::mark_clone_incomplete(&fs)?;
-    // Into a directory this clone made (BUG-1945): what it writes before
-    // its checkout (the repository, the pull, the new change; about 60
-    // flushes one after another) is made durable by one barrier before the
-    // checkout's journal. Until that journal exists every command refuses
-    // the directory (its marker, durable above, says the clone did not
-    // finish), and a clone that fails removes it: an interruption leaves
-    // no directory, or one `vl` refuses or finishes.
     if created {
         fs.defer_durability();
     }
@@ -249,9 +226,6 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
             unknown: Default::default(),
         },
     );
-    // Thin by default (S3): the `partial` marker, at this release's format
-    // (10; S3's release wrote 9), written before anything is fetched, so an
-    // interrupted clone is never read as a full one. A server too old for thin clones gets a full one.
     if thin.is_some() && client.tips()?.is_some_and(|t| t.revision < crate::hub::HISTORY_PAGES) {
         println!("  {} the server is older than this vl: making a full clone", yellow("note:"));
         thin = None;
@@ -261,8 +235,6 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
     }
     repo.save_config(config)?;
     crate::thin::attach(&repo, &identity);
-    // The project fingerprint this device confirmed, if any: the only `team`
-    // ring it takes (BUG-845).
     repo.keys().set_anchor(&hub::anchor_for(&url.authority, &url.project)?.unwrap_or_default())?;
     let report = hub::pull(&mut repo, "origin", &client, only).context("fetching from the server")?;
     for w in &report.warnings {
@@ -271,6 +243,13 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
     let target = ["main", "trunk", "master"]
         .iter()
         .find_map(|t| repo.view().tags.get(*t).map(|t| t.target))
+        .or_else(|| {
+            repo.view()
+                .tags
+                .iter()
+                .find(|(b, _)| veil_core::embargo::embargo_id_of_branch(b).is_none())
+                .map(|(_, t)| t.target)
+        })
         .or_else(|| repo.view().tags.values().next().map(|t| t.target))
         .unwrap_or(repo.root_id());
     let wc = repo.new_change(DEFAULT_WORKSPACE, vec![target], "").context("starting a change")?;
@@ -280,24 +259,15 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
         if veil_core::tree::lookup(repo.store(), &to, &VPath::new(o)?)?.is_none_or(|e| e.kind != veil_core::EntryKind::Dir) {
             bail!("no directory '{o}' that you can see in this project");
         }
-        // Only `o` is written; the rest was never fetched, never shown, and
-        // every snapshot keeps it unchanged.
         let (_, hidden) = hub::restrict_to(repo.store(), to, o)?;
         partial = Some((hub::without(repo.store(), to, o)?, hidden));
     }
-    // Debug builds only, for the interruption tests: a power cut before
-    // the barrier (what was deferred lost, cut short or kept, as `seed`
-    // picks), the process gone at once.
     #[cfg(debug_assertions)]
     if let Some(seed) = std::env::var("VEIL_TEST_CLONE_POWER_CUT").ok().and_then(|s| s.parse::<u64>().ok()) {
         fs.lose_deferred_for_test(seed);
         std::process::exit(86);
     }
-    // Everything above durable before the journal that lets a command
-    // finish the clone.
     fs.end_deferral().context("making the clone durable")?;
-    // Journalled, so a clone killed here is finished by the next command
-    // (BUG-830).
     let (_, co) = repo.check_out_new(&*fs, DEFAULT_WORKSPACE, wc, partial).context("checking out")?;
     crate::ctx::mark_clone_complete(&fs)?;
     println!(
@@ -338,23 +308,13 @@ pub fn pull(ctx: &mut Ctx, remote: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether this process moved its clone to the person's current view
-/// already (or pulled, which does when needed): at most once a command
-/// (BUG-1509).
 static MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Debug builds only: `VEIL_TEST_NO_VIEW_MOVE` keeps a clone in the view it
-/// has, for the tests of what each command does in a view that changed
-/// (BUG-1508), which the move otherwise leaves after the first.
 fn moves() -> bool {
     !(cfg!(debug_assertions) && std::env::var_os("VEIL_TEST_NO_VIEW_MOVE").is_some())
 }
 
-/// After a command: if what it read showed that the person's view changed
-/// (the server named a snapshot of this clone under another id), move the
-/// clone to their current view, once, in one operation (BUG-1509). `true`
-/// when it moved. Never after `vl undo`, `vl redo` or `vl op`: those go
-/// where the person asked, a move included.
+/// After a command: if what it read showed that the person's view changed (the server named a snapshot of this clone under another id), move the clone to their current view, once, in one operation (BUG-1509). `true` when it moved. Never after `vl undo`, `vl redo` or `vl op`: those go where the person asked, a move included.
 pub fn move_if_view_changed(ctx: &mut Ctx, cmd: &crate::cli::Cmd) -> Result<bool> {
     use crate::cli::Cmd;
     if !moves() || matches!(cmd, Cmd::Undo { .. } | Cmd::Redo | Cmd::Op(..) | Cmd::Pull { .. }) || MOVED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -366,10 +326,7 @@ pub fn move_if_view_changed(ctx: &mut Ctx, cmd: &crate::cli::Cmd) -> Result<bool
     move_now(ctx, hub::MoveView::Always)
 }
 
-/// Before a push: what it sends stands on server snapshots this clone met
-/// in a view its person no longer has? Then the clone moves first, and the
-/// push sends the work as the current view has it, which the server grafts
-/// (BUG-1509).
+/// Before a push: what it sends stands on server snapshots this clone met in a view its person no longer has? Then the clone moves first, and the push sends the work as the current view has it, which the server grafts (BUG-1509).
 pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Result<bool> {
     if !moves() || MOVED.load(std::sync::atomic::Ordering::SeqCst) || !ctx.repo.is_partial() {
         return Ok(false);
@@ -377,8 +334,6 @@ pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Re
     if ctx.repo.config().partial.as_ref().is_none_or(|p| p.remote != remote) {
         return Ok(false);
     }
-    // What the push sends: the tags it names (all, without `-t`) that are
-    // not where the remote has them (BUG-1565).
     let store = ctx.repo.store().clone();
     let v = ctx.repo.view();
     let mut stack: Vec<veil_core::ObjectId> = v
@@ -391,17 +346,6 @@ pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Re
     if stack.is_empty() {
         return Ok(false);
     }
-    // What the server's current tips reach needs no question. A tip this
-    // clone does not hold (someone pushed since its last pull) is paged in
-    // first, once for all of them, as a pull would: else nothing is reached
-    // and every server snapshot the push stands on is asked about, one
-    // request a tag (BUG-1575). They are the server's own tips, each
-    // asked for once: one request, whatever the number of branches that
-    // moved (BUG-1625).
-    // The branches it pushes, those they were forked from (the remote's
-    // branches their held history meets first, within FORK_WALK
-    // snapshots) and the default branch: what the work stands on, at a cost
-    // that does not grow with the project's branches (`docs/HUB.md` §13.41).
     const FORK_WALK: usize = 1_024;
     let mut pushed: Vec<String> = v
         .tags
@@ -445,13 +389,26 @@ pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Re
     let unheld: Vec<veil_core::ObjectId> = current.iter().copied().filter(|t| !store.has(t)).collect();
     ctx.repo.page_in(&unheld, veil_core::promisor::HISTORY_PAGE)?;
     let reached = store.reached_by(&current);
-    let mut seen = std::collections::HashSet::new();
     let root = ctx.repo.root_id();
+    let mut cands = Vec::new();
+    let mut seen_c = std::collections::HashSet::new();
+    let mut cstack = stack.clone();
+    while let Some(id) = cstack.pop() {
+        if id == root || reached.contains(&id) || !seen_c.insert(id) || seen_c.len() > 10_000 {
+            continue;
+        }
+        cands.push(id);
+        if let Ok(Some(s)) = ctx.repo.held().snapshot(&id) {
+            cstack.extend(s.parents.iter().copied());
+        }
+    }
+    let on_server = store.filter_servers(&cands)?;
+    let mut seen = std::collections::HashSet::new();
     while let Some(id) = stack.pop() {
         if id == root || reached.contains(&id) || !seen.insert(id) || seen.len() > 10_000 {
             continue;
         }
-        if store.is_servers(&id)? {
+        if on_server.contains(&id) {
             if store.current_projection(&id)?.is_some_and(|n| n != id) {
                 return move_now(ctx, hub::MoveView::Always);
             }
@@ -476,8 +433,6 @@ fn move_now(ctx: &mut Ctx, mv: hub::MoveView) -> Result<bool> {
     }
 }
 
-/// The one line a move prints, what it kept and why, and the folders the
-/// working copy's change lost, recorded before the working copy follows.
 fn report_move(ctx: &mut Ctx, m: &veil_core::transaction::ViewMove) -> Result<()> {
     eprintln!(
         "{}",
@@ -534,7 +489,6 @@ pub fn land(ctx: &mut Ctx, remote: &str, rev: Option<&str>, onto: Option<&str>, 
     let (result, uploaded) = match status {
         Some(ticket) => (client.land_status(ticket, wait)?, None),
         None => {
-            // `--delete` deletes the branch named: REV must be one.
             delete_asked = match (delete, rev) {
                 (false, _) => None,
                 (true, Some(b)) if ctx.repo.view().tags.contains_key(b) => Some(b),
@@ -602,9 +556,6 @@ pub fn group(ctx: &mut Ctx, c: &GroupCmd) -> Result<()> {
         }
         GroupCmd::Create { name } => show(&client.group("POST", name, "", &[])?),
         GroupCmd::Add { group, people, confirm } => {
-            // A fingerprint vouches for one person's device: with several
-            // people, the server could list it under another, and the key
-            // ring would record it under the wrong name (BUG-835).
             if !confirm.is_empty() && people.len() > 1 {
                 bail!("--confirm confirms one person's devices: add {} one at a time", people.join(", "));
             }
@@ -650,7 +601,6 @@ pub fn admin(ctx: &mut Ctx, c: &AdminCmd) -> Result<()> {
     Ok(())
 }
 
-/// The path of an access line, as written: `billing/`.
 fn line_path(p: &str) -> String {
     format!("{}/", p.trim_matches('/'))
 }
@@ -683,13 +633,11 @@ pub fn access(ctx: &mut Ctx, path: &str, who: &[String]) -> Result<()> {
         }
     }
     let file = VPath::new(POLICY_FILE)?;
-    // Rewrites `.veilpolicy` in the directory (BUG-1125).
     let wc_lock = ctx.lock_dir(None)?;
     let text = String::from_utf8(ctx.fs.read(&file).unwrap_or_default()).context(".veilpolicy is not UTF-8")?;
     let new_line = format!("{:<24}{}", line_path(&norm), who.join(" "));
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut replaced = false;
-    // The last matching line decides: edit that one.
     for l in lines.iter_mut().rev() {
         let f = split_fields(l);
         let access = veil_core::policy::is_access_line(&f) || (f.len() == 2 && (f[1] == "public" || f[1] == "public!"));
@@ -707,7 +655,6 @@ pub fn access(ctx: &mut Ctx, path: &str, who: &[String]) -> Result<()> {
     drop(wc_lock);
     println!("{} .veilpolicy: {}", if replaced { "Updated" } else { "Added to" }, safe(&new_line));
     println!("  Push it to apply (only admins may change access; the last matching line wins).");
-    // The line's secrets get their own key (docs/HUB.md §13.12).
     let client = client_for(ctx, "origin").ok().map(|(c, _)| c);
     crate::hub_keys::access_changed(ctx, client.as_ref(), &norm)?;
     Ok(())
@@ -725,11 +672,7 @@ pub fn share_keys(ctx: &mut Ctx) -> Result<()> {
     crate::hub_keys::run_pass(ctx, &client)
 }
 
-/// `vl change new`: a commit through the server's API (`docs/HUB.md`
-/// §13.13), with no working copy involved. In a clone of the project,
-/// secret files are sealed with its keys (the server takes them only as
-/// ciphertext); every file is scanned for secrets here first, so one never
-/// leaves the device.
+/// `vl change new`: a commit through the server's API (`docs/HUB.md` §13.13), with no working copy involved. In a clone of the project, secret files are sealed with its keys (the server takes them only as ciphertext); every file is scanned for secrets here first, so one never leaves the device.
 pub fn change(repository: Option<&Path>, cmd: &crate::cli::ChangeCmd) -> Result<ExitCode> {
     use veil_core::{
         hub::changes::{ChangeRequest, Edit, Expected, Onto, Status},
@@ -746,7 +689,6 @@ pub fn change(repository: Option<&Path>, cmd: &crate::cli::ChangeCmd) -> Result<
         expected,
         change,
     } = cmd;
-    // The clone here (or at -R), if it is one of this project's.
     let start = match repository {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,

@@ -1,6 +1,3 @@
-//! First-class multitenancy integration tests: tenant creation, zero-oracle
-//! visibility isolation, per-tenant project/storage/rate quotas, and usage
-//! accounting.
 
 use serde_json::json;
 
@@ -15,7 +12,6 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     let member = hub.person("tmember");
     let slug = unique("acme");
 
-    // Create a tenant with max_projects = 1 and tight storage quota.
     let created = api.post_json(
         Some(&owner.token()),
         "/v1/tenants",
@@ -31,7 +27,6 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     assert_eq!(info["slug"], slug);
     assert_eq!(info["quotas"]["max_projects"], 1);
 
-    // Non-members get 404 (no existence oracle) on get, usage, quotas, and creating projects under it.
     let r = api.get(Some(&outsider.token()), &format!("/v1/tenants/{slug}"));
     assert_eq!(r.status, 404);
     let r = api.get(Some(&outsider.token()), &format!("/v1/tenants/{slug}/usage"));
@@ -39,7 +34,6 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     let r = api.post(Some(&outsider.token()), &format!("/v1/projects/{}?tenant={slug}", unique("p")), b"", false);
     assert_eq!(r.status, 404);
 
-    // Add a regular member: can view tenant & usage, cannot change quotas.
     let added = api.post_json(
         Some(&owner.token()),
         &format!("/v1/tenants/{slug}/members"),
@@ -51,8 +45,17 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
         api.put_json(Some(&member.token()), &format!("/v1/tenants/{slug}/quotas"), &json!({ "max_projects": 10 })).status,
         403
     );
+    // Sole tenant admin cannot demote themselves and strand the tenant with zero admins.
+    assert_eq!(
+        api.post_json(
+            Some(&owner.token()),
+            &format!("/v1/tenants/{slug}/members"),
+            &json!({ "person": owner.name, "role": "member" }),
+        )
+        .status,
+        400
+    );
 
-    // First project in tenant succeeds; second hits max_projects = 1 (403 quota_exceeded).
     let p1 = unique("tp1");
     let r1 = api.post(Some(&owner.token()), &format!("/v1/projects/{p1}?tenant={slug}"), b"", false);
     assert_eq!(r1.status, 200, "first project: {}", String::from_utf8_lossy(&r1.body));
@@ -62,13 +65,24 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     assert_eq!(r2.status, 403, "second project should hit quota: {}", String::from_utf8_lossy(&r2.body));
     assert!(String::from_utf8_lossy(&r2.body).contains("quota_exceeded"));
 
-    // Upload exceeding max_storage_bytes = 128 is rejected with 413 quota_exceeded.
-    let big = vec![0u8; 512];
-    let up_denied = api.post(Some(&owner.token()), &format!("/v1/projects/{p1}/objects"), &big, false);
+    // Upload a valid framed incompressible blob (>128 bytes) to verify exact post-decode storage quota enforcement.
+    let payload: Vec<u8> = (0..512u32).map(|i| ((i.wrapping_mul(2654435761) >> 24) as u8) ^ (i as u8)).collect();
+    let blob_raw = veil_core::object::Object::Blob(payload).encode();
+    let blob_id = veil_core::ObjectId::hash(&blob_raw);
+    let up_denied = api.upload(&owner.token(), &p1, &[(blob_id, blob_raw.clone())]);
     assert_eq!(up_denied.status, 413, "storage quota should reject: {}", String::from_utf8_lossy(&up_denied.body));
     assert!(String::from_utf8_lossy(&up_denied.body).contains("quota_exceeded"));
 
-    // Tenant admin raises quotas; now second project succeeds and usage reflects both.
+    // Verify per-tenant rate limit (max_rate_per_second = 2) triggers 429 under burst.
+    let mut saw_429 = false;
+    for _ in 0..25 {
+        if api.get(Some(&owner.token()), &format!("/v1/projects/{p1}/tips")).status == 429 {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(saw_429, "tenant rate limit (2 rps) should trigger 429");
+
     let raised = api.put_json(
         Some(&owner.token()),
         &format!("/v1/tenants/{slug}/quotas"),
@@ -78,8 +92,14 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     let r2_ok = api.post(Some(&owner.token()), &format!("/v1/projects/{p2}?tenant={slug}"), b"", false);
     assert_eq!(r2_ok.status, 200, "second project after raise: {}", String::from_utf8_lossy(&r2_ok.body));
 
+    // Uploading duplicate frames in one request deduplicates storage accounting to 1 object.
+    let up_ok = api.upload(&owner.token(), &p1, &[(blob_id, blob_raw.clone()), (blob_id, blob_raw)]);
+    assert_eq!(up_ok.status, 200, "upload after raise: {}", String::from_utf8_lossy(&up_ok.body));
+
     let usage = api.get(Some(&owner.token()), &format!("/v1/tenants/{slug}/usage"));
     assert_eq!(usage.status, 200, "usage: {}", String::from_utf8_lossy(&usage.body));
     let u: serde_json::Value = serde_json::from_slice(&usage.body).unwrap();
     assert_eq!(u["projects"], 2);
+    assert_eq!(u["object_count"], 1);
+    assert!(u["stored_bytes"].as_i64().unwrap_or(0) >= 512);
 }

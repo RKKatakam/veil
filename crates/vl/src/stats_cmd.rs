@@ -25,7 +25,7 @@ pub fn stats(ctx: &mut Ctx, a: &StatsArgs) -> Result<ExitCode> {
     let (client, _) = client_for(ctx, "origin")?;
     let v = client.health()?;
     if a.out.json {
-        println!("{v}");
+        crate::api::emit_json(&v)?;
         return Ok(ExitCode::SUCCESS);
     }
     let n = |w: &str, k: &str| v[w][k].as_u64().unwrap_or(0);

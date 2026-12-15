@@ -37,11 +37,8 @@ pub struct AgentArgs {
     pub run: Option<String>,
 }
 
-/// Set by [`set_from_args`]; read by [`current`].
 static FROM_ARGS: Mutex<Option<Attribution>> = Mutex::new(None);
 
-/// Checked attribution from its parts; the error names the field, never
-/// its value (it may hold escapes).
 fn checked(agent: String, task: Option<String>, prompt: Option<String>, run: Option<String>, source: &str) -> Result<Attribution> {
     let a = Attribution {
         agent,
@@ -88,4 +85,24 @@ pub fn current() -> Result<Option<Attribution>> {
         return Ok(None);
     };
     checked(agent, env("VEIL_AGENT_TASK")?, env("VEIL_AGENT_PROMPT_REF")?, env("VEIL_AGENT_RUN")?, "$VEIL_AGENT").map(Some)
+}
+
+/// Propagate [`current`] to a child `vl` process, clearing any stale `VEIL_AGENT*` variables from the outer environment so CLI flags always win.
+pub fn apply_to_command(cmd: &mut std::process::Command) -> Result<()> {
+    for k in ["VEIL_AGENT", "VEIL_AGENT_TASK", "VEIL_AGENT_PROMPT_REF", "VEIL_AGENT_RUN"] {
+        cmd.env_remove(k);
+    }
+    if let Some(a) = current()? {
+        cmd.env("VEIL_AGENT", &a.agent);
+        if let Some(t) = &a.task {
+            cmd.env("VEIL_AGENT_TASK", t);
+        }
+        if let Some(p) = &a.prompt {
+            cmd.env("VEIL_AGENT_PROMPT_REF", p);
+        }
+        if let Some(r) = &a.run {
+            cmd.env("VEIL_AGENT_RUN", r);
+        }
+    }
+    Ok(())
 }

@@ -1,5 +1,4 @@
-//! API errors: an HTTP status, a stable code and a message. Messages never
-//! name anything the caller may not see (`docs/VISIBILITY.md`).
+//! API errors: an HTTP status, a stable code and a message. Messages never name anything the caller may not see (`docs/VISIBILITY.md`).
 
 use axum::{
     http::StatusCode,
@@ -53,11 +52,7 @@ impl Error {
         Error::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", m)
     }
 
-    /// A transaction that lost a serialisation race (PostgreSQL and
-    /// YugabyteDB report 40001; deadlocks 40P01): run it again.
-    /// A database error that reached here through `anyhow` (the object
-    /// store's statements, `pack::Packs` and `store::Objects`) is judged as
-    /// one (BUG-2340: their lost races answered "internal error").
+    /// A transaction that lost a serialisation race (PostgreSQL and YugabyteDB report 40001; deadlocks 40P01): run it again. A database error that reached here through `anyhow` (the object store's statements, `pack::Packs` and `store::Objects`) is judged as one (BUG-2340: their lost races answered "internal error").
     pub fn is_retryable(&self) -> bool {
         let e = match self {
             Error::Db(e) => e,
@@ -74,10 +69,6 @@ impl Error {
         };
         match e.as_database_error() {
             Some(d) => {
-                // Serialisation failure, deadlock, lock or statement
-                // timeout; on YugabyteDB, a read to restart, a catalog
-                // changed by DDL (BUG-838) or a stalled tablet RPC (BUG-890;
-                // never run again after a commit, `db::transaction`).
                 let m = d.message();
                 matches!(d.code().as_deref(), Some("40001" | "40P01" | "55P03" | "57014"))
                     || is_rpc_timeout(m)
@@ -91,37 +82,27 @@ impl Error {
         }
     }
 
-    /// Classify and log `self` once, returning a cheap-to-clone [`Answer`]
-    /// shared across waiters (blame jobs, viewer-graph fills: BUG-2680).
+    /// Classify and log `self` once, returning a cheap-to-clone [`Answer`] shared across waiters (blame jobs, viewer-graph fills: BUG-2680).
     pub fn answer(self) -> Answer {
         const BUSY_DB: &str = "the database is busy (a transaction kept losing races or waiting); try again";
         match self {
             Error::Api { status, code, message } => Answer { status, code, message, retry: Retry::None },
-            // Every connection busy: the caller may try again.
             Error::Db(sqlx::Error::PoolTimedOut) => {
                 eprintln!("veil-server: no database connection free");
                 Answer { status: StatusCode::SERVICE_UNAVAILABLE, code: "busy", message: BUSY_DB.into(), retry: Retry::None }
             }
-            // Lost a race, outside a transaction: `db::retry_requests` runs
-            // the request again, or answers "busy" at its deadline.
             e @ Error::Db(_) if e.is_retryable() => {
                 Answer { status: StatusCode::SERVICE_UNAVAILABLE, code: "busy", message: BUSY_DB.into(), retry: Retry::Db }
             }
-            // Internal details go to the server's log, not to the caller.
             Error::Db(e) => {
                 let code = e.as_database_error().and_then(|d| d.code().map(|c| c.into_owned())).unwrap_or_default();
                 eprintln!("veil-server: database error [{code}]: {e}");
                 Answer { status: StatusCode::INTERNAL_SERVER_ERROR, code: "internal", message: "internal error".into(), retry: Retry::None }
             }
-            // No share of the server's bound on pack indexes came free in
-            // time (BUG-1496, BUG-1622): the caller may try again.
             Error::Other(e) if crate::pack::indexes_full(&e) => {
                 eprintln!("veil-server: {e:#}");
                 Answer { status: StatusCode::SERVICE_UNAVAILABLE, code: "busy", message: crate::pack::IndexesFull.to_string(), retry: Retry::None }
             }
-            // The object store stayed busy (429, 503) or unreachable for all
-            // of its retries (BUG-2430: a MinIO restarting under load gave
-            // clients "internal error"): the caller may try again.
             Error::Other(e) if crate::error::caused_by::<crate::store::StoreUnavailable>(&e) => {
                 eprintln!("veil-server: {e:#}");
                 Answer {
@@ -137,8 +118,6 @@ impl Error {
                 message: crate::sync::DISCARDED_UPLOAD.into(),
                 retry: Retry::None,
             },
-            // A lost race of the object store's statements (BUG-2340), as
-            // any other: run again, or "busy" at the deadline.
             e @ Error::Other(_) if e.is_retryable() => {
                 Answer { status: StatusCode::SERVICE_UNAVAILABLE, code: "busy", message: BUSY_DB.into(), retry: Retry::Db }
             }
@@ -149,8 +128,7 @@ impl Error {
         }
     }
 
-    /// Carry `self` across a [`veil_core::VeilError`] boundary (`Trees::node`)
-    /// so `From<VeilError> for Error` recovers the original [`Error`].
+    /// Carry `self` across a [`veil_core::VeilError`] boundary (`Trees::node`) so `From<VeilError> for Error` recovers the original [`Error`].
     pub(crate) fn into_veil(self) -> veil_core::VeilError {
         veil_core::VeilError::Io {
             path: "query".into(),
@@ -158,10 +136,7 @@ impl Error {
         }
     }
 
-    /// Map [`veil_core::VeilError`] from validating or decoding an object a
-    /// client uploaded or named in a write (`upload`, `push`, `changes`);
-    /// server-side reads of already-stored objects convert through `From`,
-    /// which treats `Missing` and `Corrupt` as `500 internal` (BUG-2681).
+    /// Map [`veil_core::VeilError`] from validating or decoding an object a client uploaded or named in a write (`upload`, `push`, `changes`); server-side reads of already-stored objects convert through `From`, which treats `Missing` and `Corrupt` as `500 internal` (BUG-2681).
     pub(crate) fn client_object(e: veil_core::VeilError) -> Error {
         match e {
             veil_core::VeilError::Corrupt(_, m) => Error::bad_request(format!("invalid object: {m}")),
@@ -179,8 +154,7 @@ pub enum Retry {
     Db,
 }
 
-/// The client-safe HTTP answer of an [`Error`] after logging internal detail
-/// once (BUG-2680): cheap to clone across waiters on a shared job or fill.
+/// The client-safe HTTP answer of an [`Error`] after logging internal detail once (BUG-2680): cheap to clone across waiters on a shared job or fill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub status: StatusCode,
@@ -289,16 +263,12 @@ pub fn find_cause<T: std::error::Error + 'static>(e: &anyhow::Error) -> Option<&
     })
 }
 
-/// Is `e`, or what it wraps (an I/O error's inner chain included), a `T`?
-/// A store's errors reach a route through `anyhow` and, from a body being
-/// read, inside an I/O error.
+/// Is `e`, or what it wraps (an I/O error's inner chain included), a `T`? A store's errors reach a route through `anyhow` and, from a body being read, inside an I/O error.
 pub fn caused_by<T: std::error::Error + 'static>(e: &anyhow::Error) -> bool {
     find_cause::<T>(e).is_some()
 }
 
-/// YugabyteDB's `XX000 … Rpc timeout`: a tablet RPC that did not answer in
-/// time. Before a commit nothing took effect; on the commit itself the
-/// outcome is unknown.
+/// YugabyteDB's `XX000 … Rpc timeout`: a tablet RPC that did not answer in time. Before a commit nothing took effect; on the commit itself the outcome is unknown.
 pub fn is_rpc_timeout(message: &str) -> bool {
     message.contains("Rpc timeout")
 }
@@ -328,10 +298,6 @@ impl From<veil_core::VeilError> for Error {
             veil_core::VeilError::Io { source, .. } if crate::sync::staged_upload_discarded(&source) => {
                 Error::conflict(crate::sync::DISCARDED_UPLOAD)
             }
-            // Server-side reads and decodes of stored objects go through `?`:
-            // `Missing` and `Corrupt` here are server storage faults (logged,
-            // 500 internal, naming no object id: BUG-2681). Client uploads use
-            // `Error::client_object`.
             other => Error::Other(other.into()),
         }
     }
@@ -347,7 +313,6 @@ impl IntoResponse for Error {
 mod tests {
     use super::*;
 
-    /// A database error with YugabyteDB's code and message.
     #[derive(Debug)]
     struct YbError(&'static str);
     impl std::fmt::Display for YbError {
@@ -377,7 +342,6 @@ mod tests {
         }
     }
 
-    /// BUG-890: a stalled tablet RPC is run again; other internal errors are not.
     #[test]
     fn bug_890_a_yugabytedb_rpc_timeout_is_retryable() {
         let db = |m| Error::Db(sqlx::Error::Database(Box::new(YbError(m))));
@@ -385,9 +349,6 @@ mod tests {
         assert!(!db("internal error: tablet not found").is_retryable());
     }
 
-    /// BUG-2340: a database error through `anyhow` (the object store's
-    /// statements), with context or not, is judged as one; a commit whose
-    /// outcome is unknown (`db::transaction`) is never run again.
     #[test]
     fn bug_2340_a_database_error_through_anyhow_is_judged_as_one() {
         const RPC: &str = "Timed out: Perform RPC (request call id 81) to 127.0.0.1:9100 timed out after 15.000s; Rpc timeout";
@@ -399,8 +360,6 @@ mod tests {
         assert!(!Error::busy().is_retryable());
     }
 
-    /// BUG-2680: `Error::answer` masks internal detail, preserves retryable
-    /// and busy classifications, and round-trips through `Answer::into_error`.
     #[test]
     fn bug_2680_answer_round_trips_every_error_kind_without_leaking_detail() {
         let internal = Error::Other(anyhow::anyhow!("CANARY-INTERNAL-2680")).answer();
@@ -452,9 +411,6 @@ mod tests {
         }
     }
 
-    /// BUG-2681: `VeilError::Missing` and `VeilError::Corrupt` default through
-    /// `From` to `500 internal` without object ids, while `Error::client_object`
-    /// preserves the `400 bad_request` answers for client uploads and writes.
     #[test]
     fn bug_2681_stored_veil_errors_default_to_internal_while_client_object_maps_to_400() {
         let id = veil_core::ObjectId::hash(b"hidden-stored-object");
@@ -479,9 +435,6 @@ mod tests {
         assert_eq!(client_corrupt.message, "invalid object: bad tree");
     }
 
-    /// BUG-2661 + BUG-2681: a vanished staged upload (`staged_gone`) answers
-    /// `409 conflict` through `From<VeilError>`, `Error::client_object`, and
-    /// `anyhow` chains, never `500` or `400`.
     #[test]
     fn bug_2661_staged_upload_discarded_answers_409_under_both_from_and_client_object() {
         for err in [

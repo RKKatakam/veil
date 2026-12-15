@@ -4,7 +4,7 @@
 # Command reference
 
 Generated from `vl` itself (`vl <command> --help` shows the same text). For
-explanations and worked examples, read the [user guide](../guide/README.md).
+explanations and worked examples, read the [user guide](../guide/getting-started.md).
 
 Veil — snapshot-first version control with engine-level secret protection (secret files are encrypted) and virtual workspaces.
 

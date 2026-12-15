@@ -1,27 +1,4 @@
-//! The backend of a `vl ws exec` sandbox ([`SandboxFs`]) and the host
-//! primitives a persistent sandbox needs: copy-on-write file clones
-//! ([`clone_file`]), an advisory lock ([`SandboxLock`]) and a removal that
-//! copes with read-only directories ([`remove_tree`]).
-//!
-//! A sandbox is a [`DiskBackend`] with three differences:
-//!
-//! * **Writes are not fsynced.** A sandbox is a cache of a workspace, never
-//!   the only copy of anything recorded. Whoever keeps one across runs
-//!   records the boot it was written in and rebuilds it after a reboot
-//!   (see [`crate::sandbox`]), so a power loss can never pass a torn file
-//!   off as an edit.
-//! * **Files can be cloned instead of written.** Given [`CloneSources`]
-//!   (the project directory and its stat cache), checkout asks
-//!   [`StorageBackend::clone_known`] before reading an object: a file of
-//!   the project directory that the stat cache vouches holds exactly that
-//!   content is cloned with a copy-on-write reflink (`FICLONE` on Linux
-//!   btrfs and XFS, `fclonefileat` on macOS APFS). Nothing is read or
-//!   written, and the two files share their blocks until either changes.
-//!   Where the filesystem cannot clone (ext4, tmpfs, two filesystems) the
-//!   first attempt says so and every file is written as usual.
-//! * **It remembers what it wrote** ([`SandboxFs::take_written`]): the
-//!   content id of each file and its stat right after the write, so the
-//!   sandbox's stat cache can vouch for them without reading them back.
+//! The backend of a `vl ws exec` sandbox ([`SandboxFs`]) and the host primitives a persistent sandbox needs: copy-on-write file clones ([`clone_file`]), an advisory lock ([`SandboxLock`]) and a removal that copes with read-only directories ([`remove_tree`]).
 
 use std::{
     collections::HashMap,
@@ -39,8 +16,7 @@ use super::{
 };
 use crate::{error::Result, id::ObjectId, object::Object, statcache::StatCache, vpath::VPath};
 
-/// Where clones may come from: the project directory and the stat cache
-/// that says what its files hold.
+/// Where clones may come from: the project directory and the stat cache that says what its files hold.
 #[derive(Debug, Clone)]
 pub struct CloneSources {
     fs: DiskBackend,
@@ -51,14 +27,15 @@ pub struct CloneSources {
 use super::DiskBackend;
 
 impl CloneSources {
-    /// Index `cache` (the stat cache of the working copy `fs`) by the
-    /// content and sealed object ids it records.
+    /// Index `cache` (the stat cache of the working copy `fs`) by the content and sealed object ids it records.
     pub fn new(fs: DiskBackend, cache: StatCache) -> CloneSources {
         let mut by_id: HashMap<ObjectId, Vec<VPath>> = HashMap::new();
         for (path, rec) in cache.records() {
             by_id.entry(rec.content).or_default().push(path.clone());
-            if let Some((_, sealed)) = &rec.sealed {
-                by_id.entry(*sealed).or_default().push(path.clone());
+            if let Some((label, sealed)) = &rec.sealed {
+                if !label.starts_with(':') {
+                    by_id.entry(*sealed).or_default().push(path.clone());
+                }
             }
         }
         CloneSources { fs, cache, by_id }
@@ -74,9 +51,7 @@ impl CloneSources {
     }
 }
 
-/// What [`SandboxFs`] wrote at a path: the plaintext's blob id, the sealed
-/// object it was cloned as (when cloned from a cloaked file), and its stat
-/// after the last write or mode change.
+/// What [`SandboxFs`] wrote at a path: the plaintext's blob id, the sealed object it was cloned as (when cloned from a cloaked file), and its stat after the last write or mode change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenFile {
     pub content: ObjectId,
@@ -97,17 +72,12 @@ pub struct SandboxFs {
     log: Mutex<Option<HashMap<VPath, WrittenFile>>>,
     cloned: AtomicU64,
     cloned_bytes: AtomicU64,
-    /// Named when an absolute symlink target lies inside one of them (see
-    /// [`SandboxFs::with_forbidden_targets`]).
+    /// Named when an absolute symlink target lies inside one of them (see [`SandboxFs::with_forbidden_targets`]).
     forbidden: Vec<PathBuf>,
 }
 
 impl SandboxFs {
-    /// Name `roots` (the project directory, `$VEIL_HOME`) in the message
-    /// that refuses a link whose absolute target lies inside one of them.
-    /// Every absolute target is refused whatever this says (BUG-709), as is
-    /// every relative one that could resolve outside the sandbox
-    /// ([`super::sandbox_link_check`]). Symlinks design, threat 7.
+    /// Name `roots` (the project directory, `$VEIL_HOME`) in the message that refuses a link whose absolute target lies inside one of them. Every absolute target is refused whatever this says (BUG-709), as is every relative one that could resolve outside the sandbox ([`super::sandbox_link_check`]). Symlinks design, threat 7.
     pub fn with_forbidden_targets(mut self, roots: impl IntoIterator<Item = PathBuf>) -> SandboxFs {
         for r in roots {
             if let Ok(c) = fs::canonicalize(&r) {
@@ -120,12 +90,6 @@ impl SandboxFs {
         self
     }
 
-    /// May a tree's symlink `path -> target` be materialised here? Refused
-    /// (`Policy`, which checkout reports as blocked) unless it provably
-    /// resolves beneath the sandbox root, whatever other links the tree
-    /// holds: see [`super::sandbox_link_check`]. That rules out absolute
-    /// targets (BUG-709: `/proc/self/cwd/../../.env`) and chains of links
-    /// that are each inside on their own (BUG-708).
     fn guard_link(&self, path: &VPath, target: &[u8]) -> Result<()> {
         let t = super::check_link_target(target)?;
         let refuse = |why: String| {
@@ -143,9 +107,7 @@ impl SandboxFs {
             Err(why) => Err(refuse(why.to_string())),
         }
     }
-    /// A sandbox rooted at `root`. With `sources`, checkout clones files
-    /// from them where it can; with `log_writes`, every write is remembered
-    /// for [`SandboxFs::take_written`].
+    /// A sandbox rooted at `root`. With `sources`, checkout clones files from them where it can; with `log_writes`, every write is remembered for [`SandboxFs::take_written`].
     pub fn new(root: impl Into<PathBuf>, sources: Option<CloneSources>, log_writes: bool) -> SandboxFs {
         SandboxFs {
             disk: DiskBackend::new(root),
@@ -171,8 +133,7 @@ impl SandboxFs {
         (self.cloned.load(Ordering::Relaxed), self.cloned_bytes.load(Ordering::Relaxed))
     }
 
-    /// Did a clone work (`Some(true)`), fail because the filesystem cannot
-    /// clone (`Some(false)`), or was none tried (`None`)?
+    /// Did a clone work (`Some(true)`), fail because the filesystem cannot clone (`Some(false)`), or was none tried (`None`)?
     pub fn reflink_supported(&self) -> Option<bool> {
         match self.reflink.load(Ordering::Relaxed) {
             REFLINK_WORKS => Some(true),
@@ -181,8 +142,7 @@ impl SandboxFs {
         }
     }
 
-    /// Everything written since the sandbox was created, and stop
-    /// remembering further writes.
+    /// Everything written since the sandbox was created, and stop remembering further writes.
     pub fn take_written(&self) -> HashMap<VPath, WrittenFile> {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
     }
@@ -208,9 +168,6 @@ impl SandboxFs {
         self.try_clone_beneath(path, candidates, id)
     }
 
-    /// [`SandboxFs::try_clone`]: the clone is made in the destination's
-    /// directory, opened without following a symlink (see
-    /// `vfs::beneath`), and renamed into place there.
     #[cfg(unix)]
     fn try_clone_beneath(&self, path: &VPath, candidates: &[VPath], id: &ObjectId) -> Result<bool> {
         let Some(src) = &self.sources else { return Ok(false) };
@@ -218,11 +175,9 @@ impl SandboxFs {
         for cand in candidates {
             let Some(meta) = src.fs.metadata(cand)? else { continue };
             let Some(rec) = src.cache.trusted(cand, &meta) else { continue };
-            if rec.content != *id && rec.sealed.as_ref().map(|s| &s.1) != Some(id) {
+            if rec.content != *id && rec.sealed.as_ref().filter(|(l, _)| !l.starts_with(':')).map(|s| &s.1) != Some(id) {
                 continue;
             }
-            // The file on disk is a line-ending conversion of the recorded
-            // version (`.veilattributes`), not its bytes.
             if rec.eol.as_ref().is_some_and(|f| f.recorded.is_some()) {
                 continue;
             }
@@ -246,8 +201,6 @@ impl SandboxFs {
                 }
                 Err(_) => return Ok(false),
             }
-            // The source changed while it was cloned: the clone may hold
-            // anything. Try the next copy, or write the object.
             if !unchanged(&file, &meta) || d.rename(&tmp, path.file_name()).is_err() {
                 let _ = d.unlink(&tmp, false);
                 continue;
@@ -291,7 +244,6 @@ impl StorageBackend for SandboxFs {
         self.disk.read_link(path)
     }
 
-    /// Never through a symlink, like every write (see `vfs::beneath`).
     fn write_link(&self, path: &VPath, target: &[u8]) -> Result<()> {
         self.guard_link(path, target)?;
         self.disk.write_link(path, target)?;
@@ -305,8 +257,6 @@ impl StorageBackend for SandboxFs {
         self.disk.supports_links()
     }
 
-    /// Atomic (temp file and rename) but not durable: see the module
-    /// documentation.
     fn write(&self, path: &VPath, data: &[u8]) -> Result<()> {
         self.disk.write_unsynced(path, data)?;
         if self.log.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -345,7 +295,6 @@ impl StorageBackend for SandboxFs {
         self.write_secret(path, data, executable)
     }
 
-    /// Nothing to do: sandbox writes are never made durable.
     fn sync_barrier(&self) -> Result<()> {
         Ok(())
     }
@@ -426,7 +375,6 @@ impl StorageBackend for SandboxFs {
     }
 }
 
-/// Open a regular file for reading without following a symlink at `path`.
 fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -442,7 +390,6 @@ fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     Ok(f)
 }
 
-/// Does the open file still stat as `meta` (size, mtime, ctime, inode)?
 fn unchanged(f: &fs::File, meta: &Metadata) -> bool {
     match f.metadata() {
         Ok(m) => {
@@ -453,18 +400,13 @@ fn unchanged(f: &fs::File, meta: &Metadata) -> bool {
     }
 }
 
-/// Make `dst`, which must not exist, a copy-on-write clone of the open
-/// regular file `src`: the two share their data blocks until either is
-/// written. `Ok(false)` when the filesystem cannot clone (ext4, tmpfs,
-/// `src` and `dst` on different filesystems); nothing is left at `dst`
-/// then. The clone is created `0600`.
+/// Make `dst`, which must not exist, a copy-on-write clone of the open regular file `src`: the two share their data blocks until either is written. `Ok(false)` when the filesystem cannot clone (ext4, tmpfs, `src` and `dst` on different filesystems); nothing is left at `dst` then. The clone is created `0600`.
 pub fn clone_file(src: &fs::File, dst: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
         let out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
         // SAFETY: both descriptors stay open for the duration of the call;
-        // FICLONE takes the source descriptor as its argument.
         let r = unsafe { libc::ioctl(out.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
         if r == 0 {
             return Ok(true);
@@ -485,7 +427,6 @@ pub fn clone_file(src: &fs::File, dst: &Path) -> io::Result<bool> {
         const CLONE_NOOWNERCOPY: u32 = 0x0002;
         let c = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(io::Error::other)?;
         // SAFETY: `src` is open and `c` is a NUL-terminated path for the
-        // duration of the call.
         let r = unsafe { libc::fclonefileat(src.as_raw_fd(), libc::AT_FDCWD, c.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) };
         if r == 0 {
             if let Err(e) = fs::set_permissions(dst, fs::Permissions::from_mode(0o600)) {
@@ -508,8 +449,6 @@ pub fn clone_file(src: &fs::File, dst: &Path) -> io::Result<bool> {
     }
 }
 
-/// [`clone_file`] to the new name `name` of directory `dir`, never through a
-/// symlink.
 #[cfg(unix)]
 fn clone_file_at(src: &fs::File, dir: &super::beneath::Dir, name: &str) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
@@ -537,7 +476,6 @@ fn clone_file_at(src: &fs::File, dir: &super::beneath::Dir, name: &str) -> io::R
         const CLONE_NOOWNERCOPY: u32 = 0x0002;
         let c = std::ffi::CString::new(name).map_err(io::Error::other)?;
         // SAFETY: `src` and `dir` are open and `c` is a NUL-terminated name
-        // for the duration of the call.
         let r = unsafe { libc::fclonefileat(src.as_raw_fd(), dir.raw(), c.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) };
         if r == 0 {
             let res = dir
@@ -563,18 +501,14 @@ fn clone_file_at(src: &fs::File, dir: &super::beneath::Dir, name: &str) -> io::R
     }
 }
 
-/// Errors that mean "this filesystem (or this pair of files) cannot be
-/// cloned", as opposed to a failure worth reporting.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cannot_clone(e: &io::Error) -> bool {
-    // ENOTSUP and EOPNOTSUPP are one value on Linux, two on macOS.
     e.raw_os_error().is_some_and(|c| {
         [libc::EOPNOTSUPP, libc::ENOTSUP, libc::EXDEV, libc::EINVAL, libc::ENOTTY, libc::ENOSYS, libc::EPERM].contains(&c)
     })
 }
 
-/// Can files in directory `dir` be cloned (see [`clone_file`])? Creates and
-/// removes two small files there.
+/// Can files in directory `dir` be cloned (see [`clone_file`])? Creates and removes two small files there.
 pub fn reflink_supported(dir: &Path) -> io::Result<bool> {
     let tag = hex::encode(crate::crypto::random_bytes::<4>());
     let a = dir.join(format!(".veil-reflink-probe-{tag}-a"));
@@ -586,8 +520,7 @@ pub fn reflink_supported(dir: &Path) -> io::Result<bool> {
     res
 }
 
-/// An exclusive advisory lock (`flock`) on a lock file, released when
-/// dropped or when the process dies, however it dies.
+/// An exclusive advisory lock (`flock`) on a lock file, released when dropped or when the process dies, however it dies.
 #[derive(Debug)]
 pub struct SandboxLock {
     _file: fs::File,
@@ -599,16 +532,13 @@ impl SandboxLock {
         Self::take(path, false, || {})
     }
 
-    /// Take the lock at `path`, waiting for its holder; `on_wait` is called
-    /// once if the lock is busy.
+    /// Take the lock at `path`, waiting for its holder; `on_wait` is called once if the lock is busy.
     pub fn acquire(path: &Path, on_wait: impl FnOnce()) -> io::Result<SandboxLock> {
         Self::take(path, true, on_wait)?.ok_or_else(|| io::Error::other("lock not taken"))
     }
 
     fn take(path: &Path, wait: bool, on_wait: impl FnOnce()) -> io::Result<Option<SandboxLock>> {
         let mut on_wait = Some(on_wait);
-        // The lock file can be removed by its holder (`vl ws rm`) while we
-        // wait; a lock on the removed file locks nothing, so try again.
         for _ in 0..100 {
             let file = open_lock_file(path)?;
             if !flock(&file, false)? {
@@ -639,7 +569,6 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     opts.open(path)
 }
 
-/// `flock(LOCK_EX)`, blocking or not. `Ok(false)`: held by someone else.
 fn flock(f: &fs::File, block: bool) -> io::Result<bool> {
     #[cfg(unix)]
     {
@@ -665,7 +594,6 @@ fn flock(f: &fs::File, block: bool) -> io::Result<bool> {
     }
 }
 
-/// Is the open file `f` still the one at `path`?
 fn same_file(f: &fs::File, path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -682,10 +610,7 @@ fn same_file(f: &fs::File, path: &Path) -> bool {
     }
 }
 
-/// Remove `path` and everything below it, never following a symlink (a
-/// symlink at `path` itself is unlinked). Directories the user cannot
-/// write (a Go module cache makes its directories read-only) are made
-/// writable first. Missing is not an error.
+/// Remove `path` and everything below it, never following a symlink (a symlink at `path` itself is unlinked). Directories the user cannot write (a Go module cache makes its directories read-only) are made writable first. Missing is not an error.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -729,9 +654,7 @@ fn make_writable(dir: &Path) {
 #[cfg(not(unix))]
 fn make_writable(_dir: &Path) {}
 
-/// Create `dir` (and missing parents) as directories only the user can
-/// enter, and make sure `dir` is a real directory owned by the user with
-/// mode `0700`: never a symlink to somewhere else.
+/// Create `dir` (and missing parents) as directories only the user can enter, and make sure `dir` is a real directory owned by the user with mode `0700`: never a symlink to somewhere else.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -765,8 +688,6 @@ mod tests {
 
     #[test]
     fn clones_share_content_or_report_unsupported() {
-        // Under the target directory, i.e. the filesystem the repository
-        // would be on (not a tmpfs /tmp).
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         fs::create_dir_all(&base).unwrap();
         let dir = tempfile::tempdir_in(&base).unwrap();
@@ -779,10 +700,8 @@ mod tests {
         let b = dir.path().join("b");
         assert!(clone_file(&fs::File::open(&a).unwrap(), &b).unwrap());
         assert_eq!(fs::read(&b).unwrap(), b"hello clone");
-        // Copy-on-write: changing one leaves the other alone.
         fs::write(&b, b"changed").unwrap();
         assert_eq!(fs::read(&a).unwrap(), b"hello clone");
-        // The destination must not exist.
         assert!(clone_file(&fs::File::open(&a).unwrap(), &b).is_err());
     }
 
@@ -807,8 +726,6 @@ mod tests {
         drop(held);
         let again = SandboxLock::try_acquire(&p).unwrap();
         assert!(again.is_some());
-        // The holder removes the lock file: a waiter must not believe it
-        // holds a lock on the removed file.
         let (tx, rx) = std::sync::mpsc::channel();
         let p2 = p.clone();
         let t = std::thread::spawn(move || {

@@ -1,25 +1,4 @@
 //! Directory listings fetched ahead of a snapshot's walk, on other threads.
-//!
-//! A snapshot lists every directory of the working copy and stats every
-//! file in it ([`DirListing::stats`]); on a disk that is about a
-//! microsecond a file, most of a large working copy's snapshot. The walk
-//! (`builder::Builder::build_dir`) is depth first and does everything else
-//! in order on one thread; [`Prefetch`]'s workers list the directories
-//! breadth first meanwhile, classify their files against the policy
-//! (a pure function of the policy and the path), and load each one's tree
-//! from the parent snapshot (the object store's cache keeps it for the
-//! walk).
-//!
-//! **Nothing the walk decides changes.** It takes a directory's listing
-//! from here when a worker has made it, waits for it while a worker is
-//! making it, and otherwise lists the directory itself, as before. A
-//! listing is one observation of the directory, made after the stat
-//! cache's clock reading (the workers start after the cache run begins),
-//! and before any file in it is read: what the walk would have seen had
-//! it listed the directory a moment earlier. Workers do not descend where
-//! the walk does not (ignored directories, nested repositories, reserved
-//! names, beyond the depth limit); a listing the walk never asks for is
-//! only wasted work, one it asks for and no worker made it makes itself.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -27,6 +6,7 @@ use std::{
 };
 
 use crate::{
+    checkout::Materialised,
     error::Result,
     id::ObjectId,
     object::{is_reserved_name, EntryKind, Tree},
@@ -37,11 +17,9 @@ use crate::{
     vpath::VPath,
 };
 
-/// Files (as the stat cache counted them last time) per worker; a small
-/// working copy is not worth a thread.
+/// Files (as the stat cache counted them last time) per worker; a small working copy is not worth a thread.
 pub(crate) const FILES_PER_WORKER: usize = 250;
-/// At most this many workers (as checkout's staging threads: a few
-/// directories at a time keep the disk busy; more only contend).
+/// At most this many workers (as checkout's staging threads: a few directories at a time keep the disk busy; more only contend).
 pub(crate) const MAX_WORKERS: usize = 7;
 
 /// How many workers to start for a working copy of about `files` files.
@@ -49,8 +27,7 @@ pub(crate) fn workers_for(files: usize) -> usize {
     (files / FILES_PER_WORKER).min(MAX_WORKERS)
 }
 
-/// A directory's listing and, when a worker made it, the classification of
-/// each of its files and symlinks (`None` for directories), by entry.
+/// A directory's listing and, when a worker made it, the classification of each of its files and symlinks (`None` for directories), by entry.
 pub(crate) type Listed = (DirListing, Vec<Option<Classification>>);
 
 enum Slot {
@@ -74,8 +51,7 @@ impl Drop for Stopper<'_, '_> {
 
 #[derive(Default)]
 struct State {
-    /// Directories to list, with their tree in the parent snapshot (if
-    /// any) and their depth.
+    /// Directories to list, with their tree in the parent snapshot (if any) and their depth.
     queue: VecDeque<(VPath, Option<ObjectId>, usize)>,
     slots: HashMap<VPath, Slot>,
     /// The walk is over: workers stop.
@@ -86,13 +62,25 @@ pub(crate) struct Prefetch<'a> {
     fs: &'a dyn StorageBackend,
     store: &'a ObjectStore,
     policy: &'a Policy,
+    use_hints: bool,
+    unfetched_hints: bool,
+    materialised: Option<&'a Materialised>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl<'a> Prefetch<'a> {
     /// Start from the root, whose tree in the parent snapshot is `root`.
-    pub(crate) fn new(fs: &'a dyn StorageBackend, store: &'a ObjectStore, policy: &'a Policy, root: Option<ObjectId>) -> Prefetch<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        fs: &'a dyn StorageBackend,
+        store: &'a ObjectStore,
+        policy: &'a Policy,
+        root: Option<ObjectId>,
+        use_hints: bool,
+        unfetched_hints: bool,
+        materialised: Option<&'a Materialised>,
+    ) -> Prefetch<'a> {
         let mut state = State::default();
         state.queue.push_back((VPath::root(), root, 0));
         state.slots.insert(VPath::root(), Slot::Queued);
@@ -100,6 +88,9 @@ impl<'a> Prefetch<'a> {
             fs,
             store,
             policy,
+            use_hints,
+            unfetched_hints,
+            materialised,
             state: Mutex::new(state),
             changed: Condvar::new(),
         }
@@ -126,24 +117,28 @@ impl<'a> Prefetch<'a> {
             st.slots.insert(dir.clone(), Slot::Listing);
             drop(st);
             let listing = self.fs.list_dir_full(&dir);
-            // Loaded for the walk (the store caches it); a failure here is
-            // the walk's to report when it loads it.
-            let tree = tree.and_then(|id| self.store.tree(&id).ok());
+            let tree = tree.and_then(|id| self.store.without_fetching(|| self.store.tree(&id).ok()));
             if let Ok(l) = &listing {
                 let mut st = self.lock();
                 self.queue_children(&mut st, &dir, l, tree.as_deref(), depth);
                 self.changed.notify_all();
             }
+            let folding = self.fs.name_folding();
             let listed = listing.map(|l| {
-                let classes = l
-                    .entries
-                    .iter()
-                    .map(|e| match e.kind {
-                        NodeKind::File => Some(self.policy.classify(&dir.join(&e.name), false)),
-                        NodeKind::Symlink => Some(self.policy.classify_link(&dir.join(&e.name))),
-                        NodeKind::Dir => None,
-                    })
-                    .collect();
+                // `Builder::open_dir` discards prefetched `classes` when `folding.folds()` (since `canonical_names`
+                // can rename/re-sort entries), so skip computing them on folding filesystems.
+                let classes = if folding.folds() {
+                    Vec::new()
+                } else {
+                    l.entries
+                        .iter()
+                        .map(|e| match e.kind {
+                            NodeKind::File => Some(self.policy.classify(&dir.join(&e.name), false)),
+                            NodeKind::Symlink => Some(self.policy.classify_link(&dir.join(&e.name))),
+                            NodeKind::Dir => None,
+                        })
+                        .collect()
+                };
                 (l, classes)
             });
             st = self.lock();
@@ -152,8 +147,7 @@ impl<'a> Prefetch<'a> {
         }
     }
 
-    /// The listing of `dir` (whose tree in the parent snapshot is `tree`),
-    /// from a worker or made now.
+    /// The listing of `dir` (whose tree in the parent snapshot is `tree`), from a worker or made now.
     pub(crate) fn list(&self, dir: &VPath, tree: Option<&Tree>) -> Result<Listed> {
         let depth = match dir.is_root() {
             true => 0,
@@ -167,8 +161,6 @@ impl<'a> Prefetch<'a> {
                     st.slots.insert(dir.clone(), Slot::Listing);
                     st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
-                // Not reached by the workers yet: listed here, as without
-                // them; its subdirectories are theirs.
                 _ => {
                     drop(st);
                     let listing = self.fs.list_dir_full(dir);
@@ -183,8 +175,7 @@ impl<'a> Prefetch<'a> {
         }
     }
 
-    /// The walk is over (or failed): the workers stop after what they are
-    /// listing.
+    /// The walk is over (or failed): the workers stop after what they are listing.
     pub(crate) fn finish(&self) {
         self.lock().done = true;
         self.changed.notify_all();
@@ -195,10 +186,7 @@ impl<'a> Prefetch<'a> {
         Stopper(self)
     }
 
-    /// Queue the subdirectories of `dir` the walk will descend into.
     fn queue_children(&self, st: &mut State, dir: &VPath, listing: &DirListing, tree: Option<&Tree>, depth: usize) {
-        // A nested repository is left out as a whole; the depth limit is
-        // reported, not walked.
         if (!dir.is_root() && holds_repository(listing)) || depth + 1 >= MAX_TREE_DEPTH {
             return;
         }
@@ -208,6 +196,14 @@ impl<'a> Prefetch<'a> {
                 continue;
             }
             let sub = tree.and_then(|t| t.get(&e.name)).filter(|t| t.kind == EntryKind::Dir).map(|t| t.id);
+            if self.materialised.is_some_and(|m| m.left_out(&path) || (sub.is_none() && m.lost(&path))) {
+                continue;
+            }
+            if (self.use_hints || self.unfetched_hints)
+                && sub.is_some_and(|id| self.fs.known_id(&path) == Some(id) && (self.use_hints || !self.store.has(&id)))
+            {
+                continue;
+            }
             st.slots.insert(path.clone(), Slot::Queued);
             st.queue.push_back((path, sub, depth + 1));
         }

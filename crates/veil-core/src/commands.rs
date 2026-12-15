@@ -8,15 +8,15 @@ use crate::{
     id::{ChangeId, ObjectId},
     keychain::{ReleaseState, TakeBack},
     now_millis,
-    object::{Snapshot, Text, TreeEntry},
+    object::{Snapshot, Text},
     oplog::Tag,
-    policy::{Policy, POLICY_FILE},
+    policy::POLICY_FILE,
     repo::Repo,
     selection::{self, Selection, Unit},
     store::ObjectStore,
     tag_object::{Atag, AtagVerification},
     transaction::{dedup_parents, Transaction},
-    tree::{lookup, TreeView},
+    tree::lookup,
     vpath::VPath,
 };
 
@@ -50,8 +50,7 @@ pub struct TagCheck {
     pub id: ObjectId,
     pub atag: Atag,
     pub verification: AtagVerification,
-    /// The ring's name for the signer, when the signing key is a known
-    /// member's (or this identity's).
+    /// The ring's name for the signer, when the signing key is a known member's (or this identity's).
     pub signer: Option<String>,
     /// A valid Veil signature by a known key.
     pub verified: bool,
@@ -62,12 +61,10 @@ pub struct TagCheck {
 /// Description prefix of the operation that releases an embargo.
 pub const RELEASE_OP_PREFIX: &str = "release embargo ";
 
-/// Where a staged release stands by the op log
-/// ([`Repo::staged_release_standing`]).
+/// Where a staged release stands by the op log ([`Repo::staged_release_standing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
-    /// Its operation is in the heads' history, not taken back: a push
-    /// publishes it.
+    /// Its operation is in the heads' history, not taken back: a push publishes it.
     InForce,
     /// An undo or op restore in force took it back: a push does not.
     TakenBack,
@@ -94,10 +91,7 @@ pub struct MergeResult {
     pub renames: Vec<crate::merge::FollowedRename>,
 }
 
-/// [`Repo::commit`] inside transaction `tx`. With `recorded`, the working
-/// copy's content is that (the automatic snapshot of `vl commit`, recorded
-/// in the same transaction as the commit: one operation, so `vl undo`
-/// takes back both); without, the working copy as it is.
+/// [`Repo::commit`] inside transaction `tx`. With `recorded`, the working copy's content is that (the automatic snapshot of `vl commit`, recorded in the same transaction as the commit: one operation, so `vl undo` takes back both); without, the working copy as it is.
 pub(crate) fn commit_in(tx: &mut Transaction, ws: &str, message: &str, advance: bool, recorded: Option<Snapshot>) -> Result<CommitResult> {
     let wc_id = tx.view.workspace(ws)?.wc;
     let s = tx.repo().snapshot(&wc_id)?;
@@ -152,30 +146,14 @@ pub enum TagKept {
     Release,
 }
 
-/// Which tags a commit moves (see [`Repo::commit`]): `None` if `tag` may
-/// advance, else why it stays.
 fn tag_kept(tag: &Tag, advance: bool) -> Option<TagKept> {
     if tag.annotation.is_some() {
-        // A release tag is immutable: commits never move it.
         return Some(TagKept::Release);
     }
     (!advance).then_some(TagKept::NoAdvance)
 }
 
-/// `tree` with its root entry `name` replaced by `entry` (or removed).
-fn with_root_entry(store: &ObjectStore, tree: &ObjectId, name: &str, entry: Option<TreeEntry>) -> Result<ObjectId> {
-    let mut t = (*store.tree(tree)?).clone();
-    match entry {
-        Some(e) => t.insert(e),
-        None => {
-            t.remove(name);
-        }
-    }
-    store.put_tree(&t)
-}
-
-/// A change taken apart for [`Repo::split`] and [`Repo::squash_into`]
-/// ([`Repo::change_parts`]).
+/// A change taken apart for [`Repo::split`] and [`Repo::squash_into`] ([`Repo::change_parts`]).
 #[derive(Clone, Debug)]
 pub struct ChangeParts {
     pub id: ObjectId,
@@ -183,13 +161,11 @@ pub struct ChangeParts {
     pub base: ObjectId,
     pub tree: ObjectId,
     pub units: Vec<Unit>,
-    /// Folders whose tree the server refuses: kept where they are, never
-    /// units (BUG-1529).
+    /// Folders whose tree the server refuses: kept where they are, never units (BUG-1529).
     pub hidden: Vec<VPath>,
 }
 
-/// What [`Repo::split`] made.
-/// What [`Repo::drop_attempt`] wrote.
+/// What [`Repo::split`] made. What [`Repo::drop_attempt`] wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DroppedAttempt {
     /// The abandoned snapshot that records the attempt.
@@ -211,20 +187,13 @@ pub struct SplitResult {
 pub struct SquashResult {
     /// The destination, with the moved part.
     pub destination: ObjectId,
-    /// The source with what stayed; `None` when everything moved (it was
-    /// abandoned).
+    /// The source with what stayed; `None` when everything moved (it was abandoned).
     pub source: Option<ObjectId>,
     /// Everything moved.
     pub emptied: bool,
 }
 
-/// Refuse to rewrite from a stale reading: every one of `ids` must still be
-/// in the history, and `parts` must still describe `s` (an interactive
-/// choice can take minutes, and `vl watch` or another command may have
-/// rewritten the change meanwhile).
 fn check_current(repo: &Repo, ids: &[ObjectId], parts: &ChangeParts, s: &Snapshot) -> Result<()> {
-    // Exactly: in a thin clone the change may be one beyond what it holds
-    // until this command (BUG-1290).
     let visible = repo.exact().visible_among(&ids.iter().copied().collect())?;
     for i in ids {
         if !visible.contains(i) {
@@ -240,8 +209,6 @@ fn check_current(repo: &Repo, ids: &[ObjectId], parts: &ChangeParts, s: &Snapsho
     Ok(())
 }
 
-/// The conflicts `s` records whose entry `tree` holds exactly as `s` does
-/// (moved there whole, or untouched).
 fn moved_conflicts(store: &ObjectStore, s: &Snapshot, tree: &ObjectId) -> Vec<String> {
     s.conflicts
         .iter()
@@ -271,13 +238,8 @@ pub fn validate_tag_name(name: &str) -> Result<()> {
 }
 
 impl Repo {
-    /// The unreleased embargo that snapshot `id` carries, if any: one of its
-    /// ancestors (itself included) is an embargoed merge whose embargo has
-    /// not been released. An embargo this
-    /// repository has no record of counts as unreleased.
+    /// The unreleased embargo that snapshot `id` carries, if any: one of its ancestors (itself included) is an embargoed merge whose embargo has not been released. An embargo this repository has no record of counts as unreleased.
     pub fn carried_embargo(&self, id: &ObjectId) -> Result<Option<String>> {
-        // Embargoed snapshots come from the history index: with none in
-        // the history, nothing is walked.
         let mut carried: Vec<ObjectId> = self.exact().embargoed_among([*id])?.into_iter().collect();
         carried.sort();
         for a in carried {
@@ -306,7 +268,6 @@ impl Repo {
         let mut tx = self.transaction("describe")?;
         let s = tx.repo().snapshot(&id)?;
         let mut ns = (*s).clone();
-        // The same message: nothing to do (BUG-246).
         if s.description.as_str() == message {
             return Ok(id);
         }
@@ -318,16 +279,7 @@ impl Repo {
         Ok(new)
     }
 
-    /// Record change `id`'s content as an abandoned attempt with `reason`,
-    /// and start the change again from its parents (`vl attempt drop`,
-    /// `docs/design/server/phase-2-thin-clients.md` §5.6).
-    ///
-    /// The attempt is a copy of the version `id` with `abandoned` set
-    /// (signed by this identity, its attribution kept); the change's new
-    /// version has its parents' content, names the attempt as its
-    /// predecessor and lists it, after the attempts it had, in `attempts`.
-    /// Descendants are rebased onto the new version. At most
-    /// [`crate::object::MAX_ATTEMPTS`] attempts per change.
+    /// Record change `id`'s content as an abandoned attempt with `reason`, and start the change again from its parents (`vl attempt drop`, `docs/design/server/phase-2-thin-clients.md` §5.6).
     pub fn drop_attempt(&mut self, id: ObjectId, reason: &str) -> Result<DroppedAttempt> {
         if id == self.root_id {
             return Err(VeilError::repo("the root snapshot has no attempts"));
@@ -366,24 +318,13 @@ impl Repo {
         Ok(DroppedAttempt { attempt: attempt_id, change: new })
     }
 
-    /// Describe the working copy and start a fresh change on top of it,
-    /// moving tags as [`Repo::commit`] does with `advance`. Returns
-    /// `(committed, new working copy)`.
+    /// Describe the working copy and start a fresh change on top of it, moving tags as [`Repo::commit`] does with `advance`. Returns `(committed, new working copy)`.
     pub fn commit_working_copy(&mut self, ws: &str, message: &str) -> Result<(ObjectId, ObjectId)> {
         let r = self.commit(ws, message, true)?;
         Ok((r.committed, r.wc))
     }
 
-    /// Describe the working copy of `ws` and start a fresh change on top of
-    /// it.
-    ///
-    /// **Tags.** A tag pointing at the working copy's (first) parent moves
-    /// to the commit, so committing on `main` moves `main`, except:
-    ///
-    /// * a release tag (annotated) never moves;
-    /// * with `advance == false` (`vl commit --no-advance`), no tag moves.
-    ///
-    /// Tags that stayed are reported in [`CommitResult::kept`].
+    /// Describe the working copy of `ws` and start a fresh change on top of it.
     pub fn commit(&mut self, ws: &str, message: &str, advance: bool) -> Result<CommitResult> {
         let mut tx = self.transaction("commit")?;
         let r = commit_in(&mut tx, ws, message, advance, None)?;
@@ -410,16 +351,11 @@ impl Repo {
     }
 
     /// Move `source` (and, automatically, its descendants) onto `dest`.
-    ///
-    /// Rebasing onto the parents `source` already has changes nothing
-    /// (BUG-246).
     pub fn rebase(&mut self, source: ObjectId, dest: Vec<ObjectId>) -> Result<ObjectId> {
         Ok(self.rebase_reporting(source, dest)?.0)
     }
 
-    /// [`Repo::rebase`], also returning the renames moving `source` followed
-    /// (a file the destination renamed gets the change's edit at its new
-    /// name).
+    /// [`Repo::rebase`], also returning the renames moving `source` followed (a file the destination renamed gets the change's edit at its new name).
     pub fn rebase_reporting(&mut self, source: ObjectId, dest: Vec<ObjectId>) -> Result<(ObjectId, Vec<crate::merge::FollowedRename>)> {
         let dest = dedup_parents(dest);
         if dest.is_empty() {
@@ -455,11 +391,7 @@ impl Repo {
         Ok(self.squash_into(id, None, None)?.destination)
     }
 
-    /// A change taken apart for [`Repo::split`] and [`Repo::squash_into`]:
-    /// its base (the merge of its parents), its tree and its
-    /// [`selection::Unit`]s. With `by_hunk`, every unit is classified
-    /// (`selection::classify`, which reads the files), so its hunks can be
-    /// chosen; without, units are taken whole and no content is read.
+    /// A change taken apart for [`Repo::split`] and [`Repo::squash_into`]: its base (the merge of its parents), its tree and its [`selection::Unit`]s. With `by_hunk`, every unit is classified (`selection::classify`, which reads the files), so its hunks can be chosen; without, units are taken whole and no content is read.
     pub fn change_parts(&self, id: &ObjectId, by_hunk: bool) -> Result<ChangeParts> {
         if *id == self.root_id {
             return Err(VeilError::repo("the root snapshot has no changes"));
@@ -468,8 +400,6 @@ impl Repo {
         let base = self.parents_tree(&s.parents)?.tree;
         let (mut units, hidden) = selection::units(&self.store, &base, &s.tree)?;
         if by_hunk {
-            // In a thin clone, each side asked for at its own path
-            // (BUG-1506).
             crate::tree::prefetch_changes(&self.store, Some(&base), Some(&s.tree), units.iter().flat_map(|u| &u.changes))?;
             for u in &mut units {
                 selection::classify(&self.store, u, &s.conflicts)?;
@@ -478,19 +408,7 @@ impl Repo {
         Ok(ChangeParts { id: *id, base, tree: s.tree, units, hidden })
     }
 
-    /// `vl split`: split change `parts.id` in two. The **first** change, on
-    /// the original's parents, holds what `sel` chooses and gets a new
-    /// change id and `message` (empty by default). The **second**, its
-    /// child, holds the rest and stays the original change: the same
-    /// change id, description, cloak, and the same tree, so its descendants,
-    /// tags and working copies follow it with nothing to rebase. Nothing's
-    /// audience changes (see [`selection`]); a renamed secret taken apart
-    /// from the deletion of its old name is recorded as the ordinary file
-    /// it then is (`Transaction::reconcile_sealing`, BUG-1911).
-    ///
-    /// Refused when either change would be empty (nothing chosen, or
-    /// everything), for an embargoed merge, and when the change moved since
-    /// `parts` was read.
+    /// `vl split`: split change `parts.id` in two. The **first** change, on the original's parents, holds what `sel` chooses and gets a new change id and `message` (empty by default). The **second**, its child, holds the rest and stays the original change: the same change id, description, cloak, and the same tree, so its descendants, tags and working copies follow it with nothing to rebase. Nothing's audience changes (see [`selection`]); a renamed secret taken apart from the deletion of its old name is recorded as the ordinary file it then is (`Transaction::reconcile_sealing`, BUG-1911).
     pub fn split(&mut self, parts: &ChangeParts, sel: &Selection, message: Option<&str>) -> Result<SplitResult> {
         let id = parts.id;
         let mut tx = self.transaction("split")?;
@@ -536,28 +454,7 @@ impl Repo {
         Ok(SplitResult { first: first_id, second: second_id })
     }
 
-    /// `vl squash`: move what `part` chooses of change `id` (all of it for
-    /// `None`) into `into`, by default its single parent. The source keeps
-    /// its change id, description and recorded attempts and holds the rest;
-    /// when nothing is left it is abandoned and its description and attempts
-    /// are joined to the destination's.
-    ///
-    /// * into its **parent**: the parent gets the chosen part; the source's
-    ///   own tree is unchanged (it already held everything);
-    /// * into an **ancestor**: the chosen part is merged into it, the
-    ///   changes in between are rebased onto it, and the source keeps its
-    ///   tree;
-    /// * into a **descendant**: the source keeps the rest, the changes in
-    ///   between are rebased without the chosen part, and the destination
-    ///   keeps its tree;
-    /// * into an **unrelated** change: the source keeps the rest and the
-    ///   chosen part is merged into the destination.
-    ///
-    /// Descendants are rebased. One transaction: `vl undo` restores
-    /// everything. Each snapshot written is its half exactly, but for a
-    /// renamed secret the selection took apart from the deletion of its old
-    /// name: an ordinary file there (`Transaction::reconcile_sealing`,
-    /// BUG-1911).
+    /// `vl squash`: move what `part` chooses of change `id` (all of it for `None`) into `into`, by default its single parent. The source keeps its change id, description and recorded attempts and holds the rest; when nothing is left it is abandoned and its description and attempts are joined to the destination's.
     pub fn squash_into(&mut self, id: ObjectId, into: Option<ObjectId>, part: Option<(&ChangeParts, &Selection)>) -> Result<SquashResult> {
         let mut tx = self.transaction("squash")?;
         let s = tx.repo().snapshot(&id)?;
@@ -577,8 +474,6 @@ impl Repo {
         if dest == id {
             return Err(VeilError::repo("cannot squash a change into itself"));
         }
-        // Never fold an embargoed fix (or work built on it) into a change
-        // outside its embargo (BUG-681).
         crate::confinement::Confinement::new(tx.repo())?.check_copy(tx.repo(), "cannot squash", &[id], &[dest])?;
         let store = tx.repo().store.clone();
         let into_parent = s.parents == [dest];
@@ -615,16 +510,11 @@ impl Repo {
                 )));
             }
         }
-        // The destination as it ends up: `tree`, conflicts, and (if the
-        // source is emptied) the joined description and attempts.
         let finish_dest = |tx: &Transaction, cur: ObjectId, tree: ObjectId, extra: Vec<String>| -> Result<Snapshot> {
             let now = tx.repo().snapshot(&cur)?;
             let mut nd = (*now).clone();
             nd.tree = tree;
             nd.predecessors = vec![cur, id];
-            // A path stays conflicted only if the result still has the
-            // conflict: the destination's conflicted files the squash left
-            // untouched, and the source's own that moved.
             let mut conflicts = BTreeSet::new();
             for c in &now.conflicts {
                 let Ok(path) = VPath::new(c) else { continue };
@@ -660,7 +550,6 @@ impl Repo {
             }
             Ok(nd)
         };
-        // The source as it ends up, with `tree`; abandoned if emptied.
         let finish_source = |tx: &mut Transaction, cur: ObjectId, parents: Option<Vec<ObjectId>>, tree: ObjectId| -> Result<Option<ObjectId>> {
             if all {
                 tx.abandon(cur)?;
@@ -712,9 +601,7 @@ impl Repo {
         Ok(SquashResult { destination, source, emptied: all })
     }
 
-    /// Merge `others` into `into`, producing a described merge snapshot; the
-    /// workspace continues on a fresh change on top of it. Tags pointing at
-    /// `into` advance to the merge.
+    /// Merge `others` into `into`, producing a described merge snapshot; the workspace continues on a fresh change on top of it. Tags pointing at `into` advance to the merge.
     pub fn merge(
         &mut self,
         ws: &str,
@@ -723,8 +610,6 @@ impl Repo {
         message: &str,
         embargo: Option<EmbargoSpec>,
     ) -> Result<MergeResult> {
-        // Each parent once (BUG-240): merging the destination into itself
-        // merges nothing.
         let others: Vec<ObjectId> = dedup_parents(others).into_iter().filter(|o| *o != into).collect();
         if others.is_empty() {
             return Err(VeilError::repo(format!(
@@ -732,39 +617,33 @@ impl Repo {
                 into.short()
             )));
         }
-        // Embargoes never overlap (Veil 1.0): a new embargoed merge is
-        // refused if the line it merges into, or any line it merges in,
-        // still carries an unreleased embargo.
+        let mut tx = self.transaction("merge")?;
         if embargo.is_some() {
-            for (what, id) in std::iter::once(("the line it merges into", into)).chain(others.iter().map(|o| ("a line it merges in", *o))) {
-                if let Some(e) = self.carried_embargo(&id)? {
-                    return Err(VeilError::Policy(format!(
-                        "cannot merge under a new embargo: {what} ({}) already carries unreleased embargo {e}, and embargoes cannot overlap; release the earlier embargo first (`vl embargo release {e}`), then merge",
-                        id.short()
-                    )));
+            let withheld = crate::remote::embargo_withheld(tx.repo())?;
+            if !withheld.is_empty() {
+                for (what, id) in std::iter::once(("the line it merges into", into)).chain(others.iter().map(|o| ("a line it merges in", *o))) {
+                    if let Some(e) = withheld.of_snapshot(tx.repo(), &id)? {
+                        return Err(VeilError::Policy(format!(
+                            "cannot merge under a new embargo: {what} ({}) is already withheld by unreleased embargo {e}, and embargoes cannot overlap; release the earlier embargo first (`vl embargo release {e}`), then merge",
+                            id.short()
+                        )));
+                    }
                 }
             }
         }
-        let mut tx = self.transaction("merge")?;
         let mut parents = vec![into];
         parents.extend(others.iter().copied());
         let into_snap = tx.repo().snapshot(&into)?;
         let store = tx.repo().store.clone();
         let merged = tx.repo().parents_tree(&parents)?;
-        // An unreadable `.veilpolicy` on either side (a hostile tree's
-        // directory, BUG-121) never blocks the merge: the accepted policy
-        // applies there, with a warning.
         let accepted = crate::policy::load_accepted(&*tx.repo().backend).ok().flatten();
-        let (dest_policy, w1) = Policy::load_or_accepted(&TreeView::new(store.clone(), into_snap.tree), accepted.as_deref())?;
-        let (mut policy, w2) = Policy::load_or_accepted(&TreeView::new(store.clone(), merged.tree), accepted.as_deref())?;
+        let folding = tx.repo().backend.name_folding();
+        let (dest_policy, w1) = crate::policy::load_from_tree_or_accepted(&store, &into_snap.tree, folding, accepted.as_deref())?;
+        let (mut policy, w2) = crate::policy::load_from_tree_or_accepted(&store, &merged.tree, folding, accepted.as_deref())?;
         let mut warnings: Vec<String> = w1.into_iter().chain(w2).collect();
         warnings.dedup();
         let mut tree = merged.tree;
 
-        // A merged `.veilpolicy` that would move an existing secret to
-        // another audience (re-key it, or make it public) is not taken: the
-        // destination's policy is kept and the member is told. Applying it
-        // is a deliberate edit, not a side effect of merging someone's PR.
         let mut rekeys = policy_rekeys(&store, &into_snap.tree, &dest_policy, &policy)?;
         for r in policy_rekeys(&store, &tree, &dest_policy, &policy)? {
             if !rekeys.iter().any(|(p, _, _)| *p == r.0) {
@@ -772,8 +651,7 @@ impl Repo {
             }
         }
         if !rekeys.is_empty() {
-            let dest_entry = store.tree(&into_snap.tree)?.get(POLICY_FILE).cloned();
-            tree = with_root_entry(&store, &tree, POLICY_FILE, dest_entry)?;
+            tree = crate::policy::restore_policy_entries(&store, &tree, &into_snap.tree, folding)?;
             policy = dest_policy.clone();
             let list: Vec<String> = rekeys
                 .iter()
@@ -795,9 +673,12 @@ impl Repo {
             },
             &mut report,
         )?;
-        let conflicts: Vec<String> = merged.conflicts.iter().map(|p| p.to_string()).collect();
-        // The record is only created once the merge is known to be
-        // possible. It is plain: embargoes are permissions, not encryption.
+        let conflicts: Vec<String> = merged
+            .conflicts
+            .iter()
+            .filter(|p| rekeys.is_empty() || !crate::policy::is_policy_path(p, folding))
+            .map(|p| p.to_string())
+            .collect();
         let embargo_id = match &embargo {
             Some(spec) => Some(tx.repo().keys().create_embargo(&spec.scope, spec.until)?),
             None => None,
@@ -820,8 +701,8 @@ impl Repo {
             signature: None, // signed by the transaction
         };
         let m = tx.write_snapshot(&snap)?;
+        let indexed_conflicts = tx.repo().snapshot(&m)?.conflicts.clone();
         for tag in tx.view.tags.values_mut() {
-            // Release tags are immutable: a merge never moves one.
             if tag.target == into && tag.annotation.is_none() {
                 tag.target = m;
             }
@@ -835,7 +716,7 @@ impl Repo {
         tx.commit()?;
         Ok(MergeResult {
             snapshot: m,
-            conflicts,
+            conflicts: indexed_conflicts,
             embargo: embargo_id,
             warnings,
             renames: merged.renames,
@@ -856,29 +737,8 @@ impl Repo {
     }
 
     /// Create or move tag `name` (`vl tag set`).
-    ///
-    /// An annotated tag (`spec.annotate`, repository format 5) is a
-    /// **release tag**: it names a `veil:atag` object holding the message,
-    /// the tagger, the time and (when this repository has an identity) an
-    /// Ed25519 signature over all of it, name and target included. A
-    /// release tag is immutable: setting it again is refused unless
-    /// `spec.force`, which writes a new atag (moving it anywhere, like `git
-    /// tag -f`). The annotation is never dropped silently: forcing without
-    /// a message keeps the old one, and turning a release tag back into a
-    /// plain tag takes `vl tag delete` first. Commits and merges never
-    /// advance a release tag.
     pub fn set_tag_with(&mut self, name: &str, target: ObjectId, spec: &TagSpec) -> Result<SetTagOutcome> {
         validate_tag_name(name)?;
-        // A tag on anything but a snapshot (a blob, a tree) would break
-        // every graph query that walks the view.
-        match self.snapshot(&target) {
-            Ok(_) => {}
-            Err(VeilError::Corrupt(..)) | Err(VeilError::Json(_)) => {
-                return Err(VeilError::repo(format!("{} is not a snapshot", target.short())))
-            }
-            Err(e) => return Err(e),
-        }
-        let existing = self.view.tags.get(name).cloned();
         if spec.annotate.is_some() && self.format() < crate::object::GIT_PARITY_REPO_FORMAT {
             return Err(VeilError::Unsupported(format!(
                 "annotated tags need repository format {}; this one is at format {}: upgrade it with `vl upgrade`",
@@ -886,6 +746,16 @@ impl Repo {
                 self.format()
             )));
         }
+        let mut tx = self.transaction(format!("set tag {name}"))?;
+        tx.repository_wide();
+        match tx.repo().snapshot(&target) {
+            Ok(_) => {}
+            Err(VeilError::Corrupt(..)) | Err(VeilError::Json(_)) => {
+                return Err(VeilError::repo(format!("{} is not a snapshot", target.short())))
+            }
+            Err(e) => return Err(e),
+        }
+        let existing = tx.view.tags.get(name).cloned();
         let mut old_annotation = None;
         if let Some(t) = &existing {
             match t.annotation {
@@ -912,17 +782,15 @@ impl Repo {
                 }
                 None => {}
             }
-            if !spec.allow_backwards && !spec.force && !self.is_ancestor(&t.target, &target)? {
+            if !spec.allow_backwards && !spec.force && !tx.repo().is_ancestor(&t.target, &target)? {
                 return Err(VeilError::repo(format!(
                     "moving tag '{name}' would go backwards or sideways (use --allow-backwards)"
                 )));
             }
         }
-        // The annotation: a new message, or (forcing a release tag without
-        // one) the old message, never dropped.
         let message = match (&spec.annotate, old_annotation) {
             (Some(m), _) => Some(m.clone()),
-            (None, Some(a)) => Some(self.store().atag(&a)?.message.as_str().to_string()),
+            (None, Some(a)) => Some(tx.repo().store().atag(&a)?.message.as_str().to_string()),
             (None, None) => None,
         };
         let mut signed = false;
@@ -930,17 +798,15 @@ impl Repo {
             None => None,
             Some(m) => {
                 let text = Text::Plain(m);
-                let tagger: String = self.user.chars().filter(|c| !c.is_control()).take(crate::tag_object::MAX_TAGGER).collect();
+                let tagger: String = tx.repo().user.chars().filter(|c| !c.is_control()).take(crate::tag_object::MAX_TAGGER).collect();
                 let mut a = Atag::annotated(name, target, text, &tagger, now_millis());
-                if let Some(id) = self.identity() {
+                if let Some(id) = tx.repo().identity() {
                     a.sign(id);
                     signed = true;
                 }
-                Some(self.store().put_atag(&a)?)
+                Some(tx.repo().store().put_atag(&a)?)
             }
         };
-        let mut tx = self.transaction(format!("set tag {name}"))?;
-        tx.repository_wide();
         tx.view.tags.insert(
             name.to_string(),
             Tag { target, annotation },
@@ -954,10 +820,7 @@ impl Repo {
         })
     }
 
-    /// The annotation of tag `name` and what its signature proves, or
-    /// `None` for a plain tag (`vl tag verify`, `vl tag list`). `verified`
-    /// is true only for a valid Veil signature by a key some ring of this
-    /// repository registers for the member it names.
+    /// The annotation of tag `name` and what its signature proves, or `None` for a plain tag (`vl tag verify`, `vl tag list`). `verified` is true only for a valid Veil signature by a key some ring of this repository registers for the member it names.
     pub fn tag_annotation(&self, name: &str) -> Result<Option<TagCheck>> {
         let t = self
             .view
@@ -1004,7 +867,6 @@ impl Repo {
             .tags
             .remove(name)
             .ok_or_else(|| VeilError::NotFound(format!("tag '{name}'")))?;
-        // So that the next pull does not bring it back (BUG-280).
         crate::remote::record_tag_deletion(&**tx.repo().backend(), name, old.target)?;
         tx.commit()?;
         Ok(())
@@ -1025,9 +887,6 @@ impl Repo {
         if self.keys().release_state(id) != ReleaseState::Unreleased {
             return Ok(());
         }
-        // The operation first, then the staged release: stopped in between,
-        // the embargo stays unreleased, and a staged release always has its
-        // operation in the op log, which a push checks (BUG-1487).
         let mut tx = self.transaction(format!("{RELEASE_OP_PREFIX}{id}"))?;
         tx.repository_wide();
         tx.record_always();
@@ -1036,13 +895,7 @@ impl Repo {
         Ok(())
     }
 
-    /// Where each staged release stands by the op log, and the operations
-    /// read to tell: from the heads, newest first, down to the oldest
-    /// staged release's operation (an operation that takes a release back
-    /// descends from it, so it is read before it). In force: its latest
-    /// `release embargo <id>` operation is in the heads' history and no
-    /// undo or op restore in that history took it back (a take-back is
-    /// permanent, even if the undo or restore was itself taken back since).
+    /// Where each staged release stands by the op log, and the operations read to tell: from the heads, newest first, down to the oldest staged release's operation (an operation that takes a release back descends from it, so it is read before it). In force: its latest `release embargo <id>` operation is in the heads' history and no undo or op restore in that history took it back (a take-back is permanent, even if the undo or restore was itself taken back since).
     pub fn staged_release_standing(&self) -> Result<(BTreeMap<String, Standing>, Vec<ObjectId>)> {
         let staged: Vec<String> = self.keys().staged_releases()?.into_iter().map(|(id, _)| id).collect();
         let mut out = BTreeMap::new();
@@ -1068,10 +921,6 @@ impl Repo {
                 break;
             }
         }
-        // A release taken back stays taken back (undo and op restore never
-        // release): an undo or restore that names the release's operation
-        // takes it back for good, even if that undo or restore was itself
-        // taken back since (BUG-1535). A redo only retracts an undo.
         let mut taken: std::collections::HashSet<ObjectId> = crate::repo::retracted_commands(&retractors);
         for r in retractors.values() {
             match r {
@@ -1093,12 +942,7 @@ impl Repo {
         Ok((out, read))
     }
 
-    /// Before a push publishes the staged releases: take back each one the
-    /// op log does not hold in force (BUG-1487: an undo or op restore that
-    /// stopped before taking it back), and say so. One whose operation the
-    /// op log does not hold (an older `vl` staged it without one) is not
-    /// published either; release it again. Never silent, never early.
-    /// Returns a warning per release taken back.
+    /// Before a push publishes the staged releases: take back each one the op log does not hold in force (BUG-1487: an undo or op restore that stopped before taking it back), and say so. One whose operation the op log does not hold (an older `vl` staged it without one) is not published either; release it again. Never silent, never early. Returns a warning per release taken back.
     pub fn take_back_releases_out_of_force(&self) -> Result<Vec<String>> {
         let (standing, _) = self.staged_release_standing()?;
         let mut warnings = Vec::new();
@@ -1115,14 +959,7 @@ impl Repo {
         Ok(warnings)
     }
 
-    /// Undoing the operation `description`, as far as embargo releases go.
-    /// A release lives in the embargo record (or, until pushed, in
-    /// device-local state), not in the view an undo restores. So undoing
-    /// `release embargo <id>` takes back a release that is only staged
-    /// (returns its id, for [`Repo::finish_undo_release`] once the view is
-    /// restored), and is **refused**, before anything changes, when the
-    /// release has been published: nothing can unpublish it. Undoing the undo of a
-    /// release is refused too: undo never releases an embargo.
+    /// Undoing the operation `description`, as far as embargo releases go. A release lives in the embargo record (or, until pushed, in device-local state), not in the view an undo restores. So undoing `release embargo <id>` takes back a release that is only staged (returns its id, for [`Repo::finish_undo_release`] once the view is restored), and is **refused**, before anything changes, when the release has been published: nothing can unpublish it. Undoing the undo of a release is refused too: undo never releases an embargo.
     pub fn check_undo_release(&self, description: &str) -> Result<Option<String>> {
         if let Some(id) = description.strip_prefix("undo: ").and_then(|d| d.strip_prefix(RELEASE_OP_PREFIX)) {
             return Err(VeilError::Policy(format!(
@@ -1196,7 +1033,6 @@ impl Repo {
         let undone = op.description.clone();
         let release = self.check_undo_release(&undone)?;
         let mut tx = self.transaction(format!("undo: {undone}"))?;
-        // From the transaction's base: what it reads is what it replaces.
         let op = tx.repo().ops.get(&tx.repo().op_id)?;
         if op.description != undone {
             return Err(VeilError::repo("another command ran meanwhile; run `vl undo` again"));
@@ -1213,8 +1049,7 @@ impl Repo {
         Ok(id)
     }
 
-    /// Restore the view as of an earlier operation. Releases staged after
-    /// it are taken back; published ones stay ([`Repo::releases_restored`]).
+    /// Restore the view as of an earlier operation. Releases staged after it are taken back; published ones stay ([`Repo::releases_restored`]).
     pub fn restore_operation(&mut self, op: ObjectId) -> Result<ObjectId> {
         let view = self.ops.get(&op)?.view;
         let mut tx = self.transaction(format!("restore to operation {}", op.short()))?;

@@ -1,20 +1,4 @@
-//! Person-to-person secret shares (`docs/HUB.md` §13.17): a member's copy
-//! of one secret file, sealed on their device for another member's
-//! confirmed devices (`veil_core::secret_share`).
-//!
-//! The server holds each share's latest signed version (ciphertext) and,
-//! in plain text for the admins' audit, who shares which path with whom and
-//! when. It cannot open a share, and it is not the authority for who can:
-//! that is the sharing device's choice of confirmed devices, and the
-//! signature every recipient checks against the key rings. What the server
-//! decides is who may **write** a share (a participant who may read the
-//! path, for another participant, of a secret file only) and who is
-//! **served** it (its recipient, while the sharer may still read the path
-//! and the recipient still takes part in the project).
-//!
-//! Every write is one autocommit statement with a compare-and-swap on the
-//! share's version: an update built on an old version, or one that would
-//! bring back a share its sharer ended, is refused (409).
+//! Person-to-person secret shares (`docs/HUB.md` §13.17): a member's copy of one secret file, sealed on their device for another member's confirmed devices (`veil_core::secret_share`).
 
 use std::collections::HashMap;
 
@@ -34,8 +18,7 @@ use crate::{
     HubState,
 };
 
-/// Another person's standing in `project` (admin, groups): who a share is
-/// for, or whether its sharer may still read its path.
+/// Another person's standing in `project` (admin, groups): who a share is for, or whether its sharer may still read its path.
 pub(crate) async fn viewer_of(db: &sqlx::PgPool, project: i64, person: i64) -> Result<Viewer> {
     let admin: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM project_admins WHERE project_id = $1 AND person_id = $2)")
         .bind(project)
@@ -58,7 +41,6 @@ pub(crate) async fn viewer_of(db: &sqlx::PgPool, project: i64, person: i64) -> R
     })
 }
 
-/// Why a share is not served now, if it is not.
 fn paused(project: &Project, sharer: &Viewer, recipient: &Viewer, path: &str, names: (&str, &str)) -> Option<String> {
     if !project.view(sharer).read(path) {
         return Some(format!("{} may no longer read {path}", names.0));
@@ -71,10 +53,7 @@ fn paused(project: &Project, sharer: &Viewer, recipient: &Viewer, path: &str, na
 
 type Row = (String, String, String, i64, i64, i64, Option<i64>, Option<String>, i64, i64);
 
-/// `GET /v1/projects/{p}/shares`: admins, every share of the project (the
-/// audit: never a share's content); others, the shares they make or
-/// receive. A share's record (ciphertext) goes only to its sharer and its
-/// recipient, and only while it is active.
+/// `GET /v1/projects/{p}/shares`: admins, every share of the project (the audit: never a share's content); others, the shares they make or receive. A share's record (ciphertext) goes only to its sharer and its recipient, and only while it is active.
 pub async fn list(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Vec<ShareInfo>>> {
     caller.not_web()?;
     let me = caller.signed_in()?.clone();
@@ -95,7 +74,6 @@ pub async fn list(State(hub): State<HubState>, caller: Caller, Path(p): Path<Str
     let mut viewers: HashMap<i64, Viewer> = HashMap::new();
     let mut out = Vec::new();
     for (path, sharer, recipient, version, created_at, updated_at, unshared_at, body, sid, rid) in rows {
-        // A narrowed session: only the shares of files in its paths (BUG-1537).
         if !viewer.within_narrowing(&path) {
             continue;
         }
@@ -134,7 +112,6 @@ async fn person_id(db: &sqlx::PgPool, name: &str) -> Result<Option<i64>> {
     Ok(sqlx::query_scalar("SELECT id FROM people WHERE name = $1").bind(name).fetch_optional(db).await?)
 }
 
-/// The stored share: (version, unshared_at, body, created_at).
 async fn stored(db: &sqlx::PgPool, project: i64, path: &str, sharer: i64, recipient: i64) -> Result<Option<(i64, Option<i64>, Option<String>, i64)>> {
     Ok(sqlx::query_as(
         "SELECT version, unshared_at, body, created_at FROM secret_shares WHERE project_id = $1 AND path = $2 AND sharer_id = $3 AND recipient_id = $4",
@@ -147,10 +124,7 @@ async fn stored(db: &sqlx::PgPool, project: i64, path: &str, sharer: i64, recipi
     .await?)
 }
 
-/// `POST /v1/projects/{p}/shares`: store a new version of the caller's
-/// share. The record must be signed by the device sending it, be of a
-/// secret file the caller may read, for another participant, and follow the
-/// version stored (`expect`).
+/// `POST /v1/projects/{p}/shares`: store a new version of the caller's share. The record must be signed by the device sending it, be of a secret file the caller may read, for another participant, and follow the version stored (`expect`).
 pub async fn put(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Json(req): Json<SharePut>) -> Result<Json<ShareInfo>> {
     caller.not_web()?;
     let me = caller.person_only()?.clone();
@@ -184,9 +158,6 @@ pub async fn put(State(hub): State<HubState>, caller: Caller, Path(p): Path<Stri
     let now = veil_core::now_millis();
     let version = r.version as i64;
     let rows = if req.expect == 0 {
-        // The limit is reserved in the transaction that inserts (BUG-1061):
-        // the quota row orders this person's new shares in the project, and
-        // an insert that finds the share there gives the reservation back.
         let (pid, sid, path_s, body_s) = (project.id, me.id, path.to_string(), body.clone());
         let created = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
             let (path_s, body_s) = (path_s.clone(), body_s.clone());
@@ -251,8 +222,6 @@ pub async fn put(State(hub): State<HubState>, caller: Caller, Path(p): Path<Stri
         .rows_affected()
     };
     let now_stored = stored(&hub.db, project.id, path, me.id, recipient).await?;
-    // Not written, unless this very record is what is stored (the request
-    // ran again after its write committed).
     if rows != 1 && now_stored.as_ref().and_then(|s| s.2.as_deref()) != Some(body.as_str()) {
         return Err(Error::conflict(match now_stored {
             Some((v, Some(_), _, _)) => format!("you ended this share (version {v}); share it again with `vl secret share`"),
@@ -275,9 +244,7 @@ pub async fn put(State(hub): State<HubState>, caller: Caller, Path(p): Path<Stri
     }))
 }
 
-/// `POST /v1/projects/{p}/shares/remove`: the sharer ends a share. Its row
-/// stays for the audit, without the record; its version moves on, so no
-/// update built before brings it back.
+/// `POST /v1/projects/{p}/shares/remove`: the sharer ends a share. Its row stays for the audit, without the record; its version moves on, so no update built before brings it back.
 pub async fn remove(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Json(req): Json<ShareRemove>) -> Result<Json<ShareInfo>> {
     caller.not_web()?;
     let me = caller.person_only()?.clone();
@@ -299,7 +266,6 @@ pub async fn remove(State(hub): State<HubState>, caller: Caller, Path(p): Path<S
     .await?;
     let (version, created_at) = match row {
         Some(r) => r,
-        // Ended already (also: this request ran again after it committed).
         None => match stored(&hub.db, project.id, &req.path, me.id, recipient).await? {
             Some((v, Some(_), _, c)) => (v, c),
             _ => return Err(gone()),

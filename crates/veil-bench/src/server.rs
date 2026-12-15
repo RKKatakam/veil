@@ -54,9 +54,6 @@ pub struct Server {
 fn stop_child(child: &mut Child) {
     #[cfg(unix)]
     if child.try_wait().ok().flatten().is_none() {
-        // Ask `veil-server` for its clean stop first (BUG-1970, BUG-2630):
-        // in-flight landing/derive store connections close cleanly instead of
-        // slamming MinIO when a 100-project curve ends.
         unsafe {
             libc::kill(child.id() as i32, libc::SIGTERM);
         }
@@ -95,10 +92,6 @@ impl Server {
         if !st.success() {
             bail!("veil-server migrate failed ({st})");
         }
-        // The server binds port 0 itself and prints the address it got: a
-        // port picked here and released could be taken before the server
-        // binds it, and binding one fails outright when the previous
-        // curve's closed connections hold the ephemeral range (BUG-1001).
         let mut cmd = Command::new(bin);
         cmd.args(["--listen", "127.0.0.1:0", "--data"])
             .arg(data)
@@ -107,11 +100,6 @@ impl Server {
         if let (Some(e), Some(b)) = (&a.s3_endpoint, &a.s3_bucket) {
             cmd.args(["--s3-endpoint", e, "--s3-bucket", b]);
         }
-        // Every agent of a run is one device on 127.0.0.1 (`load.rs`): the
-        // per-device and per-address limits (S24, docs/HUB.md §13.25) would
-        // measure themselves, so they are out of the way; the bulkheads and
-        // the request budget stay. An older server (SERVER_BIN) has no such
-        // flags.
         let help = Command::new(bin).arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         if help.contains("--device-rate") {
             let unlimited = "1000000000/1000000000";
@@ -133,7 +121,6 @@ impl Server {
             .context("starting veil-server")?;
         let stdout = child.stdout.take().context("veil-server's stdout")?;
         let (tx, rx) = std::sync::mpsc::channel();
-        // Reads the whole of stdout, so the server never blocks on a full pipe.
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(addr) = line.strip_prefix("veil-server listening on https://") {
@@ -142,7 +129,6 @@ impl Server {
             }
         });
         let mut s = Server { child, authority: String::new(), cert: data.join("self-signed-cert.pem") };
-        // Longer than `S3Store::ensure_bucket`'s 60 s retry window (BUG-2630).
         match rx.recv_timeout(Duration::from_secs(90)) {
             Ok(addr) if s.cert.exists() => s.authority = addr,
             _ => {
@@ -274,7 +260,6 @@ pub fn stats_layout(data: &Path) -> Option<String> {
     None
 }
 
-/// A `/proc/PID/status` field in KiB.
 fn status_kib(pid: u32, field: &str) -> Option<u64> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     s.lines().find(|l| l.starts_with(field))?.split_whitespace().nth(1)?.parse().ok()

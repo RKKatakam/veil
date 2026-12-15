@@ -1,8 +1,4 @@
-//! The single-process cases: every measured command is a release `vl`
-//! process; times are the median of `runs` repetitions; peak RSS is the
-//! largest `ru_maxrss` seen. Selected cases are run once more under strace
-//! (before `gc`, while objects are loose) to count snapshot decodes and lock
-//! waits and holds (see `trace.rs`).
+//! The single-process cases: every measured command is a release `vl` process; times are the median of `runs` repetitions; peak RSS is the largest `ru_maxrss` seen. Selected cases are run once more under strace (before `gc`, while objects are loose) to count snapshot decodes and lock waits and holds (see `trace.rs`).
 
 use std::{
     collections::HashSet,
@@ -42,8 +38,7 @@ pub struct Bench {
     pub opts: Options,
     pub edit_seq: usize,
     pub log: Box<dyn FnMut(&str)>,
-    /// The server under test, when there is one: its peak RSS is recorded
-    /// with every case (each run's window starts after `prep`).
+    /// The server under test, when there is one: its peak RSS is recorded with every case (each run's window starts after `prep`).
     pub server_pid: Option<u32>,
 }
 
@@ -146,7 +141,6 @@ impl Bench {
         let mut rss = 0u64;
         let mut server_rss: Option<u64> = None;
         let mut server_before: Option<u64> = None;
-        // The server's bytes read and written during the last run.
         let mut server_io: Option<(u64, u64)> = None;
         let mut last = Outcome::default();
         for i in 0..runs {
@@ -184,8 +178,6 @@ impl Bench {
                 let s = trace::summarise_files(t, &self.snapshots, &c.cwd);
                 traced = trace_json(&s, self.total_snapshots());
                 traced["traced_secs"] = json!(o.secs);
-                // Packed objects are read without an open each: the counts
-                // only mean something while the snapshots are loose.
                 traced["store_packed"] = json!(snapshots_packed(&c.cwd, &self.snapshots));
             }
         }
@@ -235,7 +227,6 @@ impl Bench {
         Ok(v)
     }
 
-    /// Text files of the working copy to edit (from the manifest's sample).
     fn edit_targets(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(a) = self.manifest["sample_paths"].as_array() {
@@ -278,8 +269,7 @@ impl Bench {
     }
 }
 
-/// The pre-flight rule (threat 1): a phase starts only if `need` bytes fit
-/// above the floor.
+/// The pre-flight rule (threat 1): a phase starts only if `need` bytes fit above the floor.
 pub fn enough_disk(phase: &str, free: u64, need: u64, floor: u64) -> Result<()> {
     if free < floor.saturating_add(need) {
         return Err(anyhow!(
@@ -292,10 +282,6 @@ pub fn enough_disk(phase: &str, free: u64, need: u64, floor: u64) -> Result<()> 
     Ok(())
 }
 
-/// Snapshot reads are counted by the opens of loose snapshot objects:
-/// the counts mean something only while every snapshot is loose
-/// (transactions write snapshots loose, also when the rest of their new
-/// objects is a pack; `gc` packs them).
 fn snapshots_packed(repo: &Path, snapshots: &HashSet<String>) -> bool {
     let objects = repo.join(".veil/objects");
     snapshots.iter().any(|h| h.len() > 2 && !objects.join(&h[..2]).join(&h[2..]).exists())
@@ -313,21 +299,17 @@ fn s(p: &Path) -> String {
     p.display().to_string()
 }
 
-/// After `gen`: check out `main`, merge the fix line under embargo, write
-/// isolated files. Returns the measured tree size.
+/// After `gen`: check out `main`, merge the fix line under embargo, write isolated files. Returns the measured tree size.
 pub fn setup(b: &mut Bench) -> Result<()> {
     let repo = b.repo.clone();
     b.say("setup: checkout, embargo, isolated files");
     b.preflight("checkout", 2_000_000_000)?;
     b.case(Case::new("checkout main (full tree)", "setup", &repo, &["new", "main", "-m", "bench work"]).runs(1), |_, _| Ok(()))?;
-    // A `--plain` repository (for the server) has no fix line to embargo
-    // and no `isolate` rule.
     if let Some(fix) = b.manifest["fix_tip"].as_str().map(str::to_string) {
         b.case(
             Case::new("merge --embargo (fix line of 50)", "setup", &repo, &["merge", &fix, "--into", "release", "--embargo", "--until", "+30d", "-m", "Security fix (embargoed)"]).runs(1),
             |_, _| Ok(()),
         )?;
-        // The merge may move the working copy; go back to main.
         b.case(Case::new("switch release → main", "setup", &repo, &["new", "main", "-m", "bench work"]).runs(1), |_, _| Ok(()))?;
         for i in 0..5 {
             let dir = repo.join(format!("config/env{i}"));
@@ -351,8 +333,7 @@ pub fn setup(b: &mut Bench) -> Result<()> {
     Ok(())
 }
 
-/// `vl init` of the final tree (a hard-linked copy: no extra disk for the
-/// files themselves).
+/// `vl init` of the final tree (a hard-linked copy: no extra disk for the files themselves).
 pub fn import(b: &mut Bench) -> Result<()> {
     if b.skipped("init") {
         return Ok(());
@@ -362,7 +343,6 @@ pub fn import(b: &mut Bench) -> Result<()> {
     let dst = b.dir.join("import");
     remove_tree(&dst, &b.dir)?;
     std::fs::create_dir_all(&dst)?;
-    // Hard-link every file except .veil and isolated files.
     let st = Command::new("sh")
         .arg("-c")
         .arg("cd \"$1\" && find . -path ./.veil -prune -o -type f ! -name .env -print0 | cpio -0pdlm --quiet \"$2\"")
@@ -409,19 +389,12 @@ pub fn local(b: &mut Bench, label: &str, trace: bool) -> Result<()> {
     Ok(())
 }
 
-/// A name for this run's project or identity on the server that no earlier
-/// run in the same deployment used (BUG-2840): a process id alone repeats
-/// in a container, so a gate run again found the first run's project and
-/// its "initial push" uploaded nothing.
 fn run_name(prefix: &str) -> String {
     let hex: String = veil_core::crypto::random_bytes::<6>().iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}-{}-{hex}", std::process::id())
 }
 
-/// Push, clone and pull through the Veil server (`server`: started by the
-/// caller; the repository's identity signs in as the project's admin, so
-/// it may push the history it signed). Every case records the client's
-/// and the server's peak RSS.
+/// Push, clone and pull through the Veil server (`server`: started by the caller; the repository's identity signs in as the project's admin, so it may push the history it signed). Every case records the client's and the server's peak RSS.
 pub fn server(b: &mut Bench, server: &crate::server::Server) -> Result<()> {
     let repo = b.repo.clone();
     let project = run_name(b.manifest["profile"].as_str().unwrap_or("bench"));
@@ -437,7 +410,6 @@ pub fn server(b: &mut Bench, server: &crate::server::Server) -> Result<()> {
     let _ = b.env.run(&repo, &["remote", "rm", "hub"], false);
     b.vl_ok(&repo, &["remote", "add", "hub", &url])?;
     b.server_pid = Some(server.pid());
-    // A pushed change moves `main` (the server takes tags as branches).
     let commit_on_main = |b: &mut Bench, msg: &str| -> Result<()> {
         b.dirty(1)?;
         let repo = b.repo.clone();
@@ -454,7 +426,6 @@ pub fn server(b: &mut Bench, server: &crate::server::Server) -> Result<()> {
         b.case(Case::new("push, 1 new snapshot", g, &repo, &["push", "hub"]), |b, _| commit_on_main(b, "one more"))?;
         b.preflight("clone from the server", 2 * tree)?;
         std::fs::create_dir_all(&clone_parent)?;
-        // A thin clone (S3, the default): the tips and what it checks out.
         let thin = clone_parent.join("t");
         b.case(Case::new("clone, thin (default)", g, &clone_parent, &["clone", &url, "t"]).runs(1), |_, _| Ok(()))?;
         if thin.join(".veil").exists() {
@@ -477,8 +448,6 @@ pub fn server(b: &mut Bench, server: &crate::server::Server) -> Result<()> {
             b.case(Case::new("status in clone, clean", g, &clone, &["status"]), |_, _| Ok(()))?;
             remove_tree(&clone, &b.dir)?;
         }
-        // A fresh agent workspace: one top-level directory (about a tenth
-        // of the tree), fetched on demand.
         b.case(Case::new("clone, one directory (--only docs)", g, &clone_parent, &["clone", &url, "o", "--only", "docs"]).runs(1), |_, _| Ok(()))?;
         Ok(())
     })();
@@ -487,11 +456,6 @@ pub fn server(b: &mut Bench, server: &crate::server::Server) -> Result<()> {
     r
 }
 
-/// The server's copy of the history when the initial push fails
-/// (BUG-857): `main` pushed along its first-parent line in fast-forward
-/// steps (up to 512 snapshots each, fewer after a refused step), then put
-/// back. Recorded as one case: the steps' total time and their largest
-/// client and server peak RSS.
 fn push_in_steps(b: &mut Bench, g: &str) -> Result<()> {
     let repo = b.repo.clone();
     let line: Vec<String> = std::fs::read_to_string(b.dir.join("mainline.txt"))?.lines().map(str::to_string).collect();
@@ -554,9 +518,7 @@ pub fn gc(b: &mut Bench) -> Result<()> {
     Ok(())
 }
 
-/// Incremental maintenance (scale stream G2), after the packed-store cases:
-/// one small commit, then `gc` packs the new objects and never rewrites
-/// the big pack; then `gc --auto`.
+/// Incremental maintenance (scale stream G2), after the packed-store cases: one small commit, then `gc` packs the new objects and never rewrites the big pack; then `gc --auto`.
 pub fn gc_incremental(b: &mut Bench) -> Result<()> {
     let repo = b.repo.clone();
     let packs = |r: &Path| -> Vec<String> {
@@ -622,8 +584,6 @@ pub fn read_snapshots(dir: &Path) -> Result<HashSet<String>> {
 
 #[cfg(test)]
 mod tests {
-    /// BUG-2840: two runs with the same process id (two containers in one
-    /// deployment) never share a project or a sign-in name.
     #[test]
     fn bug_2840_each_run_names_its_project_afresh() {
         let (a, b) = (super::run_name("1g"), super::run_name("1g"));

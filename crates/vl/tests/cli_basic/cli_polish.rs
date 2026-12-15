@@ -1,6 +1,3 @@
-//! CLI polish: `vl clone` cleans up after itself on failure, concurrent
-//! `vl remote add` never loses a remote, and working-copy warnings escape
-//! the file names they quote.
 
 use crate::adversarial_support;
 
@@ -15,7 +12,6 @@ fn a_failed_clone_removes_the_directory_it_created() {
     assert!(!out.status.success(), "{}", text(&out));
     assert!(!env.root.join("dest").exists(), "a half-created clone was left behind");
 
-    // An empty directory that already existed is kept, and left empty.
     let existing = env.dir("existing");
     let out = env.vl("bob", &env.root, &["clone", "not-a-repo", "existing"]);
     assert!(!out.status.success());
@@ -44,8 +40,6 @@ fn concurrent_remote_adds_are_all_kept() {
     }
 }
 
-/// File names come from the working copy: a name carrying terminal escape
-/// sequences must be shown escaped in the symlink and unreadable warnings.
 #[cfg(unix)]
 #[test]
 fn working_copy_warnings_escape_file_names() {
@@ -63,8 +57,6 @@ fn working_copy_warnings_escape_file_names() {
     let all = text(&out);
     assert!(out.status.success(), "{all}");
     assert!(!all.contains('\x1b') && !all.contains('\x07'), "raw control characters in the output: {all:?}");
-    // Format 5 records the link (a type change), and warns about its
-    // target: both escaped.
     assert!(all.contains("T a\\x1b]0;pwned\\x07.txt (file → symlink)"), "{all}");
     assert!(all.contains("symlink a\\x1b]0;pwned\\x07.txt points outside the repository (/etc/hostname)"), "{all}");
     if unreadable {

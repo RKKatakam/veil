@@ -130,9 +130,7 @@ compile_error!(
      or `ruzstd` (part of `wasm`)"
 );
 
-/// Current wall-clock time in milliseconds since the Unix epoch, by the
-/// engine's clock (see [`clock`]: the system clock unless the embedder
-/// installed another).
+/// Current wall-clock time in milliseconds since the Unix epoch, by the engine's clock (see [`clock`]: the system clock unless the embedder installed another).
 pub fn now_millis() -> i64 {
     clock::now_millis()
 }

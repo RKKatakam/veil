@@ -1,20 +1,4 @@
-//! `vl grep`: search the files of a snapshot (never the working copy) as
-//! this reader may see them.
-//!
-//! * **Snapshots only.** The files searched are those of a recorded tree
-//!   ([`walk_files`](crate::tree::walk_files)), so isolated, quarantined and ignored files, which
-//!   never enter a snapshot, are never searched, and not counted either
-//!   (no existence oracle). There is no option to read the disk.
-//! * **One reader.** Content is read through [`readable_version`](crate::blame::readable_version):
-//!   [`Readable::Plain`] is searched, [`Readable::Redacted`] is counted in
-//!   [`Skipped::sealed`] and never searched. Ciphertext never reaches the
-//!   matcher.
-//! * **Bounded.** The regex is linear-time with compile limits
-//!   ([`crate::search::compile_regex`]); files over [`MAX_FILE`] are
-//!   skipped (`too_large`); a matching line over [`MAX_LINE`] is reported
-//!   cut there.
-//! * **Deterministic.** Files are searched on worker threads (with the
-//!   `os` feature) and reported sorted by path.
+//! `vl grep`: search the files of a snapshot (never the working copy) as this reader may see them.
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -59,8 +43,6 @@ pub struct GrepOptions {
 /// Compile `pattern` for [`grep`] (`-F`, `-i`, `-w`).
 pub fn compile(pattern: &str, o: &GrepOptions) -> Result<Regex> {
     let body = if o.fixed { regex::escape(pattern) } else { pattern.to_string() };
-    // Git's -w: the match starts at the line's start or after a non-word
-    // character, and ends at its end or before one.
     let body = if o.word { format!("(?-u:(?:^|[^A-Za-z0-9_]))(?:{body})(?-u:(?:[^A-Za-z0-9_]|$))") } else { body };
     if pattern.len() > crate::search::MAX_PATTERN {
         return compile_regex(pattern, o.ignore_case);
@@ -114,8 +96,7 @@ pub struct Skipped {
     /// Binary files that matched (their lines are not shown).
     pub binary: usize,
     pub too_large: usize,
-    /// Folders not searched: the server refuses them to this thin clone
-    /// (its person lost access since their names were met, BUG-1508).
+    /// Folders not searched: the server refuses them to this thin clone (its person lost access since their names were met, BUG-1508).
     pub hidden_folders: usize,
 }
 
@@ -184,7 +165,18 @@ pub fn grep(store: &ObjectStore, tree: &ObjectId, re: &Regex, o: &GrepOptions) -
     let (files, hidden) = walk_files_hiding(store, tree)?;
     let hidden_folders = hidden.iter().filter(|h| under(&o.paths, h) || o.paths.iter().any(|f| f.starts_with(h))).count();
     let files: Vec<(VPath, TreeEntry)> = files.into_iter().filter(|(p, e)| e.kind.is_file_like() && under(&o.paths, p)).collect();
-    // In a thin clone, each file asked for at its own path (BUG-1506).
+    grep_entries(store, tree, files, hidden_folders, re, o)
+}
+
+/// Search an explicit list of `(path, entry)` pairs under `tree` without re-walking `tree`.
+pub fn grep_entries(
+    store: &ObjectStore,
+    tree: &ObjectId,
+    files: Vec<(VPath, TreeEntry)>,
+    hidden_folders: usize,
+    re: &Regex,
+    o: &GrepOptions,
+) -> Result<Grep> {
     crate::tree::prefetch_files(store, tree, files.iter().filter(|(_, e)| e.size <= MAX_FILE as u64).map(|(p, e)| (p, e)))?;
     let threads = if cfg!(feature = "os") { std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8) } else { 1 };
     let next = AtomicUsize::new(0);
@@ -202,9 +194,16 @@ pub fn grep(store: &ObjectStore, tree: &ObjectId, re: &Regex, o: &GrepOptions) -
     if threads <= 1 || files.len() <= 1 {
         work();
     } else {
+        let no_fetch = !store.fetching_enabled();
         std::thread::scope(|s| {
             for _ in 0..threads.min(files.len()) {
-                s.spawn(work);
+                s.spawn(|| {
+                    if no_fetch {
+                        store.without_fetching(work);
+                    } else {
+                        work();
+                    }
+                });
             }
         });
     }

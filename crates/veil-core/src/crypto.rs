@@ -1,32 +1,4 @@
 //! Symmetric encryption envelopes (`Envelope`).
-//!
-//! An envelope is a ciphertext plus the *label* (the `scope` field) that
-//! names the key opening it: `<scope>` (generation 0), `<scope>#<key-id>`
-//! (a key generation, see `keychain`), `local`, or one of
-//! the role prefixes in [`domains`]. The label is always authenticated as
-//! associated data. Two constructions exist (see `docs/CRYPTO.md`):
-//!
-//! * [`Suite::AesSiv`] — **deterministic** sealing of objects, repository
-//!   format 3 and later: AES-SIV (RFC 5297) with CMAC-AES-256 and
-//!   CTR-AES-256 (the 512-bit-key variant), keyed with
-//!   `HKDF-SHA256(scope key, info = domains::AES_SIV_SUBKEY)`, associated
-//!   data `[label]`, no nonce. Unchanged plaintext under the same key and
-//!   label always gives the same ciphertext, so content addressing still
-//!   deduplicates and no-op snapshots stay no-ops; an observer without the
-//!   key learns only equality of identical (label, plaintext) pairs, which
-//!   is exactly the deterministic-AE security notion SIV is proven for.
-//! * [`Suite::XChaCha20Poly1305`] — an explicit 24-byte nonce. Used with a
-//!   **random** nonce for everything that need not be deterministic
-//!   (sealed keys, the vault), in every format. In formats
-//!   1–2 it was also used for objects with a nonce derived by a keyed
-//!   BLAKE3 hash of label and plaintext (a homemade SIV). That legacy
-//!   construction is still *read* everywhere and still *written* by
-//!   format-1/2 repositories only, so older vl can read what they write
-//!   ([`Envelope::seal_deterministic_legacy`]).
-//!
-//! The object encoding tells the two apart: `veil:seal\n` holds an
-//! XChaCha20-Poly1305 envelope and `veil:sea2\n` an AES-SIV one (see
-//! `docs/FORMAT.md`).
 
 pub mod domains;
 
@@ -70,11 +42,9 @@ pub fn parse_key_hex(s: &str) -> Result<Key> {
 /// The AEAD construction of an envelope.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Suite {
-    /// XChaCha20-Poly1305 with this explicit nonce (random; or, in legacy
-    /// format-1/2 objects, derived from the plaintext).
+    /// XChaCha20-Poly1305 with this explicit nonce (random; or, in legacy format-1/2 objects, derived from the plaintext).
     XChaCha20Poly1305 { nonce: [u8; 24] },
-    /// AES-SIV-CMAC-512 (RFC 5297), deterministic; the ciphertext starts
-    /// with the 16-byte synthetic IV.
+    /// AES-SIV-CMAC-512 (RFC 5297), deterministic; the ciphertext starts with the 16-byte synthetic IV.
     AesSiv,
 }
 
@@ -101,9 +71,6 @@ fn xchacha(key: &Key) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(key).expect("32-byte key")
 }
 
-/// The AES-SIV instance for a scope key: HKDF-SHA256 (RFC 5869) expands the
-/// 32-byte scope key to the 64-byte AES-SIV key, so the raw scope key is
-/// only ever used by XChaCha20-Poly1305 and never by two algorithms.
 fn aes_siv(key: &Key) -> Aes256Siv {
     let mut k = Zeroizing::new([0u8; 64]);
     hkdf::Hkdf::<sha2::Sha256>::new(None, key)
@@ -123,9 +90,7 @@ fn check_label(scope: &str) -> Result<()> {
 }
 
 impl Envelope {
-    /// Encrypt `plaintext` for `scope`: deterministically
-    /// ([`Envelope::seal_deterministic`], AES-SIV) or with a random nonce
-    /// ([`Envelope::seal_random`], XChaCha20-Poly1305).
+    /// Encrypt `plaintext` for `scope`: deterministically ([`Envelope::seal_deterministic`], AES-SIV) or with a random nonce ([`Envelope::seal_random`], XChaCha20-Poly1305).
     pub fn seal(key: &Key, scope: &str, plaintext: &[u8], deterministic: bool) -> Result<Envelope> {
         if deterministic {
             Envelope::seal_deterministic(key, scope, plaintext)
@@ -139,8 +104,7 @@ impl Envelope {
         Envelope::seal_xchacha(key, scope, plaintext, random_bytes())
     }
 
-    /// AES-SIV (RFC 5297): the same key, label and plaintext always give the
-    /// same envelope. What repository format 3 writes for objects.
+    /// AES-SIV (RFC 5297): the same key, label and plaintext always give the same envelope. What repository format 3 writes for objects.
     pub fn seal_deterministic(key: &Key, scope: &str, plaintext: &[u8]) -> Result<Envelope> {
         check_label(scope)?;
         let ciphertext = aes_siv(key)
@@ -206,17 +170,7 @@ impl Envelope {
         self.suite == Suite::AesSiv
     }
 
-    /// Binary layout: `u16 BE scope_len | scope | body`, where `body` is
-    /// `nonce[24] | ciphertext` for XChaCha20-Poly1305 and `siv[16] |
-    /// ciphertext` (the AES-SIV output) for AES-SIV. The layout does not say
-    /// which: the object tag does (`docs/FORMAT.md`).
-    ///
-    /// # Panics
-    ///
-    /// If `scope` is longer than [`MAX_SCOPE_LEN`]. The constructors never
-    /// produce such an envelope; only direct mutation of the public field
-    /// can, and a silently truncated length would make the encoding
-    /// ambiguous.
+    /// Binary layout: `u16 BE scope_len | scope | body`, where `body` is `nonce[24] | ciphertext` for XChaCha20-Poly1305 and `siv[16] | ciphertext` (the AES-SIV output) for AES-SIV. The layout does not say which: the object tag does (`docs/FORMAT.md`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let len = u16::try_from(self.scope.len())
             .unwrap_or_else(|_| panic!("envelope scope label exceeds {MAX_SCOPE_LEN} bytes"));
@@ -279,9 +233,6 @@ impl Envelope {
     }
 }
 
-/// JSON form (sealed keys, vault entries): XChaCha20-Poly1305
-/// only. It is part of signed bodies and must never change; AES-SIV
-/// envelopes are only ever objects and have no JSON form.
 #[derive(Serialize, Deserialize)]
 struct EnvelopeJson {
     scope: String,
@@ -342,7 +293,6 @@ mod tests {
                 suite: Suite::XChaCha20Poly1305 { nonce },
                 ..e.clone()
             });
-            // Re-labelled as the other construction.
             out.push(Envelope {
                 suite: Suite::AesSiv,
                 ..e.clone()
@@ -391,11 +341,9 @@ mod tests {
         assert_ne!(a, Envelope::seal_deterministic(&k, "team", b"hellp").unwrap());
         assert_ne!(a, Envelope::seal_deterministic(&random_key(), "team", b"hello").unwrap());
         assert_eq!(a.ciphertext.len(), SIV_LEN + 5);
-        // Legacy is deterministic too, and differs.
         let l = Envelope::seal_deterministic_legacy(&k, "team", b"hello").unwrap();
         assert_eq!(l, Envelope::seal_deterministic_legacy(&k, "team", b"hello").unwrap());
         assert_ne!(l.ciphertext, a.ciphertext);
-        // Random sealing is not.
         assert_ne!(
             Envelope::seal_random(&k, "team", b"hello").unwrap(),
             Envelope::seal_random(&k, "team", b"hello").unwrap()
@@ -430,21 +378,12 @@ mod tests {
         assert!(Envelope::from_bytes_aes_siv(&ok).is_ok());
     }
 
-    /// Known answers for the exact construction Veil writes (HKDF-SHA256 →
-    /// AES-SIV-512, label as the only associated-data component). Pinned:
-    /// if this changes, sealed objects change ids.
     #[test]
     fn veil_aes_siv_known_answer() {
         let e = Envelope::seal_deterministic(&[0x42; 32], "team#0011223344556677", b"veil:blob\nhello\n").unwrap();
         assert_eq!(hex::encode(&e.ciphertext), "75c44b40cd2b1985f731da44dda8c528217c5e91114c1a0f5be29973a65e578b");
     }
 
-    // ---- RFC known-answer tests of the primitives ----------------------------
-
-    /// RFC 5297 Appendix A.1 (deterministic) and A.2 (nonce-based), run
-    /// through the `aes-siv` crate's CMAC-SIV with AES-128 (the RFC's
-    /// vectors use a 256-bit key; Veil uses the same generic code with
-    /// AES-256 and a 512-bit key, checked by the next test).
     #[test]
     fn rfc5297_known_answers() {
         use aes_siv::siv::Aes128Siv;
@@ -478,8 +417,6 @@ mod tests {
         );
     }
 
-    /// AES-CMAC-SIV with a 512-bit key (what Veil uses), from the vectors
-    /// shipped with the RustCrypto `aes-siv` crate (Miscreant's set).
     #[test]
     fn aes_siv_512_known_answer() {
         let h = |s: &str| hex::decode(s).unwrap();
@@ -492,7 +429,6 @@ mod tests {
         assert_eq!(hex::encode(out), "f125274c598065cfc26b0e71575029088b035217e380cac8919ee800c126");
     }
 
-    /// RFC 5869 Appendix A.1 (HKDF-SHA256), the KDF in front of AES-SIV.
     #[test]
     fn rfc5869_known_answer() {
         let h = |s: &str| hex::decode(s).unwrap();

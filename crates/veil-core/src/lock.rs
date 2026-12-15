@@ -1,159 +1,4 @@
-//! The repository lock: a renewed lease that is only stolen from a holder
-//! that is provably gone.
-//!
-//! The lock is a single file, `.veil/lock`, created with
-//! [`StorageBackend::create_new`], so it works the same on disk and in memory.
-//! It holds a JSON [`LockInfo`]: a random per-acquisition token, the holder's
-//! pid, host name and boot identity, and a lease.
-//!
-//! * **Lease renewal.** While a [`RepoLock`] is alive, a heartbeat thread
-//!   rewrites the file every `renew_every` with a fresh `renewed` time. A
-//!   long transaction (snapshotting a huge working copy) therefore never
-//!   looks stale, however long it takes.
-//! * **Stealing.** A contender only takes over someone else's lock when the
-//!   holder is provably gone: same host, boot and pid namespace with a pid
-//!   that no longer runs (taken over at once, whatever the lease says: the
-//!   pid may be reused, but never by the process that wrote the token), or
-//!   an expired lease last renewed before this machine booted. A holder on
-//!   another host, or a live but stuck process, is never robbed; the
-//!   contender times out with a message naming the holder instead. Legacy
-//!   `"<pid> <millis>"` files (written by local-only earlier versions) are
-//!   read as locks of this machine.
-//! * **Reused pids.** The lock records its holder's start time
-//!   (`pid_start`, see [`process_start`]). A live process under the
-//!   holder's pid with another start time is someone else: the holder is
-//!   gone and the lock is taken over at once. For locks without it (older
-//!   versions), a live process that started more than a minute after the
-//!   lock's `acquired` time, once the lease has expired, cannot be the
-//!   holder either.
-//! * **Same process.** Every token held by a live `RepoLock` in this process
-//!   is in a registry, with the thread holding it. A lock file carrying this
-//!   process's pid but an unregistered token was leaked (its owner dropped
-//!   without being able to remove the file, e.g. after a simulated crash),
-//!   so it is reclaimed immediately, without waiting for the lease.
-//! * **Turns within a process.** Threads of one process waiting for the
-//!   lock through one backend handle take turns in arrival order: only the
-//!   one that has waited longest may create the lock file when it finds it
-//!   free, and a release in this process wakes it at once. A thread that
-//!   releases and asks again queues behind the others instead of taking the
-//!   lock straight back, which starved a waiter past its wait (BUG-1986).
-//!   Every waiter still reads and judges the holder as before (takeovers,
-//!   reasons, fencing waits); the turn only orders who creates a free lock.
-//!   Exclusion is still decided by `create_new` alone.
-//! * **Reentrancy.** [`RepoLock::acquire_reentrant`] returns a nested handle
-//!   when the calling thread already holds the lock, so metadata writers can
-//!   run both on their own and inside a transaction. Plain
-//!   [`RepoLock::acquire`] never nests.
-//! * **Atomic takeover.** Takeovers are serialised through a second
-//!   `create_new` file, `.veil/lock.steal`. Under it, the contender re-reads
-//!   the lock and, only if it still holds the exact bytes that were judged
-//!   stale, replaces it with its own in one atomic write, so two contenders
-//!   can never both win and no third one slips in between. A guard left by
-//!   a contender that crashed is never removed by others (check-then-remove
-//!   could delete a live contender's fresh guard, BUG-049) but replaced the
-//!   same way, under a sub-guard named after its bytes (see `claim`).
-//! * **Crash recovery.** The previous holder may have died between writing
-//!   objects unsynced and its durability barrier. Right after a takeover,
-//!   still under the lock, the new holder runs
-//!   [`crate::fsck::recover_interrupted_writes`]: torn objects are removed
-//!   and intact ones made durable, before anyone can reuse them. Only
-//!   objects modified since the dead holder took the lock are read: the
-//!   lock records that moment on the backend's own stamp clock
-//!   (`since_stamp`, or the lock file's stamp if it was never renewed).
-//!   If recovery fails, the lock is left behind for the next contender.
-//!   Until it succeeds, the new holder's lock file also records the window
-//!   it is recovering (`recover_window`), so a recovery that fails or dies
-//!   hands the next holder the dead holder's objects too, not only its own
-//!   writes (BUG-096).
-//! * **Left for recovery.** A holder whose objects may not be durable and
-//!   could not be removed (a failed write barrier, see
-//!   [`crate::store::ObjectStore::sync_barrier`]) leaves the lock file
-//!   behind flagged `"recover": true` ([`RepoLock::abandon`]). Any
-//!   contender takes such a lock over at once and recovers.
-//! * **Fencing.** [`RepoLock::ensure_held`] re-reads the file and fails if the
-//!   token is no longer ours. Transactions call it right before moving the
-//!   operation head.
-//!
-//! **Network remotes: leases with self-fencing.** A repository on an
-//! [`StorageBackend::is_network`] backend (SFTP) is shared by clients on
-//! other hosts, which can never prove each other gone: under the rules
-//! above, a client that crashed mid-push would lock the remote forever.
-//! Locks on such a backend are *fencing* locks (`"fencing": true` in the
-//! file, [`LockOptions::for_backend`] timings: lease 30 s, renewed every
-//! 5 s):
-//!
-//! * **The holder fences itself.** It remembers, on its own monotonic
-//!   clock, when its last successful renewal *started*. Once that is a
-//!   whole lease ago it stops renewing and [`RepoLock::ensure_held`]
-//!   fails, so it never publishes after its lease ran out, even if it was
-//!   suspended, stuck on the network or had its clock changed.
-//! * **Anyone may take over an expired fencing lock**, from any host, in
-//!   one of two ways. *Observed:* the contender saw the same lock bytes
-//!   (no renewal) for `lease + grace` on its own monotonic clock. Clocks
-//!   are never compared, so this is immune to skew. *Wall clock:* the
-//!   `renewed` time is older than `lease + grace + skew` by the contender's
-//!   clock (default skew allowance 2 minutes), for locks abandoned long ago.
-//!   A contender facing a fencing lock waits at least `lease + grace`
-//!   before giving up, so a crashed pusher's lock is recovered by the next
-//!   push (in at most 45 s).
-//! * **Why it is safe.** The holder's last renewal started before the
-//!   contender first saw its bytes, and the holder stops publishing a lease
-//!   after that start; the contender takes over `grace` (15 s) later
-//!   still. The residual risk is a holder that stalls for longer than
-//!   `grace` *between* its final check and the single write that moves the
-//!   operation head (SFTP has no compare-and-swap). Its token check then
-//!   catches every later step.
-//! * **Renewal and release are fenced too.** A renewal reads the file,
-//!   checks the token, then rewrites it; a takeover landing in between
-//!   would be overwritten. That can only happen to a write that lands
-//!   `lease + grace` after the previous renewal started, so a renewal that
-//!   returns after the holder's lease lapsed counts as losing the lock
-//!   (both sides then fail rather than both publish), and a lapsed holder
-//!   never removes the file on release.
-//! * **Clock skew beyond the allowance.** The wall-clock rule assumes the
-//!   holder's and the contender's clocks agree within `skew`. A contender
-//!   whose clock runs more than `lease + grace + skew` (165 s) ahead of a
-//!   live holder's takes its lock over at once. The holder notices at its
-//!   next renewal or [`RepoLock::ensure_held`] and fails, so the expected
-//!   result is a failed push, not a double publish. Two races remain, and
-//!   neither needs a stall any more: a takeover that lands between a
-//!   renewal's check and its write is overwritten (the contender then
-//!   fails instead of the holder), and one that lands between the
-//!   holder's final check and its operation-head write lets both publish
-//!   (the residual window above). `vl doctor --remotes` measures this
-//!   machine's clock against each SSH remote's and warns about large
-//!   differences.
-//! * Locks without the flag (local holders, older versions) keep the
-//!   provably-gone rule: they are never taken over from another host.
-//!
-//! [`LockContext`] carries the clock and host identity, so tests simulate
-//! hosts and time (see [`SimClock`]).
-//!
-//! Detecting a dead pid, the host name and the boot id requires asking the
-//! host OS. That is process introspection, not repository storage, so it
-//! lives here rather than behind the VFS:
-//!
-//! | | Linux | macOS | other Unix |
-//! |---|---|---|---|
-//! | host | `/proc/sys/kernel/hostname` | `LocalHostName` (stable across networks), else `gethostname` | `gethostname` |
-//! | boot identity | `boot_id` + pid namespace | `kern.bootsessionuuid` | none (host name only) |
-//! | boot time | `btime` in `/proc/stat` | `kern.boottime` | unknown |
-//! | pid alive | `/proc/<pid>/stat` (not a zombie), else `kill(pid, 0)` | `proc_pidinfo` (not a zombie), else `kill(pid, 0)` | `kill(pid, 0)` |
-//! | process start | `starttime` in `/proc/<pid>/stat` | `proc_pidinfo` | unknown |
-//!
-//! **Without the `os` feature** (WASM) there is no host to ask: every
-//! engine instance is its own "host" with a random name and pid 0, so a
-//! lock is only ever taken over by the instance that wrote it (leaked or
-//! left for recovery), never by another; a held lock fails at once (the
-//! default wait is zero) and there is no heartbeat thread
-//! (docs/ARCHITECTURE.md §13).
-//!
-//! "Not running" needs proof (see [`process_alive_with`]): a zombie, or
-//! `kill` answering `ESRCH`. A `/proc/<pid>` that is missing because
-//! `/proc` hides other users' processes (`hidepid=2`,
-//! `ProtectProc=invisible`) or belongs to another pid namespace never
-//! counts: such a holder is treated as running, waited for and never
-//! robbed.
+//! The repository lock: a renewed lease that is only stolen from a holder that is provably gone.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -198,9 +43,6 @@ impl Default for LockOptions {
         LockOptions {
             lease: Duration::from_secs(10),
             renew_every: Duration::from_millis(2500),
-            // Without an operating system (WASM) the engine runs on one
-            // thread: a held lock is held by an instance that cannot
-            // release it while we wait, so fail at once.
             wait: if cfg!(feature = "os") {
                 Duration::from_secs(15)
             } else {
@@ -211,9 +53,7 @@ impl Default for LockOptions {
 }
 
 impl LockOptions {
-    /// Timings for a lock on `backend`. Network backends get a longer
-    /// lease (a renewal is several round trips), and contenders wait long
-    /// enough to take over an expired one.
+    /// Timings for a lock on `backend`. Network backends get a longer lease (a renewal is several round trips), and contenders wait long enough to take over an expired one.
     pub fn for_backend(backend: &dyn StorageBackend) -> LockOptions {
         if backend.is_network() {
             LockOptions {
@@ -230,24 +70,18 @@ impl LockOptions {
 /// Who is locking, by which clock, and under which takeover rules.
 #[derive(Clone, Debug)]
 pub struct LockContext {
-    /// Write a fencing lock (see the module documentation): renew it, stop
-    /// publishing once its lease lapses, and let any host take it over
-    /// after expiry. On for network backends.
+    /// Write a fencing lock (see the module documentation): renew it, stop publishing once its lease lapses, and let any host take it over after expiry. On for network backends.
     pub fencing: bool,
-    /// Extra time beyond the lease before an unrenewed fencing lock is
-    /// taken over: covers the holder's last write being in flight.
+    /// Extra time beyond the lease before an unrenewed fencing lock is taken over: covers the holder's last write being in flight.
     pub grace: Duration,
-    /// Clock skew tolerated between hosts when judging a fencing lock by
-    /// its `renewed` wall-clock time.
+    /// Clock skew tolerated between hosts when judging a fencing lock by its `renewed` wall-clock time.
     pub skew: Duration,
     pub clock: Arc<dyn LockClock>,
     /// Pretend to be this machine (tests); `None`: the real one.
     pub host: Option<HostIdentity>,
-    /// How holders' processes are looked up ([`SystemProbe`]; tests
-    /// simulate restricted `/proc` setups).
+    /// How holders' processes are looked up ([`SystemProbe`]; tests simulate restricted `/proc` setups).
     pub probe: Arc<dyn ProcessProbe>,
-    /// When this machine booted (ms since the epoch); `None`: ask the
-    /// operating system. Tests simulate a reboot with it.
+    /// When this machine booted (ms since the epoch); `None`: ask the operating system. Tests simulate a reboot with it.
     pub boot_ms: Option<i64>,
 }
 
@@ -293,41 +127,25 @@ pub struct LockInfo {
     pub lease_ms: i64,
 }
 
-/// What the lock file records beyond [`LockInfo`] (kept out of `LockInfo`
-/// so its shape stays what older versions and callers know; every field is
-/// omitted when unset, and older versions ignore them).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Extras {
     /// A fencing lock (see the module documentation).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fencing: bool,
-    /// The holder process's start time, as [`process_start`] reports it:
-    /// with the pid, it identifies the process, so a reused pid is told
-    /// apart from the holder.
+    /// The holder process's start time, as [`process_start`] reports it: with the pid, it identifies the process, so a reused pid is told apart from the holder.
     #[serde(default, rename = "pid_start", skip_serializing_if = "Option::is_none")]
     start: Option<u64>,
-    /// When the lock was acquired, on the *backend's* stamp clock (the
-    /// lock file's own modification stamp right after it was written).
-    /// Crash recovery after a takeover only re-checks objects modified
-    /// since then.
+    /// When the lock was acquired, on the *backend's* stamp clock (the lock file's own modification stamp right after it was written). Crash recovery after a takeover only re-checks objects modified since then.
     #[serde(default, rename = "since_stamp", skip_serializing_if = "Option::is_none")]
     since: Option<i64>,
-    /// The holder left the lock behind on purpose because objects it wrote
-    /// may not be durable (a failed write barrier, or a failed recovery):
-    /// the next contender takes it over at once and recovers.
+    /// The holder left the lock behind on purpose because objects it wrote may not be durable (a failed write barrier, or a failed recovery): the next contender takes it over at once and recovers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recover: bool,
-    /// A crash recovery this holder took on and has not finished: the
-    /// window of objects a holder before it may have left unsynced. Set
-    /// from the takeover write on, and cleared once the recovery succeeds,
-    /// so that the next holder still checks them when this one dies or
-    /// fails mid-recovery (BUG-096); `since` only covers this holder's own
-    /// writes.
+    /// A crash recovery this holder took on and has not finished: the window of objects a holder before it may have left unsynced. Set from the takeover write on, and cleared once the recovery succeeds, so that the next holder still checks them when this one dies or fails mid-recovery (BUG-096); `since` only covers this holder's own writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recover_window: Option<RecoveryWindow>,
 }
 
-/// The lock file: [`LockInfo`] plus [`Extras`].
 #[derive(Serialize, Deserialize)]
 struct LockFile {
     #[serde(flatten)]
@@ -344,7 +162,6 @@ fn encode(info: &LockInfo, extra: &Extras) -> Vec<u8> {
     .expect("lock info serialises")
 }
 
-/// Parse a lock file, legacy formats included (their extras are empty).
 fn parse_file(raw: &[u8]) -> Option<(LockInfo, Extras)> {
     if let Ok(f) = serde_json::from_slice::<LockFile>(raw) {
         return Some((f.info, f.extra));
@@ -357,8 +174,7 @@ pub fn is_fencing(raw: &[u8]) -> bool {
     serde_json::from_slice::<LockFile>(raw).is_ok_and(|f| f.extra.fencing)
 }
 
-/// Whether a lock file was left behind for crash recovery (see
-/// [`RepoLock::abandon`]).
+/// Whether a lock file was left behind for crash recovery (see [`RepoLock::abandon`]).
 pub fn needs_recovery(raw: &[u8]) -> bool {
     serde_json::from_slice::<LockFile>(raw).is_ok_and(|f| f.extra.recover)
 }
@@ -378,9 +194,7 @@ impl LockInfo {
         }
     }
 
-    /// Parse a lock file. Also accepts the legacy `"<pid> <millis>"` format
-    /// written by earlier versions, which were local-only and used a fixed
-    /// 120-second staleness window.
+    /// Parse a lock file. Also accepts the legacy `"<pid> <millis>"` format written by earlier versions, which were local-only and used a fixed 120-second staleness window.
     pub fn parse(raw: &[u8]) -> Option<LockInfo> {
         if let Ok(info) = serde_json::from_slice::<LockInfo>(raw) {
             return Some(info);
@@ -422,16 +236,11 @@ impl LockInfo {
                 &self.host
             },
             lease_age(self.renewed, now),
-            // Only the legacy `"<pid> <millis>"` format has no token.
             if self.token.is_empty() { "; legacy lock file" } else { "" }
         )
     }
 }
 
-/// When a lease was last renewed, relative to `now`, for messages. A time
-/// no version of `vl` writes (before 2000, or more than a day ahead: a
-/// damaged or hand-written lock file, a timestamp in another unit) is said
-/// to be unreadable rather than turned into a nonsense age.
 fn lease_age(renewed: i64, now: i64) -> String {
     const Y2000_MS: i64 = 946_684_800_000;
     const DAY_MS: i64 = 86_400_000;
@@ -444,7 +253,6 @@ fn lease_age(renewed: i64, now: i64) -> String {
     }
 }
 
-/// `4.2s`, `3m 05s`, `2h 10m`, `3d 4h`.
 fn fmt_age(ms: i64) -> String {
     let s = ms / 1000;
     match s {
@@ -462,19 +270,16 @@ pub enum Verdict {
     Wait,
     /// The holder is provably gone: the lock may be removed.
     Steal(String),
-    /// The lease expired but the holder cannot be proven gone: wait, and if
-    /// the wait times out report this reason.
+    /// The lease expired but the holder cannot be proven gone: wait, and if the wait times out report this reason.
     Stuck(String),
 }
 
-/// Decide whether the (non-fencing) lock described by `info` may be stolen
-/// at time `now`.
+/// Decide whether the (non-fencing) lock described by `info` may be stolen at time `now`.
 pub fn assess(info: &LockInfo, now: i64) -> Verdict {
     assess_in(info, false, now, None, &LockContext::default())
 }
 
-/// [`assess`] with the fencing flag, how long the contender has seen these
-/// exact lock bytes unchanged (`unchanged_for`), and its context.
+/// [`assess`] with the fencing flag, how long the contender has seen these exact lock bytes unchanged (`unchanged_for`), and its context.
 pub fn assess_in(
     info: &LockInfo,
     fencing: bool,
@@ -489,29 +294,20 @@ pub fn assess_in(
     assess_full(info, &extra, now, unchanged_for, ctx)
 }
 
-/// Decide about the lock file `raw` (any format) at time `now`; `None` if
-/// it cannot be parsed. Unlike [`assess`], this sees everything the file
-/// records, such as the holder's process start time.
+/// Decide about the lock file `raw` (any format) at time `now`; `None` if it cannot be parsed. Unlike [`assess`], this sees everything the file records, such as the holder's process start time.
 pub fn assess_raw(raw: &[u8], now: i64) -> Option<Verdict> {
     let (info, extra) = parse_file(raw)?;
     Some(assess_full(&info, &extra, now, None, &LockContext::default()))
 }
 
-/// How much later than the lock's `acquired` time a process must have
-/// started before it is taken not to be the holder, for locks that do not
-/// record the holder's start time (older versions). Generous, because both
-/// times are wall-clock readings, which NTP may have stepped in between.
 const REUSED_PID_SLACK_MS: i64 = 60_000;
 
 fn assess_full(info: &LockInfo, extra: &Extras, now: i64, unchanged_for: Option<Duration>, ctx: &LockContext) -> Verdict {
-    // Its holder gave it up on purpose, for the next holder to recover.
     if extra.recover {
         return Verdict::Steal("left behind for crash recovery".into());
     }
     let fencing = extra.fencing;
     let me = ctx.me();
-    // On platforms without a boot id both sides are empty and the host name
-    // alone identifies the machine.
     let same_machine = !me.host.is_empty() && info.host == me.host && info.boot == me.boot;
     if same_machine && info.pid == my_pid() {
         if extra.start.is_some() && process_start_with(&*ctx.probe, info.pid).is_some_and(|s| Some(s.id) != extra.start) {
@@ -523,10 +319,6 @@ fn assess_full(info: &LockInfo, extra: &Extras, now: i64, unchanged_for: Option<
             Verdict::Steal("left behind by this process".into())
         };
     }
-    // A holder on this machine whose pid no longer runs is gone for good:
-    // the pid can be reused, but never by the process that wrote this token,
-    // so there is nothing to wait for (this is what makes recovery from
-    // `kill -9` or Ctrl-C instant). Checked before the lease on purpose.
     if same_machine {
         match process_alive_with(&*ctx.probe, info.pid) {
             Some(false) => return Verdict::Steal(format!("holder pid {} is no longer running", info.pid)),
@@ -539,8 +331,6 @@ fn assess_full(info: &LockInfo, extra: &Extras, now: i64, unchanged_for: Option<
         }
     }
     if fencing {
-        // The holder stops publishing once its lease lapses (it measures
-        // that itself), so an expired lease may be taken over from any host.
         let lease = Duration::from_millis(info.lease_ms.max(0) as u64);
         if let Some(seen) = unchanged_for {
             if seen >= lease + ctx.grace {
@@ -586,30 +376,23 @@ fn assess_full(info: &LockInfo, extra: &Extras, now: i64, unchanged_for: Option<
     ))
 }
 
-// ---- the lock ---------------------------------------------------------------
-
-/// Advisory repository lock, held for the duration of a transaction and
-/// released on drop. See the module documentation for the protocol.
+/// Advisory repository lock, held for the duration of a transaction and released on drop. See the module documentation for the protocol.
 #[derive(Debug)]
 pub struct RepoLock {
     backend: Arc<dyn StorageBackend>,
     path: VPath,
     token: String,
-    /// What the lock file says (as first written; the heartbeat renews its
-    /// own copy). [`RepoLock::abandon`] rewrites it.
+    /// What the lock file says (as first written; the heartbeat renews its own copy). [`RepoLock::abandon`] rewrites it.
     info: LockInfo,
     /// Shared with the heartbeat, which writes it at every renewal.
     extra: Arc<Mutex<Extras>>,
     lost: Arc<AtomicBool>,
     heartbeat: Option<Heartbeat>,
-    /// A handle from [`RepoLock::acquire_reentrant`] inside an outer one:
-    /// dropping it releases nothing.
+    /// A handle from [`RepoLock::acquire_reentrant`] inside an outer one: dropping it releases nothing.
     nested: bool,
-    /// Fencing locks only: the lease, and when (holder's monotonic clock)
-    /// the last successful renewal started.
+    /// Fencing locks only: the lease, and when (holder's monotonic clock) the last successful renewal started.
     fence: Option<Fence>,
-    /// Leave the lock file behind, flagged for recovery, instead of
-    /// removing it (see [`RepoLock::abandon`]).
+    /// Leave the lock file behind, flagged for recovery, instead of removing it (see [`RepoLock::abandon`]).
     abandoned: bool,
 }
 
@@ -635,8 +418,6 @@ struct Heartbeat {
     thread: JoinHandle<()>,
 }
 
-/// What a contender has seen of one lock file: the bytes, and since when
-/// (its monotonic clock) they have not changed.
 #[derive(Default)]
 struct Observed(Option<(Vec<u8>, Duration)>);
 
@@ -652,33 +433,22 @@ impl Observed {
     }
 }
 
-/// [`Observed`] for each takeover guard file, by path.
 type GuardsSeen = HashMap<String, Observed>;
 
-/// The modification stamp of `path` on the backend's stat clock, if the
-/// backend has a usable one.
 fn stamp_of(backend: &dyn StorageBackend, path: &VPath) -> Option<i64> {
     backend.stat_clock()?;
     backend.metadata(path).ok()??.mtime
 }
 
-/// Which loose objects the holder of the stale lock `info` may have left
-/// unsynced, for [`crate::fsck::recover_interrupted_writes`].
 fn recovery_window(backend: &dyn StorageBackend, path: &VPath, info: &LockInfo, extra: &Extras) -> RecoveryWindow {
     let own = own_window(backend, path, info, extra);
-    // A recovery the holder had not finished is still owed.
     extra.recover_window.map_or(own, |pending| own.union(pending))
 }
 
-/// The objects the holder of `info` itself may have written unsynced.
 fn own_window(backend: &dyn StorageBackend, path: &VPath, info: &LockInfo, extra: &Extras) -> RecoveryWindow {
     if let Some(since) = extra.since {
         return RecoveryWindow::Stamp(since);
     }
-    // Never renewed: the file is still the one written when the lock was
-    // acquired, so its own stamp is the acquisition time. (The caller
-    // replaces it only if it still holds the bytes it judged, so this is
-    // the stamp of that version.)
     if info.renewed == info.acquired {
         if let Some(stamp) = stamp_of(backend, path) {
             return RecoveryWindow::Stamp(stamp);
@@ -688,19 +458,14 @@ fn own_window(backend: &dyn StorageBackend, path: &VPath, info: &LockInfo, extra
 }
 
 impl RepoLock {
-    /// Acquire the lock with the timings and takeover rules for this kind
-    /// of backend ([`LockOptions::for_backend`], [`LockContext::for_backend`]).
+    /// Acquire the lock with the timings and takeover rules for this kind of backend ([`LockOptions::for_backend`], [`LockContext::for_backend`]).
     pub fn acquire(backend: Arc<dyn StorageBackend>) -> Result<RepoLock> {
         let opts = LockOptions::for_backend(&*backend);
         let ctx = LockContext::for_backend(&*backend);
         Self::acquire_in(backend, &opts, &ctx)
     }
 
-    /// Like [`RepoLock::acquire`], but when the calling *thread* already
-    /// holds the lock (an open transaction, say), returns a nested handle
-    /// that neither renews nor releases it. Used by the metadata writers
-    /// (key rings, embargo records, the vault), which run both on their own
-    /// and inside transactions. Transactions themselves never nest.
+    /// Like [`RepoLock::acquire`], but when the calling *thread* already holds the lock (an open transaction, say), returns a nested handle that neither renews nor releases it. Used by the metadata writers (key rings, embargo records, the vault), which run both on their own and inside transactions. Transactions themselves never nest.
     pub fn acquire_reentrant(backend: Arc<dyn StorageBackend>) -> Result<RepoLock> {
         let path = VPath::new(LOCK_PATH)?;
         if let Some((info, extra)) = backend.read_opt(&path)?.and_then(|raw| parse_file(&raw)) {
@@ -735,9 +500,6 @@ impl RepoLock {
         let start = clock.now();
         let mut wait = opts.wait;
         let mut backoff = Duration::from_millis(1);
-        // Unparseable content (a crash of a non-atomic writer) is only
-        // reclaimed once it has stayed unchanged for a whole lease; a
-        // fencing lock once it has not been renewed for lease + grace.
         let mut observed = Observed::default();
         let mut guards_seen = GuardsSeen::new();
         let mut reason = String::from("another process holds the lock");
@@ -749,11 +511,6 @@ impl RepoLock {
         let turn = Turn::take(&backend);
         let mut first = true;
         loop {
-            // Every way round the loop (including `continue`) passes the
-            // deadline and the back-off: a lock path that keeps defeating
-            // `create_new` without reading back as a lock must never spin
-            // (BUG-119). A release in this process, or our turn coming,
-            // ends the back-off early (finitely often).
             if !first {
                 if clock.now().saturating_sub(start) >= wait {
                     return Err(VeilError::Locked(reason));
@@ -763,21 +520,13 @@ impl RepoLock {
             }
             first = false;
             let info = LockInfo::new_in(opts.lease, ctx);
-            // Register before creating the file so no thread of this process
-            // ever sees our fresh lock with an unregistered token.
             let token = Registered::new(info.token.clone());
-            // The lease runs from before the write that may grant it.
             let attempt = clock.now();
-            // Only the longest waiter of this process creates a free lock
-            // (BUG-1986); the others still judge the holder below.
             let mine = turn.mine();
             if mine && backend.create_new(&path, &encode(&info, &extra))? {
                 return Ok(Self::held(backend, path, info, extra, token, opts, ctx, attempt));
             }
             let Some(raw) = backend.read_opt(&path)? else {
-                // Released between our attempts, or something that is not a
-                // file (a symlink: invisible to `read`, yet `create_new`
-                // fails on it) that would make us spin for ever (BUG-119).
                 if let Some(what) = backend.special_at(&path)? {
                     return Err(not_a_lock_file(LOCK_PATH, what));
                 }
@@ -789,14 +538,10 @@ impl RepoLock {
                 continue;
             };
             let unchanged_for = observed.see(&raw, clock.now());
-            // `Some(window)`: the stale lock may be replaced by ours. Its
-            // holder may have died half-way through a batch of unsynced
-            // writes, made within `window`.
             let mut takeover: Option<RecoveryWindow> = None;
             match parse_file(&raw) {
                 Some((holder, holder_extra)) => {
                     if holder_extra.fencing {
-                        // Wait long enough to see an expired lease through.
                         let lease = Duration::from_millis(holder.lease_ms.clamp(0, 600_000) as u64);
                         wait = wait.max(lease + ctx.grace + Duration::from_secs(2));
                     }
@@ -817,9 +562,6 @@ impl RepoLock {
             }
             if let Some(window) = takeover {
                 let attempt = clock.now();
-                // The window stays in our lock file until the recovery has
-                // succeeded: if we fail or die before that, the next holder
-                // recovers it too, not only what we wrote (BUG-096).
                 let extra = Extras {
                     recover_window: Some(window),
                     ..extra.clone()
@@ -828,18 +570,10 @@ impl RepoLock {
                 match take_over(&*backend, &path, &raw, &ours, ctx, &mut guards_seen)? {
                     TakeOver::Ours => {
                         let mut lock = Self::held(backend, path, info, extra, token, opts, ctx, attempt);
-                        // Under our lock, before anyone builds on what the
-                        // previous holder left: discard its torn objects and
-                        // make its intact ones durable. Until that succeeds
-                        // the lock is marked to be left for the next holder
-                        // (also if recovery panics).
                         lock.abandon();
                         crate::fsck::recover_interrupted_writes(&*lock.backend, window)?;
                         lock.abandoned = false;
                         lock.extras().recover_window = None;
-                        // A contender that crashed mid-takeover may have
-                        // left takeover sub-guards nobody will contend for
-                        // again; clear those that are provably stale.
                         let _ = clear_stale_guards(&*lock.backend, ctx);
                         return Ok(lock);
                     }
@@ -862,8 +596,6 @@ impl RepoLock {
         ctx: &LockContext,
         attempt: Duration,
     ) -> RepoLock {
-        // Our acquisition time on the backend's own clock: renewals record
-        // it, so a takeover after our crash knows which objects to check.
         extra.since = stamp_of(&*backend, &path);
         let lost = Arc::new(AtomicBool::new(false));
         let fence = ctx.fencing.then(|| Fence {
@@ -908,9 +640,7 @@ impl RepoLock {
             .and_then(|raw| LockInfo::parse(&raw)))
     }
 
-    /// Fail unless the lock file still carries our token (and, for a
-    /// fencing lock, our lease has not lapsed). Call right before
-    /// publishing the result of a transaction.
+    /// Fail unless the lock file still carries our token (and, for a fencing lock, our lease has not lapsed). Call right before publishing the result of a transaction.
     pub fn ensure_held(&self) -> Result<()> {
         let lapsed = || self.fence.as_ref().is_some_and(Fence::lapsed);
         if !self.lost.load(Ordering::SeqCst) {
@@ -921,8 +651,6 @@ impl RepoLock {
                 ));
             }
             if let Some(raw) = self.backend.read_opt(&self.path)? {
-                // Checked again after the round trip: the publication that
-                // follows must start inside the lease.
                 if LockInfo::parse(&raw).is_some_and(|i| i.token == self.token) && !lapsed() {
                     return Ok(());
                 }
@@ -934,19 +662,12 @@ impl RepoLock {
         ))
     }
 
-    /// On release, leave the lock file behind, flagged for crash recovery,
-    /// instead of removing it: objects written under this lock may not be
-    /// durable and could not be cleaned up (a failed write barrier whose
-    /// files could not be removed, or a failed recovery). The next
-    /// contender, in this process or another, on any host, takes it over
-    /// at once and runs [`crate::fsck::recover_interrupted_writes`] before
-    /// anything else. No effect on a nested handle (it releases nothing).
+    /// On release, leave the lock file behind, flagged for crash recovery, instead of removing it: objects written under this lock may not be durable and could not be cleaned up (a failed write barrier whose files could not be removed, or a failed recovery). The next contender, in this process or another, on any host, takes it over at once and runs [`crate::fsck::recover_interrupted_writes`] before anything else. No effect on a nested handle (it releases nothing).
     pub fn abandon(&mut self) {
         self.abandoned = true;
     }
 
-    /// Tests: stop renewing the lease, as a suspended or partitioned holder
-    /// would, while the handle stays alive.
+    /// Tests: stop renewing the lease, as a suspended or partitioned holder would, while the handle stays alive.
     #[doc(hidden)]
     pub fn pause_renewal(&self) {
         if let Some(f) = &self.fence {
@@ -966,20 +687,10 @@ impl Drop for RepoLock {
             drop(hb.stop);
             let _ = hb.thread.join();
         }
-        // Only remove the file if it is still ours. The token stays
-        // registered until then, so no thread of this process can steal it
-        // between the check and the removal.
-        // A fencing holder whose lease lapsed cannot tell whether a file
-        // carrying its token is still its lock (a late renewal may have
-        // replaced a successor's): it leaves the file alone, and the next
-        // contender takes it over (with crash recovery) once it expires.
         let fenced = || self.fence.as_ref().is_some_and(|f| self.lost.load(Ordering::SeqCst) || f.lapsed());
         if let Ok(Some(raw)) = self.backend.read_opt(&self.path) {
             if LockInfo::parse(&raw).is_some_and(|i| i.token == self.token) && !fenced() {
                 if self.abandoned {
-                    // Durably flagged; if even that fails, the file stays as
-                    // it is, which a contender reclaims once this process
-                    // is gone (or at once, within this process).
                     let mut info = self.info.clone();
                     info.renewed = now_millis().max(info.acquired);
                     let extra = Extras {
@@ -1009,9 +720,6 @@ impl Heartbeat {
         clock: Arc<dyn LockClock>,
         fence: Option<Fence>,
     ) -> Option<Heartbeat> {
-        // No threads without an operating system (WASM): the lease is not
-        // renewed. Harmless there: nobody else ever takes over this
-        // instance's lock (see `host_identity`).
         if cfg!(not(feature = "os")) {
             return None;
         }
@@ -1020,8 +728,6 @@ impl Heartbeat {
             .name("veil-lock-heartbeat".into())
             .spawn(move || {
                 let mut next = clock.now() + every;
-                // Disconnection (the lock was dropped) ends the loop; an
-                // explicit message pauses renewal for good.
                 while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(clock.poll_interval(every)) {
                     let started = clock.now();
                     if started < next {
@@ -1031,8 +737,6 @@ impl Heartbeat {
                         if f.paused.load(Ordering::SeqCst) {
                             continue;
                         }
-                        // A lapsed lease may already belong to someone else:
-                        // renewing it now could overwrite their lock.
                         if f.lapsed() {
                             lost.store(true, Ordering::SeqCst);
                             return;
@@ -1042,21 +746,8 @@ impl Heartbeat {
                         Ok(Some(raw)) if LockInfo::parse(&raw).is_some_and(|i| i.token == info.token) => {
                             info.renewed = clock.wall_ms();
                             let extra = extra.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            // A failed renewal is retried on the next tick;
-                            // a fencing holder's lease runs out meanwhile.
                             if backend.write(&path, &encode(&info, &extra)).is_ok() {
                                 if let Some(f) = &fence {
-                                    // The check above and this write are not
-                                    // atomic (SFTP has no compare-and-swap),
-                                    // so the write may have replaced a
-                                    // takeover that landed in between. No
-                                    // contender takes over before our previous
-                                    // renewal is `lease + grace` old; a write
-                                    // that returned before our lease lapsed
-                                    // landed before that. One that returned
-                                    // later may have overwritten a successor:
-                                    // the lease is then treated as lost, so
-                                    // neither side publishes.
                                     if f.lapsed() {
                                         lost.store(true, Ordering::SeqCst);
                                         return;
@@ -1088,18 +779,10 @@ enum TakeOver {
     Busy,
 }
 
-/// How long a takeover guard may be held; a fencing guard older than this
-/// (plus grace) is cleared by other contenders.
 const GUARD_LEASE: Duration = Duration::from_secs(5);
 
-/// How many crashed guard holders in a row [`claim`] works through.
 const MAX_GUARD_DEPTH: usize = 8;
 
-/// Replace `path` by `ours` if it still holds exactly `observed`, serialised
-/// against other contenders through the guard [`STEAL_PATH`]. The stale
-/// lock is replaced in one atomic write rather than removed, so no third
-/// process can slip in between and skip the crash recovery the new holder
-/// performs.
 fn take_over(
     backend: &dyn StorageBackend,
     path: &VPath,
@@ -1115,7 +798,6 @@ fn take_over(
     };
     let result = (|| -> Result<TakeOver> {
         if backend.read_opt(path)?.as_deref() == Some(observed) {
-            // A contender that stalled inside its guard may have lost it.
             if ctx.fencing && ctx.clock.now().saturating_sub(started) >= GUARD_LEASE {
                 return Ok(TakeOver::Retry);
             }
@@ -1130,10 +812,6 @@ fn take_over(
     Ok(result)
 }
 
-/// The error for a lock or guard path occupied by something that is not a
-/// file, such as a symlink (`what`: "a symlink", …). Nothing reads through
-/// or removes it on the user's behalf: it may be tampering, or a restore
-/// that turned files into links, and only the user can tell (BUG-119).
 fn not_a_lock_file(path: &str, what: &str) -> VeilError {
     VeilError::Locked(format!(
         "{path} is {what}, not a lock file; nothing can lock this repository until it is removed \
@@ -1141,16 +819,12 @@ fn not_a_lock_file(path: &str, what: &str) -> VeilError {
     ))
 }
 
-/// A takeover guard this contender holds: its bytes, and its token
-/// (registered as live until the guard is released).
 struct Guard {
     raw: Vec<u8>,
     _token: Registered,
 }
 
 impl Guard {
-    /// Remove the guard file if it is still ours. Nobody replaces a live
-    /// holder's guard (see [`claim`]), so the check cannot race.
     fn release(self, backend: &dyn StorageBackend, path: &VPath) -> Result<()> {
         if backend.read_opt(path)?.as_deref() == Some(&self.raw[..]) {
             backend.remove_file(path)?;
@@ -1159,25 +833,6 @@ impl Guard {
     }
 }
 
-/// Take the guard file `path`: create it, or replace a guard whose holder
-/// is provably gone (a contender that crashed mid-takeover). `None`: held
-/// by someone else, try later.
-///
-/// A dead holder's guard is never *removed*: with check-then-remove, two
-/// contenders that both judged it dead could each remove it, the second one
-/// deleting the guard the first had meanwhile created, and both would take
-/// over (BUG-049). Instead it is replaced in one write, under a guard of
-/// its own, `<path>.<hash of the dead guard's bytes>`, claimed the same way
-/// (a crashed holder of that one is handled one level further down). Only
-/// a contender holding that sub-guard writes `path`, and only while `path`
-/// still holds those exact dead bytes, which no one ever writes again
-/// (they contain a random token). So at most one contender wins each dead
-/// guard, and every guard is removed only by its own holder.
-///
-/// Sub-guards are removed by their holders too; one is left behind only
-/// when a contender crashes while holding it. It is harmless (no later
-/// guard hashes to its name once the guard it was named after is gone);
-/// [`clear_stale_guards`] removes it through this same protocol.
 fn claim(
     backend: &dyn StorageBackend,
     path: &VPath,
@@ -1207,7 +862,6 @@ fn claim(
         return Ok(None);
     }
     let Some(theirs) = backend.read_opt(path)? else {
-        // A symlink there would keep every takeover busy (BUG-119).
         if let Some(what) = backend.special_at(path)? {
             return Err(not_a_lock_file(path.as_str(), what));
         }
@@ -1222,7 +876,6 @@ fn claim(
             assess_full(&other, &extra, ctx.clock.wall_ms(), Some(unchanged), ctx),
             Verdict::Steal(_)
         ),
-        // A torn guard (non-atomic fallback of `create_new`).
         None => unchanged >= GUARD_LEASE * 2,
     };
     if !dead {
@@ -1236,7 +889,6 @@ fn claim(
         if backend.read_opt(path)?.as_deref() != Some(&theirs[..]) {
             return Ok(false);
         }
-        // A contender that stalled holding the sub-guard may have lost it.
         if ctx.fencing && ctx.clock.now().saturating_sub(started) >= GUARD_LEASE {
             return Ok(false);
         }
@@ -1258,17 +910,11 @@ pub struct GuardFile {
     pub depth: usize,
     /// Who holds it, if its content parses.
     pub holder: Option<LockInfo>,
-    /// Whether its holder is provably gone (so the guard is stale), with
-    /// the reason; `None` while it may still be in use.
+    /// Whether its holder is provably gone (so the guard is stale), with the reason; `None` while it may still be in use.
     pub stale: Option<String>,
 }
 
-/// The takeover guard and sub-guards present in `.veil/`, shallowest
-/// first, each judged by the takeover rules (for `vl fsck` and
-/// `vl doctor`). A guard is only ever held for the few milliseconds of a
-/// takeover; one that stays was left by a contender that crashed. A
-/// leftover top-level guard is cleared by the next takeover, and stale
-/// sub-guards by [`clear_stale_guards`].
+/// The takeover guard and sub-guards present in `.veil/`, shallowest first, each judged by the takeover rules (for `vl fsck` and `vl doctor`). A guard is only ever held for the few milliseconds of a takeover; one that stays was left by a contender that crashed. A leftover top-level guard is cleared by the next takeover, and stale sub-guards by [`clear_stale_guards`].
 pub fn takeover_guards(backend: &dyn StorageBackend) -> Result<Vec<GuardFile>> {
     takeover_guards_in(backend, &LockContext::for_backend(backend))
 }
@@ -1284,7 +930,6 @@ fn takeover_guards_in(backend: &dyn StorageBackend, ctx: &LockContext) -> Result
     };
     for e in entries {
         let Some(rest) = e.name.strip_prefix(base) else { continue };
-        // `""` or `.<16 hex>` repeated: anything else is not ours.
         let levels: Vec<&str> = rest.split('.').skip(1).collect();
         let well_formed = rest.is_empty()
             || (rest.starts_with('.') && levels.iter().all(|l| l.len() == 16 && l.bytes().all(|b| b.is_ascii_hexdigit())));
@@ -1312,14 +957,7 @@ fn takeover_guards_in(backend: &dyn StorageBackend, ctx: &LockContext) -> Result
     Ok(out)
 }
 
-/// Remove the takeover guards whose holders are provably gone (see
-/// [`takeover_guards`]); returns how many. Run after every takeover.
-///
-/// A guard is never removed by check-then-remove (BUG-049): each one is
-/// *claimed* by the takeover protocol (replaced in one write under a
-/// sub-guard named after its bytes, see `claim`), and then released like
-/// any guard its holder is done with. So a guard a live contender holds,
-/// or claims meanwhile, is never touched.
+/// Remove the takeover guards whose holders are provably gone (see [`takeover_guards`]); returns how many. Run after every takeover.
 pub fn clear_stale_guards(backend: &dyn StorageBackend, ctx: &LockContext) -> Result<usize> {
     let mut seen = GuardsSeen::new();
     let mut cleared = 0;
@@ -1335,9 +973,6 @@ pub fn clear_stale_guards(backend: &dyn StorageBackend, ctx: &LockContext) -> Re
     Ok(cleared)
 }
 
-// ---- process-local registry of live tokens ----------------------------------
-
-/// Token → the thread that holds it.
 static LIVE: Mutex<BTreeMap<String, ThreadId>> = Mutex::new(BTreeMap::new());
 
 fn live_tokens() -> std::sync::MutexGuard<'static, BTreeMap<String, ThreadId>> {
@@ -1348,14 +983,10 @@ fn unregister(token: &str) {
     live_tokens().remove(token);
 }
 
-/// Tokens are random, so a registered token in the lock file proves that
-/// this process wrote it; the thread decides reentrancy.
 fn held_by_this_thread(token: &str) -> bool {
     !token.is_empty() && live_tokens().get(token) == Some(&std::thread::current().id())
 }
 
-/// A token registered as live for as long as this guard exists (or forever,
-/// once handed to a `RepoLock` with [`Registered::keep`]).
 struct Registered(Option<String>);
 
 impl Registered {
@@ -1377,30 +1008,20 @@ impl Drop for Registered {
     }
 }
 
-// ---- turns among this process's waiters (BUG-1986) ----------------------------
-
-/// Tickets of the threads now in [`RepoLock::acquire_in`], per backend handle
-/// (its address: one handle shared by threads is one repository; separate
-/// handles race as separate processes do). The smallest ticket's thread is
-/// the one that may create a free lock file.
 struct Turns {
     next: u64,
-    /// Bumped by every release in this process and every turn that ends,
-    /// so a wake-up that lands before its waiter blocks is not lost.
+    /// Bumped by every release in this process and every turn that ends, so a wake-up that lands before its waiter blocks is not lost.
     changes: u64,
     waiting: BTreeMap<usize, std::collections::BTreeSet<u64>>,
 }
 
 static TURNS: Mutex<Turns> = Mutex::new(Turns { next: 0, changes: 0, waiting: BTreeMap::new() });
-/// Signalled when a lock is released in this process or a turn ends.
 static TURN_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn turns() -> std::sync::MutexGuard<'static, Turns> {
     TURNS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// One thread's place among this process's waiters for one lock, given up
-/// when the acquisition ends (also by an error or a panic).
 struct Turn {
     key: usize,
     ticket: u64,
@@ -1419,16 +1040,12 @@ impl Turn {
         Turn { key, ticket, seen }
     }
 
-    /// Whether no thread of this process has waited longer for this lock.
     fn mine(&self) -> bool {
         let t = turns();
         self.seen.set(t.changes);
         t.waiting.get(&self.key).and_then(|w| w.first()) == Some(&self.ticket)
     }
 
-    /// Block for up to `d` (real time), or until a lock is released in
-    /// this process or a turn ends (at once if that happened since our
-    /// last attempt).
     fn wait(&self, d: Duration) {
         let t = turns();
         if t.changes == self.seen.get() {
@@ -1460,8 +1077,6 @@ impl Drop for Turn {
     }
 }
 
-// ---- owners of private directories ---------------------------------------------
-
 static LIVE_OWNERS: Mutex<BTreeMap<String, ()>> = Mutex::new(BTreeMap::new());
 
 fn live_owners() -> std::sync::MutexGuard<'static, BTreeMap<String, ()>> {
@@ -1472,15 +1087,7 @@ fn short_hash(s: &str) -> String {
     hex::encode(&blake3::hash(s.as_bytes()).as_bytes()[..4])
 }
 
-/// The owner of a private directory (a transaction's object staging, a
-/// pull's spool): a name that says which process made it, so that others
-/// remove it only when that process is provably gone ([`owner_gone`]),
-/// by the lock's rules. Registered in this process while the value lives.
-///
-/// The tag is `<host>-<boot>-<pid>-<pid start>-<ms>-<random>`: short hashes
-/// of the host name and of the boot identity (which includes the pid
-/// namespace), the pid, its start time (0 if unknown), the creation time
-/// and a random part.
+/// The owner of a private directory (a transaction's object staging, a pull's spool): a name that says which process made it, so that others remove it only when that process is provably gone ([`owner_gone`]), by the lock's rules. Registered in this process while the value lives.
 #[derive(Debug)]
 pub struct Owner {
     tag: String,
@@ -1492,8 +1099,7 @@ impl Owner {
         Owner::with_context(&LockContext::default())
     }
 
-    /// An owner tag for this process as `ctx` sees it (tests simulate other
-    /// hosts with it).
+    /// An owner tag for this process as `ctx` sees it (tests simulate other hosts with it).
     pub fn with_context(ctx: &LockContext) -> Owner {
         let me = ctx.me();
         let tag = format!(
@@ -1520,32 +1126,19 @@ impl Drop for Owner {
     }
 }
 
-/// This process's own [`Owner`] tag, registered for as long as it runs
-/// (it names the stream temp files it writes).
+/// This process's own [`Owner`] tag, registered for as long as it runs (it names the stream temp files it writes).
 pub fn process_owner() -> &'static str {
     static OWNER: std::sync::OnceLock<Owner> = std::sync::OnceLock::new();
     OWNER.get_or_init(Owner::new).tag()
 }
 
-/// The tag an [`Owner`] of process `pid` (started at `start`, 0 if
-/// unknown) on `host` would have at `ms`: for tests that simulate other
-/// processes and machines.
+/// The tag an [`Owner`] of process `pid` (started at `start`, 0 if unknown) on `host` would have at `ms`: for tests that simulate other processes and machines.
 #[doc(hidden)]
 pub fn owner_tag(host: &HostIdentity, pid: u32, start: u64, ms: i64) -> String {
     format!("{}-{}-{pid}-{start}-{ms}-00000000", short_hash(&host.host), short_hash(&host.boot))
 }
 
-/// Whether the owner named by `tag` ([`Owner`]) is provably gone, by the
-/// lock's takeover rules:
-/// * this process (same host, boot, namespace, pid and start time): gone
-///   once its [`Owner`] was dropped;
-/// * same host, boot and pid namespace: its pid is provably not running
-///   (a zombie, `ESRCH`), or runs with another start time (a reused pid);
-/// * same host, another boot identity: made before this machine booted.
-///
-/// Everything else is kept: another host (a `.veil` shared over NFS),
-/// another pid namespace of this boot, a pid whose state cannot be told,
-/// or a tag that does not parse.
+/// Whether the owner named by `tag` ([`Owner`]) is provably gone, by the lock's takeover rules:
 pub fn owner_gone(tag: &str, ctx: &LockContext) -> bool {
     let parts: Vec<&str> = tag.split('-').collect();
     let [host, boot, pid, start, ms, _rand] = parts.as_slice() else { return false };
@@ -1570,16 +1163,7 @@ pub fn owner_gone(tag: &str, ctx: &LockContext) -> bool {
     }
 }
 
-// ---- the working-copy lock -------------------------------------------------------
-
-/// One recorder per workspace (stream O, threat 4): an exclusive `flock` on
-/// `.veil/local/wc/ws-<name>.lock`, held while a command records a
-/// workspace's directory and while it checks it out, so that two processes
-/// never snapshot or materialise one workspace at once (the BUG-361/362
-/// and BUG-117 class); the compare-and-swap at commit catches the rest.
-/// Device-local, released by the kernel when the process dies, and
-/// re-entrant within a process (a command that records its own workspace
-/// through another route does not wait for itself).
+/// One recorder per workspace (stream O, threat 4): an exclusive `flock` on `.veil/local/wc/ws-<name>.lock`, held while a command records a workspace's directory and while it checks it out, so that two processes never snapshot or materialise one workspace at once (the BUG-361/362 and BUG-117 class); the compare-and-swap at commit catches the rest. Device-local, released by the kernel when the process dies, and re-entrant within a process (a command that records its own workspace through another route does not wait for itself).
 #[cfg(all(feature = "os", unix))]
 #[derive(Debug)]
 pub struct WcLock {
@@ -1597,13 +1181,11 @@ fn wc_held() -> std::sync::MutexGuard<'static, WcHeld> {
 
 #[cfg(all(feature = "os", unix))]
 impl WcLock {
-    /// Lock workspace `ws` of the repository whose `.veil` directory is
-    /// `veil_dir`, waiting for another process that holds it.
+    /// Lock workspace `ws` of the repository whose `.veil` directory is `veil_dir`, waiting for another process that holds it.
     pub fn acquire(veil_dir: &std::path::Path, ws: &str) -> Result<WcLock> {
         use std::os::unix::io::AsRawFd;
         crate::workspace::validate_workspace_name(ws)?;
         let dir = veil_dir.join("local").join("wc");
-        // `ws-` keeps `.` and `..` from naming a directory.
         let key = dir.join(format!("ws-{ws}.lock"));
         {
             let mut held = wc_held();
@@ -1630,8 +1212,6 @@ impl WcLock {
         }
         let mut held = wc_held();
         match held.get_mut(&key) {
-            // Another thread of this process took it meanwhile (it waited
-            // for nobody: the lock is per process).
             Some((n, _)) => *n += 1,
             None => {
                 held.insert(key.clone(), (1, file));
@@ -1648,37 +1228,24 @@ impl Drop for WcLock {
         if let Some((n, _)) = held.get_mut(&self.key) {
             *n -= 1;
             if *n == 0 {
-                // Closing the descriptor releases the lock.
                 held.remove(&self.key);
             }
         }
     }
 }
 
-// ---- clocks -------------------------------------------------------------------
-
 mod clock {
     use std::{sync::Mutex, time::Duration};
 
-    /// The two clocks a lock needs: wall time (written into the lock file
-    /// for other hosts, compared only with a skew allowance) and monotonic
-    /// time (leases, waits and observations on this host).
+    /// The two clocks a lock needs: wall time (written into the lock file for other hosts, compared only with a skew allowance) and monotonic time (leases, waits and observations on this host).
     pub trait LockClock: Send + Sync + std::fmt::Debug {
-        /// Milliseconds since the Unix epoch.
         fn wall_ms(&self) -> i64;
-        /// Monotonic time since an arbitrary origin.
         fn now(&self) -> Duration;
         fn sleep(&self, d: Duration);
-        /// Back off for `d` between two attempts at the lock. `wake` blocks
-        /// for up to a real-time duration, returning early when the lock is
-        /// released in this process; a clock in real time uses it, a
-        /// simulated one sleeps.
         fn pause(&self, d: Duration, wake: &dyn Fn(Duration)) {
             let _ = wake;
             self.sleep(d);
         }
-        /// How long (real time) the heartbeat waits between checks of
-        /// [`LockClock::now`].
         fn poll_interval(&self, every: Duration) -> Duration {
             every
         }
@@ -1694,9 +1261,6 @@ mod clock {
         fn now(&self) -> Duration {
             crate::clock::monotonic()
         }
-        /// Without the `os` feature there is nothing to wait for (no other
-        /// thread can release the lock on WASM) and no way to sleep: a
-        /// no-op (lock waits are then zero, see [`super::LockOptions`]).
         fn sleep(&self, d: Duration) {
             #[cfg(feature = "os")]
             std::thread::sleep(d);
@@ -1711,10 +1275,7 @@ mod clock {
         }
     }
 
-    /// Simulated time for tests: `sleep` advances it (after yielding
-    /// briefly in real time, so other threads on the same clock run), and
-    /// [`SimClock::advance`] jumps it. Share one between simulated hosts,
-    /// or give each its own to simulate skew.
+    /// Simulated time for tests: `sleep` advances it (after yielding briefly in real time, so other threads on the same clock run), and [`SimClock::advance`] jumps it. Share one between simulated hosts, or give each its own to simulate skew.
     #[derive(Debug)]
     pub struct SimClock {
         state: Mutex<(i64, Duration)>,
@@ -1757,8 +1318,6 @@ mod clock {
     }
 }
 
-// ---- host introspection -----------------------------------------------------
-
 /// Which machine (and boot, and pid namespace) a lock holder runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostIdentity {
@@ -1790,12 +1349,6 @@ fn host_identity() -> &'static HostIdentity {
     })
 }
 
-/// Without an operating system (WASM) there is no host name, boot or pid to
-/// tell holders apart: every instance of the engine is its own "host", with
-/// a random name. Its locks are therefore never taken over by another
-/// instance sharing the same storage (a lock of another host is never
-/// robbed, see the module documentation), only by itself, through the
-/// same-process rules (a leaked token, a lock left for recovery).
 #[cfg(not(feature = "os"))]
 fn host_identity() -> &'static HostIdentity {
     static ID: OnceLock<HostIdentity> = OnceLock::new();
@@ -1808,8 +1361,6 @@ fn host_identity() -> &'static HostIdentity {
     })
 }
 
-/// This process's pid; 0 without the `os` feature (a WASM instance has
-/// none, `std::process::id()` panics there; see [`host_identity`]).
 fn my_pid() -> u32 {
     #[cfg(feature = "os")]
     {
@@ -1840,9 +1391,6 @@ fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
 fn host_name() -> String {
     #[cfg(target_os = "macos")]
     {
-        // The kernel host name follows DHCP and VPNs on macOS; a lock must
-        // not look foreign because the network changed. `LocalHostName`
-        // (the Bonjour name) only changes when the user renames the Mac.
         if let Some(h) = command_output("/usr/sbin/scutil", &["--get", "LocalHostName"]) {
             return h;
         }
@@ -1864,7 +1412,6 @@ fn host_name() -> String {
 fn gethostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; the result is NUL-terminated
-    // unless truncated, which the `position` below copes with.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
         return None;
     }
@@ -1879,8 +1426,7 @@ fn gethostname() -> Option<String> {
 }
 
 #[cfg(feature = "os")]
-/// Identifies one boot of one machine *and* the pid namespace, so a pid is
-/// only compared against processes it could actually refer to.
+/// Identifies one boot of one machine *and* the pid namespace, so a pid is only compared against processes it could actually refer to.
 pub fn boot_identity() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -1895,7 +1441,6 @@ pub fn boot_identity() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        // A random UUID per boot (macOS has no pid namespaces).
         sysctl_bytes("kern.bootsessionuuid")
             .map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').trim().to_string())
             .map(|u| if u.is_empty() { u } else { format!("macos-boot/{u}") })
@@ -1907,7 +1452,6 @@ pub fn boot_identity() -> String {
     }
 }
 
-/// When this machine booted (ms since the epoch), if known.
 fn boot_time_ms() -> Option<i64> {
     #[cfg(all(feature = "os", target_os = "macos"))]
     {
@@ -1936,13 +1480,11 @@ fn boot_time_ms() -> Option<i64> {
     }
 }
 
-/// Raw value of a `sysctl` by name.
 #[cfg(all(feature = "os", target_os = "macos"))]
 fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut len: libc::size_t = 0;
     // SAFETY: size query with a null buffer, then a read into a buffer of
-    // exactly the reported size; `len` is updated to what was written.
     unsafe {
         if libc::sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 {
             return None;
@@ -1956,32 +1498,21 @@ fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
     }
 }
 
-// ---- process liveness ---------------------------------------------------------
-
-/// What this machine's process table shows about one pid (see
-/// [`ProcessProbe::entry`]).
+/// What this machine's process table shows about one pid (see [`ProcessProbe::entry`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcEntry {
-    /// No process table that describes this process's own pid namespace:
-    /// not Linux or macOS, no `/proc`, or a `/proc` mounted for another
-    /// pid namespace (`unshare -p` without `--mount-proc`), whose
-    /// `/proc/<pid>` names some other process.
+    /// No process table that describes this process's own pid namespace: not Linux or macOS, no `/proc`, or a `/proc` mounted for another pid namespace (`unshare -p` without `--mount-proc`), whose `/proc/<pid>` names some other process.
     Unavailable,
-    /// The table has no entry for the pid: the process is gone, *or* it is
-    /// hidden from this user (`/proc` mounted with `hidepid=2`, systemd's
-    /// `ProtectProc=invisible`). Not proof of death on its own.
+    /// The table has no entry for the pid: the process is gone, *or* it is hidden from this user (`/proc` mounted with `hidepid=2`, systemd's `ProtectProc=invisible`). Not proof of death on its own.
     Absent,
-    /// An entry. `zombie`: the process has exited and only waits to be
-    /// reaped by its parent (`None`: cannot tell, e.g. `hidepid=1`);
-    /// `start`: when it started, if readable.
+    /// An entry. `zombie`: the process has exited and only waits to be reaped by its parent (`None`: cannot tell, e.g. `hidepid=1`); `start`: when it started, if readable.
     Present {
         zombie: Option<bool>,
         start: Option<ProcessStart>,
     },
 }
 
-/// The answer to `kill(pid, 0)`, which asks the kernel directly, in this
-/// process's own pid namespace, whatever `/proc` shows.
+/// The answer to `kill(pid, 0)`, which asks the kernel directly, in this process's own pid namespace, whatever `/proc` shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     /// The pid exists (possibly as a zombie).
@@ -1990,20 +1521,13 @@ pub enum Signal {
     NoProcess,
     /// `EPERM`: a process with this pid exists but belongs to another user.
     NotPermitted,
-    /// Not asked (no `kill` on this platform, an invalid pid) or another
-    /// error.
+    /// Not asked (no `kill` on this platform, an invalid pid) or another error.
     Unknown,
 }
 
-/// How the lock asks the operating system about other processes:
-/// [`SystemProbe`] in production; tests substitute what restricted setups
-/// (`hidepid`, foreign pid namespaces, zombies) show, so that the decision
-/// in [`process_alive_with`] is tested as it runs.
+/// How the lock asks the operating system about other processes: [`SystemProbe`] in production; tests substitute what restricted setups (`hidepid`, foreign pid namespaces, zombies) show, so that the decision in [`process_alive_with`] is tested as it runs.
 pub trait ProcessProbe: Send + Sync + std::fmt::Debug {
-    /// The process table's entry for `pid`: `/proc/<pid>` on Linux,
-    /// `proc_pidinfo` on macOS.
     fn entry(&self, pid: u32) -> ProcEntry;
-    /// `kill(pid, 0)`.
     fn signal(&self, pid: u32) -> Signal;
 }
 
@@ -2020,17 +1544,7 @@ impl ProcessProbe for SystemProbe {
     }
 }
 
-/// Whether `pid` is a running process on this machine; `None` if that
-/// cannot be told. A zombie (killed or exited, not yet reaped) is not
-/// running (BUG-097): it can never renew its lease or touch the
-/// repository again.
-///
-/// Only proof counts as "not running": an entry that is a zombie, or
-/// `kill(pid, 0)` failing with `ESRCH`. A missing `/proc/<pid>` alone is
-/// not, since `/proc` may hide other users' processes or belong to another
-/// pid namespace; `kill` then decides (`EPERM` means another user's live
-/// process), so the lock falls back to its lease instead of being taken
-/// from a live holder.
+/// Whether `pid` is a running process on this machine; `None` if that cannot be told. A zombie (killed or exited, not yet reaped) is not running (BUG-097): it can never renew its lease or touch the repository again.
 pub fn process_alive_with(probe: &dyn ProcessProbe, pid: u32) -> Option<bool> {
     match probe.entry(pid) {
         ProcEntry::Present { zombie: Some(true), .. } => Some(false),
@@ -2048,19 +1562,14 @@ pub fn process_alive(pid: u32) -> Option<bool> {
     process_alive_with(&SystemProbe, pid)
 }
 
-/// When a process started: `id` identifies the process together with its
-/// pid (exact, never compared across machines or boots), `wall_ms` is an
-/// approximate wall-clock time, if known.
+/// When a process started: `id` identifies the process together with its pid (exact, never compared across machines or boots), `wall_ms` is an approximate wall-clock time, if known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessStart {
     pub id: u64,
     pub wall_ms: Option<i64>,
 }
 
-/// When `pid` started, if it runs and the platform can tell (Linux: clock
-/// ticks since boot from `/proc/<pid>/stat`; macOS: the start time
-/// `proc_pidinfo` reports). `None` too when `/proc` belongs to another
-/// pid namespace, where it would describe another process.
+/// When `pid` started, if it runs and the platform can tell (Linux: clock ticks since boot from `/proc/<pid>/stat`; macOS: the start time `proc_pidinfo` reports). `None` too when `/proc` belongs to another pid namespace, where it would describe another process.
 pub fn process_start(pid: u32) -> Option<ProcessStart> {
     process_start_with(&SystemProbe, pid)
 }
@@ -2073,9 +1582,6 @@ pub fn process_start_with(probe: &dyn ProcessProbe, pid: u32) -> Option<ProcessS
     }
 }
 
-/// Whether `/proc` describes this process's own pid namespace: then
-/// `/proc/self` names our own pid. In a `/proc` of an ancestor namespace
-/// it names our pid there, in one of another namespace nothing.
 #[cfg(all(feature = "os", target_os = "linux"))]
 fn proc_is_ours() -> bool {
     std::fs::read_link("/proc/self")
@@ -2084,12 +1590,8 @@ fn proc_is_ours() -> bool {
         == Some(std::process::id())
 }
 
-/// The state letter and `starttime` of a `/proc/<pid>/stat` line.
 #[cfg(all(feature = "os", target_os = "linux"))]
 fn parse_stat(stat: &str) -> (Option<char>, Option<u64>) {
-    // Field 2, `comm`, is parenthesised and may contain spaces and
-    // parentheses; field 3 is the state and field 22, `starttime`, the
-    // 20th after it.
     let Some(close) = stat.rfind(')') else { return (None, None) };
     let mut fields = stat[close + 1..].split_whitespace();
     let state = fields.next().and_then(|s| s.chars().next());
@@ -2109,7 +1611,6 @@ fn system_entry(pid: u32) -> ProcEntry {
     }
     let dir = format!("/proc/{pid}");
     let Ok(stat) = std::fs::read_to_string(format!("{dir}/stat")) else {
-        // Visible but unreadable (`hidepid=1`), or gone (or hidden).
         return if std::path::Path::new(&dir).exists() {
             ProcEntry::Present {
                 zombie: None,
@@ -2120,15 +1621,11 @@ fn system_entry(pid: u32) -> ProcEntry {
         };
     };
     let (state, ticks) = parse_stat(&stat);
-    // The main thread of a process whose other threads still run shows
-    // `Z` too (it called `pthread_exit`): only a process none of whose
-    // threads runs is a zombie.
     let zombie = match state {
         None => None,
         Some(_) if !exited(state) => Some(false),
         Some(_) => std::fs::read_dir(format!("{dir}/task")).ok().map(|tasks| {
             tasks.flatten().all(|t| {
-                // A task that vanished meanwhile has exited too.
                 std::fs::read_to_string(t.path().join("stat")).map_or(true, |s| exited(parse_stat(&s).0))
             })
         }),
@@ -2145,7 +1642,6 @@ fn system_entry(pid: u32) -> ProcEntry {
 
 #[cfg(all(feature = "os", target_os = "macos"))]
 fn system_entry(pid: u32) -> ProcEntry {
-    /// `SZOMB` in XNU's `<sys/proc.h>`.
     const SZOMB: u32 = 5;
     let Some(raw) = libc::c_int::try_from(pid).ok().filter(|&p| p > 0) else {
         return ProcEntry::Unavailable;
@@ -2156,7 +1652,6 @@ fn system_entry(pid: u32) -> ProcEntry {
         return ProcEntry::Unavailable;
     };
     // SAFETY: the buffer is a writable `proc_bsdinfo` of exactly `size`
-    // bytes. XNU answers this flavour for zombies too.
     let n = unsafe {
         libc::proc_pidinfo(
             raw,
@@ -2167,7 +1662,6 @@ fn system_entry(pid: u32) -> ProcEntry {
         )
     };
     if n != size {
-        // Gone, or not ours to inspect: `kill` decides.
         return ProcEntry::Unavailable;
     }
     let start = info
@@ -2191,7 +1685,6 @@ fn system_entry(_pid: u32) -> ProcEntry {
 
 #[cfg(all(feature = "os", unix))]
 fn system_signal(pid: u32) -> Signal {
-    // pid 0 and negative values address process groups, not a process.
     let Ok(raw) = libc::pid_t::try_from(pid) else { return Signal::Unknown };
     if raw <= 0 {
         return Signal::Unknown;
@@ -2212,16 +1705,11 @@ fn system_signal(_pid: u32) -> Signal {
     Signal::Unknown
 }
 
-/// This process's [`ProcessStart::id`], recorded in its lock files.
 fn my_start() -> Option<u64> {
     static START: OnceLock<Option<u64>> = OnceLock::new();
     *START.get_or_init(|| process_start(my_pid()).map(|s| s.id))
 }
 
-/// Whether the live process running under the holder's pid is someone
-/// else: it started at another time than the holder (locks that record
-/// it), or, for locks that do not (older versions), well after the lock was
-/// acquired and the lease has expired. `Some(reason)` if so.
 fn pid_reused(info: &LockInfo, extra: &Extras, now: i64, probe: &dyn ProcessProbe) -> Option<String> {
     let running = process_start_with(probe, info.pid)?;
     let reused = match extra.start {
@@ -2271,22 +1759,17 @@ mod tests {
         assert!(LockInfo::parse(b"garbage here now").is_none());
     }
 
-    /// BUG-082: a legacy or damaged lock file used to read
-    /// `lease renewed -1793763700901071.5s ago`.
     #[test]
     fn lock_descriptions_never_show_nonsense_ages() {
         let now = 1_793_000_000_000;
         let at = |raw: &[u8]| LockInfo::parse(raw).unwrap().describe_at(now);
-        // Legacy file, millis: a readable age, and marked legacy.
         let d = at(format!("4242 {}", now - 125_000).as_bytes());
         assert!(d.contains("lease renewed 2m 05s ago; legacy lock file"), "{d}");
-        // Legacy file written with nanoseconds, or garbage numbers.
         for raw in [b"4242 1793763700901071512".as_slice(), b"4242 -5", b"4242 12"] {
             let d = at(raw);
             assert!(d.contains("lease renewal time unreadable"), "{d}");
             assert!(!d.contains("ago"), "{d}");
         }
-        // Current format: a few hours, and a clock slightly ahead.
         let mut i = info(7, "h", "b", 0);
         i.renewed = now - 3 * 3_600_000 - 60_000;
         assert!(i.describe_at(now).ends_with("(lease renewed 3h 01m ago)"), "{}", i.describe_at(now));

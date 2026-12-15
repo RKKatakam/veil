@@ -1,24 +1,4 @@
-//! Per-viewer projection of trees, and the graft that undoes it on push
-//! (`docs/HUB.md` §4.6, §5.4).
-//!
-//! **Projection.** A viewer receives each tree with the entries they may
-//! not read left out: neither the files nor their names reach them. A
-//! directory they may not read but that holds something they may (the root
-//! above `src/` when only `src/` is public) is kept with only that part.
-//! Access lines name literal paths ([`super::access`]), so a subtree with no
-//! rule below it is either wholly visible (its id is kept: no walk) or
-//! wholly hidden: only the directories that hold a rule are rewritten.
-//! A rewritten tree is a new, ordinary tree object in the original's
-//! encoding; a directory left empty is dropped, as trees never record
-//! empty directories.
-//!
-//! **Graft.** A viewer commits on top of their projection, so the tree they
-//! push lacks what they cannot see. [`Graft`] rebuilds the full tree: what
-//! they left unchanged keeps the real subtree (hidden parts included), what
-//! they cannot see is taken from the real parent, and every path they
-//! changed is reported ([`Change`]) for the server's write, policy and
-//! secret checks. Writing to, replacing or removing anything the viewer
-//! cannot see is refused here.
+//! Per-viewer projection of trees, and the graft that undoes it on push (`docs/HUB.md` §4.6, §5.4).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -37,14 +17,12 @@ use crate::{
 pub enum Node {
     /// A tree, and the encoding it is stored in.
     Tree(Arc<Tree>, TreeEncoding),
-    /// Anything else: a blob, a sealed object (a sealed directory is a
-    /// leaf: nobody but key holders can look inside), a conflict.
+    /// Anything else: a blob, a sealed object (a sealed directory is a leaf: nobody but key holders can look inside), a conflict.
     Leaf,
 }
 
 /// Where trees are read from.
 pub trait TreeSource {
-    /// The object `id`; [`VeilError::Missing`] if it is not there.
     fn node(&self, id: &ObjectId) -> Result<Node>;
 }
 
@@ -65,8 +43,6 @@ pub fn empty_tree_id() -> ObjectId {
     ObjectId::hash(&Object::Tree(Tree::default()).encode())
 }
 
-/// Encode `entries` (sorted) as a tree in `enc`; the empty tree is always
-/// the format-1 encoding.
 fn encode_tree(entries: Vec<TreeEntry>, enc: TreeEncoding) -> (ObjectId, Arc<Tree>, Vec<u8>) {
     let tree = Tree { entries };
     let raw = Object::Tree(tree.clone()).encode_with(enc);
@@ -96,8 +72,7 @@ impl<'a> Projector<'a> {
         self.view
     }
 
-    /// The projection of root tree `tree`: never absent (the empty tree
-    /// when the viewer sees nothing).
+    /// The projection of root tree `tree`: never absent (the empty tree when the viewer sees nothing).
     pub fn root(&mut self, tree: ObjectId) -> Result<ObjectId> {
         match self.dir("", tree)? {
             Some(id) => Ok(id),
@@ -109,8 +84,7 @@ impl<'a> Projector<'a> {
         }
     }
 
-    /// The projection of tree `tree` found at directory `dir`; `None` when
-    /// the viewer sees nothing of it.
+    /// The projection of tree `tree` found at directory `dir`; `None` when the viewer sees nothing of it.
     pub fn dir(&mut self, dir: &str, tree: ObjectId) -> Result<Option<ObjectId>> {
         self.dir_at(dir, tree, 0)
     }
@@ -128,8 +102,6 @@ impl<'a> Projector<'a> {
         }
         let (t, enc) = match self.src.node(&tree)? {
             Node::Tree(t, enc) => (t, enc),
-            // A sealed directory with a rule below it: whoever lacks some
-            // of it cannot be given any of it.
             Node::Leaf => return Ok(None),
         };
         let mut out = Vec::with_capacity(t.entries.len());
@@ -166,8 +138,7 @@ impl<'a> Projector<'a> {
         Ok(result)
     }
 
-    /// The projected tree `id` (a tree this projector created, or a real
-    /// tree kept as is).
+    /// The projected tree `id` (a tree this projector created, or a real tree kept as is).
     pub fn tree(&self, id: &ObjectId) -> Result<Option<Arc<Tree>>> {
         if let Some((t, _)) = self.created.get(id) {
             return Ok(Some(t.clone()));
@@ -184,9 +155,7 @@ impl<'a> Projector<'a> {
     }
 }
 
-/// One path a push changes, relative to its first parent as the pusher saw
-/// it: added (`old` absent), removed (`new` absent) or modified. Only files
-/// and other leaves are reported; directories are walked.
+/// One path a push changes, relative to its first parent as the pusher saw it: added (`old` absent), removed (`new` absent) or modified. Only files and other leaves are reported; directories are walked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
@@ -212,8 +181,7 @@ pub struct Graft<'a> {
     /// Full trees this graft built, by id.
     pub created: HashMap<ObjectId, Vec<u8>>,
     pub changes: Vec<Change>,
-    /// Set by [`Graft::proving`]: the objects the pusher uploaded, and the
-    /// real root trees of the snapshot's parents.
+    /// Set by [`Graft::proving`]: the objects the pusher uploaded, and the real root trees of the snapshot's parents.
     proof: Option<(&'a dyn UploadedSet, Vec<ObjectId>)>,
 }
 
@@ -232,25 +200,18 @@ impl<'a> Graft<'a> {
         }
     }
 
-    /// Read a pushed directory tree only if the pusher uploaded it, or it is
-    /// what they see at the same path in one of the parents (`parents`:
-    /// their real root trees). Any other tree the push names gets
-    /// [`VeilError::Missing`], whether the project stores it or not: a push
-    /// never confirms a guess of a hidden folder (BUG-824).
+    /// Read a pushed directory tree only if the pusher uploaded it, or it is what they see at the same path in one of the parents (`parents`: their real root trees). Any other tree the push names gets [`VeilError::Missing`], whether the project stores it or not: a push never confirms a guess of a hidden folder (BUG-824).
     pub fn proving(mut self, uploaded: &'a dyn UploadedSet, parents: Vec<ObjectId>) -> Graft<'a> {
         self.proof = Some((uploaded, parents));
         self
     }
 
-    /// See [`Graft::proving`]: may the pushed tree `id` at `dir` be read?
     fn check_pushed(&mut self, dir: &str, id: &ObjectId, depth: usize) -> Result<()> {
         let Some((uploaded, parents)) = &self.proof else { return Ok(()) };
         if *id == empty_tree_id() || uploaded.contains_uploaded(id)? || self.proj.created.contains_key(id) {
             return Ok(());
         }
         for root in parents.clone() {
-            // The real tree at `dir` in that parent (on the pusher's path),
-            // then what the pusher sees of it.
             let mut real = Some(root);
             for part in dir.split('/').filter(|p| !p.is_empty()) {
                 real = match real.map(|r| self.src.node(&r)).transpose()? {
@@ -267,8 +228,6 @@ impl<'a> Graft<'a> {
         Err(VeilError::Missing(*id))
     }
 
-    /// [`Graft::check_pushed`] for a pushed entry at `path`, if it is a
-    /// directory other than the real one there (`real`).
     fn check_pushed_entry(&mut self, path: &str, e: Option<&TreeEntry>, real: Option<&TreeEntry>, depth: usize) -> Result<()> {
         match e {
             Some(e) if e.kind == EntryKind::Dir && real.is_none_or(|r| r.id != e.id) => self.check_pushed(path, &e.id, depth),
@@ -278,8 +237,6 @@ impl<'a> Graft<'a> {
 
     fn is_tree(&self, e: Option<&TreeEntry>) -> Result<Option<Arc<Tree>>> {
         match e {
-            // A projected directory the pusher left unchanged: the server
-            // computed it, nobody stored it.
             Some(e) if e.kind == EntryKind::Dir && self.proj.created.contains_key(&e.id) => Ok(Some(self.proj.created[&e.id].0.clone())),
             Some(e) if e.kind == EntryKind::Dir => match self.src.node(&e.id)? {
                 Node::Tree(t, _) => Ok(Some(t)),
@@ -289,8 +246,7 @@ impl<'a> Graft<'a> {
         }
     }
 
-    /// The full root tree for pushed root `pushed`, on top of the real
-    /// parent root `real` (`None` for a first snapshot).
+    /// The full root tree for pushed root `pushed`, on top of the real parent root `real` (`None` for a first snapshot).
     pub fn root(&mut self, pushed: ObjectId, real: Option<ObjectId>) -> Result<ObjectId> {
         match self.dir("", Some(pushed), real, 0)? {
             Some(id) => Ok(id),
@@ -310,7 +266,6 @@ impl<'a> Graft<'a> {
             Some(r) => self.proj.dir_at(dir, r, depth)?,
             None => None,
         };
-        // The pushed root of an empty projection is the empty tree.
         let pushed = pushed.filter(|p| !(dir.is_empty() && seen.is_none() && self.is_empty_tree(p)));
         if pushed == seen {
             return Ok(real);
@@ -320,7 +275,6 @@ impl<'a> Graft<'a> {
             if !view.read(dir) {
                 return Err(refused(if dir.is_empty() { "/" } else { dir }));
             }
-            // Wholly visible here: the pushed tree replaces the real one.
             self.diff(dir, real, pushed, depth)?;
             return Ok(pushed);
         }
@@ -355,14 +309,15 @@ impl<'a> Graft<'a> {
             let child = join(dir, &name);
             let pe = pt.as_ref().and_then(|t| t.get(&name)).cloned();
             let re = rt.as_ref().and_then(|t| t.get(&name)).cloned();
-            self.check_pushed_entry(&child, pe.as_ref(), re.as_ref(), depth + 1)?;
+            let visible_same = re
+                .as_ref()
+                .filter(|r| r.kind == EntryKind::Dir && view.read(&child) && !view.rule_below(&child));
+            self.check_pushed_entry(&child, pe.as_ref(), visible_same, depth + 1)?;
             let p_dir = self.is_tree(pe.as_ref())?.is_some();
             let r_dir = self.is_tree(re.as_ref())?.is_some();
-            // Hidden from the pusher (a file they may not read, or a
-            // directory with nothing they may read below it): theirs cannot
-            // name it, and the real one is kept.
-            let hidden = match r_dir {
-                false if re.is_some() => !view.read(&child),
+            let hidden = match (r_dir, p_dir) {
+                (false, false) => !view.read(&child),
+                (false, true) if re.is_some() => !view.read(&child),
                 _ => !view.read(&child) && !view.rule_below(&child),
             };
             if hidden {
@@ -379,7 +334,6 @@ impl<'a> Graft<'a> {
                     out.push(TreeEntry { id, ..base });
                 }
             } else if r_dir {
-                // A file replaces a directory: only one the pusher sees whole.
                 if view.rule_below(&child) || !view.read(&child) {
                     return Err(refused(&child));
                 }
@@ -388,8 +342,10 @@ impl<'a> Graft<'a> {
                 out.extend(pe);
             } else if p_dir {
                 self.leaf(&child, re.clone(), None);
-                self.diff(&child, None, pe.as_ref().map(|e| e.id), depth + 1)?;
-                out.extend(pe);
+                if let Some(id) = self.dir(&child, pe.as_ref().map(|e| e.id), None, depth + 1)? {
+                    let base = pe.expect("p_dir is true");
+                    out.push(TreeEntry { id, ..base });
+                }
             } else {
                 self.leaf(&child, re, pe.clone());
                 out.extend(pe);
@@ -408,7 +364,6 @@ impl<'a> Graft<'a> {
         *id == empty_tree_id() || matches!(self.src.node(id), Ok(Node::Tree(t, _)) if t.entries.is_empty())
     }
 
-    /// The tree `id` at `dir`: a pushed or real tree, or a projection.
     fn tree_at(&self, dir: &str, id: &ObjectId) -> Result<Arc<Tree>> {
         if *id == empty_tree_id() {
             return Ok(Arc::new(Tree::default()));
@@ -437,7 +392,6 @@ impl<'a> Graft<'a> {
         }
     }
 
-    /// Report every leaf that differs between trees `old` and `new` at `dir`.
     fn diff(&mut self, dir: &str, old: Option<ObjectId>, new: Option<ObjectId>, depth: usize) -> Result<()> {
         if depth > MAX_TREE_DEPTH {
             return Err(too_deep());
@@ -516,7 +470,6 @@ mod tests {
             self.0.borrow_mut().insert(id, raw);
             id
         }
-        /// A tree from `(path, content)` files.
         fn build(&self, files: &[(&str, &str)]) -> ObjectId {
             fn go(m: &Mem, files: &[(String, String)]) -> ObjectId {
                 let mut by: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
@@ -597,7 +550,6 @@ mod tests {
         let r = pr.root(root).unwrap();
         let created: HashMap<_, _> = pr.created.iter().map(|(k, v)| (*k, v.1.clone())).collect();
         assert_eq!(m.files(r, &created), ["billing/acme/invoice.txt", "src/a.rs"]);
-        // Nobody sees nothing: the empty tree.
         let none = AccessPolicy::parse("");
         let v = View::anonymous(&none);
         let mut pr = Projector::new(&m, &v);
@@ -620,7 +572,6 @@ mod tests {
         let real = m.build(FILES);
         let p = AccessPolicy::parse(POLICY);
         let dev = View::new(&p, false, |_, n| n == "devs");
-        // devs see src/a.rs only; they edit it and add a file.
         let (id, changes, created) = graft_of(&m, &dev, real, &[("src/a.rs", "a2"), ("src/b.rs", "b")]).unwrap();
         let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, ["src/a.rs", "src/b.rs"]);
@@ -628,11 +579,9 @@ mod tests {
             m.files(id, &created),
             [".veilpolicy", "README", "billing/acme/invoice.txt", "src/a.rs", "src/b.rs", "src/secret/key.txt"]
         );
-        // Unchanged: the real tree itself.
         let (id, changes, _) = graft_of(&m, &dev, real, &[("src/a.rs", "a")]).unwrap();
         assert_eq!(id, real);
         assert!(changes.is_empty());
-        // Deleting everything they see keeps what they don't.
         let (id, changes, created) = graft_of(&m, &dev, real, &[]).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(m.files(id, &created), [".veilpolicy", "README", "billing/acme/invoice.txt", "src/secret/key.txt"]);
@@ -669,7 +618,6 @@ mod tests {
             prop::collection::vec(0..PARTS.len(), 1..4).prop_map(|v| v.iter().map(|i| PARTS[*i]).collect::<Vec<_>>().join("/"))
         }
 
-        /// Files whose paths never make one a directory of another.
         fn files_strategy() -> impl Strategy<Value = BTreeMap<String, String>> {
             prop::collection::btree_map(path_strategy(), "[a-z]{1,4}", 1..10).prop_map(|m| {
                 let keys: Vec<String> = m.keys().cloned().collect();
@@ -718,9 +666,6 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
 
-            /// A viewer's projection holds exactly the files they may read (so
-            /// no other name), and grafting it back unchanged gives the real
-            /// tree; an edit of what they may write changes only that.
             #[test]
             fn projection_hides_exactly_and_graft_restores(
                 files in files_strategy(),
@@ -742,7 +687,6 @@ mod tests {
                     .filter(|(k, _)| view.read(k))
                     .collect();
                 prop_assert_eq!(&seen, &readable);
-                // Every name in a projected tree leads to something readable.
                 for raw in created.values() {
                     let Object::Tree(t) = Object::decode(raw).unwrap() else {
                         panic!("projected non-tree object");
@@ -751,10 +695,8 @@ mod tests {
                         prop_assert!(seen.keys().any(|k| k.split('/').any(|c| c == e.name)), "{} named", e.name);
                     }
                 }
-                // Unchanged: the real tree itself.
                 let mut g = Graft::new(&m, &view);
                 prop_assert_eq!(g.root(proj, Some(real)).unwrap(), real);
-                // Edit every file they may write; the graft keeps the rest.
                 let mut mine: Vec<(String, String)> = Vec::new();
                 for k in seen.keys() {
                     if view.write(k) {

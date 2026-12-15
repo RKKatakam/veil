@@ -1,31 +1,4 @@
 //! Repository integrity checker (`vl fsck`).
-//!
-//! The checker never writes and does not need [`Repo::open`] to succeed, so
-//! it can diagnose a repository whose operation head is damaged. It checks:
-//!
-//! 1. **Objects.** Every object, reachable or not, is re-hashed and decoded.
-//!    Sealed objects whose scope key we hold are opened and their content
-//!    decoded too.
-//! 2. **Reachability.** From the current view and from the view of every
-//!    retained operation: snapshot → parents, tree → entries. A missing
-//!    object is classified by the visibility of the entry that references
-//!    it. Content of sealed secret entries is
-//!    legitimately absent from clones of public remotes (and from team
-//!    members who were not sent it): **redacted (expected)**. A missing
-//!    public file, tree or snapshot is **corrupt**.
-//! 3. **Shared metadata.** Key rings and embargo records parse and are
-//!    filed under their own name.
-//! 4. **Operation log.** Every operation matches its id and parses, every
-//!    parent exists, and the head points at an existing operation.
-//!
-//! State an interrupted command leaves behind (an operation that never became
-//! the head, unreachable objects, temp files, a leftover lock) is reported
-//! as a note: it is harmless and the repository works normally. That
-//! includes unreachable objects torn by a power loss while a lock was held
-//! (see [`recover_interrupted_writes`]), as long as that lock is still there.
-//!
-//! [`recover_interrupted_writes`] is the one function here that writes: the
-//! lock runs it when it takes over from a crashed holder.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -96,8 +69,7 @@ pub struct FsckReport {
     pub operations: usize,
     pub keyrings: usize,
     pub embargoes: usize,
-    /// Sealed objects present but not openable by this identity (normal for
-    /// non-members; not a finding).
+    /// Sealed objects present but not openable by this identity (normal for non-members; not a finding).
     pub sealed_unreadable: usize,
     pub findings: Vec<Finding>,
 }
@@ -117,43 +89,24 @@ impl FsckReport {
     }
 }
 
-/// Check the repository a `Repo` was opened on, with its identity's keys.
-/// Files modified this long before the crashed holder took its lock, by
-/// its wall clock, are still checked by [`recover_interrupted_writes`]
-/// (wall-clock adjustments, and another host's clock).
 const RECOVERY_MARGIN_MS: i64 = 60 * 60 * 1000;
 
-/// The same for a window known on the backend's own stamp clock (only
-/// steps of that clock between the acquisition and the writes matter).
 const STAMP_MARGIN_MS: i64 = 5 * 60 * 1000;
 
-/// Which loose objects a crashed lock holder may have written unsynced:
-/// those modified since it took the lock.
-///
-/// Recorded in a lock file (`"recover_window"`) while a recovery is
-/// outstanding, so that a recovery that fails or is interrupted hands the
-/// next holder the whole window it was working through (see
-/// [`RecoveryWindow::union`]).
+/// Which loose objects a crashed lock holder may have written unsynced: those modified since it took the lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryWindow {
-    /// When the holder took the lock, on the backend's stat clock (see
-    /// [`StorageBackend::stat_clock`]; the lock file's own stamp).
+    /// When the holder took the lock, on the backend's stat clock (see [`StorageBackend::stat_clock`]; the lock file's own stamp).
     Stamp(i64),
-    /// When the holder took the lock, by its wall clock (ms since the
-    /// epoch). Used on backends with wall-clock stamps, with a generous
-    /// margin.
+    /// When the holder took the lock, by its wall clock (ms since the epoch). Used on backends with wall-clock stamps, with a generous margin.
     Wall(i64),
     /// Unknown: every loose object.
     All,
 }
 
 impl RecoveryWindow {
-    /// A window covering both `self` and `other`: what the next holder
-    /// must recover when a holder that was recovering `other` died or
-    /// failed after writing within `self`. Stamps and wall-clock times are
-    /// not comparable without the backend, so mixing them checks every
-    /// loose object.
+    /// A window covering both `self` and `other`: what the next holder must recover when a holder that was recovering `other` died or failed after writing within `self`. Stamps and wall-clock times are not comparable without the backend, so mixing them checks every loose object.
     pub fn union(self, other: RecoveryWindow) -> RecoveryWindow {
         use RecoveryWindow::*;
         match (self, other) {
@@ -163,12 +116,9 @@ impl RecoveryWindow {
         }
     }
 
-    /// The stamp (on `backend`'s stat clock) before which a file cannot
-    /// have been written by the crashed holder; `None`: check every file.
     fn cutoff(self, backend: &dyn StorageBackend) -> Option<i64> {
         let clock = backend.stat_clock()?;
         match self {
-            // A generation counter never steps back: no margin.
             RecoveryWindow::Stamp(s) if clock.exact => Some(s),
             RecoveryWindow::Stamp(s) => Some(s.saturating_sub(STAMP_MARGIN_MS.saturating_mul(1_000_000))),
             RecoveryWindow::Wall(ms) if !clock.exact => {
@@ -179,28 +129,7 @@ impl RecoveryWindow {
     }
 }
 
-/// Clean up after a lock holder that died, run by the new holder under the
-/// lock before anything else touches the repository.
-///
-/// Transactions write objects *unsynced* and make them durable with one
-/// barrier before writing the operation (see
-/// [`StorageBackend::write_unsynced`]). A holder that dies before its
-/// barrier (or whose barrier failed) can leave loose objects that
-///
-/// * are intact but not yet durable (the process died, the OS did not):
-///   they are rewritten (a new file, so a page the kernel marked clean
-///   after a failed write-back is not trusted) and synced, because a later
-///   transaction may reuse them instead of writing its own copy; or
-/// * are empty or truncated (the machine lost power): they are removed, so
-///   that nobody mistakes them for the object they are named after.
-///
-/// Neither kind can be referenced by an operation: the operation is only
-/// written after the barrier. Only files modified within `window` are read
-/// (fanout directories not modified since are skipped without listing
-/// them). The lock records the holder's acquisition on the backend's own
-/// stamp clock, so on disk this is the dead holder's writes plus five
-/// minutes; without a usable stamp, every loose object is read. Returns
-/// the number of objects removed.
+/// Clean up after a lock holder that died, run by the new holder under the lock before anything else touches the repository.
 pub fn recover_interrupted_writes(backend: &dyn StorageBackend, window: RecoveryWindow) -> Result<usize> {
     let root = vpath(".veil/objects");
     if !backend.exists(&root)? {
@@ -217,8 +146,6 @@ pub fn recover_interrupted_writes(backend: &dyn StorageBackend, window: Recovery
             continue;
         }
         let dir = root.join(&d.name);
-        // Writing a loose object (temp file, rename) changes its
-        // directory: an older directory holds nothing to recover.
         if let Some(cut) = cutoff {
             if backend.metadata(&dir)?.is_some_and(|m| before(&m, cut)) {
                 continue;
@@ -250,7 +177,6 @@ fn is_fanout(d: &crate::vfs::DirEntry) -> bool {
     d.kind == NodeKind::Dir && d.name.len() == 2 && d.name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The id a loose object file `<fanout>/<name>` is filed under, if it is one.
 fn loose_id(fanout: &str, f: &crate::vfs::DirEntry) -> Option<ObjectId> {
     if f.kind != NodeKind::File || is_temp(&f.name) {
         return None;
@@ -263,14 +189,12 @@ pub fn fsck_repo(repo: &Repo) -> Result<FsckReport> {
     fsck(repo.backend().clone(), repo.identity().cloned())
 }
 
-/// Check the repository stored on `backend`. `identity` is used to open
-/// sealed objects; without it, sealed content is only checked structurally.
+/// Check the repository stored on `backend`. `identity` is used to open sealed objects; without it, sealed content is only checked structurally.
 pub fn fsck(backend: Arc<dyn StorageBackend>, identity: Option<Identity>) -> Result<FsckReport> {
     let mut report = FsckReport::default();
     let config = backend.read(&vpath(".veil/repo.json"))?;
     let (repo_id, format, partial) = match serde_json::from_slice::<RepoConfig>(&config) {
         Ok(c) => {
-            // A field this build does not know: it cannot judge the rest.
             if let Err(e) = c.check_known() {
                 report.findings.push(Finding { severity: Severity::Corrupt, message: e.to_string() });
             }
@@ -296,14 +220,10 @@ pub fn fsck(backend: Arc<dyn StorageBackend>, identity: Option<Identity>) -> Res
     let keys = Arc::new(Keychain::new(backend.clone(), identity, repo_id));
     let store = ObjectStore::new(backend.clone(), vpath(".veil/objects"), keys.clone());
     store.set_format(format);
-    // A thin clone: its cache area is read too, and nothing is fetched. An
-    // object neither holds is on the server: a note, not damage.
     if let Some(p) = &partial {
         store.set_partial(vpath(crate::promisor::CACHE_DIR), p.cache_limit);
         store.never_fetch();
     }
-    // Read-only: looking at gc-pending objects must not write keep markers
-    // or loose copies (that would also rescue garbage from the next gc).
     store.set_freshening(false);
     let mut c = Checker {
         backend,
@@ -344,7 +264,6 @@ fn is_temp(name: &str) -> bool {
     name.starts_with('.') && name.contains(".vltmp")
 }
 
-// Short-lived, never stored: boxing the object would only add allocations.
 #[allow(clippy::large_enum_variant)]
 enum Load {
     Obj(Object),
@@ -371,9 +290,7 @@ struct Checker {
     temp_files: usize,
     /// Unreachable objects that fail their hash while a lock is left over.
     torn: usize,
-    /// A thin clone: the remotes' tips every operation recorded, the
-    /// history they reach (computed once), and the snapshot whose tree is
-    /// being checked.
+    /// A thin clone: the remotes' tips every operation recorded, the history they reach (computed once), and the snapshot whose tree is being checked.
     server_tips: Vec<ObjectId>,
     server: Option<HashSet<ObjectId>>,
     walking: Option<ObjectId>,
@@ -397,16 +314,12 @@ impl Checker {
         self.backend.list_dir(&d)
     }
 
-    // ---- objects ------------------------------------------------------------
-
-    /// Mark `id` as verified; true the first time.
     fn first_visit(&mut self, id: &ObjectId) -> bool {
         let first = self.verified.insert(*id);
         self.report.objects_checked += usize::from(first);
         first
     }
 
-    /// Read, re-hash and decode one object. Damage is reported once per id.
     fn load(&mut self, id: &ObjectId) -> Load {
         let raw = match self.store.get_raw(id) {
             Ok(raw) => raw,
@@ -458,8 +371,6 @@ impl Checker {
         }
     }
 
-    /// Peel sealed layers we hold keys for. `None` if unreadable (reported
-    /// as appropriate).
     fn unseal(&mut self, id: &ObjectId, mut obj: Object, what: &str) -> Option<Object> {
         while let Object::Sealed(env) = obj {
             let Some(key) = self.keys.key(&env.scope) else {
@@ -496,9 +407,6 @@ impl Checker {
     }
 
     fn note_missing(&mut self, id: ObjectId, severity: Severity, message: String, at: Option<&str>) {
-        // A thin clone holds only what it fetched: what is missing from the
-        // server's history is read from the server when needed; what only
-        // its own snapshots name is lost (BUG-1143).
         let (severity, message) = match self.store.is_partial() && severity == Severity::Corrupt {
             true => match self.gap(&id, at) {
                 crate::promisor::Gap::Server => (Severity::Note, format!("{message} (not fetched: this thin clone reads it from the server)")),
@@ -518,9 +426,6 @@ impl Checker {
         }
     }
 
-    /// What missing object `id` is in a thin clone: a snapshot, by whether
-    /// the server's history names it; a tree entry met at fsck path `at`
-    /// ("snapshot ab12:/dir/file"), by [`ObjectStore::classify_gap`].
     fn gap(&mut self, id: &ObjectId, at: Option<&str>) -> crate::promisor::Gap {
         if self.server.is_none() {
             let tips = self.server_tips.clone();
@@ -532,8 +437,6 @@ impl Checker {
             (None, _) => crate::promisor::Gap::Lost,
             (Some(at), Some(snap)) => {
                 let path = at.split_once(":/").map_or("", |(_, p)| p);
-                // A conflict's term ("… (conflict side 1)") is not at a path
-                // of its own.
                 if path.contains(" (conflict ") {
                     return crate::promisor::Gap::Unknown;
                 }
@@ -543,14 +446,18 @@ impl Checker {
         }
     }
 
-    // ---- graph ----------------------------------------------------------------
-
     fn walk_snapshots(&mut self, roots: Vec<(ObjectId, String)>) {
-        // The flag marks a parent a public remote withholds: the merged-in
-        // side of an embargoed merge, until the embargo is released.
         let mut stack: Vec<(ObjectId, String, bool)> = roots.into_iter().rev().map(|(id, from)| (id, from, false)).collect();
         while let Some((id, from, withheld)) = stack.pop() {
             if !self.seen_snapshots.insert(id) {
+                if !withheld && self.missing.contains_key(&id) {
+                    self.note_missing(
+                        id,
+                        Severity::Corrupt,
+                        format!("snapshot {id} (referenced by {from}) is missing"),
+                        None,
+                    );
+                }
                 continue;
             }
             let s = match self.load(&id) {
@@ -608,9 +515,6 @@ impl Checker {
         }
     }
 
-    /// Check the tree `id` and everything below it. Iterative: the depth of
-    /// a tampered `.veil/` is unbounded, so nesting beyond
-    /// [`MAX_TREE_DEPTH`] is reported instead of followed.
     fn check_tree(&mut self, id: ObjectId, path: &str, redactable: bool) {
         let mut stack = vec![(id, path.to_string(), redactable, 0usize)];
         while let Some((id, path, redactable, depth)) = stack.pop() {
@@ -622,15 +526,16 @@ impl Checker {
                 continue;
             }
             let children = self.check_tree_node(id, &path, redactable);
-            // Reverse, so that entries are visited in tree order.
             stack.extend(children.into_iter().rev().map(|(id, p, r)| (id, p, r, depth + 1)));
         }
     }
 
-    /// Check one tree node; returns the trees below it still to visit.
     fn check_tree_node(&mut self, id: ObjectId, path: &str, redactable: bool) -> Vec<(ObjectId, String, bool)> {
         let mut next = Vec::new();
         if !self.seen_trees.insert(id) {
+            if !redactable && self.missing.contains_key(&id) {
+                self.note_missing(id, Severity::Corrupt, format!("directory {path}: tree {id} is missing"), Some(path));
+            }
             return next;
         }
         let obj = match self.load(&id) {
@@ -715,8 +620,6 @@ impl Checker {
         }
     }
 
-    /// A conflict entry: its conflict object (plaintext, sent everywhere: a
-    /// missing one is corruption), then every version it names, as files.
     fn check_conflict(&mut self, e: &TreeEntry, path: &str) {
         let c = match self.load(&e.id) {
             Load::Obj(Object::Conflict(c)) => c,
@@ -733,7 +636,6 @@ impl Checker {
             }
             Load::Bad => return,
         };
-        // One file, however many versions it holds.
         self.report.files += 1;
         for (i, t) in c.interleaved().enumerate() {
             let Some(t) = t else { continue };
@@ -743,9 +645,6 @@ impl Checker {
         }
     }
 
-    /// A symlink (format 5): its object is checked as a file's, then, when
-    /// this reader can read it, its content: a link target is UTF-8
-    /// without NUL and at most [`MAX_LINK_TARGET`] bytes.
     fn check_special(&mut self, e: &TreeEntry, path: &str) {
         self.check_file(e, path);
         let Ok(data) = self.store.read_blob(&e.id) else { return };
@@ -754,10 +653,6 @@ impl Checker {
         }
     }
 
-    /// The annotated tags a view names (format 5): each must be an atag,
-    /// and its target is a root. For the current view (`check_names`), a
-    /// tag whose atag names another tag or target, or whose signature does
-    /// not verify, is reported.
     fn check_annotations(&mut self, view: &crate::oplog::View, check_names: bool, roots: &mut Vec<(ObjectId, String)>, seen: &mut HashSet<ObjectId>) {
         let named: Vec<(Option<(&str, ObjectId)>, ObjectId)> = view
             .tags
@@ -817,8 +712,6 @@ impl Checker {
         self.check_blob(e.id, &label, missing_as, &why, Some(e.visibility.key_scope()), Some(path));
     }
 
-    /// `expected_scope`: `Some(None)` = must be plaintext, `Some(Some(s))` =
-    /// must be sealed under `s`, `None` = not checked.
     fn check_blob(
         &mut self,
         id: ObjectId,
@@ -829,7 +722,6 @@ impl Checker {
         at: Option<&str>,
     ) {
         if !self.seen_blobs.insert(id) {
-            // Already verified; a missing object may need a stricter class.
             if self.missing.contains_key(&id) {
                 self.note_missing(id, missing_as, format!("{label}: content {id} is missing{why}"), at);
             }
@@ -843,8 +735,6 @@ impl Checker {
             }
             Load::Bad => return,
         };
-        // Envelope labels may carry a key generation (`team#<key-id>`); the
-        // entry's visibility names only the scope.
         let actual_scope = match &obj {
             Object::Sealed(env) => Some(crate::keychain::split_label(&env.scope).0.to_string()),
             _ => None,
@@ -879,14 +769,7 @@ impl Checker {
         }
     }
 
-    // ---- loose objects ---------------------------------------------------------
-
-    /// Verify every loose object file, including unreachable ones. Unknown
-    /// directories (e.g. packs owned by another layer) are skipped.
     fn scan_loose_objects(&mut self) -> Result<()> {
-        // A leftover lock means its holder may have died before its sync
-        // barrier: unreachable objects it wrote may be torn, and the next
-        // holder removes them (see `recover_interrupted_writes`).
         let interrupted = RepoLock::holder(&*self.backend)?.is_some();
         for d in self.list(".veil/objects")? {
             if !is_fanout(&d) {
@@ -926,19 +809,8 @@ impl Checker {
         Ok(())
     }
 
-    /// Verify every packed object the walk did not reach, and report packs
-    /// that cannot be opened (BUG-289). `gc` packs the unreachable objects
-    /// it keeps through their grace period with everything else, so they
-    /// are counted as unreachable here exactly as loose ones are, and
-    /// damage to them is found now rather than by a later `gc`. Each object
-    /// is read through the index and re-hashed, which covers every byte of
-    /// object data in the pack.
     fn scan_packed_objects(&mut self) -> Result<()> {
         self.store.reload_packs()?;
-        // A pack that cannot be opened is a warning: if it held anything
-        // reachable, the walk has already reported that object as missing
-        // (corrupt). Otherwise nothing needs it, but `gc` refuses to run
-        // until it is gone.
         for (name, why) in self.store.broken_packs()? {
             self.push(
                 Severity::Warning,
@@ -962,8 +834,6 @@ impl Checker {
         }
         Ok(())
     }
-
-    // ---- metadata ----------------------------------------------------------------
 
     fn check_meta(&mut self) -> Result<()> {
         for e in self.list(".veil/meta/keyrings")? {
@@ -1001,7 +871,6 @@ impl Checker {
                             ),
                         );
                     }
-                    // BUG-010: a key wrapped to a low-order point is public.
                     let mut granted: Vec<&String> = ring.members.keys().collect();
                     for c in &ring.log {
                         match &c.op {
@@ -1014,11 +883,15 @@ impl Checker {
                     }
                     granted.sort();
                     granted.dedup();
-                    let current = ring.verify().ok().map(|st| st.members);
+                    let current = match ring.verify() {
+                        Ok(st) => Some(st.members),
+                        Err(why) => {
+                            self.push(Severity::Corrupt, format!("key ring {path} does not verify: {why}"));
+                            None
+                        }
+                    };
                     for id in granted {
                         if parse_public_key(id).is_ok_and(|pk| crate::identity::is_low_order_public_key(&pk)) {
-                            // Revoked since: the generations it was given stay
-                            // exposed, but later ones never reach it (BUG-070).
                             if current.as_ref().is_some_and(|m| !m.contains_key(id)) {
                                 self.push(
                                     Severity::Note,
@@ -1041,7 +914,6 @@ impl Checker {
                     for (member, m) in &ring.members {
                         let bad_wrap = match &m.wrapped {
                             crate::identity::WrappedKey::Legacy(l) => l.sealed.scope != format!("wrap:{}", ring.scope),
-                            // Legacy (unsigned) rings predate HPKE.
                             crate::identity::WrappedKey::Hpke(_) => true,
                         };
                         if parse_public_key(member).is_err() || bad_wrap {
@@ -1089,8 +961,6 @@ impl Checker {
                 }
             }
         }
-        // Team-vault records: a file that is not a readable record never
-        // counts (and sync never copies it); report it, never delete it.
         for scope in crate::team_vault::vault_scopes(&*self.backend)? {
             let (_, bad) = crate::team_vault::load_records(&*self.backend, &scope)?;
             for b in bad {
@@ -1100,10 +970,6 @@ impl Checker {
         Ok(())
     }
 
-    // ---- operation log -------------------------------------------------------------
-
-    /// Check the op log and return the snapshot roots to walk: the current
-    /// view first, then the views of all other retained operations.
     fn check_ops(&mut self) -> Result<Vec<(ObjectId, String)>> {
         let mut ops: BTreeMap<ObjectId, Operation> = BTreeMap::new();
         let mut damaged: BTreeSet<ObjectId> = BTreeSet::new();
@@ -1164,8 +1030,6 @@ impl Checker {
             }
         }
 
-        // Operations the head cannot reach never took effect (a crash between
-        // writing an operation and moving the head) or were superseded.
         let mut reachable = BTreeSet::new();
         let mut queue: VecDeque<ObjectId> = heads.iter().copied().collect();
         while let Some(id) = queue.pop_front() {
@@ -1193,8 +1057,6 @@ impl Checker {
             }
         }
 
-        // A thin clone: snapshots any operation saw on a remote are the
-        // server's (BUG-1143).
         let remote = self.remote.clone();
         self.server_tips = ops.values().flat_map(|op| crate::promisor::own_tips(&op.view.remote_tags, &remote).collect::<Vec<_>>()).collect();
         let mut roots = Vec::new();
@@ -1217,7 +1079,6 @@ impl Checker {
                 );
             }
         }
-        // Format 5: annotated tags and remote release tags.
         let format = self.store.format();
         if format < crate::object::GIT_PARITY_REPO_FORMAT {
             if let Some(op) = ops.iter().find(|(_, op)| op.view.uses_format_5()).map(|(id, _)| *id) {
@@ -1241,11 +1102,6 @@ impl Checker {
         Ok(roots)
     }
 
-    /// The heads of the op log that name a readable operation, each other
-    /// head reported: `op_head` up to format 5, `op_heads/` from format 6
-    /// (each head file, entries that are not head files, a stray
-    /// `op_head`, several heads), and the staging directories of
-    /// transactions and pulls.
     fn op_heads(&mut self, ops: &BTreeMap<ObjectId, Operation>, damaged: &BTreeSet<ObjectId>) -> Result<Vec<ObjectId>> {
         let format = self.store.format();
         let mut heads = Vec::new();
@@ -1407,7 +1263,6 @@ pub fn special_content_problem_symlink(data: &[u8]) -> Option<String> {
     }
 }
 
-/// `s` with control characters escaped, for findings that quote names.
 fn printable(s: &str) -> String {
     s.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
 }

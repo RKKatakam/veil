@@ -42,8 +42,7 @@ with `vl upgrade` if the repository format changed.
 
 ## What counts as a vulnerability
 
-Anything that breaks a guarantee listed under **Protected against** in the
-[threat model](docs/ARCHITECTURE.md#threat-model), for example:
+Anything that breaks a guarantee of Veil's visibility and cryptographic model ([docs/VISIBILITY.md](docs/VISIBILITY.md), [docs/CRYPTO.md](docs/CRYPTO.md)), for example:
 
 * private, secret or embargoed content, names or keys reaching someone
   without access (a public remote or reader, a person outside the folder's
@@ -58,7 +57,7 @@ Anything that breaks a guarantee listed under **Protected against** in the
   [docs/CRYPTO.md](docs/CRYPTO.md) for every construction, its standard and
   its intended guarantees);
 * a compromise of the release artefacts or of the build and release
-  workflows (`docs/RELEASING.md`).
+  workflows.
 
 The threat model also lists what Veil does **not** protect against yet
 (for example forward-only revocation: a removed member keeps what they
@@ -69,4 +68,3 @@ known limitations, not vulnerabilities.
 
 Every release archive has a `.sha256` file, and `sha256.sum` lists them
 all. The shell installer and the Homebrew formula check these checksums.
-See `docs/RELEASING.md`, "Check the release".

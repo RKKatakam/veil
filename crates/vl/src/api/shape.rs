@@ -1,11 +1,4 @@
-//! `vl split` and `vl squash` (`veil.split/2`, `veil.squash/2`), shared by
-//! the command line and `vl serve --local` (`split`, `squash`).
-//!
-//! What to take is a [`Choice`]: paths, hunk specs (`--hunks`, `--plan`),
-//! or an interactive picker (the command line only: `crate::picker`). Every
-//! way ends in a `veil_core::selection::Selection`, checked against the
-//! change's units before anything is written, so a script never gets a
-//! split it did not ask for.
+//! `vl split` and `vl squash` (`veil.split/2`, `veil.squash/2`), shared by the command line and `vl serve --local` (`split`, `squash`).
 
 use std::path::Path;
 
@@ -47,12 +40,10 @@ impl Choice {
     }
 }
 
-/// An interactive picker: from the units (and the paths it may ask about,
-/// all if empty) to a selection.
+/// An interactive picker: from the units (and the paths it may ask about, all if empty) to a selection.
 pub type PickFn<'a> = &'a mut dyn FnMut(&[Unit], &[VPath]) -> Result<Selection>;
 
-/// `--hunks PATH:LIST`: `path` resolves the path part (relative to the
-/// working directory on the command line).
+/// `--hunks PATH:LIST`: `path` resolves the path part (relative to the working directory on the command line).
 pub fn parse_hunks_arg(arg: &str, path: impl Fn(&str) -> Result<VPath>) -> Result<Spec> {
     let Some((p, list)) = arg.rsplit_once(':') else {
         bail!("--hunks {arg}: expected PATH:LIST, e.g. src/main.rs:1,3 (name the path alone to take the whole file)");
@@ -78,8 +69,7 @@ pub const PLAN_SCHEMA: &str = "veil.plan/1";
 pub struct PlanFile {
     /// Relative to the repository root.
     pub path: String,
-    /// Hunks (`1`, `"3.2"`, `"mode"`); absent or `null`: the whole file
-    /// (or directory).
+    /// Hunks (`1`, `"3.2"`, `"mode"`); absent or `null`: the whole file (or directory).
     #[serde(default)]
     pub hunks: Option<Vec<PlanHunk>>,
 }
@@ -148,8 +138,7 @@ pub struct Taken {
     pub path: String,
     /// The whole file (every hunk, or a file that moves only whole).
     pub whole: bool,
-    /// The hunks taken when not whole: `"1"`, `"2.1"` (block 1 of hunk 2),
-    /// `"mode"`.
+    /// The hunks taken when not whole: `"1"`, `"2.1"` (block 1 of hunk 2), `"mode"`.
     pub hunks: Vec<String>,
 }
 
@@ -189,8 +178,7 @@ pub struct Split {
     pub schema: &'static str,
     /// The new change with what was chosen.
     pub first: SnapshotRef,
-    /// The change that was split (same change id), now with the rest, on
-    /// top of `first`.
+    /// The change that was split (same change id), now with the rest, on top of `first`.
     pub second: SnapshotRef,
     /// What went into the first change.
     pub chosen: Vec<Taken>,
@@ -236,8 +224,7 @@ pub struct Squash {
     pub schema: &'static str,
     /// The destination, with what moved.
     pub destination: SnapshotRef,
-    /// The source with what stayed; `null` when everything moved (the
-    /// source was abandoned).
+    /// The source with what stayed; `null` when everything moved (the source was abandoned).
     pub source: Option<SnapshotRef>,
     pub source_abandoned: bool,
     /// What moved (every file, for a whole squash).
@@ -263,8 +250,6 @@ pub fn squash(ctx: &mut Ctx, rev: &str, into: Option<&str>, choice: &Choice, pic
         let r = ctx.repo.squash_into(id, into, Some((&parts, &sel)))?;
         (r, taken(&parts.units, &sel))
     } else {
-        // Reported only: a whole squash reads nothing (and works under an
-        // embargo, whose trees cannot be listed by unit).
         let units = ctx.repo.change_parts(&id, false).map(|p| p.units).unwrap_or_default();
         let everything: Selection = units.iter().map(|u| (u.path.clone(), u.everything())).collect();
         let r = ctx.repo.squash_into(id, into, None)?;

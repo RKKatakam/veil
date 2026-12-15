@@ -1,5 +1,4 @@
-//! Static CSS, Trusted-Types-safe progressive-enhancement JS, and optional
-//! `veil-core` WASM binary served at `/static/{asset}` (`docs/HUB.md` §13.39).
+//! Static CSS, Trusted-Types-safe progressive-enhancement JS, and optional `veil-core` WASM binary served at `/static/{asset}` (`docs/HUB.md` §13.39).
 
 use axum::{
     extract::Path,
@@ -155,12 +154,6 @@ textarea { width: 100%; min-height: 4.5rem; }
 "#;
 
 /// Strict-CSP & Trusted-Types-compliant client script:
-/// - Never assigns to `innerHTML`, `outerHTML`, or `document.write`.
-/// - Enrolls passkeys via WebAuthn + PRF, generating browser device keys inside
-///   a dedicated Web Worker (`/static/enroll-worker.js` + `/static/veil_web.wasm`)
-///   and storing only the PRF-encrypted `sealed_identity_hex` in IndexedDB.
-/// - Contains zero secret-decryption code (`secrets.js` and `secret-worker.js`
-///   are served only on projects where an admin turned `web_secrets` on).
 pub const APP_JS: &str = r#"'use strict';
 (function () {
   var ttPolicy = null;

@@ -1,25 +1,4 @@
-//! The repository generator: a realistic, seeded history built through
-//! `veil_core`'s API in-process (ephemeral workspaces), so 10,000 snapshots take minutes rather than hours of CLI runs.
-//!
-//! Shape (see `docs/design/scale/9-scale-benchmark.md`):
-//! * a directory tree of fan-out up to 20 and depth up to 8;
-//! * text file sizes log-normal; 70 % of the bytes synthetic source, 20 %
-//!   JSON/YAML, 10 % incompressible binaries of 100 KB–20 MB (plus the
-//!   `5g` profile's four 200–400 MB binaries);
-//! * an import in chunks, then 1–20 edited files per snapshot, renames and
-//!   deletions at about 2 % each, new files trickling in, a hot set of
-//!   files that changes often (blame), and a `log -S` needle;
-//! * a side branch merged every `merge_every` snapshots, 20 tags;
-//! * `.veilpolicy` access lines for groups `a` and `b` over a fraction of
-//!   the files (3 %, or 85 % for `--cloaked`, a historical name: only
-//!   secret files are ever encrypted), and `*.env isolate`;
-//! * a `release` line with a fix line of 50 snapshots, merged into
-//!   `release` under an unreleased embargo (through the CLI afterwards:
-//!   see `run::setup_embargo`).
-//!
-//! The generator writes `manifest.json` (what the cases need: the hot
-//! file, the needle, tags, sizes) and `snapshots.txt` (every snapshot id,
-//! for the walk detector) beside the repository.
+//! The repository generator: a realistic, seeded history built through `veil_core`'s API in-process (ephemeral workspaces), so 10,000 snapshots take minutes rather than hours of CLI runs.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,9 +27,7 @@ pub struct Profile {
     pub big_binaries: Vec<u64>,
     /// Fraction of the files under access lines for groups `a` and `b`.
     pub cloaked: f64,
-    /// What the server accepts (`--plain`): no access lines, no `isolate`
-    /// rule and no fix line (the server does not run embargoes yet,
-    /// `docs/HUB.md` §13.8).
+    /// What the server accepts (`--plain`): no access lines, no `isolate` rule and no fix line (the server does not run embargoes yet, `docs/HUB.md` §13.8).
     pub plain: bool,
 }
 
@@ -58,7 +35,6 @@ impl Profile {
     pub fn named(name: &str, cloaked: bool, plain: bool) -> Result<Profile> {
         let mb = 1u64 << 20;
         let mut p = match name {
-            // A smoke test: seconds to generate.
             "tiny" => Profile {
                 name: name.into(),
                 files: 400,
@@ -137,7 +113,6 @@ struct File {
     seed: u64,
 }
 
-/// The planned final layout.
 struct Layout {
     dirs: Vec<String>,
     files: Vec<File>,
@@ -151,7 +126,6 @@ fn plan_dirs(rng: &mut Rng, count: usize) -> Vec<String> {
     let mut dirs: Vec<(String, usize, usize)> = TOP.iter().map(|t| (t.to_string(), 1, 0)).collect();
     let mut names = BTreeSet::new();
     while dirs.len() < count {
-        // Prefer shallow parents a little, so the tree is both wide and deep.
         let i = rng.below(dirs.len());
         let (parent, depth, kids) = dirs[i].clone();
         if depth >= 8 || kids >= 20 {
@@ -183,7 +157,6 @@ fn plan(p: &Profile, seed: u64) -> Layout {
     let n_src = p.files - n_bin - n_cfg;
     let total = p.bytes as f64;
     let mut files = Vec::with_capacity(p.files);
-    // Sizes first, then scaled per group to the byte shares.
     let mut groups: Vec<(Kind, usize, f64)> = vec![(Kind::Source, n_src, 0.70), (Kind::Config, n_cfg, 0.20), (Kind::Binary, n_bin, 0.10)];
     let asset_dirs: Vec<String> = dirs.iter().filter(|d| d.starts_with("assets")).cloned().collect();
     let config_dirs: Vec<String> = dirs.iter().filter(|d| d.starts_with("config") || d.starts_with("web")).cloned().collect();
@@ -191,7 +164,6 @@ fn plan(p: &Profile, seed: u64) -> Layout {
     for (kind, n, share) in groups.drain(..) {
         let raw: Vec<f64> = (0..n)
             .map(|_| match kind {
-                // 100 KB – 20 MB, log-uniform.
                 Kind::Binary => (100e3f64.ln() + rng.unit() * (20e6f64.ln() - 100e3f64.ln())).exp(),
                 _ => rng.log_normal(12_000.0, 1.1),
             })
@@ -235,8 +207,6 @@ fn plan(p: &Profile, seed: u64) -> Layout {
     Layout { dirs, files, cloak_rules }
 }
 
-/// Pick disjoint subtrees until about `fraction` of the files are under
-/// access lines, alternating groups `a` and `b`.
 fn plan_cloak(rng: &mut Rng, dirs: &[String], files: &[File], fraction: f64) -> Vec<(String, &'static str)> {
     let want = (files.len() as f64 * fraction) as usize;
     let under = |d: &str| {
@@ -244,7 +214,6 @@ fn plan_cloak(rng: &mut Rng, dirs: &[String], files: &[File], fraction: f64) -> 
         files.iter().filter(|f| f.path.starts_with(&pre)).count()
     };
     let mut order: Vec<&String> = dirs.iter().collect();
-    // Shuffle, then try top-level directories first for big fractions.
     for i in (1..order.len()).rev() {
         let j = rng.below(i + 1);
         order.swap(i, j);
@@ -302,12 +271,7 @@ fn commit_ws(repo: &mut Repo, ws: &veil_core::workspace::EphemeralWorkspace, msg
     Ok(id)
 }
 
-/// Generate the repository at `root` (already `vl init`ed, scopes `a` and
-/// `b` created, identity in `home`).
-///
-/// `pack_every` > 0 packs the store in-process every that many snapshots
-/// (for `5g`: its loose store would otherwise pass 15 GB before the first
-/// `vl gc`).
+/// Generate the repository at `root` (already `vl init`ed, scopes `a` and `b` created, identity in `home`).
 pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: usize, log: &mut dyn FnMut(&str)) -> Result<Generated> {
     let t0 = Instant::now();
     let layout = plan(p, seed);
@@ -317,7 +281,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     let mut all: Vec<ObjectId> = vec![repo.root_id()];
     let mut rng = Rng::fork(seed, 2);
 
-    // Which files are in the import, and which arrive later.
     let mut import: Vec<usize> = Vec::new();
     let mut later: Vec<usize> = Vec::new();
     for (i, f) in layout.files.iter().enumerate() {
@@ -333,10 +296,7 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
         edits: vec![0; layout.files.len()],
     };
 
-    // ---- import --------------------------------------------------------
     let mut tip = repo.root_id();
-    // `main`'s first-parent line, oldest first (`mainline.txt`: the
-    // server phase can push the history along it in fast-forward steps).
     let mut mainline: Vec<ObjectId> = Vec::new();
     let mut policy = String::new();
     {
@@ -351,12 +311,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     for (d, s) in &layout.cloak_rules {
         policy.push_str(&format!("{d}/ {s}\n"));
     }
-    // The generator wrote this policy, as a member who commits an edit of
-    // `.veilpolicy`: it is the policy accepted on this device. Left as `vl
-    // init` accepted its own text, the checked-out repository had a policy
-    // change waiting for `vl policy accept` for ever, which no command
-    // reported and under which the file watcher is not used (BUG-1944: the
-    // 1 GB profile scanned 35,000 files at every command).
     veil_core::policy::save_accepted(&DiskBackend::new(root), policy.as_bytes())?;
     let chunk = 2000usize;
     let chunks = import.len().div_ceil(chunk).max(1);
@@ -375,9 +329,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     }
     log(&format!("import: {} files in {chunks} snapshots ({:.0} s)", import.len(), t0.elapsed().as_secs_f64()));
 
-    // ---- history ---------------------------------------------------------
-    // The hot set: public files from the import, edited often, never
-    // renamed or deleted (blame's target; the release and fix lines).
     let is_cloaked = |p: &str| layout.cloak_rules.iter().any(|(d, _)| p.starts_with(&format!("{d}/")));
     let hot: Vec<String> = live.text_paths().into_iter().filter(|p| !is_cloaked(p)).take(20).collect();
     let blame_path = hot[0].clone();
@@ -395,13 +346,10 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     let mut renames = 0usize;
     let mut deletes = 0usize;
     let mut merges = 0usize;
-    // An active side branch: (tip, directory it edits, merge at step, the
-    // files it may edit: those in that directory when it started).
     let mut branch: Option<(ObjectId, String, usize, Vec<String>)> = None;
     let mut step = chunks;
     let started = Instant::now();
     while step < p.snapshots {
-        // Merge a finished branch.
         if let Some((btip, _, at, _)) = &branch {
             if step >= *at {
                 let mut tx = repo.transaction("merge branch")?;
@@ -416,7 +364,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
                 continue;
             }
         }
-        // Start a branch.
         if branch.is_none() && p.merge_every > 12 && step % p.merge_every == p.merge_every - 10 && step + 10 < p.snapshots {
             let paths = live.text_paths();
             let mut dirs: BTreeMap<String, usize> = BTreeMap::new();
@@ -465,7 +412,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
             let plant = step == needle_at && e == 0;
             let structural = !on_branch && branch.is_none() && !hot.contains(&path) && !plant;
             if structural && rng.chance(0.02) {
-                // Rename into another directory.
                 let dir = rng.pick(&layout.dirs).clone();
                 let name = path.rsplit('/').next().unwrap().to_string();
                 let to = format!("{dir}/{name}");
@@ -487,7 +433,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
                 ws.remove(&path)?;
                 live.by_path.remove(&path);
                 deletes += 1;
-                // Keep the file count: a new file arrives instead.
                 let mut f = live.files[i].clone();
                 f.path = format!("{}/new_{extra}.{}", rng.pick(&layout.dirs), f.ext);
                 f.seed = rng.next();
@@ -508,7 +453,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
             }
         }
         if !on_branch {
-            // New files arrive on main.
             add_acc += add_rate;
             while add_acc >= 1.0 && !later.is_empty() {
                 add_acc -= 1.0;
@@ -519,7 +463,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
                     live.by_path.insert(f.path.clone(), i);
                 }
             }
-            // Now and then a binary is replaced.
             if step % 500 == 250 {
                 let bins: Vec<(String, usize)> =
                     live.by_path.iter().filter(|(_, &i)| live.files[i].kind == Kind::Binary && live.files[i].size < 30_000_000).map(|(p, &i)| (p.clone(), i)).collect();
@@ -558,7 +501,6 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
             log(&format!("history: {step}/{} snapshots ({:.0} s, eta {:.0} s)", p.snapshots, el, el / done.max(1e-9) * (1.0 - done)));
         }
     }
-    // Whatever has not arrived yet arrives now.
     if !later.is_empty() {
         let ws = repo.ephemeral_workspace(tip)?;
         for i in later.drain(..) {
@@ -573,10 +515,7 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     }
     repo.set_tag("main", tip, false)?;
 
-    // ---- the release line and the cloaked fix line ------------------------
     let mut rtip = release_base.unwrap_or(tip);
-    // Files that exist on every line: the hot set, imported and never
-    // renamed or deleted.
     let paths = hot.clone();
     for k in 0..20 {
         let ws = repo.ephemeral_workspace(rtip)?;
@@ -592,11 +531,8 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
         ftip = Some(fix_line(&mut repo, &mut rng, seed, rtip, &hot, &live, &layout, &mut all)?);
     }
 
-    // ---- manifest ------------------------------------------------------------
     let (mut bytes, mut nfiles) = (0u64, 0usize);
     {
-        // Sizes of the final tree, from the plan (exact sizes after edits
-        // drift by a few lines; `run` measures the checked-out tree).
         for &i in live.by_path.values() {
             bytes += live.files[i].size as u64;
             nfiles += 1;
@@ -648,15 +584,12 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     Ok(Generated { manifest })
 }
 
-/// The fix line: 50 snapshots in workspace `fix-sec` on top of
-/// `release`, merged later under an embargo (`run::setup`). Its tip.
 #[allow(clippy::too_many_arguments)]
 fn fix_line(repo: &mut Repo, rng: &mut Rng, seed: u64, rtip: ObjectId, hot: &[String], live: &Live, layout: &Layout, all: &mut Vec<ObjectId>) -> Result<ObjectId> {
     let paths = hot.to_vec();
     let fix_base = repo.create_workspace("fix-sec", vec![rtip])?;
     all.push(fix_base);
     let mut ftip = fix_base;
-    // The fix touches files outside the access lines only.
     let public: Vec<String> = live
         .text_paths()
         .into_iter()

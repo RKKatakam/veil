@@ -1,20 +1,4 @@
 //! A thread-safe, sharded, weight-bounded LRU cache keyed by [`ObjectId`].
-//!
-//! Used by [`crate::store::ObjectStore`] and `veil-server` for decoded objects,
-//! trees, snapshots, sessions, viewers, and search segments. Each entry has a
-//! caller-chosen weight (entries, bytes, …).
-//!
-//! * **Multi-core scalability:** caches with capacity `>= 4096` automatically
-//!   partition into 64 independent shards (indexed by the top bits of
-//!   [`ObjectId`]), eliminating single-mutex serialization on cache hits.
-//! * **Multitenant isolation:** callers may tag entries with a non-zero
-//!   `scope` (project or tenant id) via [`LruCache::insert_scoped`]. When a
-//!   cache is under pressure (`> 75%` full) and one scope exceeds its fair
-//!   share (`25%` of capacity), that scope's own oldest entries are evicted
-//!   first so one noisy tenant cannot wipe other tenants' hot working sets.
-//! * **Batch shared-budget enforcement:** [`CacheBudget`] evicts in
-//!   batches on server-sized budgets instead of locking every cache once per
-//!   evicted entry.
 
 use std::{
     collections::HashMap,
@@ -26,13 +10,8 @@ use std::{
 
 use crate::id::ObjectId;
 
-/// Number of shards used for server-sized caches (`capacity >= SHARD_THRESHOLD`).
 const SHARDS: usize = 64;
-/// Capacities below this stay single-sharded so tiny caches (and tests) keep
-/// strict global LRU order.
 const SHARD_THRESHOLD: usize = 4096;
-/// Shared-budget limit above which [`CacheBudget::enforce`] evicts in batches
-/// to a 5% headroom target rather than one entry at a time.
 const BATCH_BUDGET_THRESHOLD: usize = 1024;
 
 struct Slot<V> {
@@ -53,10 +32,7 @@ trait Budgeted: Send + Sync {
     fn evict_bytes(&self, want: usize) -> usize;
 }
 
-/// Shared weight ceiling across several [`LruCache`] instances. Each cache
-/// still enforces its own capacity; whenever the combined weight exceeds
-/// `limit`, the least-recently-used entries across all registered caches are
-/// evicted until the sum is back within `limit`.
+/// Shared weight ceiling across several [`LruCache`] instances. Each cache still enforces its own capacity; whenever the combined weight exceeds `limit`, the least-recently-used entries across all registered caches are evicted until the sum is back within `limit`.
 pub struct CacheBudget {
     limit: usize,
     weight: AtomicUsize,
@@ -118,9 +94,6 @@ impl CacheBudget {
             return;
         }
 
-        // Evict in batches back down to `self.limit` so inserting a large entry
-        // does not lock every cache once per evicted item, while retaining the
-        // full budgeted working set.
         let target = self.limit;
         let max_chunk = (self.limit / 16).max(64 * 1024);
         let mut rounds = 0usize;
@@ -141,7 +114,7 @@ impl CacheBudget {
             }
             let Some((_, idx)) = oldest else { break };
             if live[idx].evict_bytes(want) == 0 && !live[idx].evict_oldest() {
-                break;
+                continue;
             }
         }
     }
@@ -240,8 +213,20 @@ impl<V> Shard<V> {
         Some(self.remove_slot(self.head))
     }
 
-    /// Pop the oldest entry belonging to `scope` (other than `keep_id`),
-    /// scanning at most `max_scan` slots from LRU head to keep eviction bounded.
+    fn pop_head_except(&mut self, keep_id: Option<&ObjectId>) -> Option<(V, usize, i64)> {
+        let mut cur = self.head;
+        while cur != NONE {
+            let s = self.slots[cur].as_ref().unwrap();
+            if keep_id != Some(&s.id) {
+                let scope = s.scope;
+                let (v, w) = self.remove_slot(cur);
+                return Some((v, w, scope));
+            }
+            cur = s.next;
+        }
+        None
+    }
+
     fn pop_oldest_of_scope(&mut self, scope: i64, keep_id: Option<&ObjectId>, max_scan: usize) -> Option<(V, usize)> {
         let mut cur = self.head;
         let mut scanned = 0usize;
@@ -267,8 +252,7 @@ struct Shared<V> {
     capacity: AtomicUsize,
     evict_cursor: AtomicUsize,
     budget: Option<Arc<CacheBudget>>,
-    /// Global per-scope byte accounting across shards so scope fairness works
-    /// consistently across all 64 shards.
+    /// Global per-scope byte accounting across shards so scope fairness works consistently across all 64 shards.
     scope_totals: Mutex<HashMap<i64, usize>>,
 }
 
@@ -288,7 +272,6 @@ impl<V> Shared<V> {
         if self.shards.len() == 1 {
             0
         } else {
-            // ObjectIds are BLAKE3 hashes (uniformly distributed).
             (id.0[0] as usize) & (self.shards.len() - 1)
         }
     }
@@ -342,17 +325,29 @@ impl<V> Shared<V> {
         self.scope_totals.lock().unwrap().get(&scope).copied().unwrap_or(0)
     }
 
-    /// Evict entries across shards until `self.weight <= limit`.
-    /// When `prefer_scope != 0` and that scope exceeds its fair share (`cap / 4`)
-    /// while the cache is mostly full, evict `prefer_scope`'s oldest entries
-    /// first so one noisy tenant cannot evict other tenants' hot entries.
+    fn sub_scope_totals(&self, items: &[(i64, usize)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut totals = self.scope_totals.lock().unwrap();
+        for &(sc, w) in items {
+            if sc == 0 || w == 0 {
+                continue;
+            }
+            if let Some(cur) = totals.get_mut(&sc) {
+                *cur = cur.saturating_sub(w);
+                if *cur == 0 {
+                    totals.remove(&sc);
+                }
+            }
+        }
+    }
+
     fn evict_to(&self, limit: usize, prefer_scope: i64, keep_id: Option<&ObjectId>, start_shard: usize, evicted: &mut Vec<V>) {
         let cap = self.capacity.load(Ordering::Acquire);
         let fair_scope_cap = (cap / 4).max(1);
         let n = self.shards.len();
 
-        // Phase 1: if `prefer_scope` exceeds its fair share, reclaim from that
-        // scope first (starting at `start_shard`, then sweeping other shards).
         if prefer_scope != 0 && self.weight.load(Ordering::Acquire) > limit {
             let mut scope_w = self.scope_total(prefer_scope);
             if scope_w > fair_scope_cap {
@@ -361,21 +356,19 @@ impl<V> Shared<V> {
                         break;
                     }
                     let idx = (start_shard + offset) % n;
+                    let mut g = self.shards[idx].lock().unwrap();
+                    if !g.scope_weights.contains_key(&prefer_scope) {
+                        continue;
+                    }
                     let mut freed = 0usize;
+                    while self.weight.load(Ordering::Acquire).saturating_sub(freed) > limit
+                        && scope_w.saturating_sub(freed) > fair_scope_cap
                     {
-                        let mut g = self.shards[idx].lock().unwrap();
-                        if !g.scope_weights.contains_key(&prefer_scope) {
-                            continue;
-                        }
-                        while self.weight.load(Ordering::Acquire).saturating_sub(freed) > limit
-                            && scope_w.saturating_sub(freed) > fair_scope_cap
-                        {
-                            let Some((v, w)) = g.pop_oldest_of_scope(prefer_scope, keep_id, 32) else {
-                                break;
-                            };
-                            evicted.push(v);
-                            freed += w;
-                        }
+                        let Some((v, w)) = g.pop_oldest_of_scope(prefer_scope, keep_id, 32) else {
+                            break;
+                        };
+                        evicted.push(v);
+                        freed += w;
                     }
                     if freed > 0 {
                         self.sub_weight(freed);
@@ -385,7 +378,6 @@ impl<V> Shared<V> {
             }
         }
 
-        // Phase 2: standard LRU eviction across shards until total weight <= limit.
         let mut empty_passes = 0usize;
         while self.weight.load(Ordering::Acquire) > limit && empty_passes < n {
             let idx = if n == 1 {
@@ -393,45 +385,35 @@ impl<V> Shared<V> {
             } else {
                 self.evict_cursor.fetch_add(1, Ordering::Relaxed) % n
             };
-            let mut freed = 0usize;
-            let mut scope_freed: Vec<(i64, usize)> = Vec::new();
-            {
+            let freed = {
                 let mut g = self.shards[idx].lock().unwrap();
                 let cur_total = self.weight.load(Ordering::Acquire);
                 if cur_total <= limit {
                     break;
                 }
-                // Evict a small batch from this shard (at most its share of the
-                // excess, or at least 1 entry) to spread eviction evenly.
                 let excess = cur_total - limit;
                 let shard_want = if n == 1 {
                     excess
                 } else {
                     (excess / 4).max(1)
                 };
+                let mut freed = 0usize;
+                let mut scope_freed: Vec<(i64, usize)> = Vec::new();
                 while freed < shard_want {
-                    let scope = if g.head != NONE { g.slots[g.head].as_ref().unwrap().scope } else { 0 };
-                    let Some((v, w)) = g.pop_head() else { break };
+                    let Some((v, w, scope)) = g.pop_head_except(keep_id) else { break };
                     evicted.push(v);
                     freed += w;
                     if scope != 0 {
                         scope_freed.push((scope, w));
                     }
                 }
-            }
-            if freed > 0 {
-                self.sub_weight(freed);
-                if !scope_freed.is_empty() {
-                    let mut totals = self.scope_totals.lock().unwrap();
-                    for (sc, w) in scope_freed {
-                        if let Some(cur) = totals.get_mut(&sc) {
-                            *cur = cur.saturating_sub(w);
-                            if *cur == 0 {
-                                totals.remove(&sc);
-                            }
-                        }
-                    }
+                if freed > 0 {
+                    self.sub_weight(freed);
+                    self.sub_scope_totals(&scope_freed);
                 }
+                freed
+            };
+            if freed > 0 {
                 empty_passes = 0;
             } else {
                 empty_passes += 1;
@@ -446,8 +428,6 @@ impl<V: Send + Sync> Budgeted for Shared<V> {
         if n == 1 {
             return self.shards[0].lock().unwrap().oldest_stamp();
         }
-        // Sample 8 shards starting from the eviction cursor to find an
-        // approximate oldest stamp without locking all 64 shards on every poll.
         let start = self.evict_cursor.load(Ordering::Relaxed) % n;
         let mut best: Option<u64> = None;
         for step in 0..8.min(n) {
@@ -461,7 +441,6 @@ impl<V: Send + Sync> Budgeted for Shared<V> {
         if best.is_some() {
             return best;
         }
-        // Fallback scan if all 8 sampled shards were empty.
         for s in &self.shards {
             if let Some(st) = s.lock().unwrap().oldest_stamp() {
                 return Some(st);
@@ -472,45 +451,39 @@ impl<V: Send + Sync> Budgeted for Shared<V> {
 
     fn evict_oldest(&self) -> bool {
         let n = self.shards.len();
-        let mut best: Option<(u64, usize)> = None;
-        if n == 1 {
-            let dropped = {
-                let mut g = self.shards[0].lock().unwrap();
-                let sc = if g.head != NONE { g.slots[g.head].as_ref().unwrap().scope } else { 0 };
-                g.pop_head().map(|(v, w)| (v, w, sc))
-            };
-            if let Some((v, w, sc)) = dropped {
-                self.sub_weight(w);
-                self.adjust_scope_total(sc, 0, w);
-                drop(v);
-                return true;
-            }
-            return false;
-        }
-        let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % n;
-        for step in 0..8.min(n) {
-            let idx = (start + step) % n;
-            if let Some(st) = self.shards[idx].lock().unwrap().oldest_stamp() {
-                if best.is_none_or(|(b, _)| st < b) {
-                    best = Some((st, idx));
+        let target_idx = if n == 1 {
+            0
+        } else {
+            let start = self.evict_cursor.fetch_add(1, Ordering::Relaxed) % n;
+            let mut best: Option<(u64, usize)> = None;
+            for step in 0..8.min(n) {
+                let idx = (start + step) % n;
+                if let Some(st) = self.shards[idx].lock().unwrap().oldest_stamp() {
+                    if best.is_none_or(|(b, _)| st < b) {
+                        best = Some((st, idx));
+                    }
                 }
             }
-        }
-        let target_idx = match best {
-            Some((_, idx)) => idx,
-            None => match (0..n).find(|&i| self.shards[i].lock().unwrap().oldest_stamp().is_some()) {
-                Some(i) => i,
-                None => return false,
-            },
+            match best {
+                Some((_, idx)) => idx,
+                None => match (0..n).find(|&i| self.shards[i].lock().unwrap().oldest_stamp().is_some()) {
+                    Some(i) => i,
+                    None => return false,
+                },
+            }
         };
         let dropped = {
             let mut g = self.shards[target_idx].lock().unwrap();
             let sc = if g.head != NONE { g.slots[g.head].as_ref().unwrap().scope } else { 0 };
-            g.pop_head().map(|(v, w)| (v, w, sc))
+            if let Some((v, w)) = g.pop_head() {
+                self.sub_weight(w);
+                self.adjust_scope_total(sc, 0, w);
+                Some(v)
+            } else {
+                None
+            }
         };
-        if let Some((v, w, sc)) = dropped {
-            self.sub_weight(w);
-            self.adjust_scope_total(sc, 0, w);
+        if let Some(v) = dropped {
             drop(v);
             true
         } else {
@@ -522,7 +495,6 @@ impl<V: Send + Sync> Budgeted for Shared<V> {
         let n = self.shards.len();
         let mut total_freed = 0usize;
         let mut evicted = Vec::new();
-        let mut scope_freed: Vec<(i64, usize)> = Vec::new();
         let mut empty = 0usize;
         while total_freed < want && empty < n {
             let idx = if n == 1 {
@@ -530,11 +502,12 @@ impl<V: Send + Sync> Budgeted for Shared<V> {
             } else {
                 self.evict_cursor.fetch_add(1, Ordering::Relaxed) % n
             };
-            let mut shard_freed = 0usize;
-            {
+            let shard_freed = {
                 let mut g = self.shards[idx].lock().unwrap();
                 let rem = want.saturating_sub(total_freed);
                 let step_want = if n == 1 { rem } else { (rem / 4).max(1) };
+                let mut shard_freed = 0usize;
+                let mut scope_freed: Vec<(i64, usize)> = Vec::new();
                 while shard_freed < step_want {
                     let sc = if g.head != NONE { g.slots[g.head].as_ref().unwrap().scope } else { 0 };
                     let Some((v, w)) = g.pop_head() else { break };
@@ -544,24 +517,17 @@ impl<V: Send + Sync> Budgeted for Shared<V> {
                         scope_freed.push((sc, w));
                     }
                 }
-            }
+                if shard_freed > 0 {
+                    self.sub_weight(shard_freed);
+                    self.sub_scope_totals(&scope_freed);
+                }
+                shard_freed
+            };
             if shard_freed > 0 {
-                self.sub_weight(shard_freed);
                 total_freed += shard_freed;
                 empty = 0;
             } else {
                 empty += 1;
-            }
-        }
-        if !scope_freed.is_empty() {
-            let mut totals = self.scope_totals.lock().unwrap();
-            for (sc, w) in scope_freed {
-                if let Some(cur) = totals.get_mut(&sc) {
-                    *cur = cur.saturating_sub(w);
-                    if *cur == 0 {
-                        totals.remove(&sc);
-                    }
-                }
             }
         }
         drop(evicted);
@@ -641,17 +607,12 @@ impl<V: Clone> LruCache<V> {
         Some(val)
     }
 
-    /// Insert (or replace) an entry without tenant/project scoping (`scope = 0`).
-    /// Entries heavier than the whole capacity (or than the shared [`CacheBudget`])
-    /// are not cached at all, and drop any existing entry under `id`.
+    /// Insert (or replace) an entry without tenant/project scoping (`scope = 0`). Entries heavier than the whole capacity (or than the shared [`CacheBudget`]) are not cached at all, and drop any existing entry under `id`.
     pub fn insert(&self, id: ObjectId, value: V, weight: usize) {
         self.insert_scoped(id, 0, value, weight);
     }
 
-    /// Insert (or replace) an entry attributed to `scope` (a project or tenant
-    /// id). When the cache is full and `scope` exceeds its fair share (`25%` of
-    /// capacity), `scope`'s own oldest entries are evicted first before touching
-    /// other scopes.
+    /// Insert (or replace) an entry attributed to `scope` (a project or tenant id). When the cache is full and `scope` exceeds its fair share (`25%` of capacity), `scope`'s own oldest entries are evicted first before touching other scopes.
     pub fn insert_scoped(&self, id: ObjectId, scope: i64, value: V, weight: usize) {
         if self.budget.as_ref().is_some_and(|b| weight > b.limit) {
             self.remove(&id);
@@ -667,15 +628,15 @@ impl<V: Clone> LruCache<V> {
         let mut evicted = Vec::new();
         let mut replaced = None;
         let added_w = weight;
-        let mut removed_w = 0usize;
-        let mut old_scope = 0i64;
-        let mut old_w = 0usize;
 
         {
             let mut g = self.shared.shards[shard_idx].lock().unwrap();
             let stamp = self.shared.next_stamp();
+            let mut removed_w = 0usize;
+            let mut old_scope = 0i64;
             if let Some(&slot_idx) = g.map.get(&id) {
                 g.detach(slot_idx);
+                let old_w;
                 {
                     let s = g.slots[slot_idx].as_mut().unwrap();
                     old_w = s.weight;
@@ -714,20 +675,22 @@ impl<V: Clone> LruCache<V> {
                 g.add_scope(scope, weight);
                 g.push_tail(slot_idx);
             }
-        }
-
-        if removed_w > 0 {
-            self.shared.sub_weight(removed_w);
-            if old_scope != scope {
-                self.shared.adjust_scope_total(old_scope, 0, old_w);
-                self.shared.adjust_scope_total(scope, added_w, 0);
-            } else {
-                self.shared.adjust_scope_total(scope, added_w, old_w);
+            if added_w > removed_w {
+                self.shared.add_weight(added_w - removed_w);
+            } else if removed_w > added_w {
+                self.shared.sub_weight(removed_w - added_w);
             }
-        } else {
-            self.shared.adjust_scope_total(scope, added_w, 0);
+            if removed_w > 0 {
+                if old_scope != scope {
+                    self.shared.adjust_scope_total(old_scope, 0, removed_w);
+                    self.shared.adjust_scope_total(scope, added_w, 0);
+                } else {
+                    self.shared.adjust_scope_total(scope, added_w, removed_w);
+                }
+            } else {
+                self.shared.adjust_scope_total(scope, added_w, 0);
+            }
         }
-        self.shared.add_weight(added_w);
 
         let cap = self.shared.capacity.load(Ordering::Acquire);
         if self.shared.weight.load(Ordering::Acquire) > cap {
@@ -749,14 +712,14 @@ impl<V: Clone> LruCache<V> {
                 Some(slot_idx) => {
                     let sc = g.slots[slot_idx].as_ref().unwrap().scope;
                     let (v, w) = g.remove_slot(slot_idx);
-                    Some((v, w, sc))
+                    self.shared.sub_weight(w);
+                    self.shared.adjust_scope_total(sc, 0, w);
+                    Some(v)
                 }
                 None => None,
             }
         };
-        if let Some((v, w, sc)) = dropped {
-            self.shared.sub_weight(w);
-            self.shared.adjust_scope_total(sc, 0, w);
+        if let Some(v) = dropped {
             drop(v);
             true
         } else {
@@ -775,21 +738,20 @@ impl<V: Clone> LruCache<V> {
 
     pub fn clear(&self) {
         let mut all_slots = Vec::new();
-        let mut freed = 0usize;
         for shard in &self.shared.shards {
             let mut g = shard.lock().unwrap();
             g.map.clear();
             g.free.clear();
-            g.scope_weights.clear();
+            let scope_freed: Vec<(i64, usize)> = g.scope_weights.drain().collect();
             g.head = NONE;
             g.tail = NONE;
-            freed += g.weight;
+            let freed = g.weight;
             g.weight = 0;
+            if freed > 0 {
+                self.shared.sub_weight(freed);
+            }
+            self.shared.sub_scope_totals(&scope_freed);
             all_slots.push(std::mem::take(&mut g.slots));
-        }
-        self.shared.scope_totals.lock().unwrap().clear();
-        if freed > 0 {
-            self.shared.sub_weight(freed);
         }
         drop(all_slots);
     }
@@ -853,8 +815,6 @@ mod tests {
         let trees = LruCache::with_budget(5, &budget);
         let segments = LruCache::with_budget(5, &budget);
 
-        // Filling `objects` past its own 5-byte cap evicts within `objects`
-        // only and never touches `trees`.
         trees.insert(id(10), 10, 5);
         objects.insert(id(1), 1, 3);
         objects.insert(id(2), 2, 3);
@@ -863,15 +823,10 @@ mod tests {
         assert_eq!(trees.stats().weight, 5);
         assert_eq!(budget.weight(), 8);
 
-        // Touch `trees` so `objects` holds the globally oldest entry, then
-        // fill `objects` to 5 (total 10, right at the shared limit).
         assert_eq!(trees.get(&id(10)), Some(10));
         objects.insert(id(3), 3, 2);
         assert_eq!(budget.weight(), 10);
 
-        // Inserting 4 bytes into `segments` pushes total to 14 -> evicts
-        // oldest across all three caches (`id(2)` weight 3, then `id(10)`
-        // weight 5 -> total becomes 6 <= 10).
         segments.insert(id(20), 20, 4);
         assert!(budget.weight() <= 10, "budget weight {} > 10", budget.weight());
         assert_eq!(
@@ -893,7 +848,6 @@ mod tests {
 
     #[test]
     fn oversize_replace_removes_stale_entry() {
-        // Case 1: `weight > inner.capacity` (with `budget.limit` larger than `capacity`).
         let budget = CacheBudget::new(20);
         let c = LruCache::with_budget(10, &budget);
         c.insert(id(1), 100, 4);
@@ -914,14 +868,12 @@ mod tests {
         );
         assert_eq!(budget.weight(), 3);
 
-        // Slot recycling and LRU links stay intact after oversize removal.
         c.insert(id(3), 300, 5);
         assert_eq!(c.get(&id(2)), Some(200));
         assert_eq!(c.get(&id(3)), Some(300));
         assert_eq!(c.stats().weight, 8);
         assert_eq!(budget.weight(), 8);
 
-        // Case 2: `weight > budget.limit` (with `inner.capacity` larger than `budget.limit`).
         let small_budget = CacheBudget::new(8);
         let c2 = LruCache::with_budget(12, &small_budget);
         c2.insert(id(1), 10, 5);
@@ -949,7 +901,6 @@ mod tests {
         let c = LruCache::new(cap);
         assert_eq!(c.shared.shards.len(), SHARDS);
 
-        // Innocent tenant (scope 1) caches 16 KiB of hot data (<= 25% fair share).
         let mut tenant1_ids = Vec::new();
         for i in 0..16u32 {
             let k = id_u32(i);
@@ -957,13 +908,11 @@ mod tests {
             tenant1_ids.push(k);
         }
 
-        // Noisy tenant (scope 2) floods 256 KiB (4x whole cache capacity).
         for i in 1000..1256u32 {
             c.insert_scoped(id_u32(i), 2, i, 1024);
         }
 
         assert!(c.stats().weight <= cap);
-        // Tenant 1's hot working set must survive tenant 2's scan storm!
         let survived = tenant1_ids.iter().filter(|k| c.get(k).is_some()).count();
         assert_eq!(
             survived,
@@ -972,7 +921,6 @@ mod tests {
             tenant1_ids.len()
         );
 
-        // Large single entry bigger than `cap / 64` (1 KiB) still fits cleanly.
         let big = id_u32(99999);
         c.insert_scoped(big, 3, 42, 32 * 1024);
         assert_eq!(c.get(&big), Some(42));

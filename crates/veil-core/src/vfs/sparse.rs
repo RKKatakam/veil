@@ -1,27 +1,4 @@
-//! Sparse working copies: a subset of a tree ([`SparseSet`]), the tree
-//! restricted to it ([`restrict`]) and the backend that records a sparse
-//! working copy as the whole tree ([`SparseView`]).
-//!
-//! A sparse `vl ws exec` sandbox holds only the paths of its set (plus
-//! `.veilpolicy`, which the snapshot needs to classify anything). Recording
-//! it must not delete everything else, and must not record anything the
-//! command wrote elsewhere. [`SparseView`] presents the sandbox to the
-//! builder as the full working copy: inside the set it *is* the sandbox;
-//! outside it is the tree the sandbox was synced from (a
-//! [`TreeView`](crate::tree::TreeView)), whose entries it vouches for
-//! through [`StorageBackend::known_id`], so the builder reuses every
-//! directory outside the set by id without listing it. Files the command
-//! wrote outside the set are invisible ([`strays`](crate::sandbox::strays)
-//! lists them). Directories on the way to a path of the set ("spine"
-//! directories) are merged: the sandbox's entries that lead into the set,
-//! the tree's entries that do not.
-//!
-//! Everything the builder decides is thus decided exactly as for a full
-//! working copy whose files outside the set are unchanged: the policy,
-//! sealed secrets, conflicts. When the policy changed (or the
-//! scanner's rules did), hints are off and the builder reads the files
-//! outside the set from the tree to reclassify them, which is slow but
-//! exactly right.
+//! Sparse working copies: a subset of a tree ([`SparseSet`]), the tree restricted to it ([`restrict`]) and the backend that records a sparse working copy as the whole tree ([`SparseView`]).
 
 use std::sync::Arc;
 
@@ -30,23 +7,19 @@ use crate::{
     error::{Result, VeilError},
     id::ObjectId,
     object::{EntryKind, Object, Tree, TreeEntry},
-    policy::POLICY_FILE,
     store::ObjectStore,
     tree::TreeView,
     vpath::VPath,
 };
 
-/// A set of paths of a tree (files or directories), normalised: sorted,
-/// none inside another, never the root (the whole tree is "no set").
-/// `.veilpolicy` is always a member.
+/// A set of paths of a tree (files or directories), normalised: sorted, none inside another, never the root (the whole tree is "no set"). `.veilpolicy` is always a member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SparseSet {
     paths: Vec<VPath>,
 }
 
 impl SparseSet {
-    /// The set of `paths`, or `None` if one of them is the root (the whole
-    /// tree) or there are none.
+    /// The set of `paths`, or `None` if one of them is the root (the whole tree) or there are none.
     pub fn new(paths: impl IntoIterator<Item = VPath>) -> Option<SparseSet> {
         let mut paths: Vec<VPath> = paths.into_iter().collect();
         if paths.is_empty() || paths.iter().any(VPath::is_root) {
@@ -54,7 +27,6 @@ impl SparseSet {
         }
         paths.sort();
         paths.dedup();
-        // Sorted: an ancestor comes before everything below it.
         let mut out: Vec<VPath> = Vec::new();
         for p in paths {
             if !out.iter().any(|q| p.starts_with(q)) {
@@ -89,41 +61,50 @@ impl SparseSet {
 
     /// Is `p` in the set: one of its paths, below one, or `.veilpolicy`?
     pub fn contains(&self, p: &VPath) -> bool {
-        p.as_str() == POLICY_FILE || self.paths.iter().any(|q| p.starts_with(q))
+        self.contains_with(p, NameFolding::EXACT)
     }
 
-    /// Is `p` a directory on the way to a path of the set (a strict
-    /// ancestor of one)? The root always is.
+    pub(crate) fn contains_with(&self, p: &VPath, folding: NameFolding) -> bool {
+        crate::policy::is_policy_path(p, folding) || self.paths.iter().any(|q| p.starts_with(q))
+    }
+
+    /// Is `p` a directory on the way to a path of the set (a strict ancestor of one)? The root always is.
     pub fn is_spine(&self, p: &VPath) -> bool {
         p.is_root() || self.paths.iter().any(|q| q.starts_with(p) && q != p)
     }
 
     /// Is `p` neither in the set nor on the way to it?
     pub fn is_outside(&self, p: &VPath) -> bool {
-        !self.contains(p) && !self.is_spine(p)
+        self.is_outside_with(p, NameFolding::EXACT)
+    }
+
+    pub(crate) fn is_outside_with(&self, p: &VPath, folding: NameFolding) -> bool {
+        !self.contains_with(p, folding) && !self.is_spine(p)
     }
 }
 
-/// `tree` restricted to `set`: the entries in the set, and the directories
-/// leading to them (with nothing else). Entries are copied as they are
-/// (sealed secrets, conflicts). New tree objects are written to
-/// the store, as any build does.
+/// `tree` restricted to `set`: the entries in the set, and the directories leading to them (with nothing else). Entries are copied as they are (sealed secrets, conflicts). New tree objects are written to the store, as any build does.
 pub fn restrict(store: &ObjectStore, tree: &ObjectId, set: &SparseSet) -> Result<ObjectId> {
-    match restrict_dir(store, &VPath::root(), tree, set)? {
+    restrict_with_folding(store, tree, set, NameFolding::EXACT)
+}
+
+/// Like [`restrict`], treating any root entry that folds to `.veilpolicy` under `folding` as part of `set`.
+pub fn restrict_with_folding(store: &ObjectStore, tree: &ObjectId, set: &SparseSet, folding: NameFolding) -> Result<ObjectId> {
+    match restrict_dir(store, &VPath::root(), tree, set, folding)? {
         Some(id) => Ok(id),
         None => store.empty_tree(),
     }
 }
 
-fn restrict_dir(store: &ObjectStore, dir: &VPath, id: &ObjectId, set: &SparseSet) -> Result<Option<ObjectId>> {
+fn restrict_dir(store: &ObjectStore, dir: &VPath, id: &ObjectId, set: &SparseSet, folding: NameFolding) -> Result<Option<ObjectId>> {
     let t = store.tree(id)?;
     let mut out = Tree::default();
     for e in &t.entries {
         let p = dir.join(&e.name);
-        if set.contains(&p) {
+        if set.contains_with(&p, folding) {
             out.insert(e.clone());
         } else if e.kind == EntryKind::Dir && set.is_spine(&p) {
-            if let Some(sub) = restrict_dir(store, &p, &e.id, set)? {
+            if let Some(sub) = restrict_dir(store, &p, &e.id, set, folding)? {
                 out.insert(TreeEntry::dir(&e.name, sub));
             }
         }
@@ -137,9 +118,7 @@ fn restrict_dir(store: &ObjectStore, dir: &VPath, id: &ObjectId, set: &SparseSet
     Ok(Some(store.put_tree(&out)?))
 }
 
-/// A sparse working copy `inner` (holding the paths of `set`) seen as the
-/// whole of `tree`, the tree it was synced from: see the module
-/// documentation. Read-only outside the set.
+/// A sparse working copy `inner` (holding the paths of `set`) seen as the whole of `tree`, the tree it was synced from: see the module documentation. Read-only outside the set.
 #[derive(Debug)]
 pub struct SparseView<'a> {
     inner: &'a dyn StorageBackend,
@@ -158,13 +137,17 @@ impl<'a> SparseView<'a> {
         }
     }
 
-    /// The listing of a spine directory: what of the sandbox's leads into
-    /// the set, what of the tree's does not. `None` if neither has it.
+    fn in_set(&self, p: &VPath) -> bool {
+        self.set.contains_with(p, self.inner.name_folding())
+    }
+
+    fn is_outside(&self, p: &VPath) -> bool {
+        self.set.is_outside_with(p, self.inner.name_folding())
+    }
+
     fn spine_listing(&self, dir: &VPath) -> Result<Option<DirListing>> {
         let mut out = DirListing::default();
         let mut found = false;
-        // A file where a spine directory was: the sandbox has nothing of
-        // the set there (and the file itself is outside it).
         let is_dir = dir.is_root() || self.inner.metadata(dir)?.is_some_and(|m| m.kind == NodeKind::Dir);
         let listing = match is_dir {
             true => self.inner.list_dir_full(dir),
@@ -175,12 +158,11 @@ impl<'a> SparseView<'a> {
                 found = true;
                 let leads_in = |name: &str| {
                     let p = dir.join(name);
-                    self.set.contains(&p) || self.set.is_spine(&p)
+                    self.in_set(&p) || self.set.is_spine(&p)
                 };
                 out.entries.extend(l.entries.into_iter().filter(|e| {
                     let p = dir.join(&e.name);
-                    // A file where the set needs a directory leads nowhere.
-                    self.set.contains(&p) || (e.kind == NodeKind::Dir && self.set.is_spine(&p))
+                    self.in_set(&p) || (e.kind == NodeKind::Dir && self.set.is_spine(&p))
                 }));
                 out.special.extend(l.special.into_iter().filter(|n| leads_in(n)));
             }
@@ -191,12 +173,6 @@ impl<'a> SparseView<'a> {
             found = true;
             for c in &self.store.tree(&e.id)?.entries {
                 let p = dir.join(&c.name);
-                // A spine directory of the tree that the sandbox no longer
-                // has (the command removed it, or put a file there): it
-                // still holds files outside the set, which are the tree's.
-                // Its own listing keeps those and drops the set's paths, so
-                // deletions only count inside the set, file by file
-                // (BUG-552).
                 if c.kind == EntryKind::Dir
                     && self.set.is_spine(&p)
                     && !out.entries.iter().any(|x| x.name == c.name && x.kind == NodeKind::Dir)
@@ -209,7 +185,7 @@ impl<'a> SparseView<'a> {
                     });
                     continue;
                 }
-                if !self.set.is_outside(&p) || !self.store.entry_shown(&self.tree.shown(c.clone())) {
+                if !self.is_outside(&p) || !self.store.entry_shown(&self.tree.shown(c.clone())) {
                     continue;
                 }
                 out.entries.push(DirEntry {
@@ -231,7 +207,7 @@ impl<'a> SparseView<'a> {
     }
 
     fn writable(&self, path: &VPath) -> Result<()> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             Ok(())
         } else {
             Err(self.outside_write(path))
@@ -245,7 +221,7 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn read(&self, path: &VPath) -> Result<Vec<u8>> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.read(path)
         } else if self.set.is_spine(path) {
             Err(VeilError::InvalidPath(format!("{path} is a directory")))
@@ -255,7 +231,7 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn read_link(&self, path: &VPath) -> Result<Vec<u8>> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.read_link(path)
         } else if self.set.is_spine(path) {
             Err(VeilError::InvalidPath(format!("{path} is a directory")))
@@ -274,7 +250,7 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn read_through_link(&self, path: &VPath, limit: u64) -> Result<Option<(String, Vec<u8>)>> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.read_through_link(path, limit)
         } else {
             Ok(None)
@@ -282,7 +258,7 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn read_range(&self, path: &VPath, offset: u64, len: usize) -> Result<Vec<u8>> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.read_range(path, offset, len)
         } else {
             let data = self.read(path)?;
@@ -362,7 +338,7 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn list_dir_full(&self, path: &VPath) -> Result<DirListing> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.list_dir_full(path)
         } else if self.set.is_spine(path) {
             self.spine_listing(path)?.ok_or_else(|| VeilError::NotFound(path.to_string()))
@@ -372,7 +348,7 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn metadata(&self, path: &VPath) -> Result<Option<Metadata>> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.metadata(path)
         } else if self.set.is_spine(path) {
             Ok(self
@@ -388,15 +364,39 @@ impl StorageBackend for SparseView<'_> {
         self.inner.set_executable(path, executable)
     }
 
-    /// Outside the set: the tree's entry, so the builder reuses it as it
-    /// is. `.veilpolicy`: its blob id, so that an unchanged public policy
-    /// lets the builder use these hints at all. Nothing else in the set
-    /// is vouched for (the command may have changed it).
     fn known_id(&self, path: &VPath) -> Option<ObjectId> {
-        if path.as_str() == POLICY_FILE {
-            return self.inner.read(path).ok().map(|d| Object::blob_id(&d));
+        let folding = self.inner.name_folding();
+        if crate::policy::is_policy_path(path, folding) {
+            let root = self.store.tree(&self.tree.root()).ok()?;
+            let crate::policy::PolicyEntry::Single(e) = crate::policy::find_policy_entry(&root, folding) else {
+                return None;
+            };
+            if e.kind != EntryKind::File || !e.visibility.is_public() {
+                return None;
+            }
+            let inner_path = if !folding.folds() {
+                path.clone()
+            } else {
+                let l = self.inner.list_dir_full(&VPath::root()).ok()?;
+                let mut found: Option<String> = None;
+                for name in l.entries.iter().map(|d| d.name.as_str()).chain(l.special.iter().map(String::as_str)) {
+                    if crate::policy::is_policy_name(name, folding) {
+                        if found.as_deref().is_some_and(|prev| prev != name) {
+                            return None;
+                        }
+                        found = Some(name.to_string());
+                    }
+                }
+                VPath::new(&found?).ok()?
+            };
+            let meta = self.inner.metadata(&inner_path).ok()??;
+            if meta.kind != NodeKind::File || meta.executable != e.executable {
+                return None;
+            }
+            let data = self.inner.read(&inner_path).ok()?;
+            return (Object::blob_id(&data) == e.id).then_some(e.id);
         }
-        if self.set.contains(path) || self.set.is_spine(path) {
+        if self.in_set(path) || self.set.is_spine(path) {
             return None;
         }
         self.tree.known_id(path)
@@ -411,14 +411,13 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn special_at(&self, path: &VPath) -> Result<Option<&'static str>> {
-        if self.set.contains(path) {
+        if self.in_set(path) {
             self.inner.special_at(path)
         } else {
             Ok(None)
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

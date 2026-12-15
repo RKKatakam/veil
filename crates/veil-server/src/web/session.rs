@@ -1,6 +1,4 @@
-//! Browser session lifecycle (`__Host-veil_session`), per-session CSRF
-//! verification, same-origin enforcement, and request context (`docs/HUB.md` §13.39).
-
+//! Browser session lifecycle (`__Host-veil_session`), per-session CSRF verification, same-origin enforcement, and request context (`docs/HUB.md` §13.39).
 
 use axum::{
     body::Bytes,
@@ -23,41 +21,43 @@ use crate::{
 
 #[derive(Clone, Debug, Default)]
 pub struct WebCtx {
+    /// Request looks like a browser / non-API route (fail-closed for web restrictions).
     pub is_web: bool,
+    /// Authenticated via `__Host-veil_session` cookie or a `web-` token (never spoofable via headers).
+    pub is_web_session: bool,
     pub from_cookie: bool,
     pub session_hash: Option<String>,
 }
 
-/// The web context of the request being served: one of the request's
-/// locals (`limits::RequestLocals`, BUG-1926), so it is carried into the
-/// tasks a request spawns with them. `None` outside a request's scope.
 fn current<T>(read: impl FnOnce(&mut WebCtx) -> T) -> Option<T> {
     crate::limits::web_ctx().map(|c| read(&mut c.lock().unwrap()))
 }
 
-/// Is this known to be a browser's or web session's request: what a
-/// web-only thing asks (a review signed by the session, not a device). With
-/// no context, nothing is known to be one.
+/// Is this authenticated as a browser's or web session's request (`__Host-veil_session` cookie or `web-` token): what a web-only privilege asks (e.g. a PR review without a device signature). Never inferred from spoofable request headers.
 pub fn current_is_web() -> bool {
-    current(|c| c.is_web) == Some(true)
+    current(|c| c.is_web_session) == Some(true)
 }
 
-/// Must the web client's restrictions apply: the request is a browser's or
-/// web session's, **or nothing says it is not** (no context: BUG-1926). What
-/// every refusal to the web client asks (`Caller::not_web`), so a request
-/// whose context was lost is never taken for a device's.
+/// Must the web client's restrictions apply: the request is a browser's or web session's, **or nothing says it is not** (no context: BUG-1926). What every refusal to the web client asks (`Caller::not_web`), so a request whose context was lost is never taken for a device's.
 pub fn current_may_be_web() -> bool {
-    current(|c| c.is_web) != Some(false)
+    current(|c| c.is_web || c.is_web_session) != Some(false)
 }
 
 pub fn current_csrf() -> Option<String> {
     current(|c| c.session_hash.as_deref().map(csrf_for_session)).flatten()
 }
 
+pub fn current_session_hash() -> Option<String> {
+    current(|c| c.session_hash.clone()).flatten()
+}
+
 pub fn record_session(hash: String, from_cookie: bool, web_token: bool) {
     current(|ctx| {
         if from_cookie || web_token {
             ctx.is_web = true;
+        }
+        if web_token {
+            ctx.is_web_session = true;
         }
         ctx.from_cookie = from_cookie;
         ctx.session_hash = Some(hash);
@@ -72,13 +72,6 @@ fn csrf_err(msg: &'static str) -> Error {
     Error::new(StatusCode::FORBIDDEN, CSRF_FAILED, msg)
 }
 
-/// The request's authority, in one place (BUG-1906): over HTTP/2, which every
-/// browser speaks to this server, it is `:authority` (hyper puts it in the
-/// request's URI and adds no `Host` header); over HTTP/1.1 it is `Host`. A
-/// request target that carries an authority wins over a `Host` header (RFC
-/// 9112 §3.2.2, RFC 9113 §8.3.1), so every later reader of `Host`
-/// ([`check_same_origin`], the passkey ceremonies' origin, `vl login`'s
-/// server name) sees the one authority the request was made to.
 fn set_request_authority(req: &mut Request) {
     let Some(authority) = req.uri().authority() else { return };
     match HeaderValue::from_str(authority.as_str()) {
@@ -87,20 +80,7 @@ fn set_request_authority(req: &mut Request) {
     };
 }
 
-/// Verify that a state-changing browser request comes from the same origin
-/// (the request's authority: `set_request_authority`).
-///
-/// `Sec-Fetch-Site`, when the browser sends it, must be `same-origin`; an
-/// `Origin` must be the server's whole origin: `https://` (the only scheme
-/// this server speaks) and the request's authority. A page of the same host
-/// over `http://` is another origin (BUG-1927). **`Origin: null` beside
-/// `Sec-Fetch-Site: same-origin` is a browser's own form (BUG-1907):** the
-/// pages are served with `Referrer-Policy: no-referrer`, under which a
-/// browser sends `Origin: null` with every form it submits (Fetch,
-/// "serializing a request origin"; `fetch()` calls keep the real origin). It
-/// says nothing, exactly as a request with no `Origin` at all, which
-/// `Sec-Fetch-Site: same-origin` alone already admits; without that header
-/// `Origin: null` is refused as before.
+/// Verify that a state-changing browser request comes from the same origin (the request's authority: `set_request_authority`).
 pub fn check_same_origin(headers: &HeaderMap) -> Result<()> {
     let host = headers
         .get(header::HOST)
@@ -153,8 +133,7 @@ pub fn require_current_csrf(headers: &HeaderMap, form_csrf: Option<&str>) -> Res
     require_csrf(headers, hash.as_deref(), form_csrf)
 }
 
-/// Router middleware: tracks browser/web context per request, attaches CSP &
-/// security headers, and renders static non-leaking HTML error pages on web UI routes.
+/// Router middleware: tracks browser/web context per request, attaches CSP & security headers, and renders static non-leaking HTML error pages on web UI routes.
 pub async fn layer(mut req: Request, next: Next) -> Response {
     set_request_authority(&mut req);
     let path = req.uri().path().to_string();
@@ -169,6 +148,7 @@ pub async fn layer(mut req: Request, next: Next) -> Response {
     let had_cookie = auth::cookie_token(req.headers()).is_some();
     let init = WebCtx {
         is_web: !is_api || auth::has_browser_or_web_headers(req.headers()),
+        is_web_session: false,
         from_cookie: false,
         session_hash: None,
     };
@@ -307,8 +287,7 @@ struct AdoptInput {
     token: String,
 }
 
-/// `POST /web/session`: validate a short-lived `web-` token and set
-/// `__Host-veil_session` (`HttpOnly; Secure; SameSite=Strict`).
+/// `POST /web/session`: validate a short-lived `web-` token and set `__Host-veil_session` (`HttpOnly; Secure; SameSite=Strict`).
 pub async fn adopt_session_route(State(hub): State<HubState>, headers: HeaderMap, body: Bytes) -> Result<Response> {
     check_same_origin(&headers)?;
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -365,25 +344,18 @@ pub async fn adopt_session_route(State(hub): State<HubState>, headers: HeaderMap
     Ok(resp)
 }
 
-/// `POST /web/logout`: verify same-origin + CSRF, clear `__Host-veil_session`,
-/// and if the session belongs to an enrolled browser device (`d.browser`),
-/// revoke that browser device immediately (deleting its wrapped rings & passkey
-/// credential and queuing key rotation across all projects, matching S2 device
-/// removal).
+/// `POST /web/logout`: verify same-origin + CSRF, clear `__Host-veil_session`, and if the session belongs to an enrolled browser device (`d.browser`), revoke that browser device immediately (deleting its wrapped rings & passkey credential and queuing key rotation across all projects, matching S2 device removal).
 pub async fn logout_route(State(hub): State<HubState>, headers: HeaderMap, body: Bytes) -> Result<Response> {
     let tok = auth::cookie_token(&headers).ok_or_else(|| Error::unauthorized("not signed in"))?;
     let hash = auth::session_hash(tok);
     let form = parse_form(&body);
     require_csrf(&headers, Some(&hash), form.get("_csrf").map(String::as_str))?;
 
-    // Signing out ends this session and nothing else (BUG-1905): the
-    // browser device and its passkey stay, so the next visit signs in with
-    // the passkey. Removing the browser is its own action ("Remove this
-    // browser", `web::devices`).
     sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
         .bind(&hash)
         .execute(&hub.db)
         .await?;
+    hub.caches.remove_session(&hash);
 
     let mut resp = redirect_see_other("/");
     resp.headers_mut().append(

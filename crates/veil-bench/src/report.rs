@@ -9,31 +9,22 @@ fn f(v: &Value, d: usize) -> String {
     }
 }
 
-/// The server's memory gate (`docs/design/server/storage-and-cost.md` §9):
-/// on the 1 GB profile and smaller, no case may take the server's peak RSS
-/// to 1 GB (1,024 MiB) or more.
+/// The server's memory gate (`docs/design/server/storage-and-cost.md` §9): on the 1 GB profile and smaller, no case may take the server's peak RSS to 1 GB (1,024 MiB) or more.
 pub const SERVER_GATE_MIB: f64 = 1024.0;
 
-/// Cases over the server gate because of a known, filed bug: still marked
-/// ⛔ with "known: BUG-NNN", but they do not fail the run. Remove an entry
-/// when its bug is fixed.
-/// (BUG-1000's two clone cases were here until S28 fixed it.)
+/// Cases over the server gate because of a known, filed bug: still marked ⛔ with "known: BUG-NNN", but they do not fail the run. Remove an entry when its bug is fixed. (BUG-1000's two clone cases were here until S28 fixed it.)
 pub const SERVER_GATE_KNOWN: &[(&str, &str)] = &[];
 
-/// The bug that excuses `case` over the server gate, if any.
 fn known_over_gate(case: &str) -> Option<&'static str> {
     SERVER_GATE_KNOWN.iter().find(|(c, _)| *c == case).map(|(_, bug)| *bug)
 }
 
-/// Whether a case's server peak misses the gate (never on the 5 GB
-/// profile, which the gate does not cover).
 fn server_over(r: &Value, c: &Value) -> Option<f64> {
     let m = c["server_maxrss_mib"].as_f64()?;
     (r["manifest"]["profile"].as_str() != Some("5g") && m >= SERVER_GATE_MIB).then_some(m)
 }
 
-/// The cases whose server peak RSS misses the gate, as "case: N MiB", split
-/// into those that fail the run and those a known bug excuses.
+/// The cases whose server peak RSS misses the gate, as "case: N MiB", split into those that fail the run and those a known bug excuses.
 pub fn server_over_gate(r: &Value) -> (Vec<String>, Vec<String>) {
     let (mut failing, mut known) = (Vec::new(), Vec::new());
     for c in r["cases"].as_array().into_iter().flatten() {
@@ -211,9 +202,7 @@ pub fn any_markdown(r: &Value) -> anyhow::Result<String> {
     }
 }
 
-/// The server `object_layout` of a result JSON (`Some("packs")` for older
-/// server results recorded before `--object-layout`, `None` for local-only
-/// runs). Errors if a single result file mixes layouts across its runs.
+/// The server `object_layout` of a result JSON (`Some("packs")` for older server results recorded before `--object-layout`, `None` for local-only runs). Errors if a single result file mixes layouts across its runs.
 pub fn effective_layout(v: &Value) -> anyhow::Result<Option<&str>> {
     let mut seen: Option<&str> = v["object_layout"].as_str();
     for r in v["runs"].as_array().into_iter().flatten() {
@@ -236,8 +225,7 @@ pub fn effective_layout(v: &Value) -> anyhow::Result<Option<&str>> {
     Ok(has_server.then_some("packs"))
 }
 
-/// Compare `after` against `before` for regressions (`object-layout.md` §8.2,
-/// §8.3), refusing when the two results come from different `object_layout`s.
+/// Compare `after` against `before` for regressions (`object-layout.md` §8.2, §8.3), refusing when the two results come from different `object_layout`s.
 pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<String>)> {
     let (lb, la) = (effective_layout(before)?, effective_layout(after)?);
     if lb != la {
@@ -427,15 +415,12 @@ mod tests {
             }
             v
         };
-        // Different layouts (`packs` vs `objects`) cannot be compared as a regression.
         let err = compare(&load_res(Some("packs"), 200.0, 10.0), &load_res(Some("objects"), 50.0, 40.0)).unwrap_err();
         assert!(err.to_string().contains("different object layouts (`packs` vs `objects`)"), "{err}");
 
-        // An older server result with no `object_layout` field is `packs`, so comparing against `objects` is refused too.
         let err_legacy = compare(&load_res(None, 200.0, 10.0), &load_res(Some("objects"), 50.0, 40.0)).unwrap_err();
         assert!(err_legacy.to_string().contains("different object layouts (`packs` vs `objects`)"), "{err_legacy}");
 
-        // Same layout (`objects` vs `objects`): rendered and judged cleanly.
         let (md, reg) = compare(&load_res(Some("objects"), 100.0, 20.0), &load_res(Some("objects"), 98.0, 21.0)).unwrap();
         assert!(md.starts_with("Object layout: `objects`.\n\n"), "{md}");
         assert!(reg.is_empty(), "{reg:?}");

@@ -1,12 +1,4 @@
-//! Health metrics per project (design §4.11, `docs/HUB.md` §13.25): what
-//! this server counted for the project since it started and over the last
-//! minute, and how far its derived history lags. **Admins of the project
-//! only** (`GET /v1/projects/{p}/health`, `vl stats`): the counts include
-//! work by people and on folders others may not see. Nothing here names a
-//! person, a device, a path or another project.
-//!
-//! Landing metrics (landings per second, time to land, batch sizes, queue
-//! depth, conflicts) join [`Counts`] with the landing service (S17).
+//! Health metrics per project (design §4.11, `docs/HUB.md` §13.25): what this server counted for the project since it started and over the last minute, and how far its derived history lags. **Admins of the project only** (`GET /v1/projects/{p}/health`, `vl stats`): the counts include work by people and on folders others may not see. Nothing here names a person, a device, a path or another project.
 
 use std::{
     collections::HashMap,
@@ -45,8 +37,7 @@ pub struct Counts {
     pub tips_misses: u64,
     pub permission_hits: u64,
     pub permission_misses: u64,
-    /// The landing service (S17, S24 part B): changes landed, batches
-    /// committed, conflicts and rejections.
+    /// The landing service (S17, S24 part B): changes landed, batches committed, conflicts and rejections.
     pub landings: u64,
     pub landing_batches: u64,
     pub landing_conflicts: u64,
@@ -73,8 +64,7 @@ impl Counts {
 #[derive(Default)]
 struct Window {
     total: Counts,
-    /// The minute (since the server started) `this` counts, and the one
-    /// before it.
+    /// The minute (since the server started) `this` counts, and the one before it.
     minute: u64,
     this: Counts,
     last: Counts,
@@ -172,8 +162,7 @@ impl LayerCounts {
     }
 }
 
-/// Count a hit or a miss of `layer` for the request being served (nothing
-/// outside a request).
+/// Count a hit or a miss of `layer` for the request being served (nothing outside a request).
 pub fn hit(layer: Layer, hit: bool) {
     super::record_layer_hit(layer, hit);
 }
@@ -196,14 +185,10 @@ pub struct DeriveLag {
     pub branches_behind: i64,
 }
 
-/// `GET /v1/projects/{p}/health`: the project's metrics, for its admins
-/// only. Someone who cannot see the project gets what a project that does
-/// not exist gets; anyone else who is not an admin, `403`.
+/// `GET /v1/projects/{p}/health`: the project's metrics, for its admins only. Someone who cannot see the project gets what a project that does not exist gets; anyone else who is not an admin, `403`.
 pub async fn route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Report>> {
     caller.signed_in()?;
     let (project, viewer) = crate::perm::open(&hub, &p, &caller).await?;
-    // A narrowed agent session sees statistics over its own paths only
-    // (BUG-1536), and these counts are the whole project's (BUG-1995).
     if !viewer.admin || viewer.only.is_some() {
         return Err(Error::forbidden("only the project's admins see its health"));
     }
@@ -232,7 +217,6 @@ pub async fn route(State(hub): State<HubState>, caller: Caller, Path(p): Path<St
 mod tests {
     use super::*;
 
-    /// Projects' counts are apart, and a minute's roll keeps the last one.
     #[test]
     fn counts_are_per_project() {
         let h = Health::default();

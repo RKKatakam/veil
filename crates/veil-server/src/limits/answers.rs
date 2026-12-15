@@ -1,23 +1,4 @@
-//! Answers being written, under a memory budget (BUG-1330; `docs/HUB.md`
-//! §13.25): the regional cache's rule (BUG-1181, BUG-1186) on the server.
-//!
-//! * Every answer of [`SMALL`] bytes or more holds a share of the answers'
-//!   budget (`--request-memory`) for its bytes from the moment the route
-//!   made them until the connection has taken them: the share travels inside
-//!   the bytes handed to the connection (`Bytes::from_owner`) and comes back
-//!   when they are written, or dropped with the connection.
-//! * An answer whose length is known (a whole object, a JSON answer) takes
-//!   its share before its head is sent, waiting at most [`WAIT`]; past it,
-//!   it is answered `503 busy` instead, and its bytes are let go at once. An
-//!   answer that streams (frames read as they go) takes a share for each
-//!   piece before it is handed on, holding nothing while it waits.
-//! * One client (a person, or an address) holds at most a quarter of the
-//!   budget, except one answer larger than that while it holds nothing else
-//!   (up to the whole budget): a client that does not read holds what its
-//!   connection was handed, nothing more, until the write deadline closes it.
-//!
-//! Answers below [`SMALL`] take no share: a connection holds one at a time
-//! (HTTP/2: one a stream), within its per-connection bound.
+//! Answers being written, under a memory budget (BUG-1330; `docs/HUB.md` §13.25): the regional cache's rule (BUG-1181, BUG-1186) on the server.
 
 use std::{
     collections::HashMap,
@@ -68,7 +49,6 @@ impl Drop for Hold {
     }
 }
 
-/// Bytes with their share: given back when the connection drops them.
 struct Owned {
     bytes: Bytes,
     _hold: Hold,
@@ -95,15 +75,12 @@ impl Answers {
         self.kib - self.sem.available_permits() as u32
     }
 
-    /// A share for `n` bytes of `key`'s answer, waiting until `deadline`
-    /// (`None`: as long as it takes).
     async fn take(self: Arc<Self>, key: Key, n: usize, deadline: Option<tokio::time::Instant>) -> Option<Hold> {
         let want = kib(n).min(self.kib);
         loop {
             {
                 let mut h = self.held.lock().unwrap();
                 let cur = h.get(&key).copied().unwrap_or(0);
-                // A client's quarter; one larger answer alone.
                 if cur + want <= self.kib / 4 || cur == 0 {
                     if let Ok(p) = self.sem.clone().try_acquire_many_owned(want) {
                         *h.entry(key).or_default() += want;
@@ -114,16 +91,11 @@ impl Answers {
             if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                 return None;
             }
-            // Shares come back as connections write their bytes.
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
-    /// `resp` under the budget for `key`: its body's bytes hold shares
-    /// while they are written. A read's answer (`refusable`) of known length
-    /// whose share is not free within [`WAIT`] is `None` (the caller answers
-    /// `busy`, and the client may ask again); a change's answer is never
-    /// refused once the change is made: it goes without a share then.
+    /// `resp` under the budget for `key`: its body's bytes hold shares while they are written. A read's answer (`refusable`) of known length whose share is not free within [`WAIT`] is `None` (the caller answers `busy`, and the client may ask again); a change's answer is never refused once the change is made: it goes without a share then.
     pub async fn budget(self: &Arc<Self>, key: Key, resp: Response, refusable: bool) -> Option<Response> {
         let known = hyper::body::Body::size_hint(resp.body()).exact().map(|n| n as usize);
         let prepaid = resp.extensions().get::<Prepaid>().map(|p| p.0.lock().unwrap().take());
@@ -144,19 +116,15 @@ impl Answers {
     }
 }
 
-/// Whose answer a route makes ([`super::admit`] sets it on the request),
-/// for a route that takes its answer's share itself ([`prepay`]).
+/// Whose answer a route makes ([`super::admit`] sets it on the request), for a route that takes its answer's share itself ([`prepay`]).
 #[derive(Clone, Copy, Debug)]
 pub struct For(pub Key);
 
-/// A share a route took before making its answer, which [`Answers::budget`]
-/// then uses.
+/// A share a route took before making its answer, which [`Answers::budget`] then uses.
 #[derive(Clone)]
 pub struct Prepaid(Arc<Mutex<Option<Hold>>>);
 
-/// A share for an answer of `n` bytes, taken before the route reads them,
-/// so a refused request reads nothing (an object of known size: BUG-1330):
-/// `busy` if it is not free within [`WAIT`].
+/// A share for an answer of `n` bytes, taken before the route reads them, so a refused request reads nothing (an object of known size: BUG-1330): `busy` if it is not free within [`WAIT`].
 pub async fn prepay(hub: &crate::Hub, asker: Option<For>, n: u64) -> crate::error::Result<Prepaid> {
     let n = n as usize;
     let hold = match asker {
@@ -171,7 +139,6 @@ pub async fn prepay(hub: &crate::Hub, asker: Option<For>, n: u64) -> crate::erro
 
 type Taking = Pin<Box<dyn Future<Output = Option<Hold>> + Send>>;
 
-/// An answer's body whose pieces carry their shares.
 struct Budgeted {
     inner: Body,
     answers: Arc<Answers>,
@@ -248,7 +215,6 @@ mod tests {
         Some(r.into_body())
     }
 
-    /// Read a body as a connection writes it: each piece dropped once read.
     async fn read_all(mut b: Body) -> usize {
         use hyper::body::Body as _;
         let mut n = 0;
@@ -258,9 +224,6 @@ mod tests {
         n
     }
 
-    /// An answer holds its share until its bytes are taken, then gives it
-    /// back; past a client's quarter, or the budget, an answer of known
-    /// length is refused, and its bytes let go.
     #[tokio::test(start_paused = true)]
     async fn answers_hold_their_share_until_written() {
         let answers = Answers::new(16 << 20);
@@ -274,7 +237,6 @@ mod tests {
         assert_eq!(answers.held_kib(), 4 << 10, "A's bytes written: its share is back");
         drop((b1, small));
         assert_eq!(answers.held_kib(), 0);
-        // One answer larger than a quarter, alone: up to the whole budget.
         let big = answer(&answers, A, 12 << 20).await.unwrap();
         assert_eq!(answers.held_kib(), 12 << 10);
         assert!(answer(&answers, B, 8 << 20).await.is_none(), "the budget is taken");
@@ -284,7 +246,6 @@ mod tests {
         assert!(answers.held.lock().unwrap().is_empty());
     }
 
-    /// A body of `n` pieces of 1 MiB, of unknown length.
     struct Pieces(usize);
 
     impl hyper::body::Body for Pieces {
@@ -299,9 +260,6 @@ mod tests {
         }
     }
 
-    /// A streaming answer takes a share per piece, waiting for it while it
-    /// holds nothing: two of them through a budget smaller than both
-    /// complete, one piece after another.
     #[tokio::test(start_paused = true)]
     async fn streamed_answers_wait_for_their_pieces_shares() {
         let answers = Answers::new(4 << 20);

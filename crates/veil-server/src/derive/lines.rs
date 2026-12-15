@@ -1,18 +1,4 @@
-//! Per-rule history lists (phase-3 design §3.4): for each access line of
-//! the accepted policy, the snapshots that changed a path the line decides,
-//! so that a viewer's history is read from the lists of the lines they may
-//! read, never from hidden work.
-//!
-//! **Line keys.** A list is named by the set of paths its line decides,
-//! not by the policy version: the line's path, and every rule path below it
-//! (with whether that rule comes later, and so takes those paths away). A
-//! new policy that leaves a line's paths alone (a group renamed, a line
-//! added elsewhere) keeps that line's list; only lines whose paths changed
-//! are built again, from the changed-paths objects. Paths no line decides
-//! are on the `none` list, which only admins read.
-//!
-//! Who may read a line is not part of its key: that is decided when a
-//! viewer asks, from the policy accepted then ([`Lines::readable`]).
+//! Per-rule history lists (phase-3 design §3.4): for each access line of the accepted policy, the snapshots that changed a path the line decides, so that a viewer's history is read from the lists of the lines they may read, never from hidden work.
 
 use std::collections::BTreeSet;
 
@@ -46,7 +32,6 @@ impl Lines {
         let rules = &policy.rules;
         let mut keys = Vec::with_capacity(rules.len());
         for (i, r) in rules.iter().enumerate() {
-            // A later line at or above this one decides all of its paths.
             if rules[i + 1..].iter().any(|l| covers(&l.path, &r.path)) {
                 keys.push(None);
                 continue;
@@ -77,9 +62,7 @@ impl Lines {
         out.into_iter().collect()
     }
 
-    /// The list of one side of a change at `path`: the line deciding it,
-    /// or `none` for what no line decides and for a sealed directory with
-    /// a rule below it (only admins see those: `Projector`).
+    /// The list of one side of a change at `path`: the line deciding it, or `none` for what no line decides and for a sealed directory with a rule below it (only admins see those: `Projector`).
     pub fn key_of(&self, path: &str, side: &TreeEntry) -> &str {
         if side.kind == EntryKind::Dir && self.policy.rule_below(path) {
             return &self.none;
@@ -90,8 +73,7 @@ impl Lines {
         }
     }
 
-    /// The list of a folder that changed with no leaf below it changing:
-    /// as for a directory side ([`Lines::key_of`]); the root's is `none`.
+    /// The list of a folder that changed with no leaf below it changing: as for a directory side ([`Lines::key_of`]); the root's is `none`.
     pub fn dir_key(&self, path: &str) -> &str {
         if path.is_empty() || self.policy.rule_below(path) {
             return &self.none;
@@ -109,7 +91,6 @@ impl Lines {
         }
         let mut out: BTreeSet<String> = BTreeSet::new();
         for (r, k) in self.policy.rules.iter().zip(&self.keys) {
-            // An unshadowed line decides its own path.
             if let Some(k) = k {
                 if view.read(&r.path) {
                     out.insert(k.clone());
@@ -148,17 +129,13 @@ mod tests {
         assert_ne!(l.key_of("src/a", &f), l.key_of("src/sec/a", &f));
         assert_eq!(l.key_of("README", &f), l.key_of(".veilpolicy", &f));
         assert_eq!(l.all().len(), 4);
-        // Renaming a group, or adding a line elsewhere, keeps the keys of
-        // the lines whose paths did not change.
         let q = Lines::new(&AccessPolicy::parse("src/ public devs\nsrc/sec/ ops\nbilling/ finance\ninfra/ ops\n"));
         assert_eq!(l.key_of("src/a", &f), q.key_of("src/a", &f));
         assert_eq!(l.key_of("billing/a", &f), q.key_of("billing/a", &f));
         assert_ne!(l.key_of("README", &f), q.key_of("README", &f), "infra/ left the none list");
-        // A line below another changes the outer line's paths.
         let r = Lines::new(&AccessPolicy::parse("src/ public\nbilling/ finance\n"));
         assert_ne!(l.key_of("src/a", &f), r.key_of("src/a", &f));
         assert_eq!(l.key_of("billing/a", &f), r.key_of("billing/a", &f));
-        // A line a later one covers decides nothing.
         let s = Lines::new(&AccessPolicy::parse("src/sec/ security\nsrc/ public\n"));
         assert_eq!(s.all().len(), 2);
     }

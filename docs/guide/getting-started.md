@@ -24,7 +24,7 @@ vl doctor
 ```
 
 `vl doctor` explains anything about your setup that Veil cares about
-(identity, filesystem, clock). See [Maintenance](maintenance.md#vl-doctor).
+(identity, filesystem, clock). See [`vl doctor`](../reference/doctor.md).
 
 ## Your identity
 
@@ -47,8 +47,7 @@ stored at   /home/alice/.config/veil/identity.json
   once: several `vl` commands starting at the same time on a new machine
   all end up with the same identity.
   Back it up somewhere safe: without it you lose access to every
-  secret file sealed for you, and to your local secret vault (see
-  [Maintenance](maintenance.md#backups)).
+  secret file sealed for you, and to your local secret vault.
 * It lives in `$VEIL_HOME` (default `$XDG_CONFIG_HOME/veil`, else
   `~/.config/veil`), shared by all your repositories.
 * The name defaults to `$VEIL_USER`, then `$USER`. To choose it when the
@@ -82,7 +81,7 @@ Initialized Veil repository in /tmp/vdoc/hello/.veil
 * a `.veilpolicy` file, if there is none, with comments explaining the
   visibility tiers and two rules (`target/` and `node_modules/` are
   ignored). It is an ordinary tracked file. See
-  [Secrets and visibility](secrets-and-visibility.md);
+  [Permissions and visibility](../VISIBILITY.md);
 * a scope called `team`, with you as its only member and admin, used by
   `vl cloak` by default.
 
@@ -90,7 +89,7 @@ It also records whatever is already in the directory, except secrets: a
 `.env` or a key file is listed as `local-only` instead.
 
 To work on an existing Veil repository, `vl clone` it rather than running
-`vl init` (see [Teams and remotes](teams-and-remotes.md#teammates)).
+`vl init` (see [`vl clone`](../reference/clone.md)).
 
 ## No staging: every command snapshots
 
@@ -113,7 +112,7 @@ It is already in the repository. Consequences:
 * You cannot lose work by forgetting to add it. Edits are recorded the next
   time you run any `vl` command.
 * You don't choose which files go into a change. Everything that is not
-  ignored, isolated or quarantined goes in. Use [`.veilpolicy`](secrets-and-visibility.md)
+  ignored, isolated or quarantined goes in. Use [`.veilpolicy`](../VISIBILITY.md)
   to keep things out, and `vl restore <path>` to drop an edit.
 * `vl --no-snapshot <command>` skips the automatic snapshot, for the rare
   case you need to look at the repository without recording the disk.
@@ -327,7 +326,7 @@ take the access back with `vl scope revoke team 7f3a…` (until you push, nobody
   tags; undoing it only takes back what this repository remembers about the
   remote, never the push itself. An **embargo
   release** can be undone only until your next push; after
-  that `vl undo` refuses it ([Embargoes](embargoes.md#the-workflow)).
+  that `vl undo` refuses it (see [`vl embargo`](../reference/embargo.md)).
 
 Other ways to reshape history:
 
@@ -509,8 +508,8 @@ other way round), then delete the moved-aside copy.
 | `--no-snapshot` | Don't record the working copy before the command |
 | `VEIL_HOME` | Where your identity lives (default `$XDG_CONFIG_HOME/veil` or `~/.config/veil`) |
 | `VEIL_USER` | Your name on new changes (`Name <email>` records an email too) |
-| `VEIL_FS_FOLDING` | Override the detected filename case/Unicode folding (see [platform notes](../PLATFORM.md#case-insensitive-filesystems)) |
+| `VEIL_FS_FOLDING` | Override the detected filename case/Unicode folding |
 | `VEIL_MAX_OBJECT` | Largest object a pack may hold when read (default `4G`; a larger declared size is refused as damaged or hostile) |
 | `NO_COLOR` | Disable colours (they are off anyway when output is not a terminal) |
 
-Next: [Secrets and visibility](secrets-and-visibility.md).
+Next: [Permissions and visibility](../VISIBILITY.md) and the [Command reference](../reference/README.md).

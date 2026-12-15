@@ -35,8 +35,6 @@ use crate::{
     render::{dim, one_line, safe, warn},
 };
 
-// ---- vl blame -----------------------------------------------------------------
-
 /// `vl blame PATH [-r REV] [-L START,END] [--follow] [--max-changes N] [--public] [--json]`.
 #[derive(Args, Debug)]
 pub struct BlameArgs {
@@ -63,7 +61,6 @@ pub struct BlameArgs {
     pub out: JsonOut,
 }
 
-/// `START,END` of `-L`.
 fn line_range(s: &str) -> Result<(usize, usize)> {
     let (a, b) = s.split_once(',').ok_or_else(|| anyhow!("-L {}: give START,END (for example -L 10,20)", safe(s)))?;
     let parse = |x: &str| x.trim().parse::<usize>().map_err(|_| anyhow!("-L {}: START and END are line numbers", safe(s)));
@@ -93,8 +90,6 @@ pub fn blame(ctx: &mut Ctx, a: &BlameArgs) -> Result<ExitCode> {
     }
     Ok(ExitCode::SUCCESS)
 }
-
-// ---- vl grep ------------------------------------------------------------------
 
 /// `vl grep PATTERN [-r REV] [-i] [-F] [-w] [-n] [-l] [-c] [--max-count N] [-a] [--json] [--] [PATH…]`.
 #[derive(Args, Debug)]
@@ -162,8 +157,6 @@ pub fn grep(ctx: &mut Ctx, a: &GrepArgs) -> Result<ExitCode> {
     Ok(if doc.files.is_empty() { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
-// ---- vl log filters -----------------------------------------------------------
-
 /// The filters `vl log` gains:
 /// `[-r REVSET] [--author PAT] [--signed-by MEMBER] [--agent PATTERN] [-S STRING | -G REGEX] [-i] [--pickaxe-all]
 /// [--show-skipped] [--max-changes N] [--follow] [--] [PATH…]`.
@@ -214,7 +207,6 @@ pub struct LogFilterArgs {
     pub follow: bool,
 }
 
-/// Default `--max-changes` of a pickaxe search.
 const PICKAXE_MAX_CHANGES: usize = 100_000;
 
 impl LogFilterArgs {
@@ -272,8 +264,6 @@ pub fn log(ctx: &Ctx, limit: Option<usize>, f: &LogFilterArgs, json: bool) -> Re
     }
 }
 
-// ---- rename detection flags (vl diff, vl show) --------------------------------
-
 /// Rename and copy detection in `vl diff` and `vl show`:
 /// `[--no-renames | -M[=N] | -C]`. Detection is on by default.
 #[derive(Args, Debug, Clone, Default)]
@@ -330,8 +320,6 @@ pub fn show(ctx: &Ctx, rev: &str, stat: bool, r: &RenameArgs, json: bool) -> Res
         false => api::text::show(&ctx.repo, &api::show_header(ctx, rev, stat)?, &renames),
     }
 }
-
-// ---- vl bisect ----------------------------------------------------------------
 
 /// `vl bisect start|good|bad|skip|run|reset|log`.
 #[derive(Subcommand, Debug)]
@@ -393,9 +381,7 @@ pub enum BisectCmd {
     Log,
 }
 
-/// Format of `.veil/local/bisect.json`.
 const STATE_VERSION: u32 = 1;
-/// Larger state files are damaged (a bisection has a few hundred steps).
 const MAX_STATE: u64 = 1 << 20;
 
 /// `.veil/local/bisect.json`: device-local, read by `vl bisect` only.
@@ -446,9 +432,6 @@ fn damaged(why: &str) -> anyhow::Error {
     anyhow!("the bisection state (.veil/local/bisect.json) {why}; {RESET_HINT}")
 }
 
-/// The bisection in progress, if any. Anything unexpected in the file
-/// (another version, bad JSON, not a regular file, too large, unknown
-/// snapshots) is refused with the reset hint; nothing else reads it.
 fn load(ctx: &Ctx) -> Result<Option<(State, Ids)>> {
     let path = state_path(ctx);
     let meta = match std::fs::symlink_metadata(&path) {
@@ -505,8 +488,6 @@ impl Ids {
     }
 }
 
-/// Write the state durably (temp file, fsync, rename), readable by the
-/// user only.
 fn save(ctx: &Ctx, s: &State) -> Result<()> {
     let path = state_path(ctx);
     let dir = path.parent().expect("a parent");
@@ -528,11 +509,6 @@ fn save(ctx: &Ctx, s: &State) -> Result<()> {
     Ok(())
 }
 
-/// `vl bisect run`'s write. Its command ran outside the directory's lock
-/// (it may take hours, and every command here waits for that lock), so
-/// the state is written only if it is still what this run read or wrote
-/// last (`on_disk`): a verdict another `vl bisect` marked meanwhile, or
-/// its `reset`, is kept, and the run stops and says so (BUG-1914).
 fn save_run(ctx: &mut Ctx, on_disk: &mut State, s: &State) -> Result<()> {
     let _wc = ctx.lock_dir(None)?;
     let now = load(ctx)?.map(|(now, _)| now);
@@ -554,16 +530,11 @@ fn note(s: &mut State, action: &str, id: &ObjectId, code: Option<i32>) {
     s.log.push(LogLine { action: action.to_string(), snapshot: id.hex(), code });
 }
 
-/// Files of `tree` this reader cannot read (sealed secrets of another
-/// scope): a verdict there may be misleading.
 fn unreadable_files(ctx: &Ctx, tree: &ObjectId) -> Result<usize> {
     let store = ctx.repo.store();
     let mut n = 0;
-    // A folder the server refuses counts as one (BUG-1508).
     let (files, hidden) = veil_core::tree::walk_files_hiding(store, tree)?;
     n += hidden.len();
-    // Readability is read by id: in a thin clone, each asked for at its
-    // own path first (BUG-1506).
     veil_core::tree::prefetch_files(store, tree, files.iter().filter(|(_, e)| e.kind == veil_core::EntryKind::File).map(|(p, e)| (p, e)))?;
     for (_, e) in files {
         if e.kind == veil_core::EntryKind::File && !store.entry_readable(&e) {
@@ -573,8 +544,6 @@ fn unreadable_files(ctx: &Ctx, tree: &ObjectId) -> Result<usize> {
     Ok(n)
 }
 
-/// Act on `step`: check out the next candidate by hand (unless `run`),
-/// or report the result. Returns the candidate to test.
 fn take_step(ctx: &mut Ctx, s: &mut State, step: Step, by_hand: bool) -> Result<Option<ObjectId>> {
     match step {
         Step::Test { candidate, remaining, steps } => {
@@ -695,8 +664,6 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
                     None => bail!("no candidate is being tested: give the snapshot to mark"),
                 },
             };
-            // Edits made on the candidate stay in its change: refuse to
-            // move off it unless asked (they are never lost either way).
             let wc = ctx.wc()?;
             let here = ctx.repo.snapshot(&wc)?;
             if !discard && s.step_change.as_deref() == Some(here.change_id.display().as_str()) && !ctx.repo.is_empty_change(&wc)? {
@@ -752,7 +719,6 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
             let state = match load(ctx) {
                 Ok(s) => s,
                 Err(e) => {
-                    // A damaged state: remove it, leave the working copy.
                     let path = state_path(ctx);
                     if std::fs::symlink_metadata(&path).is_ok() {
                         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
@@ -768,8 +734,6 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
             };
             let ws = ctx.ws.clone();
             let from = ObjectId::from_hex(&s.started_from).ok();
-            // Is the snapshot bisect started from still visible? Asked of the
-            // history above it only (exactly, in a thin clone).
             let visible = |f: &ObjectId| -> Result<bool> {
                 let want: std::collections::HashSet<ObjectId> = [*f].into_iter().collect();
                 Ok(ctx.repo.exact().visible_among(&want)?.contains(f))
@@ -813,11 +777,6 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
     }
 }
 
-/// Run `command` on `candidate` in a throwaway sandbox (`vl ws exec
-/// --ephemeral`'s directory: `0700` under `$TMPDIR`, removed afterwards,
-/// a reaper removes it if `vl` dies), recording nothing. Returns the exit
-/// code (128 + the signal for a killed command) and whether this reader
-/// could not materialise every file.
 fn run_on(ctx: &Ctx, candidate: &ObjectId, with_isolated: bool, command: &[String]) -> Result<(i32, bool)> {
     let tree = ctx.repo.snapshot(candidate)?.tree;
     let sb = crate::sandbox::Sandbox::create("bisect")?;
@@ -826,7 +785,6 @@ fn run_on(ctx: &Ctx, candidate: &ObjectId, with_isolated: bool, command: &[Strin
     let report = ctx.repo.checkout_tree(&fs, None, &tree)?;
     let partial = !report.redacted.is_empty() || !report.from_fallback.is_empty() || !report.failed.is_empty();
     if with_isolated {
-        // The vault copies of local-only files (`ws exec --with-isolated`).
         for (p, hexdata) in ctx.repo.vault_load()?.files {
             fs.write_secret(&VPath::new(&p)?, &hex::decode(hexdata)?, false)?;
         }
@@ -836,7 +794,6 @@ fn run_on(ctx: &Ctx, candidate: &ObjectId, with_isolated: bool, command: &[Strin
     let status = Command::new(&command[0])
         .args(&command[1..])
         .current_dir(&dir)
-        // Git run inside must not find the repository above the sandbox.
         .env("GIT_CEILING_DIRECTORIES", &dir)
         .status()
         .with_context(|| format!("failed to run {}", safe(&command[0])));

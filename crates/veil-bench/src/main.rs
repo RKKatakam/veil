@@ -333,7 +333,6 @@ fn absolute(p: &Path) -> Result<PathBuf> {
     Ok(if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) })
 }
 
-/// `vl init` and the scopes, then the in-process history.
 fn generate(g: &GenArgs, dir: &Path, env: &proc::VlEnv) -> Result<serde_json::Value> {
     let profile = gen::Profile::named(&g.profile, g.cloaked, g.plain)?;
     let repo = dir.join("repo");
@@ -482,8 +481,6 @@ fn main() -> Result<()> {
                 merge_every,
                 people,
                 steps,
-                // `landing`: each landing told, and each submit that failed,
-                // beside the results (`docs/DEPLOY.md` §6.1).
                 log: Some(out.with_extension("landings.jsonl")),
                 think,
                 time_scale,
@@ -604,9 +601,6 @@ fn main() -> Result<()> {
             let machine = run::machine_facts(&env.vl, src.as_deref());
             let mut server_layout: Option<String> = None;
             let result = (|| -> Result<run::Bench> {
-                // In a child: the generator's memory must not become the
-                // harness's (every child's ru_maxrss starts at the
-                // harness's peak RSS).
                 let st = std::process::Command::new(&me)
                     .arg("gen-into")
                     .args(["--profile", &g.profile, "--seed", &g.seed.to_string(), "--dir"])
@@ -728,14 +722,6 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// BUG-1591: `veil-bench load --mode objects --via cache` measured only
-    /// a regional cache the tool started itself beside a server it started
-    /// (`--via cache needs a server started here`), so the regional-cache
-    /// gate could not be run against a deployment's cache droplet
-    /// (`docs/DEPLOY.md`). It takes a running cache's address and
-    /// certificate (`--cache-url`, `--cache-ca`), and its process and
-    /// directory when it runs on the tool's machine; the flags that describe
-    /// a running cache are refused without its address.
     #[test]
     fn bug_1591_the_objects_mode_takes_a_running_cache() {
         let parsed = Cli::try_parse_from([
@@ -755,11 +741,6 @@ mod tests {
         }
     }
 
-    /// The deployment kit (`deploy/do/bench.sh`, `docs/DEPLOY.md` §12.4)
-    /// ends every gate's command with `--object-layout LAYOUT`: a gate
-    /// against the deployment (`--url`) only records it (the kit has asked
-    /// the servers), a gate that starts its own server starts it in it.
-    /// Each of the gates' command shapes (`deploy/gates.sh`) takes the flag.
     #[test]
     fn the_kits_gate_commands_take_the_object_layout() {
         let own = ["--server", "/usr/local/bin/veil-server", "--s3-endpoint", "https://10.42.0.10:9000", "--s3-bucket", "b-objects"];

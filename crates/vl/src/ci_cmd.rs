@@ -1,5 +1,4 @@
-//! `vl checks` and `vl tested` (`docs/HUB.md` §13.35): CI check reporting,
-//! inspection, and `main@tested` resolution.
+//! `vl checks` and `vl tested` (`docs/HUB.md` §13.35): CI check reporting, inspection, and `main@tested` resolution.
 
 use std::process::ExitCode;
 
@@ -15,10 +14,7 @@ use crate::{
     render::{bold, cyan, dim, green, red, safe, yellow},
 };
 
-/// Default base for `vl ws new` when `-r` is not specified: `main@tested`
-/// from the local `origin/main@tested` remote tag (or `origin` when not yet
-/// pulled locally) when a tested snapshot exists, else `None` (caller falls
-/// back to `@-`).
+/// Default base for `vl ws new` when `-r` is not specified: `main@tested` from the local `origin/main@tested` remote tag (or `origin` when not yet pulled locally) when a tested snapshot exists, else `None` (caller falls back to `@-`).
 pub fn default_ws_base(ctx: &mut Ctx) -> Result<Option<ObjectId>> {
     if let Some(&tested_id) = ctx.repo.view().remote_tags.get("origin/main@tested") {
         if ctx.repo.store().has(&tested_id) {
@@ -83,16 +79,20 @@ pub fn checks(
             log: log.map(str::to_string),
         })?;
         if json {
-            println!("{}", serde_json::to_string_pretty(&res)?);
+            crate::api::emit_json(&res)?;
         } else {
             println!("{} {} on {}", format_state(res.state), bold(&safe(&res.name)), res.snapshot.short());
         }
         return Ok(ExitCode::SUCCESS);
     }
 
-    let resp = client.checks(rev)?;
+    let resolved = match rev {
+        Some(r) if !r.ends_with("@tested") && ObjectId::from_hex(r).is_err() => ctx.rev(r).ok().map(|id| id.hex()),
+        _ => None,
+    };
+    let resp = client.checks(resolved.as_deref().or(rev))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        crate::api::emit_json(&resp)?;
         return Ok(ExitCode::SUCCESS);
     }
     println!("Checks on {}:", bold(&resp.snapshot.short()));
@@ -118,7 +118,7 @@ pub fn tested(ctx: &mut Ctx, branch: &str, json: bool) -> Result<ExitCode> {
         bail!("no tested snapshot on '{branch}' yet");
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&t)?);
+        crate::api::emit_json(&t)?;
     } else {
         println!("{}", t.snapshot.hex());
     }

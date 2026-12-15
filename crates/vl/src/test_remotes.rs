@@ -75,9 +75,6 @@ pub fn clone(source: &str, dest: Option<&Path>) -> Result<ExitCode> {
     clone_into(Arc::new(DiskBackend::new(&path)), shown.clone(), shown, &dest)
 }
 
-/// After a push of `only` (all if empty), record every pushed tag the
-/// remote holds at our target as `<remote>/<tag>`, as a pull does
-/// (BUG-248). One operation, only if anything changed.
 fn record_pushed_tags(local: &mut Repo, remote_name: &str, backend: Arc<dyn StorageBackend>, only: &[String]) -> Result<()> {
     let there = Repo::open_remote(backend)?.view().tags.clone();
     let view = local.view();
@@ -101,9 +98,6 @@ fn record_pushed_tags(local: &mut Repo, remote_name: &str, backend: Arc<dyn Stor
     Ok(())
 }
 
-/// Clone the repository on `backend` (configured as `origin` → `url`) into
-/// `dest`. On failure, whatever the clone created is removed: the whole
-/// destination if it did not exist, otherwise its contents (it was empty).
 fn clone_into(backend: Arc<dyn StorageBackend>, url: String, shown: String, dest: &Path) -> Result<ExitCode> {
     if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
         bail!("destination {} is not empty", dest.display());
@@ -125,7 +119,6 @@ fn clone_into(backend: Arc<dyn StorageBackend>, url: String, shown: String, dest
     result
 }
 
-/// Remove everything inside `dir` (not following symlinks).
 fn empty_dir(dir: &Path) -> std::io::Result<()> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
@@ -141,8 +134,6 @@ fn empty_dir(dir: &Path) -> std::io::Result<()> {
 fn clone_populate(backend: Arc<dyn StorageBackend>, url: String, shown: String, dest: &Path) -> Result<ExitCode> {
     let identity = load_identity()?;
     let fs = Arc::new(DiskBackend::new(dest));
-    // Same format as the source, so that what the clone writes can be
-    // pushed back and read by everyone who reads the source.
     let source_config = veil_core::repo::read_config(&*backend)?;
     source_config.check_supported()?;
     ctx::mark_clone_incomplete(&fs)?;
@@ -161,9 +152,6 @@ fn clone_populate(backend: Arc<dyn StorageBackend>, url: String, shown: String, 
         .unwrap_or(repo.root_id());
     let wc = repo.new_change(DEFAULT_WORKSPACE, vec![target], "")?;
     let to = repo.snapshot(&wc)?.tree;
-    // Journalled (BUG-830). The record remembers what could not be
-    // materialised (no key yet), so it is filled in once it becomes
-    // readable instead of being recorded as deleted.
     let (_, co) = repo.check_out_new(&*fs, DEFAULT_WORKSPACE, wc, None)?;
     ctx::mark_clone_complete(&fs)?;
     println!(
@@ -177,14 +165,6 @@ fn clone_populate(backend: Arc<dyn StorageBackend>, url: String, shown: String, 
     Ok(ExitCode::SUCCESS)
 }
 
-/// After a clone: explain the cloaked files left out of the working copy
-/// (`redacted`, paths in `tree`).
-/// A team remote delivers them sealed (a grant and a pull make them
-/// readable); a public remote never delivers them at all.
-/// After a clone: explain the cloaked files left out of the working copy
-/// (`redacted`, paths in `tree`).
-/// A team remote delivers them sealed (a grant and a pull make them
-/// readable); a public remote never delivers them at all.
 fn print_clone_redactions(repo: &Repo, tree: &veil_core::ObjectId, redacted: &[VPath], identity: &Identity) {
     use veil_core::object::Visibility;
     let (mut sealed, mut withheld) = (0, 0);
@@ -273,12 +253,6 @@ pub fn push(ctx: &mut Ctx, name: &str, tags: &[String], force: bool, verify: &ho
     Ok(push_status(&rejected, &fix, &withheld))
 }
 
-/// Exit status of a push that did not send every tag it was asked to:
-/// failure if the remote rejected any (`rejected`, with `fix` saying what
-/// to do), or if a tag named on the command line was held back. Tags held
-/// back by design from an all-tags push (cloaked tags on a public remote,
-/// unreleased embargoes) do not fail it: a script tells "nothing to do"
-/// (0) from "partially rejected" (1) by the status alone.
 fn push_status(rejected: &[String], fix: &str, withheld: &[String]) -> ExitCode {
     let list = |tags: &[String]| tags.iter().map(|t| safe(t).into_owned()).collect::<Vec<_>>().join(", ");
     if !rejected.is_empty() {

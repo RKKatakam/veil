@@ -19,11 +19,9 @@ use crate::id::{ChangeId, ObjectId};
 
 /// Most edits one request may carry.
 pub const MAX_EDITS: usize = 10_000;
-/// Most bytes of inline text (`put.text`) one request may carry; larger
-/// changes upload objects first.
+/// Most bytes of inline text (`put.text`) one request may carry; larger changes upload objects first.
 pub const MAX_INLINE_TEXT: usize = 64 << 20;
-/// Most times the server reapplies the edits on a branch that moved
-/// (`"expected": "rebase"`) before it answers `rejected`.
+/// Most times the server reapplies the edits on a branch that moved (`"expected": "rebase"`) before it answers `rejected`.
 pub const MAX_REBASES: u32 = 5;
 
 fn default_base() -> ObjectId {
@@ -33,13 +31,10 @@ fn default_base() -> ObjectId {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRequest {
-    /// The snapshot the edits are on: a projected id the caller may see
-    /// (a branch tip, or a change this API returned). When omitted in JSON,
-    /// the server uses `main@tested` (or the target branch's tip).
+    /// The snapshot the edits are on: a projected id the caller may see (a branch tip, or a change this API returned). When omitted in JSON, the server uses `main@tested` (or the target branch's tip).
     #[serde(default = "default_base")]
     pub base: ObjectId,
-    /// A new revision of a change of the caller's that this API made;
-    /// absent: a new change.
+    /// A new revision of a change of the caller's that this API made; absent: a new change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_id: Option<ChangeId>,
     #[serde(default)]
@@ -48,9 +43,7 @@ pub struct ChangeRequest {
     /// Move a branch to the change in the same request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onto: Option<Onto>,
-    /// Upload receipts (`POST …/objects`) of the objects `put.object`
-    /// names, by id. Without one, an object must already be the entry at
-    /// that path in `base`.
+    /// Upload receipts (`POST …/objects`) of the objects `put.object` names, by id. Without one, an object must already be the entry at that path in `base`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub receipts: BTreeMap<ObjectId, String>,
 }
@@ -66,8 +59,7 @@ pub struct Edit {
     pub delete: bool,
 }
 
-/// A file's new content: an uploaded object (a blob, or a secret sealed by
-/// the caller's `vl`), or plain text.
+/// A file's new content: an uploaded object (a blob, or a secret sealed by the caller's `vl`), or plain text.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Put {
@@ -86,10 +78,7 @@ pub struct Onto {
     pub expected: Expected,
 }
 
-/// What the branch must be for the move: its tip as the caller sees it
-/// (the compare-and-swap of a push), or `"rebase"`: the server reapplies
-/// the edits on the tip when none of the edited paths changed since
-/// `base`, up to [`MAX_REBASES`] times.
+/// What the branch must be for the move: its tip as the caller sees it (the compare-and-swap of a push), or `"rebase"`: the server reapplies the edits on the tip when none of the edited paths changed since `base`, up to [`MAX_REBASES`] times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expected {
     Tip(ObjectId),
@@ -122,8 +111,7 @@ pub struct ChangeResult {
     pub snapshot: ObjectId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<BranchOutcome>,
-    /// What an admin's change of access lines made visible to whom (as a
-    /// push lists it).
+    /// What an admin's change of access lines made visible to whom (as a push lists it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

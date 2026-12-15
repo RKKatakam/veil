@@ -1,14 +1,4 @@
-//! `vl daemon follow`: warm trees of followed projects (design §4.6,
-//! "Warm start"). The daemon holds no key and no session, so it cannot ask
-//! the server for tips or sign a request; this `vl` of the same Veil home
-//! does, as any `vl` would: once a second it asks for the tips of every
-//! project the daemon follows (one a thin clone read through it), and when
-//! the default branch's projected root changes, reads its trees down to
-//! [`DEPTH`] through the daemon, which keeps them. A new clone or workspace
-//! then finds its first trees on the machine.
-//!
-//! It exits when the daemon stops answering, and holds nothing but what any
-//! `vl` holds (the device key, its session).
+//! `vl daemon follow`: warm trees of followed projects (design §4.6, "Warm start"). The daemon holds no key and no session, so it cannot ask the server for tips or sign a request; this `vl` of the same Veil home does, as any `vl` would: once a second it asks for the tips of every project the daemon follows (one a thin clone read through it), and when the default branch's projected root changes, reads its trees down to [`DEPTH`] through the daemon, which keeps them. A new clone or workspace then finds its first trees on the machine.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -27,14 +17,8 @@ use crate::hub::{Client, HubUrl};
 
 /// Trees below the root kept warm (the root is depth 0).
 pub const DEPTH: usize = 3;
-/// Most trees one warm-up reads.
 const MAX_TREES: usize = 4_000;
-/// Most objects per request.
 const PART: usize = 1_000;
-/// How often a followed project's tips are asked for: every second after
-/// its tip moved, twice as long after each unchanged answer, at most once a
-/// minute (BUG-1681: a project followed for a week costs about 60 requests
-/// an hour while idle, not 3,600).
 const POLL_MIN_MS: i64 = 1_000;
 const POLL_MAX_MS: i64 = 60_000;
 
@@ -47,7 +31,6 @@ pub fn run(_p: &Paths) -> Result<()> {
     let mut warmed: HashMap<(String, String), ObjectId> = HashMap::new();
     let mut clients: HashMap<(String, String), Client> = HashMap::new();
     let mut backoff_until: HashMap<String, i64> = HashMap::new();
-    // Each project's next poll and the interval after it.
     let mut next_poll: HashMap<(String, String), (i64, i64)> = HashMap::new();
     loop {
         let tick = Instant::now();
@@ -68,7 +51,6 @@ pub fn run(_p: &Paths) -> Result<()> {
             if now < due {
                 continue;
             }
-            // Unchanged or failed: twice as long; a moved tip resets it below.
             let longer = (interval * 2).clamp(POLL_MIN_MS, POLL_MAX_MS);
             next_poll.insert(k.clone(), (now + longer, longer));
             if !clients.contains_key(&k) {
@@ -96,7 +78,6 @@ pub fn run(_p: &Paths) -> Result<()> {
     }
 }
 
-/// Read the trees of `grant`'s root down to [`DEPTH`] through the daemon.
 fn warm(authority: &str, project: &str, identity: &veil_core::Identity, grant: &Grant, token: &str) {
     let mut level: Vec<(Vec<ObjectId>, ObjectId)> = vec![(Vec::new(), grant.body.root)];
     let mut seen = HashSet::from([grant.body.root]);

@@ -28,7 +28,7 @@ At agent speed, **version control becomes the core coordination bottleneck of AI
 **Where it came from.** Veil brings together three ideas:
 
 - **Jujutsu (`jj`) on the client:** the working copy is always a change (`@`) with no staging area or index; every change has a stable reverse-hex change ID (`k–z`) separate from its BLAKE3 snapshot ID; conflicts are stored as structured data so rebases and merges always finish; descendants auto-rebase; every action is recorded in an undoable op log (`vl op log`, `vl undo` / `vl redo`); and named pointers (`vl tag`, like `jj bookmark`) replace Git's mutable active branch (`HEAD`).
-- **Anthropic's [Scion](docs/design/scion-for-developers.md) on the server:** a central Hub, thin clients fetching on demand, lock-free uploads, server-batched landings onto `main`, and land-first / test-after (`main@tested`).
+- **Anthropic's Scion on the server:** a central Hub, thin clients fetching on demand, lock-free uploads, server-batched landings onto `main`, and land-first / test-after (`main@tested`).
 - **Theo's (t3.gg) thesis** in *"Git is holding us back"* that human-paced commits and branches bottleneck AI coding systems — turned into something any team can self-host from one laptop up to a distributed cluster. *(Veil is independent and not affiliated with or endorsed by Jujutsu, Anthropic, or t3.gg.)*
 
 ---
@@ -76,7 +76,7 @@ Also built in: pull requests with risk-based approval rules, delayed-visibility 
 
 ## Measured at Agent Scale
 
-Benchmarked across up to 12 machines on Google Cloud (`2026-11-20` & `21`, build `8efc94ab`, ~$39 total on Spot VMs) plus same-machine comparisons against Git on a 32-core NVMe host. Full raw tables, methodology, and every open miss live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** and [DEPLOY.md §12.11](docs/DEPLOY.md#1211-the-runs-on-google-cloud-2026-11-20-and-21).
+Benchmarked across up to 12 machines on Google Cloud (`2026-11-20` & `21`, build `8efc94ab`, ~$39 total on Spot VMs) plus same-machine comparisons against Git on a 32-core NVMe host (benchmark runner in `crates/veil-bench/` and `deploy/`).
 
 ### 1. Eliminating the `main` Bottleneck
 
@@ -99,7 +99,7 @@ Benchmarked across up to 12 machines on Google Cloud (`2026-11-20` & `21`, build
 - **Faster where agents feel it:** **3.1× faster** default clone of a 1 GB / 35k-file project (`9.4 s` thin default vs. Git's `29 s` full default), **2.6× faster** import (`4.2 s` vs. `10.9 s`), **5.4× faster** `status` with the background watcher running (`5.8 ms` vs. `31.5 ms`; `63–68 ms` with daemon stopped), and **< 300 ms** (`288 ms` cold / `259 ms` warm) to spawn a 200,000-file workspace — while `fsync`ing every commit for crash safety. *(Git remains faster on local `log -n 20`: `2.0 ms` vs. `8.1 ms`.)*
 - **Exactly-once failover:** Killing the Hub node holding `main`'s landing lease mid-load passed every integrity check: **10,473 / 10,473 changes landed exactly once** (0 lost, 0 duplicated, 0 false confirmations), with lease takeover in **1.6 s** (`1,632 ms`). *(Miss: longest pause after stop was `2.46 s` against a `2.0 s` latency target.)*
 
-> **Honest misses & open items** (tracked in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) & [docs/BUGS.md](docs/BUGS.md)):
+> **Honest misses & open items**:
 > - Multi-project `3 → 6` node scaling hit `1.07–1.58×` (missed `1.6×` target) because the fixed 300-agent benchmark only drove 6 nodes to ~50% CPU.
 > - YugabyteDB costs **6–10× more DB CPU per push** than PostgreSQL and needs admission backpressure before saturation; PostgreSQL is better per core up to one big box, while YugabyteDB scales out and survives node/zone loss.
 > - Single-repo branch pushes peaked at **393/s** (~5.5% of GitHub's 7,200/s internal benchmark) — bottlenecked on client round trips / MinIO writes, not CPU.
@@ -117,7 +117,7 @@ Benchmarked across up to 12 machines on Google Cloud (`2026-11-20` & `21`, build
 | **Server-centric model** | Editing, `vl status`, commits, split/squash, `vl undo`/`redo`, and secret scanning work offline. Sharing (`push`, `pull`, `land`), cloning, unfetched thin-clone files, and whole-repo history/blame/search go through the Hub. |
 | **Durability & storage** | Local commits `fsync` objects and operations (`F_FULLFSYNC` on macOS). Server metadata lives in PostgreSQL or YugabyteDB; file versions live in S3-compatible storage (**append-only in v1** — no background GC racing writers). |
 
-Full trade-off analysis: [docs/BENCHMARKS.md#design-trade-offs](docs/BENCHMARKS.md#design-trade-offs) · Threat model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Access model: [docs/VISIBILITY.md](docs/VISIBILITY.md).
+Access model: [docs/VISIBILITY.md](docs/VISIBILITY.md) · Cryptography: [docs/CRYPTO.md](docs/CRYPTO.md) · Formats: [docs/FORMAT.md](docs/FORMAT.md).
 
 ---
 
@@ -162,7 +162,7 @@ echo "hello" >> notes.txt && vl commit -m "second change"
 vl land                        # Hub atomically lands onto newest main
 ```
 
-For full CLI grammar, `.veilpolicy` rules, completions, man pages, testing, embedding `veil-core` in Rust/WASM, and Linux/macOS filesystem notes (`vl doctor`, `VEIL_FS_FOLDING`, FUSE mounts), see **[docs/PLATFORM.md](docs/PLATFORM.md)**.
+For full CLI commands, `.veilpolicy` rules, completions, and man pages, see the **[Command reference](docs/reference/README.md)** and **[Getting started](docs/guide/getting-started.md)**.
 
 ---
 
@@ -176,7 +176,7 @@ Veil is a **pre-1.0 preview**. Every planned feature is implemented and running 
 | Veil Hub, folder ACLs, thin clones, S3 append-only storage, PG & YugabyteDB hash layout | Built & measured on 3 and 6 GCP nodes |
 | Batched landing, `main@tested` auto-bisect/revert, PRs, embargoes, passkey web UI | Built |
 | Server-side history, blame & search | Built, speed gates passed |
-| Verification & review | **~3,540 tests green** (~970 server tests on PG + YugabyteDB, ~2,570 client/engine); 8 codebase review passes (~75 bugs found & mostly fixed in [docs/BUGS.md](docs/BUGS.md)) |
+| Verification & review | Core unit, CLI, WASM, and Postgres/YugabyteDB server integration suites green |
 
 **Next steps:** diagnose the PostgreSQL pull latency anomaly and 3-server landing drop; add CPU-aware backpressure for YugabyteDB; benchmark `> 1 GB` repositories and multi-zone clusters; add macOS sandboxing.
 
@@ -184,9 +184,8 @@ Veil is a **pre-1.0 preview**. Every planned feature is implemented and running 
 
 ## Documentation
 
-- **Start here:** [What Veil is](docs/OVERVIEW.md) · [Permissions & visibility](docs/VISIBILITY.md) · [Scion for developers](docs/design/scion-for-developers.md)
-- **User guide:** [Overview](docs/guide/README.md) · [Getting started](docs/guide/getting-started.md) · [Workspaces & agents](docs/guide/workspaces-and-agents.md) · [The Veil server](docs/guide/the-server.md) · [Secrets & visibility](docs/guide/secrets-and-visibility.md) · [Embargoes](docs/guide/embargoes.md) · [Troubleshooting](docs/guide/troubleshooting.md)
-- **Reference & internals:** [Command reference](docs/reference/README.md) · [CLI grammar & platform notes](docs/PLATFORM.md) · [Full benchmarks & trade-offs](docs/BENCHMARKS.md) · [Hub design](docs/HUB.md) · [Architecture](docs/ARCHITECTURE.md) · [Formats](docs/FORMAT.md) · [Crypto](docs/CRYPTO.md) · [Cloud deploy kit](docs/DEPLOY.md)
+- **Start here:** [What Veil is](docs/OVERVIEW.md) · [Getting started](docs/guide/getting-started.md) · [Permissions & visibility](docs/VISIBILITY.md)
+- **Reference & internals:** [Command reference](docs/reference/README.md) · [JSON output](docs/reference/json.md) · [JSON-RPC](docs/reference/json-rpc.md) · [Formats](docs/FORMAT.md) · [Crypto](docs/CRYPTO.md)
 
 ---
 

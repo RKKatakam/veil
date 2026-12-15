@@ -2,9 +2,8 @@
 
 This document lists every cryptographic construction in Veil: what it is,
 the standard it follows, its inputs, what it is meant to guarantee and what
-it does not. It is written for a security reviewer. The architecture is in
-[ARCHITECTURE.md](ARCHITECTURE.md) (§2 store, §3 identities and rings, §7
-embargoes, threat model), and the on-disk encodings are in
+it does not. It is written for a security reviewer. The visibility model is
+in [VISIBILITY.md](VISIBILITY.md), and the on-disk encodings are in
 [FORMAT.md](FORMAT.md).
 
 **What encryption is for.** Veil is server-centric

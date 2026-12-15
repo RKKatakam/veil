@@ -82,7 +82,6 @@ pub fn router(hub: HubState) -> Router {
         .route("/v1/epochs", get(crate::grant::epochs))
         .route("/v1/grant-key", get(crate::grant::grant_key))
         .route("/v1/cache/epochs", post(crate::cache::feed::epochs))
-        // The query API (S13).
         .route("/v1/projects/{p}/q/log", get(crate::query::log_route))
         .route("/v1/projects/{p}/q/show", get(crate::query::show_route))
         .route("/v1/projects/{p}/q/tree", get(crate::query::tree_route))
@@ -91,7 +90,6 @@ pub fn router(hub: HubState) -> Router {
         .route("/v1/projects/{p}/q/ancestry", post(crate::query::ancestry_route))
         .route("/v1/projects/{p}/q/blame", get(crate::query::blame_route))
         .route("/v1/projects/{p}/q/history", get(crate::query::history_route))
-        // PRs and review (S21, docs/HUB.md §13.24).
         .route("/v1/projects/{p}/prs", get(crate::prs::list_route).post(crate::prs::create_route))
         .route("/v1/projects/{p}/prs/{id}", get(crate::prs::show_route))
         .route("/v1/projects/{p}/prs/{id}/diff", get(crate::prs::diff_route))
@@ -106,13 +104,10 @@ pub fn router(hub: HubState) -> Router {
         .route("/v1/projects/{p}/q/generations", post(crate::query::generations_route))
         .route("/v1/projects/{p}/q/search", get(crate::search::search_route))
         .route("/v1/projects/{p}/q/grep", get(crate::search::grep_route))
-        // Health metrics, for the project's admins (S24).
         .route("/v1/projects/{p}/health", get(crate::limits::health::route))
-        // Secrets in the browser API (S26, docs/HUB.md §13.40).
         .route("/v1/projects/{p}/web-secrets", post(crate::web::secrets::set_web_secrets_api_route))
         .route("/v1/projects/{p}/web/rings", get(crate::web::secrets::web_rings_route))
         .route("/v1/projects/{p}/web/ciphertext", get(crate::web::secrets::web_ciphertext_route))
-        // The web client (S25, docs/HUB.md §13.39; S26 passkeys & browser secrets, §13.40).
         .route("/", get(crate::web::home_route))
         .route("/about", get(crate::web::about_route))
         .route("/login", get(crate::web::login_page_route))
@@ -153,8 +148,6 @@ pub fn router(hub: HubState) -> Router {
         .layer(DefaultBodyLimit::max(crate::db::body_limit("")))
         .layer(axum::middleware::from_fn(crate::db::retry_requests))
         .layer(axum::middleware::from_fn(crate::web::layer))
-        // Rate limits, bodies under the budget, bulkheads (S24): before
-        // anything else runs.
         .layer(axum::middleware::from_fn_with_state(hub.clone(), crate::limits::admit))
         .with_state(hub)
 }
@@ -182,16 +175,13 @@ async fn devices(
         _ => None,
     };
     let mut list = device_list(&hub, &name, pid).await?;
-    // A person's passkeys are listed to that person only (BUG-1901).
     if me.name == name && me.agent.is_none() {
         list.0.passkeys = passkeys_of(&hub.db, me.id).await?;
     }
     Ok(list)
 }
 
-/// A person's passkeys of the web client: every browser device of theirs
-/// that is not removed, with or without device keys (BUG-1901), oldest
-/// first.
+/// A person's passkeys of the web client: every browser device of theirs that is not removed, with or without device keys (BUG-1901), oldest first.
 pub(crate) async fn passkeys_of(db: &sqlx::PgPool, person: i64) -> Result<Vec<veil_core::hub::wire::Passkey>> {
     type Row = (Option<String>, Option<String>, i64, bool, bool);
     let rows: Vec<Row> = sqlx::query_as(
@@ -209,11 +199,7 @@ pub(crate) async fn passkeys_of(db: &sqlx::PgPool, person: i64) -> Result<Vec<ve
         .collect())
 }
 
-/// Remove one of a person's own devices everywhere: it no longer signs in
-/// (its sessions end, and a browser device's passkey is deleted), and the
-/// server keeps no wrapped key for it. The caller then queues the key
-/// rotation ([`queue_key_requests_for_person`]). One place for `vl identity
-/// remove` and the web client's "Remove this browser".
+/// Remove one of a person's own devices everywhere: it no longer signs in (its sessions end, and a browser device's passkey is deleted), and the server keeps no wrapped key for it. The caller then queues the key rotation ([`queue_key_requests_for_person`]). One place for `vl identity remove` and the web client's "Remove this browser".
 pub(crate) async fn remove_own_device(c: &mut sqlx::PgConnection, id: i64) -> Result<()> {
     sqlx::query("UPDATE devices SET removed_at = $1 WHERE id = $2").bind(veil_core::now_millis()).bind(id).execute(&mut *c).await?;
     sqlx::query("DELETE FROM sessions WHERE device_id = $1").bind(id).execute(&mut *c).await?;
@@ -222,13 +208,6 @@ pub(crate) async fn remove_own_device(c: &mut sqlx::PgConnection, id: i64) -> Re
     Ok(())
 }
 
-/// A person's devices with the vouches the server stores. The server's
-/// list is not what wraps a key: admins' `vl` check the vouches
-/// (`docs/HUB.md` §13.11). In `project`, a device an admin removed from it
-/// is listed as removed (BUG-843), so its devices revoke it from its rings.
-/// Browser devices without PRF have no device keys (`public_identity = ''`)
-/// and are never listed; in projects with `web_secrets = FALSE`, browser
-/// devices are omitted from `identities` and listed in `removed`.
 async fn device_list(hub: &HubState, name: &str, project: Option<i64>) -> Result<Json<Devices>> {
     let person: Option<i64> = sqlx::query_scalar("SELECT id FROM people WHERE name = $1").bind(name).fetch_optional(&hub.db).await?;
     let Some(person) = person else {
@@ -248,8 +227,6 @@ async fn device_list(hub: &HubState, name: &str, project: Option<i64>) -> Result
     .bind(hide_browser)
     .fetch_all(&hub.db)
     .await?;
-    // Only the newest few pending devices: anyone can make pending devices
-    // under a name, so their number must not cost the person anything.
     let mut pending: Vec<String> = sqlx::query_scalar(
         "SELECT public_identity FROM devices WHERE person_id = $1 AND removed_at IS NULL AND pending \
          AND public_identity <> '' AND (NOT $3 OR NOT browser) ORDER BY id DESC LIMIT $2",
@@ -292,14 +269,10 @@ async fn device_list(hub: &HubState, name: &str, project: Option<i64>) -> Result
         vouches: vouches.into_iter().map(|(device, by, signature)| Vouch { device, by, signature }).collect(),
         joins: joins.into_iter().map(|(key, device, signature)| Join { key, device, signature }).collect(),
         removed,
-        // To the person only: filled by the routes that know who asks.
         passkeys: Vec::new(),
     }))
 }
 
-/// One of the caller's own pending devices, by fingerprint (`vl identity
-/// confirm`): however many pending devices others made under the name, the
-/// one the person reads off their new device is found (§13.12).
 async fn pending_device(
     State(hub): State<HubState>,
     caller: Caller,
@@ -324,8 +297,6 @@ async fn pending_device(
         return Ok(Json(PendingDevice { identity }));
     }
     if me.name == name {
-        // Kept for the person: their device, signing in again, is never
-        // pushed out by the bound on pending devices (auth.rs).
         let now = veil_core::now_millis();
         sqlx::query(
             "INSERT INTO device_expected (person_id, fingerprint, expires_at) VALUES ($1, $2, $3) \
@@ -352,10 +323,6 @@ async fn pending_device(
     )))
 }
 
-/// Queue "share keys for `person`" in `project`: a hint for the devices
-/// that share keys in the background (`GET …/keys/pending`), never a grant.
-/// One row's upsert, so it may run inside a transaction. Expired requests
-/// are ignored when listed, and removed there (`pending_keys`).
 async fn queue_key_request(c: &mut PgConnection, person: i64, project: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO key_requests (project_id, person_id, created_at) VALUES ($1, $2, $3) \
@@ -369,11 +336,6 @@ async fn queue_key_request(c: &mut PgConnection, person: i64, project: i64) -> R
     Ok(())
 }
 
-/// The same hint in every project `person` takes part in (an admin, or in
-/// a group), after a transaction committed: one autocommit statement. Inside
-/// a SERIALIZABLE transaction its read of `groups` and `group_members` locked
-/// both tables on YugabyteDB, so every group change of every project waited
-/// for it. Idempotent, so a request run again repeats it harmlessly.
 async fn queue_key_requests_everywhere(db: &sqlx::PgPool, person: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO key_requests (project_id, person_id, created_at) \
@@ -392,14 +354,9 @@ pub(crate) async fn queue_key_requests_for_person(db: &sqlx::PgPool, person: i64
     queue_key_requests_everywhere(db, person).await
 }
 
-/// How long a key request stays listed.
 const KEY_REQUEST_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
-/// Longest an invite may be valid.
 const MAX_INVITE_MS: i64 = 30 * 24 * 3600 * 1000;
 
-/// The people whose devices may be waiting for keys in this project, with
-/// their devices, vouches, joins and removed devices (participants only).
-/// A hint: the device that shares decides from the key rings.
 async fn pending_keys(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Vec<Devices>>> {
     caller.not_web()?;
     caller.person_only()?;
@@ -426,12 +383,6 @@ async fn pending_keys(State(hub): State<HubState>, caller: Caller, Path(p): Path
     Ok(Json(out))
 }
 
-/// Remove a device. Its person may, from another of their devices: it is
-/// removed everywhere and its sessions end at once. An admin of `project`
-/// in which the person takes part may remove it **from that project only**
-/// (BUG-843): it can no longer use the project, and nothing a project's
-/// admin does reaches the person's other projects. Key rings revoke it on
-/// the devices that hold them (`vl identity remove`, and in the background).
 async fn remove_device(State(hub): State<HubState>, caller: Caller, Json(req): Json<RemoveDevice>) -> Result<Json<Devices>> {
     caller.not_web()?;
     let me = caller.person_only()?.clone();
@@ -447,9 +398,6 @@ async fn remove_device(State(hub): State<HubState>, caller: Caller, Json(req): J
         let device = device.clone();
         let me = me.clone();
         Box::pin(async move {
-            // By its full public identity; or, one of the caller's own
-            // passkeys, by its fingerprint (a browser without device keys
-            // has no identity: an empty one names no device, BUG-1901).
             let row: Option<(i64, i64, String, String)> = sqlx::query_as(
                 "SELECT d.id, d.person_id, d.signing_key, p.name FROM devices d JOIN people p ON p.id = d.person_id \
                  WHERE d.removed_at IS NULL AND (($1 <> '' AND d.public_identity = $1) \
@@ -518,8 +466,6 @@ async fn remove_device(State(hub): State<HubState>, caller: Caller, Json(req): J
     Ok(list)
 }
 
-/// An admin records an invite: its public key, for whom, into which group,
-/// until when. The invite's secret is never sent (`docs/HUB.md` §13.12).
 async fn create_invite(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Json(req): Json<InviteRequest>) -> Result<Json<InviteRequest>> {
     caller.not_web()?;
     let me = caller.person_only()?.id;
@@ -564,9 +510,6 @@ async fn create_invite(State(hub): State<HubState>, caller: Caller, Path(p): Pat
     Ok(Json(req))
 }
 
-/// The signed-in device joins under an invite: once, before it expires,
-/// for the invited person only. The server checks the join's signature too,
-/// but key rings decide keys (`docs/HUB.md` §13.12).
 async fn join(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Json(req): Json<JoinRequest>) -> Result<Json<Joined>> {
     caller.not_web()?;
     let me = caller.person_only()?.clone();
@@ -643,8 +586,6 @@ async fn join(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>
     Ok(Json(Joined { project: project.name, group, person }))
 }
 
-/// The signed-in device vouches for another device of its person: the
-/// device becomes active (a pending one may then sign in).
 async fn vouch(State(hub): State<HubState>, caller: Caller, Json(req): Json<VouchRequest>) -> Result<Json<Devices>> {
     caller.not_web()?;
     let me = caller.person_only()?.clone();
@@ -708,16 +649,12 @@ async fn create_project(
     }
     let n = name.clone();
     let tenant_slug = q.tenant.clone();
-    // READ COMMITTED (BUG-847): the unique name decides a race, and on
-    // YugabyteDB a SERIALIZABLE read blocks every insert into the table it
-    // read until it commits, so project creations queued behind each other.
     crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let n = n.clone();
         let tenant_slug = tenant_slug.clone();
         Box::pin(async move {
             let exists = || Error::conflict(format!("a project named '{n}' exists"));
             let tenant_id = crate::tenants::resolve_for_new_project(c, me.id, tenant_slug.as_deref()).await?;
-            // The creator is the admin; everything is private (no rules).
             let id: i64 = match sqlx::query_scalar(
                 "INSERT INTO projects (name, created_by, created_at, default_branch, policy_text, policy_bindings, policy_version, tenant_id) \
                  VALUES ($1, $2, $3, 'main', '', '{}', 0, $4) RETURNING id",
@@ -753,12 +690,6 @@ struct TipsQuery {
     branches: Option<String>,
 }
 
-/// `GET …/tips`: every branch, or with `?branches=a,b` (revision 8,
-/// `docs/HUB.md` §13.41) those and the default branch only, so that what a
-/// push or a landing asks for costs the same whatever the number of
-/// branches. Each branch's entry, grant and `@tested` are made as in the
-/// full answer; one named that does not exist, or that the caller may not
-/// see, is left out alike.
 async fn tips(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<TipsQuery>) -> Result<Json<Tips>> {
     use veil_core::hub::wire::{MAX_TIPS_BRANCHES, TIPS_BRANCHES};
     let only: Option<std::collections::BTreeSet<String>> = match &q.branches {
@@ -771,8 +702,6 @@ async fn tips(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>
             Some(names)
         }
     };
-    // The epochs the view was built under (`perm::open_at`): a later access
-    // change voids the grants made with them.
     let (project, viewer, epochs) = perm::open_at(&hub, &p, &caller).await?;
     let only = only.map(|mut o| {
         o.insert(project.default_branch.clone());
@@ -795,8 +724,7 @@ async fn tips(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>
     }))
 }
 
-/// Does the caller read encoded frames (compressed objects, S27)? A `vl`
-/// from before says nothing and gets plain frames.
+/// Does the caller read encoded frames (compressed objects, S27)? A `vl` from before says nothing and gets plain frames.
 pub(crate) fn reads_encoded(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT)
@@ -805,9 +733,6 @@ pub(crate) fn reads_encoded(headers: &HeaderMap) -> bool {
         .any(|v| v.split(',').any(|t| t.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case(encoding::FRAMES))))
 }
 
-/// The newest repository format the caller's `vl` reads (BUG-1379): what
-/// it says in [`veil_core::hub::wire::FORMAT_HEADER`], or the format of
-/// the releases that say nothing.
 fn reads_format(headers: &HeaderMap) -> u32 {
     headers
         .get(veil_core::hub::wire::FORMAT_HEADER)
@@ -862,10 +787,8 @@ async fn objects(
     if !project.participant(&viewer) {
         return Err(Error::forbidden("you are not in this project"));
     }
-    let body_len = body.len() as i64;
-    crate::tenants::check_storage_quota(&hub, project.id, body_len).await?;
-    let uploaded = sync::upload(&hub, project.id, me, body, crate::db::body_limit("/objects") as u64).await?;
-    crate::tenants::record_storage(&hub, project.id, body_len, uploaded.stored as i64).await;
+    let frames = sync::decode_upload_frames(body, crate::db::body_limit("/objects") as u64).await?;
+    let uploaded = sync::stage_upload_frames(&hub, project.id, me, frames).await?;
     Ok(Json(uploaded))
 }
 
@@ -877,7 +800,6 @@ async fn push(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>
     Ok(Json(sync::push(&hub, &project, &viewer, &who, req).await?))
 }
 
-/// Submit a landing (`landing`).
 async fn land(
     State(hub): State<HubState>,
     caller: Caller,
@@ -899,9 +821,6 @@ struct WaitQuery {
     wait: Option<bool>,
 }
 
-/// A landing's outcome; with `?wait=true` (the default), once it is known
-/// (up to about 30 s). Only its submitter has it: anyone else's ticket is
-/// not found.
 async fn land_status(
     State(hub): State<HubState>,
     caller: Caller,
@@ -910,8 +829,6 @@ async fn land_status(
 ) -> Result<Json<veil_core::hub::land::LandResult>> {
     let me = caller.signed_in()?.id;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    // Its submitter's only: anyone else's ticket is not found, before any
-    // waiter is registered under it.
     let Some((branch, r)) = crate::landing::read(&hub, project.id, me, &ticket).await? else {
         return Err(Error::not_found("no landing of yours with that ticket"));
     };
@@ -921,14 +838,13 @@ async fn land_status(
     let r = if r.state != veil_core::hub::land::LandState::Queued || q.wait == Some(false) {
         r
     } else {
-        let w = hub.landing.register(&ticket);
+        let w = hub.landing.register(&hub, &ticket);
         let deadline = tokio::time::Instant::now() + crate::landing::WAIT;
         crate::landing::wait(&hub, project.id, me, &branch, w, deadline).await?
     };
     Ok(Json(crate::landing::seen(&hub, &project, &viewer, r).await?))
 }
 
-/// A commit through the API (`changes`).
 async fn changes(
     State(hub): State<HubState>,
     caller: Caller,
@@ -937,7 +853,6 @@ async fn changes(
 ) -> Result<Json<veil_core::hub::changes::ChangeResult>> {
     let me = caller.not_runner()?.id;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    // Its staged uploads are discarded once it is answered (S28, BUG-930).
     let receipts = req.receipts.clone();
     let r = crate::changes::create(&hub, &project, &viewer, &caller, req).await;
     sync::settle_uploads(&hub, project.id, me, &receipts, &r).await;
@@ -958,17 +873,11 @@ async fn names_of(c: &mut PgConnection, table: &str, id: i64) -> Result<Vec<Stri
     Ok(sqlx::query_scalar(q).bind(id).fetch_all(&mut *c).await?)
 }
 
-/// Who may see `path`, and which rule decides. Only a participant who may
-/// read the path gets an answer.
 async fn access(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<PathQuery>) -> Result<Json<AccessInfo>> {
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
     let path = q.path.trim_matches('/').to_string();
-    // A narrowed session: the query routes' one answer outside its paths,
-    // before anything else is looked at (BUG-1537).
     viewer.narrowed_to(&path)?;
     let view = project.view(&viewer);
-    // Who has access names groups and people: for the project's own
-    // participants only, and only for a path they may read.
     if !project.participant(&viewer) || !view.read(&path) {
         return Err(Error::not_found("no such path that you can see"));
     }
@@ -1055,7 +964,6 @@ pub async fn list_groups(State(hub): State<HubState>, caller: Caller, Path(p): P
     for (gid, name) in groups {
         let members = members_by.remove(&gid).unwrap_or_default();
         let managers = managers_by.remove(&gid).unwrap_or_default();
-        // Admins see every group; others the groups they are in or manage.
         let mine = my_name.is_some_and(|mn| members.iter().chain(&managers).any(|m| m == mn));
         if viewer.admin || mine {
             out.push(GroupInfo { name, members, managers });
@@ -1082,19 +990,13 @@ pub async fn create_group(State(hub): State<HubState>, caller: Caller, Path((p, 
     }
     let pid = project.id;
     let g2 = g.clone();
-    // READ COMMITTED (BUG-847): the unique key decides a race, the project's
-    // row lock orders the bindings' read-modify-write, and on YugabyteDB a
-    // SERIALIZABLE read blocks every insert into the table it read until it
-    // commits, so every project's group creations waited for one another.
     let info = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let g = g2.clone();
         Box::pin(async move {
-            // Bounded (concurrent creations may each add up to the bound).
             let n: i64 = sqlx::query_scalar("SELECT count(*) FROM groups WHERE project_id = $1").bind(pid).fetch_one(&mut *c).await?;
             if n >= perm::MAX_GROUPS {
                 return Err(Error::bad_request(format!("a project has at most {} groups", perm::MAX_GROUPS)));
             }
-            // A plain insert, the unique key refusing a second group.
             let r = sqlx::query("INSERT INTO groups (project_id, name) VALUES ($1, $2)").bind(pid).bind(&g).execute(&mut *c).await;
             if let Err(sqlx::Error::Database(d)) = &r {
                 if d.code().as_deref() == Some("23505") {
@@ -1102,16 +1004,8 @@ pub async fn create_group(State(hub): State<HubState>, caller: Caller, Path((p, 
                 }
             }
             r?;
-            // A group always wins: an accepted access line naming it now
-            // names this group, never the person who signed up under its
-            // name, nor a deleted group of that name.
             let gid = group_id(c, pid, &g).await?;
-            // A line naming a person of this name names the group now: that
-            // person loses what it gave them (BUG-2111). The review gate,
-            // before the project's row (lock order).
             crate::prs::close_review_gate(&mut *c, pid).await?;
-            // NO KEY UPDATE: a transaction waiting for the gate may hold
-            // the row KEY SHARE (a foreign key's check: BUG-2130).
             let text: String =
                 sqlx::query_scalar("SELECT policy_bindings FROM projects WHERE id = $1 FOR NO KEY UPDATE").bind(pid).fetch_one(&mut *c).await?;
             let mut bindings: std::collections::BTreeMap<String, Binding> = serde_json::from_str(&text).unwrap_or_default();
@@ -1140,10 +1034,16 @@ pub async fn delete_group(State(hub): State<HubState>, caller: Caller, Path((p, 
     let info = crate::db::serializable(&hub.db, move |c| {
         let g = g2.clone();
         Box::pin(async move {
-            let info = group_info(c, pid, &g).await?;
-            let id = group_id(c, pid, &g).await?;
-            // Its people lose what it gave them (BUG-2111).
             crate::prs::close_review_gate(&mut *c, pid).await?;
+            let id: i64 = sqlx::query_scalar(
+                "SELECT id FROM groups WHERE project_id = $1 AND name = $2 FOR UPDATE",
+            )
+            .bind(pid)
+            .bind(&g)
+            .fetch_optional(&mut *c)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("no group '{g}'")))?;
+            let info = group_info(c, pid, &g).await?;
             for t in [
                 "DELETE FROM group_members WHERE group_id = $1",
                 "DELETE FROM group_managers WHERE group_id = $1",
@@ -1160,7 +1060,6 @@ pub async fn delete_group(State(hub): State<HubState>, caller: Caller, Path((p, 
     Ok(Json(info))
 }
 
-/// The ids of `names` (people), or which one does not exist.
 async fn people_ids(c: &mut PgConnection, names: &[String]) -> Result<Vec<(String, i64)>> {
     let mut out = Vec::new();
     for n in names {
@@ -1177,28 +1076,44 @@ enum Op {
     AddManager,
 }
 
-/// Change a group's people. Members: admins and the group's managers, but
-/// a manager never adds themselves (an admin does). Managers: admins.
 async fn change_group(hub: HubState, caller: Caller, p: String, g: String, op: Op, req: GroupChange) -> Result<Json<GroupInfo>> {
     let me = caller.person_only()?.id;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
     let pid = project.id;
     let admin = viewer.admin;
+    if op == Op::AddManager && !admin {
+        return Err(Error::forbidden("only an admin may choose a group's managers"));
+    }
     let (g2, people) = (g.clone(), req.people.clone());
-    // READ COMMITTED (BUG-847): on YugabyteDB a SERIALIZABLE read blocks
-    // every insert into the table it read until it commits, so every
-    // group change waited for every other. The changes are idempotent row
-    // inserts and deletes; the manager's right is held by a row lock
-    // (`is_manager`), so a manager removed meanwhile changes nothing.
     let info = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let (g, people) = (g2.clone(), people.clone());
         Box::pin(async move {
-            let gid = group_id(c, pid, &g).await?;
-            let manager = perm::is_manager(c, gid, me).await?;
-            // A removal takes back the invites to the group not used yet,
-            // also of a name nobody has signed up with (BUG-842).
+            if op == Op::RemoveMember {
+                crate::prs::close_review_gate(&mut *c, pid).await?;
+            }
+            let gid = if admin {
+                let row: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM groups WHERE project_id = $1 AND name = $2 FOR SHARE",
+                )
+                .bind(pid)
+                .bind(&g)
+                .fetch_optional(&mut *c)
+                .await?;
+                row.ok_or_else(|| Error::not_found(format!("no group '{g}'")))?
+            } else {
+                let row: Option<i64> = sqlx::query_scalar(
+                    "SELECT g.id FROM groups g JOIN group_managers m ON m.group_id = g.id \
+                     WHERE g.project_id = $1 AND g.name = $2 AND m.person_id = $3 FOR SHARE",
+                )
+                .bind(pid)
+                .bind(&g)
+                .bind(me)
+                .fetch_optional(&mut *c)
+                .await?;
+                row.ok_or_else(|| Error::forbidden(format!("only an admin or a manager of '{g}' may change its people")))?
+            };
             let mut people = people;
-            if op == Op::RemoveMember && (admin || manager) {
+            if op == Op::RemoveMember {
                 let mut kept = Vec::new();
                 for n in people {
                     let cancelled = sqlx::query("DELETE FROM invites WHERE project_id = $1 AND group_id = $2 AND person = $3 AND used_at IS NULL")
@@ -1216,20 +1131,8 @@ async fn change_group(hub: HubState, caller: Caller, p: String, g: String, op: O
                 people = kept;
             }
             let ids = people_ids(c, &people).await?;
-            match op {
-                Op::AddManager if !admin => return Err(Error::forbidden("only an admin may choose a group's managers")),
-                Op::AddMember | Op::RemoveMember if !admin && !manager => {
-                    return Err(Error::forbidden(format!("only an admin or a manager of '{g}' may change its people")))
-                }
-                Op::AddMember if !admin && ids.iter().any(|(_, id)| *id == me) => {
-                    return Err(Error::forbidden("managers add other people; ask an admin to add you"))
-                }
-                _ => {}
-            }
-            if op == Op::RemoveMember {
-                // An approval counts while its reviewer may write the PR's
-                // paths: ordered against every landing batch (BUG-2111).
-                crate::prs::close_review_gate(&mut *c, pid).await?;
+            if op == Op::AddMember && !admin && ids.iter().any(|(_, id)| *id == me) {
+                return Err(Error::forbidden("managers add other people; ask an admin to add you"));
             }
             for (_, id) in &ids {
                 let q = match op {
@@ -1279,9 +1182,6 @@ async fn list_admins(State(hub): State<HubState>, caller: Caller, Path(p): Path<
     }))
 }
 
-/// Add or remove project admins (`BUG-1856`). Admins only (`person_only`),
-/// locking the project row in `ReadCommitted` so concurrent removals cannot
-/// both pass and leave the project with no admin.
 async fn change_admins(hub: HubState, caller: Caller, p: String, add: bool, req: GroupChange) -> Result<Json<AdminsInfo>> {
     let me = caller.person_only()?.id;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
@@ -1292,12 +1192,8 @@ async fn change_admins(hub: HubState, caller: Caller, p: String, add: bool, req:
         let people = people.clone();
         Box::pin(async move {
             if !add {
-                // An admin's approval counts on every path (BUG-2111): the
-                // review gate, before the project's row (lock order).
                 crate::prs::close_review_gate(&mut *c, pid).await?;
             }
-            // NO KEY UPDATE: a push waiting for the gate holds the row KEY
-            // SHARE (its rows' foreign keys: BUG-2130).
             let _: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(pid)
                 .fetch_one(&mut *c)
@@ -1350,10 +1246,6 @@ async fn remove_admins(State(hub): State<HubState>, caller: Caller, Path(p): Pat
     change_admins(hub, caller, p, false, req).await
 }
 
-/// Scopes of key rings `viewer` may read in `project` (`None`: all of them,
-/// for an unnarrowed admin): `team`, scopes sealing paths `viewer` reads, and
-/// scopes of active secret shares made to `viewer` (so the recipient device
-/// verifies the sharer's signature against the folder's ring).
 async fn readable_ring_scopes(
     hub: &HubState,
     project: &Project,
@@ -1398,10 +1290,6 @@ async fn readable_ring_scopes(
     Ok(Some(scopes))
 }
 
-/// Key rings of secret scopes. Only participants read them (they name the
-/// scope's members). The server cannot open them and is not their
-/// authority: each change is signed by a ring admin's device and verified
-/// by every reader; the server only keeps the longest log that verifies.
 async fn get_rings(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Vec<serde_json::Value>>> {
     caller.not_web()?;
     caller.signed_in()?;
@@ -1413,7 +1301,6 @@ async fn get_rings(State(hub): State<HubState>, caller: Caller, Path(p): Path<St
         .bind(project.id)
         .fetch_all(&hub.db)
         .await?;
-    // A narrowed session: only the rings of the secrets in its paths (BUG-1537).
     let narrowed = viewer.narrowed_scopes(&project);
     let scopes = readable_ring_scopes(&hub, &project, &viewer, narrowed).await?;
     Ok(Json(
@@ -1434,7 +1321,6 @@ async fn get_ring(State(hub): State<HubState>, caller: Caller, Path((p, scope)):
     let narrowed = viewer.narrowed_scopes(&project);
     let scopes = readable_ring_scopes(&hub, &project, &viewer, narrowed).await?;
     let body: Option<String> = match scopes {
-        // Outside the viewer's readable paths (or narrowing): as a ring that does not exist.
         Some(s) if !s.contains(&scope) => None,
         _ => sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2")
             .bind(project.id)
@@ -1471,9 +1357,6 @@ async fn post_ring(
             return Err(Error::forbidden(format!("only an admin of this project starts a key ring (scope '{scope}')")));
         }
     }
-    // Whoever starts a ring is its admin and holds its key: only an admin
-    // of the project starts one. Later changes verify against the ring's
-    // own signed log (`merge_ring`).
     let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM rings WHERE project_id = $1 AND scope = $2")
         .bind(project.id)
         .bind(&scope)
@@ -1483,8 +1366,6 @@ async fn post_ring(
         if !viewer.admin {
             return Err(Error::forbidden(format!("only an admin of this project starts a key ring (scope '{scope}')")));
         }
-        // A new ring must name this project, as its devices check (BUG-845):
-        // its signed genesis carries the id of the project's `team` ring.
         if scope != veil_core::policy::DEFAULT_SCOPE {
             let team: Option<String> = sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2")
                 .bind(project.id)
@@ -1500,83 +1381,82 @@ async fn post_ring(
             }
         }
     }
-    let web_secrets = crate::web::secrets::validate_ring_browser_members(&hub.db, project.id, &ring).await?;
-    merge_ring(&hub, &project, ring, web_secrets).await
+    merge_ring(&hub, &project, ring).await
 }
 
-/// Merge `ring` into the stored ring: read, merge in memory with the
-/// engine's own replay (it verifies every change), then write with a
-/// one-row compare-and-swap on the old body, again if someone else wrote
-/// first. No serialisable transaction: YugabyteDB reports range conflicts
-/// between unrelated projects' rings as deadlocks.
-async fn merge_ring(hub: &HubState, project: &Project, ring: KeyRing, web_secrets: bool) -> Result<Json<serde_json::Value>> {
+async fn merge_ring(hub: &HubState, project: &Project, ring: KeyRing) -> Result<Json<serde_json::Value>> {
     let pid = project.id;
-    // The project's `team` ring, which every other ring must name (the
-    // engine's `Keychain::bound`, BUG-845). Its genesis never changes.
-    let team: Option<String> = if ring.scope == veil_core::policy::DEFAULT_SCOPE {
-        None
-    } else {
-        sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2")
-            .bind(pid)
-            .bind(veil_core::policy::DEFAULT_SCOPE)
-            .fetch_optional(&hub.db)
-            .await?
-    };
-    for _ in 0..50 {
-        let current: Option<String> = sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2")
-            .bind(pid)
-            .bind(&ring.scope)
-            .fetch_optional(&hub.db)
-            .await?;
-        let merged = {
-            let mem = Arc::new(MemoryBackend::new());
-            let path = VPath::new(&format!(".veil/meta/keyrings/{}.json", ring.scope)).map_err(Error::from)?;
-            if let Some(b) = &current {
-                mem.write(&path, b.as_bytes()).map_err(Error::from)?;
-            }
-            if let Some(t) = &team {
-                let tp = VPath::new(&format!(".veil/meta/keyrings/{}.json", veil_core::policy::DEFAULT_SCOPE)).map_err(Error::from)?;
-                mem.write(&tp, t.as_bytes()).map_err(Error::from)?;
-            }
-            let keys = Keychain::new(mem.clone(), None, "hub".into());
-            keys.set_format(veil_core::repo::REPO_FORMAT);
-            match keys.merge_ring(&ring).map_err(Error::from)? {
-                RingMerge::Rejected(why) => return Err(Error::conflict(why)),
-                RingMerge::Unchanged => None,
-                RingMerge::Updated => Some(String::from_utf8(mem.read(&path).map_err(Error::from)?).map_err(|e| Error::Other(e.into()))?),
-            }
-        };
-        let Some(body) = merged else {
-            if web_secrets {
-                if let Some(cur) = &current {
-                    crate::web::secrets::sync_browser_rings_for_scope(&hub.db, pid, &ring.scope, cur).await?;
+    let scope = ring.scope.clone();
+    let ring = Arc::new(ring);
+    let out: Option<String> = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+        let scope = scope.clone();
+        let ring = ring.clone();
+        Box::pin(async move {
+            let web_secrets: bool = sqlx::query_scalar("SELECT web_secrets FROM projects WHERE id = $1 FOR SHARE")
+                .bind(pid)
+                .fetch_one(&mut *c)
+                .await?;
+            crate::web::secrets::validate_ring_browser_members_in_tx(&mut *c, web_secrets, &ring).await?;
+            let team: Option<String> = if scope == veil_core::policy::DEFAULT_SCOPE {
+                None
+            } else {
+                sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2")
+                    .bind(pid)
+                    .bind(veil_core::policy::DEFAULT_SCOPE)
+                    .fetch_optional(&mut *c)
+                    .await?
+            };
+            for _ in 0..50 {
+                let current: Option<String> = sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2 FOR UPDATE")
+                    .bind(pid)
+                    .bind(&scope)
+                    .fetch_optional(&mut *c)
+                    .await?;
+                let merged = {
+                    let mem = Arc::new(MemoryBackend::new());
+                    let path = VPath::new(&format!(".veil/meta/keyrings/{scope}.json")).map_err(Error::from)?;
+                    if let Some(b) = &current {
+                        mem.write(&path, b.as_bytes()).map_err(Error::from)?;
+                    }
+                    if let Some(t) = &team {
+                        let tp = VPath::new(&format!(".veil/meta/keyrings/{}.json", veil_core::policy::DEFAULT_SCOPE)).map_err(Error::from)?;
+                        mem.write(&tp, t.as_bytes()).map_err(Error::from)?;
+                    }
+                    let keys = Keychain::new(mem.clone(), None, "hub".into());
+                    keys.set_format(veil_core::repo::REPO_FORMAT);
+                    match keys.merge_ring(&ring).map_err(Error::from)? {
+                        RingMerge::Rejected(why) => return Err(Error::conflict(why)),
+                        RingMerge::Unchanged => None,
+                        RingMerge::Updated => Some(String::from_utf8(mem.read(&path).map_err(Error::from)?).map_err(|e| Error::Other(e.into()))?),
+                    }
+                };
+                let Some(body) = merged else {
+                    return Ok(current);
+                };
+                let rows = match &current {
+                    None => sqlx::query("INSERT INTO rings (project_id, scope, body) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+                        .bind(pid)
+                        .bind(&scope)
+                        .bind(&body)
+                        .execute(&mut *c)
+                        .await?
+                        .rows_affected(),
+                    Some(_) => sqlx::query("UPDATE rings SET body = $1 WHERE project_id = $2 AND scope = $3")
+                        .bind(&body)
+                        .bind(pid)
+                        .bind(&scope)
+                        .execute(&mut *c)
+                        .await?
+                        .rows_affected(),
+                };
+                if rows == 1 {
+                    crate::web::secrets::sync_browser_rings_in_tx(&mut *c, pid, &scope, web_secrets, Some(&body)).await?;
+                    return Ok(Some(body));
                 }
             }
-            return Ok(Json(current.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(serde_json::Value::Null)));
-        };
-        let rows = match &current {
-            None => sqlx::query("INSERT INTO rings (project_id, scope, body) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-                .bind(pid)
-                .bind(&ring.scope)
-                .bind(&body)
-                .execute(&hub.db)
-                .await?
-                .rows_affected(),
-            Some(old) => sqlx::query("UPDATE rings SET body = $1 WHERE project_id = $2 AND scope = $3 AND body = $4")
-                .bind(&body)
-                .bind(pid)
-                .bind(&ring.scope)
-                .bind(old)
-                .execute(&hub.db)
-                .await?
-                .rows_affected(),
-        };
-        if rows == 1 {
-            if web_secrets {
-                crate::web::secrets::sync_browser_rings_for_scope(&hub.db, pid, &ring.scope, &body).await?;
-            }
-            return Ok(Json(serde_json::from_str(&body).unwrap_or(serde_json::Value::Null)));
-        }
-    }
-    Err(Error::conflict("the key ring kept changing; try again"))
+            Err(Error::conflict("the key ring kept changing; try again"))
+        })
+    })
+    .await?;
+    Ok(Json(out.and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(serde_json::Value::Null)))
 }

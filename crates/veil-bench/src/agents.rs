@@ -1,15 +1,4 @@
 //! The N-agents profile: N concurrent loops of
-//!
-//! 1. `vl ws exec --ephemeral -r agent-I --only <subtree> -m "…" -- <edit>`
-//!    (a sparse one-shot sandbox; the edit appends to 1–10 files, and the
-//!    result is recorded as a new change on top of `agent-I`);
-//! 2. `vl tag set agent-I -r <new change>`,
-//!
-//! all in one repository. Reported: landings (recorded and tagged changes)
-//! per minute, p50/p95 latency per command, and failures, and from a
-//! shorter traced repetition, the time spent waiting on and holding
-//! `.veil/lock`. Landings through the Veil server are measured by
-//! `veil-bench load` (`docs/design/scale/LOAD.md`).
 
 use std::{
     collections::HashSet,
@@ -52,8 +41,6 @@ fn lat(v: &mut [f64]) -> Value {
     json!({"p50": pct(v, 0.5), "p95": pct(v, 0.95), "max": pct(v, 1.0), "n": v.len()})
 }
 
-/// Pick `n` disjoint depth-2 subtrees with text files, and up to 10 files
-/// in each to edit.
 fn subtrees(repo: &Path, n: usize) -> Vec<(String, Vec<String>)> {
     let mut cands: Vec<(String, Vec<String>)> = Vec::new();
     let Ok(top) = std::fs::read_dir(repo) else { return vec![] };
@@ -98,7 +85,6 @@ fn recorded_id(stderr: &str) -> Option<String> {
     stderr.lines().find_map(|l| l.strip_prefix("Recorded ").and_then(|r| r.split_whitespace().nth(1)).map(str::to_string))
 }
 
-/// What an agent thread needs (`Bench` itself is not `Sync`).
 struct Shared<'a> {
     env: &'a VlEnv,
     repo: &'a Path,

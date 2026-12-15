@@ -146,7 +146,6 @@ enum Command {
     },
 }
 
-/// `123`, `64K`, `256M`, `10G`.
 fn bytes(s: &str) -> Result<u64, String> {
     let (n, shift) = match s.char_indices().last() {
         Some((i, 'K' | 'k')) => (&s[..i], 10),
@@ -172,33 +171,14 @@ fn object_layout(given: Option<ObjectLayout>, env: Option<&str>) -> anyhow::Resu
     }
 }
 
-/// jemalloc, not glibc's malloc (BUG-864): glibc gives each of the
-/// server's threads (32 workers, up to 512 blocking) its own arena and
-/// returns little of it, so a 1 GB push left the server at 2.4 GB for under
-/// 1 GB of data. Two arenas (each thread keeps a small cache in
-/// front of them) and background threads returning memory unused for a
-/// moment keep it near what it holds (`docs/design/scale/BASELINE.md`,
-/// "The server's allocator"). `_RJEM_MALLOC_CONF` overrides these settings.
-///
-/// BUG-2456 (`docs/design/scale/LOAD.md`, "The full clone's memory, by
-/// the allocator"): a full clone of the 1 GB project sat at the 1 GB gate
-/// with the same live memory. What its peak had besides live memory:
-/// pages freed and not yet returned (up to 90 MiB with a second's decay,
-/// about 40 at 250 ms), and slabs left part empty when the object cache
-/// swapped its small entries for the clone's larger ones (about 110 MiB, in
-/// the 448- to 1,280-byte classes, whose slabs hold 16 to 64 regions; with
-/// slabs of one page, 3 to 9, more of them empty out whole). Pulls' rate
-/// and CPU and the clone's time were unchanged.
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// jemalloc reads its settings from this symbol at start (a C string).
 #[used]
 #[export_name = "_rjem_malloc_conf"]
 static MALLOC_CONF: &[u8; 89] = b"narenas:2,background_thread:true,dirty_decay_ms:250,muzzy_decay_ms:0,slab_sizes:1-1280:1\0";
 
 fn main() -> anyhow::Result<()> {
-    // Deep trees recurse on every server thread (BUG-1052).
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(veil_server::THREAD_STACK)
@@ -282,10 +262,8 @@ async fn serve() -> anyhow::Result<()> {
     }
     let hub = running.hub.clone();
     let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
-    // SIGTERM stops it cleanly too, as SIGINT does (BUG-1970).
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut n = 0u64;
-    // Written once at start: it says this server answers SIGUSR1.
     let _ = std::fs::write(data.join("stats.json"), serde_json::to_vec(&veil_server::stats_json(&hub, 0))?);
     loop {
         tokio::select! {
@@ -306,8 +284,6 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run a regional cache until interrupted; `SIGUSR1` writes its counters to
-/// `DIR/stats.json`.
 async fn cache(config: veil_server::cache::Config) -> anyhow::Result<()> {
     let dir = config.dir.clone();
     let running = veil_server::cache::start(config).await?;
@@ -340,7 +316,6 @@ mod tests {
     use std::ffi::{c_char, c_int, c_void, CString};
 
     extern "C" {
-        // jemalloc's own (tikv-jemalloc-sys, prefixed): read a setting.
         fn _rjem_mallctl(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
     }
 
@@ -354,8 +329,6 @@ mod tests {
         v
     }
 
-    /// BUG-2456: every one of [`super::MALLOC_CONF`]'s settings took (a
-    /// setting jemalloc cannot read is only warned about at start).
     #[test]
     fn bug_2456_the_allocators_settings_take() {
         assert!(std::env::var_os("_RJEM_MALLOC_CONF").is_none(), "the settings under test are the compiled ones");
@@ -363,7 +336,6 @@ mod tests {
         assert!(read::<bool>("opt.background_thread"));
         assert_eq!(read::<isize>("opt.dirty_decay_ms"), 250);
         assert_eq!(read::<isize>("opt.muzzy_decay_ms"), 0);
-        // One page a slab for the classes up to 1,280 bytes, the default above.
         let (classes, page) = (read::<u32>("arenas.nbins"), read::<usize>("arenas.page"));
         let (mut small, mut above) = (0, 0);
         for j in 0..classes {

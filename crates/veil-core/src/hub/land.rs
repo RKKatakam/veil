@@ -26,13 +26,10 @@ pub const MAX_LAND_STACK: usize = 64;
 pub struct LandRequest {
     /// The branch to land on.
     pub onto: String,
-    /// An uploaded snapshot, named as a push names one (the caller's view):
-    /// it and the changes under it that the server does not hold yet land
-    /// in order, all or none.
+    /// An uploaded snapshot, named as a push names one (the caller's view): it and the changes under it that the server does not hold yet land in order, all or none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<ObjectId>,
-    /// Or a change made of edits on `base`, as `POST …/changes` takes them
-    /// (without `onto`): built, checked and queued in one request.
+    /// Or a change made of edits on `base`, as `POST …/changes` takes them (without `onto`): built, checked and queued in one request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<ObjectId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -44,19 +41,13 @@ pub struct LandRequest {
     /// Upload receipts of the objects the snapshot or the edits name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub receipts: BTreeMap<ObjectId, String>,
-    /// Staged packs (`POST …/objects`, [`super::wire::Uploaded::packs`])
-    /// carrying the objects an uploaded `snapshot` introduces (revision 9,
-    /// BUG-1150). Mutually exclusive with `receipts`; only with `snapshot`.
+    /// Staged packs (`POST …/objects`, [`super::wire::Uploaded::packs`]) carrying the objects an uploaded `snapshot` introduces (revision 9, BUG-1150). Mutually exclusive with `receipts`; only with `snapshot`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packs: Vec<String>,
-    /// Return only once the outcome is known (up to about 30 s), not at
-    /// `queued`.
+    /// Return only once the outcome is known (up to about 30 s), not at `queued`.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub wait: bool,
-    /// With an uploaded `snapshot` (revision 8, `docs/HUB.md` §13.41): once
-    /// the stack landed in this request, delete this branch (the one the
-    /// snapshot was pushed to) if its work is all on `onto` then. Never the
-    /// default branch, a protected one or an embargo's line.
+    /// With an uploaded `snapshot` (revision 8, `docs/HUB.md` §13.41): once the stack landed in this request, delete this branch (the one the snapshot was pushed to) if its work is all on `onto` then. Never the default branch, a protected one or an embargo's line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_branch: Option<String>,
 }
@@ -73,9 +64,7 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-/// One conflicting path in a conflict report (`docs/HUB.md` §13.30): the
-/// path, and the object id on each side (`base`, `main`, `yours`) when
-/// present.
+/// One conflicting path in a conflict report (`docs/HUB.md` §13.30): the path, and the object id on each side (`base`, `main`, `yours`) when present.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictPath {
     pub path: String,
@@ -94,8 +83,7 @@ pub enum LandState {
     Landed,
     /// A path the change edits changed on the branch since its base.
     Conflict,
-    /// Refused by a check made when it was to land (access changed since it
-    /// was submitted, a change below it did not land).
+    /// Refused by a check made when it was to land (access changed since it was submitted, a change below it did not land).
     Rejected,
 }
 
@@ -106,14 +94,12 @@ pub struct LandResult {
     /// The change made of the request's edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_id: Option<ChangeId>,
-    /// `landed`: where each change of the stack landed, oldest first, as
-    /// the caller sees it (the last is the branch's tip after it).
+    /// `landed`: where each change of the stack landed, oldest first, as the caller sees it (the last is the branch's tip after it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landed: Vec<ObjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// `conflict`: the change's own paths that changed on the branch since
-    /// its base.
+    /// `conflict`: the change's own paths that changed on the branch since its base.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// `conflict`: the branch's tip as the caller sees it.
@@ -122,19 +108,16 @@ pub struct LandResult {
     /// `conflict`: the change's base as the caller sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<ObjectId>,
-    /// `conflict`: per-path object ids (`base`, `main`, `yours`) for each
-    /// conflicting path the caller may read.
+    /// `conflict`: per-path object ids (`base`, `main`, `yours`) for each conflicting path the caller may read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<ConflictPath>,
-    /// `conflict`: the changes that landed on the branch since `base` that
-    /// the caller sees (oldest first).
+    /// `conflict`: the changes that landed on the branch since `base` that the caller sees (oldest first).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landed_since: Vec<ObjectId>,
     /// How many times a merge worker cleanly merged and re-queued this ticket.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub merges: u32,
-    /// What an admin's change of access lines made visible to whom; why
-    /// `delete_branch` was not deleted.
+    /// What an admin's change of access lines made visible to whom; why `delete_branch` was not deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// `landed`: the request's `delete_branch`, deleted.

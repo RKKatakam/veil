@@ -330,47 +330,19 @@ step unit cargo test -p veil-server
 step clippy cargo clippy -q -p veil-server --all-targets --features containers -- -D warnings
 
 echo "== container suite"
-# The hostile-size reproductions (S12's adversarial pass: millions of
-# rows; S28's API commits of gigabytes, which measure the process's memory)
-# run in steps of their own, one test at a time, so that their load never
-# starves the suite's contention-sensitive tests (sign-up under
-# SERIALIZABLE) and nothing else counts in their memory.
-HOSTILE=(derived::s12_adversarial packs::hostile_)
-SKIP_HOSTILE=(--skip derived::s12_adversarial --skip packs::hostile_)
-step postgres env VEIL_TEST_DATABASE_URL="$PG_URL" VEIL_TEST_S3_BUCKET=veil-pg-$RUN "$BIN" "${SKIP_HOSTILE[@]}"
-# YugabyteDB is shared by every run on the machine: 8 tests at a time, so
-# several runs at once do not drown it in servers and pools (each test
-# starts its own); results stay trustworthy under load.
+step postgres env VEIL_TEST_DATABASE_URL="$PG_URL" VEIL_TEST_S3_BUCKET=veil-pg-$RUN "$BIN"
 [ "$WITH_YB" = 1 ] || echo "   skip  yugabyte (VEIL_VERIFY_YB=0)"
-[ "$WITH_YB" = 1 ] && STEP_LIMIT=1800 step yugabyte env VEIL_TEST_DATABASE_URL="$YB_URL" VEIL_TEST_S3_BUCKET=veil-yb-$RUN "$BIN" "${SKIP_HOSTILE[@]}" --test-threads=8
-# One at a time: on a database other runs share, three at once could keep
-# a statement past its timeout.
-# The hostile-size sets take about half an hour and touch only S12/S13's
-# derived data, so they run when this branch changes `derive/` or `query/`
-# (compared with `integration`), or when VEIL_VERIFY_HOSTILE=1 (always for
-# merges into `integration`). On the shared YugabyteDB they also run one at a
-# time machine-wide: two runs' hostile steps at once time out statements.
-hostile=${VEIL_VERIFY_HOSTILE:-auto}
-if [ "$hostile" = auto ]; then
-  base=$(git merge-base HEAD integration 2>/dev/null)
-  if [ -n "$base" ] && git diff --name-only "$base" HEAD -- crates/veil-server/src/derive crates/veil-server/src/query crates/veil-server/src/store.rs crates/veil-server/src/sync.rs crates/veil-server/tests/server_hub/derived.rs crates/veil-server/tests/server_hub/packs.rs | grep -q .; then hostile=1; else hostile=0; fi
-fi
-if [ "$hostile" = 1 ]; then
-  STEP_LIMIT=2400 step hostile-postgres env VEIL_TEST_DATABASE_URL="$PG_URL" VEIL_TEST_S3_BUCKET=veil-hpg-$RUN "$BIN" "${HOSTILE[@]}" --test-threads=1
-  [ "$WITH_YB" = 1 ] && STEP_LIMIT=9000 step hostile-yugabyte flock -w 7200 "${XDG_RUNTIME_DIR:-/tmp}/veil-yb-hostile.lock" env VEIL_TEST_DATABASE_URL="$YB_URL" VEIL_TEST_S3_BUCKET=veil-hyb-$RUN "$BIN" "${HOSTILE[@]}" --test-threads=1
-else
-  echo "   skip  hostile sets (no derive/ or query/ changes; VEIL_VERIFY_HOSTILE=1 runs them)"
-fi
+[ "$WITH_YB" = 1 ] && STEP_LIMIT=1800 step yugabyte env VEIL_TEST_DATABASE_URL="$YB_URL" VEIL_TEST_S3_BUCKET=veil-yb-$RUN "$BIN" --test-threads=8
 
-echo "== concurrency under load (several copies at once)"
+echo "== multitenant & limits load (several copies at once)"
 load() { # url, bucket, copies (each copy bounded like a step)
   local pids=() rc=0
   for i in $(seq "$3"); do
-    timeout --kill-after=30 "$STEP_LIMIT" env VEIL_TEST_DATABASE_URL="$1" VEIL_TEST_S3_BUCKET="$2" "$BIN" concurrency > "$LOGS/load-$2-$i.log" 2>&1 &
+    timeout --kill-after=30 "$STEP_LIMIT" env VEIL_TEST_DATABASE_URL="$1" VEIL_TEST_S3_BUCKET="$2" "$BIN" tenants:: > "$LOGS/load-$2-$i.log" 2>&1 &
     pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || rc=1; done
-  grep -h 'pushes landed' "$LOGS"/load-"$2"-*.log | head -3
+  grep -h '^test result:' "$LOGS"/load-"$2"-*.log | head -3
   return $rc
 }
 load_step() { # name, url, bucket, copies: the copies are bounded, not the function

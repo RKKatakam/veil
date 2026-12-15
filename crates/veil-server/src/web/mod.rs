@@ -1,9 +1,4 @@
 //! S25: The Veil web client, first version, with no secrets (`docs/HUB.md` §13.39).
-//!
-//! Serves a lightweight server-rendered + progressive-enhancement browser UI at
-//! `/` over the existing S13–S15 query, S21 PR, and S1 group handlers under the
-//! caller's session. Secret files show as sealed (`open with vl`) and their
-//! bytes never reach the browser by any route.
 
 pub mod assets;
 pub mod devices;
@@ -26,7 +21,7 @@ use veil_core::hub::wire::GroupChange;
 
 pub use assets::static_route;
 pub use session::{
-    adopt_session_route, check_same_origin, current_csrf, current_is_web, current_may_be_web, layer, login_page_route, logout_route,
+    adopt_session_route, check_same_origin, current_csrf, current_is_web, current_may_be_web, current_session_hash, layer, login_page_route, logout_route,
     record_session, require_csrf, WebCtx,
 };
 
@@ -85,9 +80,7 @@ fn format_breadcrumbs(project: &str, path: &str, rev: Option<&str>, leaf_is_file
     out
 }
 
-/// Guarded `/v1/projects/{p}/q/file`: refuses sealed or non-plain-blob objects
-/// to every web/browser caller (`403 sealed_file`), while leaving `vl` CLI
-/// device calls unchanged.
+/// Guarded `/v1/projects/{p}/q/file`: refuses sealed or non-plain-blob objects to every web/browser caller (`403 sealed_file`), while leaving `vl` CLI device calls unchanged.
 pub async fn guarded_file_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -114,8 +107,7 @@ pub async fn guarded_file_route(
     query::file_route(State(hub), caller, Path(p), Query(q)).await
 }
 
-/// `GET /`: home page. Never enumerates projects across the database (matching
-/// the API, which has no global project list).
+/// `GET /`: home page. Never enumerates projects across the database (matching the API, which has no global project list).
 pub async fn home_route(caller: Caller) -> Result<Response> {
     let csrf = current_csrf();
     let mut body = String::new();
@@ -173,8 +165,7 @@ pub struct RevQuery {
     pub path: Option<String>,
 }
 
-/// `GET /p/{p}`: Project overview (branches, root tree or narrowed paths,
-/// recent commits, open PRs).
+/// `GET /p/{p}`: Project overview (branches, root tree or narrowed paths, recent commits, open PRs).
 pub async fn project_overview_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -193,7 +184,6 @@ pub async fn project_overview_route(
 
     let mut body = String::new();
 
-    // Branches card
     body.push_str("<div class=\"card\"><div class=\"card-header\"><span>Branches</span>");
     let _ = write!(body, "<span class=\"muted\">default: <code>{}</code></span></div><div class=\"card-body\">", esc(&ask.project.default_branch));
     if branches.is_empty() {
@@ -233,7 +223,6 @@ pub async fn project_overview_route(
     }
     body.push_str("</div></div>");
 
-    // Tree or narrowed paths card
     if let Some(only) = &ask.viewer.only {
         body.push_str("<div class=\"card\"><div class=\"card-header\">Narrowed session paths</div><div class=\"card-body\"><ul>");
         for prefix in only.iter() {
@@ -267,7 +256,6 @@ pub async fn project_overview_route(
         }
     }
 
-    // Recent commits
     if !branches.is_empty() {
         let log_path = ask.viewer.only.as_ref().and_then(|o| (o.len() == 1).then(|| o[0].clone()));
         if let Ok(lg) = query::log(
@@ -290,7 +278,6 @@ pub async fn project_overview_route(
         }
     }
 
-    // Open PRs summary
     if let Ok(prs_val) = prs::list(
         &hub,
         &ask,
@@ -466,9 +453,7 @@ async fn tree_common(hub: HubState, caller: Caller, p: String, raw_path: String,
     ))
 }
 
-/// `GET /p/{p}/file/{*path}`: View a file. Sealed files (by visibility label OR
-/// object authority `encoding != "content"`) never expose bytes; plain files
-/// are HTML-escaped and paged at 200 lines / 60 KiB per page.
+/// `GET /p/{p}/file/{*path}`: View a file. Sealed files (by visibility label OR object authority `encoding != "content"`) never expose bytes; plain files are HTML-escaped and paged at 200 lines / 60 KiB per page.
 pub async fn file_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -513,7 +498,6 @@ pub async fn file_route(
     body.push_str("</span></div><div class=\"card-body\">");
 
     if is_sealed {
-        // Drop raw object bytes immediately; never inspect or render them on the server.
         drop(bytes);
         let web_secrets_on = secrets::is_project_web_secrets_enabled(&hub.db, ask.project.id).await?;
         if !web_secrets_on {
@@ -1021,7 +1005,6 @@ pub async fn search_route(
     Query(q): Query<WebSearchQuery>,
 ) -> Result<Response> {
     let ask = Ask::open(&hub, &p, &caller).await?;
-    // Enforce narrowing on `path` upfront even if `q` is empty.
     let clean_filter = ask.log_path(q.path.as_deref())?;
     let csrf = current_csrf();
     let pname = &ask.project.name;
@@ -1209,7 +1192,6 @@ pub async fn prs_list_route(
         let _ = writeln!(body, "<div class=\"pager\"><a class=\"btn\" href=\"/p/{up}/prs?{qs}\">Older PRs →</a></div>");
     }
 
-    // Create PR form for non-runner participants
     let is_runner = caller.person.as_ref().and_then(|u| u.agent.as_ref()).is_some_and(|a| a.runner);
     if caller.person.is_some() && !is_runner && ask.project.participant(&ask.viewer) {
         if let Some(tok) = &csrf {
@@ -1324,15 +1306,14 @@ pub async fn pr_show_route(
         let _ = writeln!(body, "<pre>{}</pre>", esc(pr_body));
     }
 
-    // Reviews list
-    if let Some(verdicts) = pr["review"]["verdicts"].as_array() {
-        if !verdicts.is_empty() {
+    if let Some(reviews) = pr["review"]["reviews"].as_array() {
+        if !reviews.is_empty() {
             body.push_str("<p><strong>Reviews:</strong> ");
-            for (i, v) in verdicts.iter().enumerate() {
+            for (i, v) in reviews.iter().enumerate() {
                 if i > 0 {
                     body.push_str(", ");
                 }
-                let who = v["person"].as_str().unwrap_or("");
+                let who = v["by"].as_str().unwrap_or("");
                 let verd = v["verdict"].as_str().unwrap_or("");
                 let _ = write!(body, "{} (<code>{}</code>)", esc(who), esc(verd));
             }
@@ -1340,7 +1321,6 @@ pub async fn pr_show_route(
         }
     }
 
-    // State-changing buttons for signed-in non-runner participants
     let is_runner = caller.person.as_ref().and_then(|u| u.agent.as_ref()).is_some_and(|a| a.runner);
     if pr_state == "open" && caller.person.is_some() && !is_runner && ask.project.participant(&ask.viewer) {
         if let Some(tok) = &csrf {
@@ -1364,10 +1344,8 @@ pub async fn pr_show_route(
     }
     body.push_str("</div></div>");
 
-    // Diff files
     body.push_str(&render_diff_files(&diff, pname, None, WEB_DIFF_MAX_LINES));
 
-    // Comment threads
     body.push_str("<div class=\"card\"><div class=\"card-header\">Discussion threads</div><div class=\"card-body\">");
     if let Some(tarr) = threads["threads"].as_array() {
         if tarr.is_empty() {
@@ -1587,8 +1565,7 @@ pub async fn pr_review_route(
     Ok(redirect_see_other(&format!("/p/{}/prs/{}", url_part(&ask.project.name), url_part(&id))))
 }
 
-/// `GET /p/{p}/admin`: Groups & access administration (`person_only`).
-/// Shows only the groups the signed-in person is allowed to see (`api::list_groups`).
+/// `GET /p/{p}/admin`: Groups & access administration (`person_only`). Shows only the groups the signed-in person is allowed to see (`api::list_groups`).
 pub async fn admin_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Response> {
     caller.person_only()?;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;

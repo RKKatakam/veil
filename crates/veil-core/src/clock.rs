@@ -1,18 +1,4 @@
 //! The engine's wall clock, which an embedder can replace.
-//!
-//! Every timestamp the engine records (snapshots, operations, key-ring
-//! changes, embargo releases, vault backups, lock leases) comes from
-//! [`now_millis`]. By default that is the system clock. A program can
-//! install its own with [`set_clock`]: a browser embedding passes
-//! `Date.now()`, a test a fixed or simulated time, and later a trusted
-//! time source (see docs/HUB.md §8.2).
-//!
-//! On `wasm32-unknown-unknown` there is no system clock
-//! (`SystemTime::now()` panics there), so until a clock is installed the
-//! time stands still at 0 (the Unix epoch). That is fail-safe rather than
-//! convenient: nothing that waits for time to pass (embargo deadlines, gc
-//! grace periods, lock leases, vault backup expiry) ever happens early.
-//! Embedders should install a clock before they record anything.
 
 use std::{
     sync::{Arc, RwLock},
@@ -21,7 +7,6 @@ use std::{
 
 /// A source of wall-clock time.
 pub trait Clock: Send + Sync {
-    /// Milliseconds since the Unix epoch.
     fn now_millis(&self) -> i64;
 }
 
@@ -41,8 +26,6 @@ impl Clock for SystemClock {
     }
 }
 
-/// Milliseconds since the Unix epoch by the system clock, or `None` where
-/// there is none.
 fn system_millis() -> Option<i64> {
     if cfg!(all(target_family = "wasm", target_os = "unknown")) {
         return None;
@@ -57,8 +40,7 @@ fn system_millis() -> Option<i64> {
 
 static INSTALLED: RwLock<Option<Arc<dyn Clock>>> = RwLock::new(None);
 
-/// Install `clock` as the engine's clock for the whole process (replacing
-/// any earlier one).
+/// Install `clock` as the engine's clock for the whole process (replacing any earlier one).
 pub fn set_clock(clock: Arc<dyn Clock>) {
     *INSTALLED.write().unwrap_or_else(|e| e.into_inner()) = Some(clock);
 }
@@ -73,9 +55,7 @@ pub fn clock_installed() -> bool {
     INSTALLED.read().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// Current wall-clock time in milliseconds since the Unix epoch, by the
-/// installed clock, else the system clock, else 0 (see the module
-/// documentation).
+/// Current wall-clock time in milliseconds since the Unix epoch, by the installed clock, else the system clock, else 0 (see the module documentation).
 pub fn now_millis() -> i64 {
     if let Some(c) = INSTALLED.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return c.now_millis();
@@ -83,10 +63,7 @@ pub fn now_millis() -> i64 {
     system_millis().unwrap_or(0)
 }
 
-/// Monotonic time since an arbitrary origin, for timeouts and caches on
-/// this machine: `std::time::Instant` with the `os` feature. Without it
-/// (`Instant::now()` panics on `wasm32-unknown-unknown`), the wall clock
-/// is used instead, made non-decreasing.
+/// Monotonic time since an arbitrary origin, for timeouts and caches on this machine: `std::time::Instant` with the `os` feature. Without it (`Instant::now()` panics on `wasm32-unknown-unknown`), the wall clock is used instead, made non-decreasing.
 pub fn monotonic() -> Duration {
     #[cfg(feature = "os")]
     {

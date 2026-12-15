@@ -1,9 +1,4 @@
-//! What a query asks for (milestone S15): the words of a ranked search, a
-//! grep's regular expression, and the trigrams that narrow either to
-//! candidate documents. Narrowing is only ever sound: every document that
-//! matches holds every trigram asked for (trigrams are ASCII case folded,
-//! and taken only from text every match must contain), and every
-//! candidate is confirmed against its content.
+//! What a query asks for (milestone S15): the words of a ranked search, a grep's regular expression, and the trigrams that narrow either to candidate documents. Narrowing is only ever sound: every document that matches holds every trigram asked for (trigrams are ASCII case folded, and taken only from text every match must contain), and every candidate is confirmed against its content.
 
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, Hir, HirKind};
@@ -15,8 +10,6 @@ use crate::error::{Error, Result};
 pub const MAX_QUERY_BYTES: usize = 256;
 pub const MAX_TERMS: usize = 8;
 pub const MAX_PATTERN_BYTES: usize = 4096;
-/// The compiled regular expression's size limits (the `regex` crate runs
-/// in linear time; these bound its memory).
 const REGEX_SIZE: usize = 1 << 20;
 const REGEX_DFA_SIZE: usize = 4 << 20;
 
@@ -56,8 +49,7 @@ impl Terms {
         Ok(Terms { words, grams, finders })
     }
 
-    /// How often word `t` occurs in `lower` (lower-case text), not
-    /// overlapping.
+    /// How often word `t` occurs in `lower` (lower-case text), not overlapping.
     pub fn count(&self, t: usize, lower: &[u8]) -> u64 {
         self.finders[t].find_iter(lower).count() as u64
     }
@@ -76,15 +68,10 @@ impl Terms {
     }
 }
 
-/// Most bytes of compiled pattern times bytes of a line one search may
-/// cover (BUG-1230): the linear-time engine's worst case is linear in
-/// both (a pattern the lazy DFA gives up on runs on the PikeVM), and one
-/// call cannot be stopped, so a line longer than this allows for the
-/// pattern is not searched (and is counted in the answer).
+/// Most bytes of compiled pattern times bytes of a line one search may cover (BUG-1230): the linear-time engine's worst case is linear in both (a pattern the lazy DFA gives up on runs on the PikeVM), and one call cannot be stopped, so a line longer than this allows for the pattern is not searched (and is counted in the answer).
 pub const SCAN_COST: u64 = 1 << 31;
 
-/// A grep: a regular expression, the trigrams every match contains, and
-/// the longest line it searches.
+/// A grep: a regular expression, the trigrams every match contains, and the longest line it searches.
 pub struct Pattern {
     pub regex: Regex,
     pub grams: Vec<u32>,
@@ -93,10 +80,7 @@ pub struct Pattern {
     pub max_line: usize,
 }
 
-/// The smallest power of two (from 1 KiB) the compiled pattern fits in,
-/// found by binary search (at most 4 compilations instead of 10).
 fn compiled_size(pattern: &str, ignore_case: bool) -> u64 {
-    // Shifts 10..=20 -> 1 KiB ..= 1 MiB.
     let mut lo = 10u32;
     let mut hi = 20u32;
     while lo < hi {
@@ -111,9 +95,12 @@ fn compiled_size(pattern: &str, ignore_case: bool) -> u64 {
     (1u64 << lo).min(REGEX_SIZE as u64)
 }
 
+const PATTERN_CACHE_BYTES: usize = 64 << 20;
+const PATTERN_CACHE_MAX_COST: u64 = 64 << 10;
+
 fn pattern_cache() -> &'static veil_core::cache::LruCache<std::sync::Arc<Pattern>> {
     static CACHE: std::sync::OnceLock<veil_core::cache::LruCache<std::sync::Arc<Pattern>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| veil_core::cache::LruCache::new(512))
+    CACHE.get_or_init(|| veil_core::cache::LruCache::new(PATTERN_CACHE_BYTES))
 }
 
 impl Pattern {
@@ -130,7 +117,10 @@ impl Pattern {
             return Ok(p);
         }
         let p = std::sync::Arc::new(Self::parse(pattern, ignore_case)?);
-        pattern_cache().insert(key, p.clone(), 1);
+        if p.cost <= PATTERN_CACHE_MAX_COST {
+            let weight = (p.cost as usize).saturating_add(REGEX_DFA_SIZE);
+            pattern_cache().insert(key, p.clone(), weight);
+        }
         Ok(p)
     }
 
@@ -178,9 +168,6 @@ fn flush(cur: &mut Vec<u8>, runs: &mut Vec<Vec<u8>>) {
     cur.clear();
 }
 
-/// A class every member of which folds to the same ASCII byte (`[Kk]`, a
-/// letter under `(?i)`): that byte. A class with any non-ASCII member is
-/// none (`(?i)k` holds the Kelvin sign).
 fn one_byte(c: &Class) -> Option<u8> {
     let mut out: Option<u8> = None;
     let mut each = |b: u32| -> bool {
@@ -217,10 +204,6 @@ fn one_byte(c: &Class) -> Option<u8> {
     out
 }
 
-/// Collect the runs of bytes (ASCII case folded) that every match of `h`
-/// contains: literals next to each other in a concatenation, across
-/// zero-width assertions; repetitions of at least one and groups add their
-/// own; alternations add nothing.
 fn required(h: &Hir, runs: &mut Vec<Vec<u8>>, cur: &mut Vec<u8>) {
     match h.kind() {
         HirKind::Empty | HirKind::Look(_) => {}
@@ -298,15 +281,12 @@ mod tests {
         assert_eq!(p.grams, g("handler"));
         let p = Pattern::parse("handler", true).unwrap();
         assert_eq!(p.grams, g("handler"));
-        // Alternations and optional parts narrow nothing.
         assert!(Pattern::parse("foo|bar", false).unwrap().grams.is_empty());
         assert!(Pattern::parse("(abcd)?", false).unwrap().grams.is_empty());
         assert_eq!(Pattern::parse("x(abcd)+y", false).unwrap().grams, g("abcd"));
         assert_eq!(Pattern::parse("^abc$", false).unwrap().grams, g("abc"));
-        // Under (?i), letters with non-ASCII case variants break a run.
         let p = Pattern::parse("(?i)sk", false).unwrap();
         assert!(p.grams.is_empty());
-        // Every match holds every trigram (folded).
         for (pat, text) in [("Hello\\s+World", "say HELLO   world"), ("(?i)k[0-9]x", "K7X"), ("abc.def", "ABC-DEF")] {
             let p = Pattern::parse(pat, true).unwrap();
             assert!(p.regex.is_match(text.as_bytes()));
@@ -329,7 +309,6 @@ mod tests {
         assert!(Pattern::parse("", false).is_err());
         assert!(Pattern::parse(&"a".repeat(MAX_PATTERN_BYTES + 1), false).is_err());
         assert!(Pattern::parse("(", false).is_err());
-        // A pattern whose compiled form is too large.
         assert!(Pattern::parse("(\\w{100}){100}", false).is_err());
         assert!(Terms::parse("").is_err());
         assert!(Terms::parse(&"x ".repeat(9)).is_err());

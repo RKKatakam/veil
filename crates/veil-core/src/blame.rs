@@ -1,44 +1,4 @@
-//! `vl blame`: line attribution through history, reading every version as
-//! this reader may see it ([`readable_version`]).
-//!
-//! # Reading as a reader
-//!
-//! Every history read tool (blame, `vl grep`, the `-S`/`-G` log filters,
-//! inexact rename detection) reads file content through one function,
-//! [`readable_version`]. It never hands a sealed object to the decrypter
-//! unless the envelope's label (bound to the ciphertext) names a key this
-//! reader holds, and it never returns ciphertext:
-//!
-//! * [`Readable::Plain`]: public content, or a sealed secret file this
-//!   reader opens (with [`Reader::Public`], plaintext only: what a public
-//!   mirror holds);
-//! * [`Readable::Redacted`]: nothing, and why.
-//!
-//! # The walk
-//!
-//! Lines of the file at the starting snapshot are open until attributed.
-//! Snapshots are visited in topological order, children before parents
-//! ([`crate::repo::Held::topo_children_first`]), each once, with every line its children
-//! passed it (threat review 5: no snapshot is visited twice, whatever the
-//! timestamps say). A snapshot's version is compared
-//! with each parent's in order; a line the parent holds moves to the first
-//! parent that holds it, the rest are attributed to the snapshot. A parent
-//! whose readable version is identical (same object, or same bytes) takes
-//! every open line without a diff. A parent whose version is
-//! redacted stops the lines it might hold: they are reported unattributed
-//! ("history sealed for …"), never guessed.
-//!
-//! # Limits
-//!
-//! Each diff is bounded as in [`crate::textmerge`] (BUG-484): past its work
-//! limit the differing middle is attributed whole to the snapshot, and the
-//! result says [`Blame::coarse`]. The walk stops after
-//! [`BlameOptions::max_changes`] visits or when its work passes
-//! [`BlameOptions::work_budget`]; lines still open are reported
-//! unattributed. Work is what each step really cost: the lines read and
-//! compared, plus each diff's search (`D²` for `D` differing lines, the
-//! whole [`textmerge::work_limit`] for a diff past it). A single diff is
-//! bounded, so the budget is overshot by at most one.
+//! `vl blame`: line attribution through history, reading every version as this reader may see it ([`readable_version`]).
 
 use std::{
     cmp::Ordering,
@@ -60,25 +20,20 @@ use crate::{
     vpath::VPath,
 };
 
-// ---- reading as a reader ---------------------------------------------------------
-
 /// Whose eyes a history tool reads with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Reader {
     /// This repository's keychain: whatever its keys open.
     #[default]
     Me,
-    /// A public mirror: plaintext objects, and no history an unreleased
-    /// embargo withholds (the `--public` view).
+    /// A public mirror: plaintext objects, and no history an unreleased embargo withholds (the `--public` view).
     Public,
 }
 
 /// A file entry as one reader may read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Readable {
-    /// The entry's own content. `id` is the object read (for a conflict,
-    /// the blob id of its materialisation); `visibility` is what that
-    /// object proves (labels are claims, BUG-482): `Public` for plaintext.
+    /// The entry's own content. `id` is the object read (for a conflict, the blob id of its materialisation); `visibility` is what that object proves (labels are claims, BUG-482): `Public` for plaintext.
     Plain { id: ObjectId, data: Vec<u8>, visibility: Visibility },
     /// Nothing this reader may see.
     Redacted(Hidden),
@@ -106,13 +61,11 @@ impl Readable {
     }
 }
 
-/// Why a version is not readable, and for whom it is (labels are public
-/// metadata; never the content).
+/// Why a version is not readable, and for whom it is (labels are public metadata; never the content).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hidden {
     pub reason: HiddenReason,
-    /// Who can read it: what the object proves when it is present, the
-    /// entry's label otherwise.
+    /// Who can read it: what the object proves when it is present, the entry's label otherwise.
     pub visibility: Visibility,
 }
 
@@ -127,8 +80,7 @@ pub enum HiddenReason {
     PublicView,
     /// A public object absent from the store (damage, not a redaction).
     Missing,
-    /// Not a file (a directory, or an entry kind this build reads no
-    /// content of).
+    /// Not a file (a directory, or an entry kind this build reads no content of).
     NotAFile,
 }
 
@@ -149,11 +101,9 @@ impl HiddenReason {
 pub struct ReadStats {
     /// Sealed objects opened (the label named a key this reader holds).
     pub sealed_opened: u64,
-    /// Sealed objects left closed after the label check (no key, or the
-    /// public view).
+    /// Sealed objects left closed after the label check (no key, or the public view).
     pub sealed_skipped: u64,
-    /// Opens the keychain refused although the label check passed (a
-    /// damaged envelope). Never expected.
+    /// Opens the keychain refused although the label check passed (a damaged envelope). Never expected.
     pub open_failed: u64,
 }
 
@@ -165,8 +115,7 @@ impl ReadStats {
     }
 }
 
-/// A description as a public mirror reads it (descriptions are plain
-/// text). For `--public` views.
+/// A description as a public mirror reads it (descriptions are plain text). For `--public` views.
 pub fn public_description(_store: &ObjectStore, t: &Text) -> Option<String> {
     Some(t.as_str().to_string())
 }
@@ -186,8 +135,6 @@ pub fn readable_version_counted(store: &ObjectStore, e: &TreeEntry, reader: Read
             Ok(Readable::Redacted(hidden(store, e, reader)))
         }
         EntryKind::Conflict => {
-            // The file with markers this reader is shown: versions it cannot
-            // read are left out by the materialisation itself.
             let audience = match reader {
                 Reader::Me => Audience::Reader,
                 Reader::Public => Audience::Public,
@@ -202,9 +149,6 @@ pub fn readable_version_counted(store: &ObjectStore, e: &TreeEntry, reader: Read
     }
 }
 
-/// The plaintext of object `id` and what it proves about its audience, if
-/// `reader` may open it; `None` otherwise. A sealed object is opened only
-/// after its label names a key this reader holds.
 fn open_readable(store: &ObjectStore, id: &ObjectId, reader: Reader, stats: &mut ReadStats) -> Result<Option<(Vec<u8>, Visibility)>> {
     let raw = match store.get_raw(id) {
         Ok(r) => r,
@@ -218,11 +162,9 @@ fn open_readable(store: &ObjectStore, id: &ObjectId, reader: Reader, stats: &mut
         };
     }
     let Some(label) = Object::sealed_scope(&raw) else {
-        // Neither a blob nor a sealed object: not file content.
         return Ok(None);
     };
     drop(raw);
-    // A public reader never opens a sealed (secret) file.
     let allowed = reader == Reader::Me && store.keys.has(&label);
     if !allowed {
         stats.sealed_skipped += 1;
@@ -255,44 +197,21 @@ fn hidden(store: &ObjectStore, e: &TreeEntry, reader: Reader) -> Hidden {
     Hidden { reason, visibility }
 }
 
-// ---- line mapping ------------------------------------------------------------------
-
-/// Byte ranges of the lines of `data`, as diffy splits them (each with its
-/// `\n`; a last line without one is a line too).
+/// Byte ranges of the lines of `data`, as diffy splits them (each with its `\n`; a last line without one is a line too).
 pub fn line_ranges(data: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::with_capacity(data.len() / 32 + 1);
     let mut start = 0;
-    let mut i = 0;
-    let len = data.len();
-    while i + 8 <= len {
-        let chunk = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
-        let x = chunk ^ 0x0a0a_0a0a_0a0a_0a0au64;
-        let mut mask = x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64;
-        while mask != 0 {
-            let byte_pos = i + (mask.trailing_zeros() as usize >> 3);
-            out.push((start, byte_pos + 1));
-            start = byte_pos + 1;
-            mask &= mask - 1;
-        }
-        i += 8;
+    for pos in memchr::memchr_iter(b'\n', data) {
+        out.push((start, pos + 1));
+        start = pos + 1;
     }
-    while i < len {
-        if data[i] == b'\n' {
-            out.push((start, i + 1));
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < len {
-        out.push((start, len));
+    if start < data.len() {
+        out.push((start, data.len()));
     }
     out
 }
 
-/// Checks that `data` contains no NUL byte (`0x00`) and is valid UTF-8, and
-/// returns its [`line_ranges`], in a single 64-bit word pass when `data` is
-/// pure non-NUL ASCII (falling back to `std::str::from_utf8` only when a high
-/// bit is present).
+/// Checks that `data` contains no NUL byte (`0x00`) and is valid UTF-8, and returns its [`line_ranges`], in a single 64-bit word pass when `data` is pure non-NUL ASCII (falling back to `std::str::from_utf8` only when a high bit is present).
 pub fn plain_text_line_ranges(data: &[u8]) -> Option<Vec<(usize, usize)>> {
     let mut out = Vec::with_capacity(data.len() / 32 + 1);
     let mut start = 0;
@@ -309,7 +228,8 @@ pub fn plain_text_line_ranges(data: &[u8]) -> Option<Vec<(usize, usize)>> {
             non_ascii = true;
         }
         let x = chunk ^ 0x0a0a_0a0a_0a0a_0a0au64;
-        let mut mask = x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64;
+        let y = (x & 0x7f7f_7f7f_7f7f_7f7fu64).wrapping_add(0x7f7f_7f7f_7f7f_7f7fu64);
+        let mut mask = !(y | x | 0x7f7f_7f7f_7f7f_7f7fu64);
         while mask != 0 {
             let byte_pos = i + (mask.trailing_zeros() as usize >> 3);
             out.push((start, byte_pos + 1));
@@ -341,8 +261,6 @@ pub fn plain_text_line_ranges(data: &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(out)
 }
 
-/// Binary search `lines` for the first index `i` where `lines[i].1 > target_end`
-/// (equivalent to `lines.partition_point(|&(_, b)| b <= target_end)` without closure call overhead).
 #[inline(always)]
 fn bsearch_end_le(lines: &[(usize, usize)], target_end: usize) -> usize {
     let mut lo = 0usize;
@@ -358,8 +276,6 @@ fn bsearch_end_le(lines: &[(usize, usize)], target_end: usize) -> usize {
     lo
 }
 
-/// Binary search `lines` for the first index `i` where `lines[i].0 >= target_start`
-/// (equivalent to `lines.partition_point(|&(a, _)| a < target_start)` without closure call overhead).
 #[inline(always)]
 fn bsearch_start_lt(lines: &[(usize, usize)], target_start: usize) -> usize {
     let mut lo = 0usize;
@@ -375,10 +291,7 @@ fn bsearch_start_lt(lines: &[(usize, usize)], target_start: usize) -> usize {
     lo
 }
 
-/// Like [`plain_text_line_ranges`], but when `data` shares long unchanged spans
-/// with an already-validated plain-text `parent`, reuses `parent_lines` for
-/// the unchanged spans via `extend_from_slice` and scans only the differing
-/// lines for NUL, UTF-8, and line boundaries.
+/// Like [`plain_text_line_ranges`], but when `data` shares long unchanged spans with an already-validated plain-text `parent`, reuses `parent_lines` for the unchanged spans via `extend_from_slice` and scans only the differing lines for NUL, UTF-8, and line boundaries.
 pub fn plain_text_line_ranges_from_parent(
     data: &[u8],
     parent: &[u8],
@@ -400,10 +313,6 @@ pub fn plain_text_line_ranges_from_parent(
     let parent_suf_start = parent.len() - eq_suf;
     let mut s_idx = p_lines + bsearch_start_lt(&parent_lines[p_lines..], parent_suf_start);
     while s_idx < parent_lines.len() {
-        // Where that line of the shared end starts in `data`: a line of
-        // `data` only at its start or after a newline (BUG-1896: taken for
-        // one at the start of `parent`, whatever `data` had before it; and
-        // the byte before the start of `data` was read).
         let at = data.len() - (parent.len() - parent_lines[s_idx].0);
         if at == 0 || data[at - 1] == b'\n' {
             break;
@@ -418,7 +327,6 @@ pub fn plain_text_line_ranges_from_parent(
     };
     let mid_end = data.len() - suf_len_bytes;
     let parent_mid_end = parent.len() - suf_len_bytes;
-    // Only lines in `parent_lines[..safe_end]` that end with `\n` can be copied piecewise.
     let mut safe_end = s_idx;
     if safe_end > 0 && parent[parent_lines[safe_end - 1].1 - 1] != b'\n' {
         safe_end -= 1;
@@ -482,18 +390,7 @@ pub fn plain_text_line_ranges_from_parent(
     Some(out)
 }
 
-/// Where each line of `new` comes from in `old` (`None`: not there), and
-/// whether the diff was past its work limit (then only the lines both
-/// share at the start and at the end are mapped). The server's blame
-/// (`veil-server`, `derive::blame`) maps lines with it too, so both
-/// attribute a line alike.
-///
-/// The lines both texts share at the start and at the end are mapped
-/// before the diff, which then sees only the rest (most edits change a few
-/// lines of a long file). The answer is the diff's of the whole texts: the
-/// trimmed start and end stop at a line that occurs nowhere in the rest,
-/// so the diff's compaction, which slides an edit only past lines equal to
-/// its own, could not have moved an edit into them (`trimming_keeps_the_diff`).
+/// Where each line of `new` comes from in `old` (`None`: not there), and whether the diff was past its work limit (then only the lines both share at the start and at the end are mapped). The server's blame (`veil-server`, `derive::blame`) maps lines with it too, so both attribute a line alike.
 pub fn map_lines(old: &[u8], new: &[u8], new_lines: usize) -> (Vec<Option<u32>>, bool) {
     let mut map: Vec<Option<u32>> = vec![None; new_lines];
     let a: Vec<&[u8]> = old.split_inclusive(|b| *b == b'\n').collect();
@@ -529,8 +426,6 @@ pub fn map_lines(old: &[u8], new: &[u8], new_lines: usize) -> (Vec<Option<u32>>,
     (map, false)
 }
 
-/// Length of the longest common byte prefix of `a` and `b`, using `==` on
-/// slices (`memcmp`) so even unoptimized builds scan at C speed.
 fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let min_len = a.len().min(b.len());
     let mut lo = 0usize;
@@ -554,8 +449,6 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     lo
 }
 
-/// Length of the longest common byte suffix of `a` and `b`, using `==` on
-/// slices (`memcmp`).
 fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     let min_len = a.len().min(b.len());
     let mut lo = 0usize;
@@ -579,21 +472,7 @@ fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
     lo
 }
 
-/// The lines at which `old` and `new` differ, if [`map_lines`] maps every
-/// other line of `new` to the line of `old` at its own place and these to
-/// nothing: both texts have as many lines, they differ at 1 to 8 of them,
-/// and the diff of the whole texts could not have paired or moved a line
-/// otherwise. `None` if that is not known (then [`map_lines_trimmed`]
-/// answers).
-///
-/// The diff is of the lines from the first to the last that differ: the
-/// lines before and after them are mapped in place if the one at each edge
-/// occurs nowhere between (`trimmed`). Between, the lines that differ are
-/// none of the other text's lines, so only the unchanged ones can pair, all
-/// of them in one way, and no edit has a line equal to its own to slide
-/// past (BUG-1895: lines that differ were compared only with each other
-/// and their neighbours, so a changed line equal to an unchanged one
-/// further on could pair with it in the diff, and not here).
+/// The lines at which `old` and `new` differ, if [`map_lines`] maps every other line of `new` to the line of `old` at its own place and these to nothing: both texts have as many lines, they differ at 1 to 8 of them, and the diff of the whole texts could not have paired or moved a line otherwise. `None` if that is not known (then [`map_lines_trimmed`] answers).
 pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], new_lines: &[(usize, usize)]) -> Option<Vec<usize>> {
     let n = new_lines.len();
     let m = old_lines.len();
@@ -609,8 +488,6 @@ pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8
             let eq = common_prefix_len(&old[oa..], &new[na..]);
             let target_byte = oa + eq;
             let mut jump = bsearch_end_le(&old_lines[cur..], target_byte).max(1);
-            // Lines within the shared bytes are shared, but for `old`'s last
-            // line if it has no newline: `new`'s may go on (BUG-1893).
             if jump > 1 {
                 let ((oa, ob), (na, nb)) = (old_lines[cur + jump - 1], new_lines[cur + jump - 1]);
                 if ob - oa != nb - na {
@@ -632,7 +509,6 @@ pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8
     let old_line = |i: usize| &old[old_lines[i].0..old_lines[i].1];
     let new_line = |i: usize| &new[new_lines[i].0..new_lines[i].1];
     let (first, last) = (diffs[0], diffs[diffs.len() - 1]);
-    // The lines that differ, of both texts: none of `old`'s is one of `new`'s.
     let mut apart: Vec<&[u8]> = Vec::with_capacity(2 * diffs.len() + 2);
     for &d in &diffs {
         let ol = old_line(d);
@@ -642,7 +518,6 @@ pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8
         apart.push(ol);
         apart.push(new_line(d));
     }
-    // The line before the first and the one after the last are none of them,
     for edge in [first.checked_sub(1), (last + 1 < n).then_some(last + 1)].into_iter().flatten() {
         let el = old_line(edge);
         if apart[..2 * diffs.len()].contains(&el) {
@@ -650,7 +525,6 @@ pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8
         }
         apart.push(el);
     }
-    // and no unchanged line between is any of those (few end as one does).
     let end = |l: &[u8]| l.last_chunk::<8>().map(|c| u64::from_le_bytes(*c));
     let ends: Vec<Option<u64>> = apart.iter().map(|l| end(l)).collect();
     let mut next = 1;
@@ -664,8 +538,7 @@ pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8
     Some(diffs)
 }
 
-/// [`map_lines`] returning `(prefix_len, mid_map, suffix_len, coarse)` without
-/// allocating an `n`-element vector for the unchanged prefix and suffix.
+/// [`map_lines`] returning `(prefix_len, mid_map, suffix_len, coarse)` without allocating an `n`-element vector for the unchanged prefix and suffix.
 pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], new_lines: &[(usize, usize)]) -> (usize, Vec<Option<u32>>, usize, bool) {
     let n = new_lines.len();
     let m = old_lines.len();
@@ -673,12 +546,8 @@ pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], n
         return (0, vec![None; n], 0, false);
     }
     let min_len = m.min(n);
-    // Find first differing byte between `old` and `new`, then binary search `old_lines` for the line containing it.
     let eq_prefix_bytes = common_prefix_len(old, new);
     let mut p0 = old_lines[..min_len].partition_point(|&(_, b)| b <= eq_prefix_bytes);
-    // The lines of `old` that end within the shared bytes are `new`'s too,
-    // but for `old`'s last line if it has no newline: every byte of it starts
-    // a line of `new` that may go on, with its newline or more (BUG-1893).
     if p0 > 0 && new_lines[p0 - 1].1 != old_lines[p0 - 1].1 {
         p0 -= 1;
     }
@@ -702,7 +571,6 @@ pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], n
         m - (p0 + idx)
     };
     let mut s0 = s_guess.min(min_len - p0);
-    // Verify the boundary line of `s0` in case `eq_suffix_bytes` started mid-line.
     while s0 > 0 {
         let (oa, _) = old_lines[m - s0];
         let (na, _) = new_lines[n - s0];
@@ -778,8 +646,7 @@ pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], n
     (p, mid, s, false)
 }
 
-/// [`map_lines`] when both texts' line ranges (`old_lines`, `new_lines`) are
-/// already known.
+/// [`map_lines`] when both texts' line ranges (`old_lines`, `new_lines`) are already known.
 pub fn map_lines_ranged(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], new_lines: &[(usize, usize)]) -> (Vec<Option<u32>>, bool) {
     let n = new_lines.len();
     let m = old_lines.len();
@@ -797,8 +664,6 @@ pub fn map_lines_ranged(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], ne
     (map, coarse)
 }
 
-/// Past the diff's work limit: only the lines both texts share at the
-/// start and at the end are mapped.
 fn ends_map(a: &[&[u8]], b: &[&[u8]], new_lines: usize) -> Vec<Option<u32>> {
     let mut map: Vec<Option<u32>> = vec![None; new_lines];
     let p = a.iter().zip(b).take_while(|(x, y)| x == y).count();
@@ -814,9 +679,6 @@ fn ends_map(a: &[&[u8]], b: &[&[u8]], new_lines: usize) -> Vec<Option<u32>> {
     map
 }
 
-/// Of the lines `a` and `b` share at the start (`p`) and, of the rest, at
-/// the end (`s`), how many to map before the diff: each cut back until the line at its edge occurs nowhere in the
-/// lines between: no edit of the diff can slide past it.
 fn trimmed(a: &[&[u8]], b: &[&[u8]], p: usize, s: usize) -> (usize, usize) {
     let (mut p, mut s) = (p, s);
     let mut rest: std::collections::HashSet<&[u8]> = a[p..a.len() - s].iter().chain(&b[p..b.len() - s]).copied().collect();
@@ -838,11 +700,9 @@ fn trimmed(a: &[&[u8]], b: &[&[u8]], p: usize, s: usize) -> (usize, usize) {
     }
 }
 
-/// [`map_lines`] by the diff of the whole texts (within its work limit).
 fn diff_map(old: &[u8], new: &[u8], new_lines: usize) -> Vec<Option<u32>> {
     let mut map: Vec<Option<u32>> = vec![None; new_lines];
     let patch = diffy::DiffOptions::new().set_context_len(0).create_patch_bytes(old, new);
-    // Lines outside hunks are equal, in order.
     let (mut oi, mut ni) = (0usize, 0usize);
     for h in patch.hunks() {
         let ostart = if !h.old_range().is_empty() { h.old_range().start() - 1 } else { h.old_range().start() };
@@ -875,7 +735,6 @@ fn diff_map(old: &[u8], new: &[u8], new_lines: usize) -> Vec<Option<u32>> {
     map
 }
 
-
 /// What one [`map_lines`] cost, in the work units of
 /// [`BlameOptions::work_budget`]: the lines read, plus the diff's search
 /// (past its limit the whole limit was spent measuring; within it, about
@@ -892,34 +751,25 @@ pub fn map_cost(old_lines: usize, map: &[Option<u32>], coarse: bool) -> u64 {
     lines.saturating_add(search)
 }
 
-// ---- blame -------------------------------------------------------------------------
-
 /// Default for [`BlameOptions::max_changes`].
 pub const DEFAULT_MAX_CHANGES: usize = 100_000;
-/// Default for [`BlameOptions::work_budget`]: about 2 s of the worst case
-/// (every step a diff past its work limit) in a release build, and some
-/// ten thousand steps of ordinary edits to a 20 000-line file. (Threat
-/// review 4 asks for lines × snapshots ≤ 2³²; this is tighter, because
-/// it also counts the diffs.)
+/// Default for [`BlameOptions::work_budget`]: about 2 s of the worst case (every step a diff past its work limit) in a release build, and some ten thousand steps of ordinary edits to a 20 000-line file. (Threat review 4 asks for lines × snapshots ≤ 2³²; this is tighter, because it also counts the diffs.)
 pub const DEFAULT_WORK_BUDGET: u64 = 1 << 29;
 
 #[derive(Clone, Debug)]
 pub struct BlameOptions {
     pub reader: Reader,
-    /// Follow the file across renames ([`rename::detect`] where the path
-    /// first appears).
+    /// Follow the file across renames ([`rename::detect`] where the path first appears).
     pub follow: bool,
     /// Visits of a snapshot allowed before the walk stops.
     pub max_changes: usize,
-    /// Work allowed: lines read and compared, plus the worst-case cost of
-    /// each line diff ([`textmerge::work_limit`]).
+    /// Work allowed: lines read and compared, plus the worst-case cost of each line diff ([`textmerge::work_limit`]).
     pub work_budget: u64,
     /// Only these lines (1-based, inclusive) of the file are attributed.
     pub lines: Option<(usize, usize)>,
     /// Rename detection for `follow`.
     pub renames: RenameOptions,
-    /// Restrict tree reads and rename detection to this sparse set (for a
-    /// `--only` sandbox's workspace socket).
+    /// Restrict tree reads and rename detection to this sparse set (for a `--only` sandbox's workspace socket).
     pub within: Option<crate::vfs::SparseSet>,
 }
 
@@ -987,8 +837,7 @@ pub struct Blame {
     pub path: VPath,
     pub rev: ObjectId,
     pub lines: Vec<BlameLine>,
-    /// Some diff was past its work limit: a differing middle was attributed
-    /// whole.
+    /// Some diff was past its work limit: a differing middle was attributed whole.
     pub coarse: bool,
     pub stopped: Option<Stop>,
     /// Snapshot visits.
@@ -1002,7 +851,6 @@ impl Blame {
     }
 }
 
-/// A file version being walked.
 struct Version {
     id: ObjectId,
     data: Vec<u8>,
@@ -1016,25 +864,21 @@ impl Version {
     }
 }
 
-/// Open lines waiting at a snapshot: (line of the result, line of this
-/// version).
 struct Pending {
     lines: Vec<(u32, u32)>,
     version: Arc<Version>,
 }
 
-/// A snapshot (and the file's name there) waiting to be visited; the
-/// heap pops the lowest topological rank (children first) first.
 #[derive(PartialEq, Eq)]
 struct Queued {
-    rank: usize,
+    gen: crate::graph_index::Gen,
     id: ObjectId,
     path: VPath,
 }
 
 impl Ord for Queued {
     fn cmp(&self, o: &Self) -> Ordering {
-        o.rank.cmp(&self.rank).then_with(|| o.path.as_str().cmp(self.path.as_str()))
+        self.gen.cmp(&o.gen).then_with(|| self.id.cmp(&o.id)).then_with(|| o.path.as_str().cmp(self.path.as_str()))
     }
 }
 
@@ -1044,35 +888,10 @@ impl PartialOrd for Queued {
     }
 }
 
-/// Topological ranks (children first, as [`crate::repo::Held::topo_children_first`]
-/// numbers them), produced only as far as they are asked for.
-struct LazyRank<'r> {
-    iter: crate::graph_index::TopoIter<'r>,
-    ranks: HashMap<ObjectId, usize>,
-}
-
-impl LazyRank<'_> {
-    fn of(&mut self, id: &ObjectId) -> Result<Option<usize>> {
-        while !self.ranks.contains_key(id) {
-            match self.iter.next() {
-                Some(next) => {
-                    let n = self.ranks.len();
-                    self.ranks.insert(next?, n);
-                }
-                None => break,
-            }
-        }
-        Ok(self.ranks.get(id).copied())
-    }
-}
-
-/// The version of the file at `path` in `tree` this reader reads, `None`
-/// when there is no file there; `Err(Hidden)` when it is redacted.
 fn version_at(store: &ObjectStore, tree: &ObjectId, path: &VPath, reader: Reader, stats: &mut ReadStats) -> Result<Option<std::result::Result<Arc<Version>, Hidden>>> {
     let e = match lookup_to_read(store, tree, path) {
         Ok(Some(e)) if e.kind != EntryKind::Dir => e,
         Ok(_) => return Ok(None),
-        // A directory on the way this reader cannot open.
         Err(err) if err.is_unreadable() => {
             return Ok(Some(Err(Hidden { reason: HiddenReason::NoKey, visibility: Visibility::Public })))
         }
@@ -1086,9 +905,6 @@ fn version_at(store: &ObjectStore, tree: &ObjectId, path: &VPath, reader: Reader
 
 /// Attribute each line of the file `path` at snapshot `rev`.
 pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Result<Blame> {
-    // A public mirror lacks what an unreleased embargo withholds (BUG-991):
-    // no push sends it before the release. A revision it has holds none of
-    // it in its history, so only the revision itself is checked.
     if o.reader == Reader::Public && crate::remote::embargo_blocks(repo, &[*rev])?[0].is_some() {
         return Err(VeilError::Policy(format!(
             "{} is not public: an unreleased embargo withholds it, and a public mirror does not have it before the release",
@@ -1124,13 +940,9 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
     let mut heap: BinaryHeap<Queued> = BinaryHeap::new();
     let mut pending: HashMap<(ObjectId, VPath), Pending> = HashMap::new();
     let open: Vec<(u32, u32)> = (from..to.max(from)).map(|i| (i as u32, i as u32)).collect();
-    // Children before parents: every line a snapshot will receive has
-    // arrived by the time it is popped.
-    // Ranks come lazily, as far down as the walk goes (the history index).
-    let mut rank = LazyRank { iter: repo.held().topo_iter([*rev]), ranks: HashMap::new() };
     if !open.is_empty() {
         pending.insert((*rev, path.clone()), Pending { lines: open, version: version.clone() });
-        heap.push(Queued { rank: 0, id: *rev, path: path.clone() });
+        heap.push(Queued { gen: crate::graph_index::Gen::MAX, id: *rev, path: path.clone() });
     }
     let mut work: u64 = 0;
     let budget = o.work_budget;
@@ -1150,10 +962,7 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
             if open.is_empty() {
                 break;
             }
-            // A parent withheld here (an unreleased embargo on a public
-            // clone) is not part of this replica's history.
             let Some(ps) = repo.exact().snapshot(parent)? else { continue };
-            let Some(prank) = rank.of(parent)? else { continue };
             let ps_tree = restrict(ps.tree)?;
             let mut ppath = q.path.clone();
             let mut pv = match pending.get(&(*parent, ppath.clone())) {
@@ -1161,7 +970,6 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
                 None => version_at(store, &ps_tree, &ppath, o.reader, &mut result.stats)?,
             };
             if pv.is_none() && o.follow {
-                // Where did the file come from? Renames in this step only.
                 let snap_tree = restrict(snap.tree)?;
                 let (changes, _) = diff_trees_hiding(store, Some(&ps_tree), Some(&snap_tree))?;
                 if changes.iter().any(|c| c.path == q.path && c.old.is_none()) {
@@ -1179,8 +987,6 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
             let pver = match pv {
                 None => continue,
                 Some(Err(h)) => {
-                    // The parent may hold these lines; this reader cannot
-                    // tell. Never guessed.
                     for (fin, _) in open.drain(..) {
                         origins[fin as usize] = Some(Origin::Unattributed(Unattributed::Sealed(h.visibility.clone())));
                     }
@@ -1215,8 +1021,14 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
             match pending.get_mut(&(*parent, ppath.clone())) {
                 Some(p) => p.lines.extend(passed),
                 None => {
+                    let pgen = if repo.store().may_fetch() {
+                        repo.exact().generation(parent)?
+                    } else {
+                        repo.held().generation(parent)?
+                    }
+                    .unwrap_or(0);
                     pending.insert((*parent, ppath.clone()), Pending { lines: passed, version: pver });
-                    heap.push(Queued { rank: prank, id: *parent, path: ppath });
+                    heap.push(Queued { gen: pgen, id: *parent, path: ppath });
                 }
             }
         }
@@ -1263,12 +1075,9 @@ mod tests {
         assert_eq!(mapped("", "a\nb\n"), vec![None, None]);
         assert_eq!(mapped("a\nb\n", ""), Vec::<Option<u32>>::new());
         assert_eq!(mapped("a\nb", "a\nb\n"), vec![Some(0), None]);
-        // Several hunks.
         assert_eq!(mapped("1\n2\n3\n4\n5\n6\n", "1\nX\n3\n4\nY\n6\nZ\n"), vec![Some(0), None, Some(2), Some(3), None, Some(5), None]);
     }
 
-    /// Trimming the shared start and end gives exactly the diff of the
-    /// whole texts, on texts of few distinct lines (where edits can slide).
     #[test]
     fn trimming_keeps_the_diff() {
         let mut seed = 0x2545f4914f6cdd1du64;
@@ -1308,8 +1117,6 @@ mod tests {
         }
     }
 
-    /// Whether a diff is past its work limit is decided as on the whole
-    /// texts (`textmerge::fits`), on both sides of the limit.
     #[test]
     fn coarse_decision_matches_the_whole_texts() {
         let (mut seen_coarse, mut seen_fine) = (false, false);
@@ -1327,8 +1134,6 @@ mod tests {
         assert!(seen_coarse && seen_fine);
     }
 
-    /// Every mapped line is equal to the line it maps to, and the mapping
-    /// is increasing (a property of any diff), on random edits.
     #[test]
     fn mapping_is_a_monotone_matching_of_equal_lines() {
         let mut seed = 0x9e3779b97f4a7c15u64;
@@ -1357,10 +1162,6 @@ mod tests {
         }
     }
 
-    /// The maps the server's blame uses ([`map_lines_ranged`] over
-    /// [`map_lines_trimmed`], and [`isolated_replacements`] where it
-    /// answers) say what [`map_lines`] says of `old` and `new`. Returns the
-    /// lines `isolated_replacements` answered with, if it did.
     fn ranged_maps_agree(old: &str, new: &str) -> Option<usize> {
         let (o, w) = (old.as_bytes(), new.as_bytes());
         let (ol, nl) = (line_ranges(o), line_ranges(w));
@@ -1372,11 +1173,6 @@ mod tests {
         Some(d.len())
     }
 
-    /// BUG-1893: a last line without its newline is not the line that has
-    /// one (or goes on), though every byte of it starts the new text. The
-    /// server's maps took it for a shared line, so its blame gave such a
-    /// line to the change before the one that ended or extended it, and a
-    /// thin clone (answered by the server) disagreed with a full one.
     #[test]
     fn bug_1893_a_last_line_without_its_newline_is_not_the_line_with_one() {
         let ranged = |old: &str, new: &str| {
@@ -1387,19 +1183,15 @@ mod tests {
             let (o, w) = (old.as_bytes(), new.as_bytes());
             isolated_replacements(o, &line_ranges(o), w, &line_ranges(w))
         };
-        // The test project's file: a newline, then a second line.
         assert_eq!(mapped("MARK", "MARK\nsecond line\n"), vec![None, None]);
         assert_eq!(ranged("MARK", "MARK\nsecond line\n"), vec![None, None]);
         assert_eq!(ranged("a\nb", "a\nb\nc\n"), vec![Some(0), None, None]);
         assert_eq!(ranged("a\nb", "a\nbc\nd\n"), vec![Some(0), None, None]);
-        // As many lines after as before: only the newline added, or the
-        // last line longer.
         assert_eq!(mapped("a\nb", "a\nb\n"), vec![Some(0), None]);
         assert_eq!(ranged("a\nb", "a\nb\n"), vec![Some(0), None]);
         assert_eq!(isolated("a\nb", "a\nb\n"), Some(vec![1]));
         assert_eq!(isolated("a\nb", "a\nbc"), Some(vec![1]));
         assert_eq!(isolated("a", "a\n"), Some(vec![0]));
-        // The newline removed, and unchanged texts.
         assert_eq!(ranged("a\nb\n", "a\nb"), vec![Some(0), None]);
         assert_eq!(isolated("a\nb\n", "a\nb"), Some(vec![1]));
         assert_eq!(ranged("a\nb", "a\nb"), vec![Some(0), Some(1)]);
@@ -1407,10 +1199,6 @@ mod tests {
         for (old, new) in [("MARK", "MARK\nsecond line\n"), ("a\nb", "a\nb\n"), ("a\nb", "a\nbc"), ("a\nb\n", "a\nb"), ("a", "a\n"), ("a", "ab"), ("x\na", "a")] {
             ranged_maps_agree(old, new);
         }
-        // Texts of as many lines, few of them distinct, that differ at a
-        // few: where `isolated_replacements` answers, with and without a
-        // last newline. (A changed line equal to an unchanged one further
-        // on, "x\ny\nb\n" -> "b\nz\nb\n", was the other way it disagreed.)
         ranged_maps_agree("x\ny\nb\n", "b\nz\nb\n");
         let mut seed = 0x1893_0b5e_55ed_c0deu64;
         let mut rnd = move || {
@@ -1445,11 +1233,6 @@ mod tests {
         assert!(one > 1_000 && several > 1_000, "isolated_replacements answered: {one} times with one line, {several} with several");
     }
 
-    /// BUG-1896 (BUG-1893's class, for the lines themselves): line ranges reused from
-    /// a parent version ([`plain_text_line_ranges_from_parent`], the
-    /// server's blame jobs) are the text's own, whether or not either text
-    /// ends with a newline, on long texts of repeated lines (it reuses
-    /// nothing below 4,096 bytes or 64 lines).
     #[test]
     fn bug_1893_line_ranges_reused_from_a_parent_are_the_texts_own() {
         let mut seed = 0x1893_11e5_0f7e_47a1u64;
@@ -1459,9 +1242,6 @@ mod tests {
             seed ^= seed << 17;
             seed as usize
         };
-        // A first line removed (the byte before the text's start was read:
-        // a panic), and one with something put before it (taken for the
-        // parent's first line, and what was put before it for a line).
         let rest = "a line of fifty bytes or thereabouts, to be long\n".repeat(100);
         let parent = format!("the first line\n{rest}");
         let own = |data: &str| assert_eq!(plain_text_line_ranges_from_parent(data.as_bytes(), parent.as_bytes(), &line_ranges(parent.as_bytes())), Some(line_ranges(data.as_bytes())), "{:?}…", &data[..30]);
@@ -1508,13 +1288,6 @@ mod tests {
         assert!(reused > 2_000, "{reused} texts long enough to reuse a parent's lines");
     }
 
-    /// S14 cycle 2 (review): `map_lines` with its trimmed ends answers
-    /// exactly what it answered before the trim (the diff of the whole
-    /// texts within the work limit, the shared ends past it), on
-    /// adversarially repetitive texts: few distinct lines, runs of the
-    /// edge lines inside the middle, CRLF and bare CR, empty texts, a last
-    /// line without its newline; and on texts straddling the work limit,
-    /// where the coarse decision must equal `textmerge::fits` on the whole.
     #[test]
     fn s14c2_trimmed_map_lines_equals_the_whole_texts_diff() {
         fn reference(old: &[u8], new: &[u8], n: usize) -> (Vec<Option<u32>>, bool) {
@@ -1550,8 +1323,6 @@ mod tests {
                 0 => format!("{pre}{}{suf}", mid(&mut rnd)),
                 1 => String::new(),
                 _ => {
-                    // Edits of the base: blocks of the edge line or tokens,
-                    // inserted, deleted or replaced anywhere.
                     let mut v: Vec<String> = base.split_inclusive('\n').map(str::to_string).collect();
                     for _ in 0..1 + rnd() % 3 {
                         let at = (rnd() as usize) % (v.len() + 1);
@@ -1585,10 +1356,6 @@ mod tests {
             ranged_maps_agree(&old, &new);
             cases += 1;
         }
-        // Around the work limit: shared ends of repeated edge lines (which
-        // also occur in the middle, so the trim is cut back) around middles
-        // of two lines in random order, whose diff costs about the square
-        // of their length; the length straddles where `fits` flips.
         let (mut coarse, mut fine) = (0, 0);
         for len in (1_000..9_000).step_by(500) {
             for ends in [3usize, 2_000] {

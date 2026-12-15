@@ -1,30 +1,4 @@
-//! `Repo::duplicate`: copy changes onto new parents as new changes (the
-//! engine of `vl duplicate` and `vl cherry-pick`).
-//!
-//! A duplicate is a new change (a new change id, the source's author, the
-//! time of the copy), signed by whoever made the copy. Its tree is the
-//! auto-rebase merge of the source onto its new parents
-//! ([`Repo::rebase_tree`]): what the source changed relative to the merge of
-//! its own parents, applied to the merge of the new ones, so conflicts are
-//! recorded as first-class conflict entries rather than refused, and renames
-//! the new parents made are followed ([`crate::merge`]).
-//!
-//! Audiences (`docs/design/git-parity/1-blame-bisect-duplicate.md`, threat
-//! review 11–16):
-//! * a duplicate is a tree merge only: a sealed secret keeps the sealing it
-//!   really has ([`crate::merge`] never reads a sealed file into a wider
-//!   audience), so a duplicate publishes nothing;
-//! * the description is kept as stored;
-//! * a source an unreleased embargo withholds (the fix and how it was
-//!   made, work built on it, and the embargoed line:
-//!   [`crate::confinement`]) is refused unless every new parent is inside
-//!   that same embargo: a copy elsewhere would publish the fix before the
-//!   release (BUG-681: a change
-//!   built on the fix that edits its files carried them out as conflicts).
-//!   An embargoed merge itself is refused (release it first).
-//!
-//! One transaction per command: `vl undo` removes every duplicate (and, for
-//! cherry-pick, puts `@` and the tags back) exactly.
+//! `Repo::duplicate`: copy changes onto new parents as new changes (the engine of `vl duplicate` and `vl cherry-pick`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,8 +17,7 @@ use crate::{
 /// How each duplicate is described.
 #[derive(Clone, Debug, Default)]
 pub struct DuplicateOptions {
-    /// A new description for every duplicate; `None` keeps each source's
-    /// as stored.
+    /// A new description for every duplicate; `None` keeps each source's as stored.
     pub message: Option<String>,
     /// Append `(duplicated from change ID)` to a plain description.
     pub record_origin: bool,
@@ -67,27 +40,21 @@ pub struct CherryPicked {
     pub duplicates: Vec<Duplicated>,
     /// The workspace's working copy, rebased onto the last duplicate.
     pub wc: ObjectId,
-    /// Tags that pointed at the working copy's parent and moved to the last
-    /// duplicate (as `vl commit` moves them).
+    /// Tags that pointed at the working copy's parent and moved to the last duplicate (as `vl commit` moves them).
     pub advanced: Vec<String>,
     /// Tags that pointed there but stayed, with the reason.
     pub kept: Vec<(String, crate::commands::TagKept)>,
 }
 
-/// Where the duplicates go.
 enum Placement<'a> {
-    /// Onto each source's own parents (those duplicated too are replaced
-    /// by their duplicates).
+    /// Onto each source's own parents (those duplicated too are replaced by their duplicates).
     InPlace,
-    /// Sources with no parent among the sources go onto these; the others
-    /// onto their parents' duplicates.
+    /// Sources with no parent among the sources go onto these; the others onto their parents' duplicates.
     Onto(&'a [ObjectId]),
-    /// One after the other: the first onto this, each next onto the
-    /// previous duplicate (cherry-pick).
+    /// One after the other: the first onto this, each next onto the previous duplicate (cherry-pick).
     Chain(ObjectId),
 }
 
-/// The `(duplicated from change ID)` line `-x` appends.
 fn with_origin(text: &str, change: &ChangeId) -> String {
     let line = format!("(duplicated from change {})", change.short());
     match text.trim_end() {
@@ -97,10 +64,7 @@ fn with_origin(text: &str, change: &ChangeId) -> String {
 }
 
 impl Repo {
-    /// Copy `sources` as new changes onto `dest` (or, empty, onto each
-    /// source's own parents), as `vl duplicate` does. A source whose
-    /// parent is also a source goes onto that parent's duplicate, so a
-    /// chain of changes is copied as a chain. One transaction.
+    /// Copy `sources` as new changes onto `dest` (or, empty, onto each source's own parents), as `vl duplicate` does. A source whose parent is also a source goes onto that parent's duplicate, so a chain of changes is copied as a chain. One transaction.
     pub fn duplicate(&mut self, sources: &[ObjectId], dest: &[ObjectId], o: &DuplicateOptions) -> Result<Vec<Duplicated>> {
         let dest = dedup_parents(dest.to_vec());
         let placement = match dest.is_empty() {
@@ -115,12 +79,10 @@ impl Repo {
         Ok(done)
     }
 
-    /// `vl cherry-pick`: copy `sources`, one after the other, onto the
-    /// working copy's parent (`@-`), then rebase the working copy onto the
-    /// last copy. Tags at `@-` move to the last copy as `vl commit` moves
-    /// them (never a release tag). One transaction.
+    /// `vl cherry-pick`: copy `sources`, one after the other, onto the working copy's parent (`@-`), then rebase the working copy onto the last copy. Tags at `@-` move to the last copy as `vl commit` moves them (never a release tag). One transaction.
     pub fn cherry_pick(&mut self, ws: &str, sources: &[ObjectId], o: &DuplicateOptions) -> Result<CherryPicked> {
         let mut tx = self.transaction("cherry-pick")?;
+        tx.keep_attribution();
         let wc_id = tx.view.workspace(ws)?.wc;
         let wc = tx.repo().snapshot(&wc_id)?;
         let Some(&onto) = wc.parents.first() else {
@@ -128,7 +90,6 @@ impl Repo {
         };
         let done = duplicate_in(&mut tx, sources, &Placement::Chain(onto), o)?;
         let last = done.last().expect("at least one source").duplicate;
-        // `@` moves on top, keeping what it changed (and its other parents).
         let mut parents = wc.parents.clone();
         parents[0] = last;
         let parents = dedup_parents(parents);
@@ -141,9 +102,13 @@ impl Repo {
         ns.conflicts.sort();
         ns.conflicts.dedup();
         let new_wc = tx.rewrite(wc_id, ns)?;
-        let (mut advanced, kept) = (Vec::new(), Vec::new());
+        let (mut advanced, mut kept) = (Vec::new(), Vec::new());
         for (name, tag) in tx.view.tags.iter_mut() {
-            if tag.target != onto || tag.annotation.is_some() {
+            if tag.target != onto {
+                continue;
+            }
+            if tag.annotation.is_some() {
+                kept.push((name.clone(), crate::commands::TagKept::Release));
                 continue;
             }
             tag.target = last;
@@ -155,7 +120,6 @@ impl Repo {
     }
 }
 
-/// `"<verb> change X"` or `"<verb> N changes"`.
 fn describe_op(verb: &str, tx: &Transaction, done: &[Duplicated]) -> Result<String> {
     Ok(match done {
         [one] => format!("{verb} change {}", tx.repo().snapshot(&one.source)?.change_id.short()),
@@ -163,8 +127,6 @@ fn describe_op(verb: &str, tx: &Transaction, done: &[Duplicated]) -> Result<Stri
     })
 }
 
-/// `sources` in an order where a source comes after every source that is
-/// its parent; otherwise as given (first occurrence). Iterative.
 fn parents_first(tx: &Transaction, sources: &[ObjectId]) -> Result<Vec<ObjectId>> {
     let set: HashSet<ObjectId> = sources.iter().copied().collect();
     let mut placed: HashSet<ObjectId> = HashSet::new();
@@ -202,12 +164,9 @@ fn duplicate_in(tx: &mut Transaction, sources: &[ObjectId], placement: &Placemen
     }
     let root = tx.repo().root_id();
     let order = parents_first(tx, sources)?;
-    // Which unreleased embargo each source and parent belongs to: its
-    // withheld history, and what builds on it (BUG-681).
     let mut confined = crate::confinement::Confinement::new(tx.repo())?;
     let store = tx.repo().store.clone();
     let mut copy_of: HashMap<ObjectId, ObjectId> = HashMap::new();
-    // Duplicates made inside an embargo (their source was withheld by it).
     let mut inside: HashMap<ObjectId, String> = HashMap::new();
     let mut done = Vec::with_capacity(order.len());
     let mut prev: Option<ObjectId> = None;
@@ -232,11 +191,8 @@ fn duplicate_in(tx: &mut Transaction, sources: &[ObjectId], placement: &Placemen
             Placement::Chain(onto) => vec![prev.unwrap_or(*onto)],
         };
         let parents = dedup_parents(parents);
-        // Threat review 11: never copy withheld fix history out of its
-        // embargo.
         let mut within: Option<String> = None;
         if let Some(e) = confined.of(tx.repo(), &src)? {
-            // Inside: on the fix line (withheld, or built on it).
             let mut all_inside = true;
             for p in &parents {
                 all_inside &= inside.get(p) == Some(&e) || confined.of_history(tx.repo(), p)?.as_ref() == Some(&e);
@@ -257,9 +213,6 @@ fn duplicate_in(tx: &mut Transaction, sources: &[ObjectId], placement: &Placemen
                 Text::Plain(t) => Text::Plain(t.clone()),
             },
         };
-        // Conflicts: those of applying the change, plus older kinds the
-        // source recorded (markers, files moved aside) that the copy holds
-        // as the source does. Conflict entries are indexed from the tree.
         let mut conflicts: Vec<String> = out.conflicts.iter().map(|p| p.to_string()).collect();
         for c in &s.conflicts {
             let Ok(p) = VPath::new(c) else { continue };

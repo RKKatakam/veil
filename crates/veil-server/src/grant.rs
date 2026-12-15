@@ -1,28 +1,4 @@
-//! Read grants, the object routes and the access-epoch feed (`docs/HUB.md`
-//! §13.16; [`veil_core::hub::grant`] has the grant and the chain check).
-//!
-//! * **Grants with the tips.** `GET …/tips` returns, per branch, a grant for
-//!   the caller's projected root tree of its tip, signed by the server's
-//!   grant key (`<data>/hub-grant-key`), bound to the caller's device, for
-//!   [`GRANT_TTL_MS`]. The projected trees a grant's root reaches are
-//!   stored, so every layer can check chains against them.
-//! * **The object routes** (`GET /v1/objects/{p}/{id}`, `POST
-//!   /v1/objects/{p}:batch`) check the grant (signature, project, expiry,
-//!   epoch), the device's signature of the request, then each object's
-//!   chain from the grant's root, and only then read the object. "Not
-//!   reachable" and "not there" get the same answer. Every object is read
-//!   through [`crate::store::Objects`] only (`read`, and `Range` reads),
-//!   and served on its own, after its own check: wherever the store keeps it
-//!   (a pack, later: S28), nothing else is ever handed out with it. A batch
-//!   is streamed with bounded memory, as `sync::fetch` is.
-//! * **Access epochs** are S4's (`migrations/0006_access_epochs.sql`,
-//!   `caches`): every access change gives its project or person a new
-//!   random epoch in its own transaction. A grant carries the two epochs
-//!   its view was built under (`perm::open_at`); they show no count, time
-//!   or server-wide clock (BUG-1081). The server refuses a grant whose
-//!   epochs are not the current ones on the next request; `GET /v1/epochs`
-//!   gives a signed-in caller the current epochs of their person and of the
-//!   projects they can see, for caches.
+//! Read grants, the object routes and the access-epoch feed (`docs/HUB.md` §13.16; [`veil_core::hub::grant`] has the grant and the chain check).
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -65,9 +41,7 @@ pub struct Grants {
 }
 
 impl Grants {
-    /// Load or create the grant key in `data_dir` (`hub-grant-key`, an
-    /// Ed25519 seed in hex, 0600). Servers sharing the data directory make
-    /// and accept the same grants.
+    /// Load or create the grant key in `data_dir` (`hub-grant-key`, an Ed25519 seed in hex, 0600). Servers sharing the data directory make and accept the same grants.
     pub fn load(data_dir: &std::path::Path) -> anyhow::Result<Grants> {
         let path = data_dir.join("hub-grant-key");
         if !path.exists() {
@@ -95,11 +69,7 @@ impl Grants {
         Grant::issue(&self.key, body)
     }
 
-    /// For a grant of project `project` to `device` (`None`: anyone on
-    /// Earth): the project's id and the current epochs of the project and of
-    /// the device's person (0: none), in one statement; `None` if there is
-    /// no such project, or the device is no longer an active one. A grant
-    /// names neither id (BUG-1088).
+    /// For a grant of project `project` to `device` (`None`: anyone on Earth): the project's id and the current epochs of the project and of the device's person (0: none), in one statement; `None` if there is no such project, or the device is no longer an active one. A grant names neither id (BUG-1088).
     pub async fn current(&self, db: &sqlx::PgPool, project: &str, device: Option<&str>) -> Result<Option<(i64, i64, i64)>> {
         let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
             "SELECT p.id, \
@@ -120,10 +90,7 @@ impl Grants {
     }
 }
 
-/// Grants for `tips` (branch → projected snapshot), made with the epochs
-/// `viewer` was built under (`perm::open_at`). A branch whose projected root cannot be
-/// stored (the store failing, BUG-1083) gets none: the server logs it, and
-/// the tips, S1's fetch and every pull still work.
+/// Grants for `tips` (branch → projected snapshot), made with the epochs `viewer` was built under (`perm::open_at`). A branch whose projected root cannot be stored (the store failing, BUG-1083) gets none: the server logs it, and the tips, S1's fetch and every pull still work.
 pub async fn for_tips(
     hub: &Arc<Hub>,
     project: &Project,
@@ -132,9 +99,6 @@ pub async fn for_tips(
     epochs: crate::caches::Epochs,
     tips: &BTreeMap<String, ObjectId>,
 ) -> Result<BTreeMap<String, String>> {
-    // A narrowed agent session gets no grant: a grant reaches everything
-    // below its root, wider than the narrowing. It reads through `fetch`
-    // and the query API, which narrow (`docs/HUB.md` §13.27).
     if viewer.only.is_some() || caller.may_be_web() {
         return Ok(BTreeMap::new());
     }
@@ -164,9 +128,6 @@ pub async fn for_tips(
     Ok(out)
 }
 
-/// The projected root tree of projected snapshot `snap`, with every tree
-/// the projection rewrote stored (they exist nowhere else), so a chain
-/// through them can be checked by the store's contents alone.
 async fn grant_root(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, snap: ObjectId) -> Result<Option<ObjectId>> {
     let root = sync::blocking(hub, project.id, move |src| Ok(src.snapshot(&snap)?.tree)).await?;
     if viewer.admin {
@@ -181,9 +142,6 @@ async fn grant_root(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, snap: Ob
     if hub.grants.stored.get(&memo).is_some() {
         return Ok(Some(root));
     }
-    // The first real snapshot, newest first, whose projection for them has
-    // this root: the newest alone first, the rest read only if it has not
-    // (BUG-2510: a run hidden from them is every one of them).
     let key = project.view(viewer).key();
     let withheld_eids = crate::embargo::withheld_embargo_ids(hub, project, viewer).await?;
     let first: Vec<ObjectId> = sync::resolve_first_excluding(hub, project.id, &key, &snap, &withheld_eids).await?.into_iter().collect();
@@ -213,14 +171,12 @@ async fn grant_root(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, snap: Ob
         eprintln!("veil-server: projected root {} of project {} not reproduced; no grant", root.short(), project.id);
         return Ok(None);
     };
-    // Stored loose, unless this server holds it or it is stored loose
-    // already (never a search of the packs for trees just made, BUG-2631).
     for (id, raw) in created {
         if !hub.objects.exists_loose(project.id, &id).await? {
             hub.objects.put(project.id, &id, Bytes::from(raw)).await?;
         }
     }
-    hub.grants.stored.insert(memo, (), 64);
+    hub.grants.stored.insert_scoped(memo, project.id, (), 64);
     Ok(Some(root))
 }
 
@@ -238,8 +194,7 @@ impl ChainSource for Source {
     }
 }
 
-/// What a request under a grant that does not hold gets. It says nothing
-/// of any object.
+/// What a request under a grant that does not hold gets. It says nothing of any object.
 pub(crate) fn grant_invalid() -> Error {
     Error::new(
         StatusCode::UNAUTHORIZED,
@@ -248,15 +203,11 @@ pub(crate) fn grant_invalid() -> Error {
     )
 }
 
-/// What an object the grant does not reach, and an object that is not
-/// there, both get.
+/// What an object the grant does not reach, and an object that is not there, both get.
 pub(crate) fn not_reached() -> Error {
     Error::not_found("no such object that your grant reaches")
 }
 
-/// The grant in `token` and its project's id, if it may be used now for
-/// `project` by the request for `ids` at `ts` signed `signature`. Checked
-/// before any object is looked at.
 async fn check(hub: &Hub, project: &str, token: &str, ts: i64, signature: Option<&str>, ids: &[ObjectId]) -> Result<(Grant, i64)> {
     let g = Grant::verify(token, hub.grants.key_hex()).ok_or_else(grant_invalid)?;
     let now = veil_core::now_millis();
@@ -271,9 +222,6 @@ async fn check(hub: &Hub, project: &str, token: &str, ts: i64, signature: Option
     Ok((g, id))
 }
 
-/// Which of `wants` `grant`'s root reaches, in order, each once (a
-/// repeated id is read and sent once: BUG-1087), with the size each one's
-/// entry records. Reads only trees the chains reach.
 async fn reached(hub: &Arc<Hub>, project: i64, grant: &Grant, wants: Vec<(Vec<ObjectId>, ObjectId)>) -> Result<Vec<(ObjectId, u64)>> {
     let root = grant.body.root;
     sync::blocking(hub, project, move |src| {
@@ -294,8 +242,6 @@ async fn reached(hub: &Arc<Hub>, project: i64, grant: &Grant, wants: Vec<(Vec<Ob
     .await
 }
 
-/// A checked object, from the store (`None`: not there). The one place the
-/// object routes read an object: whatever holds it, only it is returned.
 async fn read(hub: &Hub, project: i64, id: &ObjectId) -> Result<Option<Bytes>> {
     if let Some(b) = sync::builtin(id) {
         return Ok(Some(b));
@@ -303,16 +249,9 @@ async fn read(hub: &Hub, project: i64, id: &ObjectId) -> Result<Option<Bytes>> {
     Ok(hub.objects.get(project, id).await?)
 }
 
-/// Most objects, and about the most bytes, one batch reads ahead of the
-/// one it sends next (as `sync::fetch`, BUG-860); across every request,
-/// reads also take their cost from the server's read-ahead
-/// ([`crate::store::READ_AHEAD`], BUG-1087).
 const WINDOW: usize = 64;
 const WINDOW_BYTES: u64 = 8 << 20;
 
-/// Checked objects `items` (id, recorded size), read a window ahead and
-/// sent as frames in order; one that is not there is left out. A failure
-/// ends the stream with an error, so it is never taken as whole.
 fn stream(hub: Arc<Hub>, project: i64, items: Vec<(ObjectId, u64)>) -> sync::FrameStream {
     use crate::store::ReadAhead;
     let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -321,8 +260,6 @@ fn stream(hub: Arc<Hub>, project: i64, items: Vec<(ObjectId, u64)>) -> sync::Fra
             eprintln!("veil-server: an object batch stopped: {e}");
             std::io::Error::other("the answer stopped")
         };
-        // What each read may hold: by the size its entry records (checked
-        // at push), else by the store's length; looked up 64 at a time.
         let mut cost = vec![0u64; items.len()];
         let mut lookups = tokio::task::JoinSet::new();
         for (i, (id, recorded)) in items.iter().enumerate() {
@@ -347,7 +284,6 @@ fn stream(hub: Arc<Hub>, project: i64, items: Vec<(ObjectId, u64)>) -> sync::Fra
         let mut out = Vec::new();
         while sent < items.len() {
             while next < items.len() && next - sent < WINDOW && (next == sent || ahead + cost[next] <= WINDOW_BYTES) {
-                // Wait for read-ahead only while holding none of it.
                 let taken = if next == sent { ReadAhead::wait(cost[next]).await } else {
                     match ReadAhead::try_take(cost[next]) {
                         Some(t) => t,
@@ -414,9 +350,7 @@ pub(crate) fn parse_signature(h: &HeaderMap) -> Result<(i64, Option<String>)> {
     }
 }
 
-/// A single `bytes=START-[END]` range (`END` absent: to the end); `None`
-/// for no range, or one this server does not take (it then sends the whole
-/// object, as HTTP allows).
+/// A single `bytes=START-[END]` range (`END` absent: to the end); `None` for no range, or one this server does not take (it then sends the whole object, as HTTP allows).
 pub(crate) fn parse_range(h: &HeaderMap) -> Option<(u64, u64)> {
     let r = header(h, "range")?.strip_prefix("bytes=")?;
     let (a, b) = r.split_once('-')?;
@@ -425,10 +359,7 @@ pub(crate) fn parse_range(h: &HeaderMap) -> Option<(u64, u64)> {
     (end >= start).then_some((start, end))
 }
 
-/// `GET /v1/objects/{p}/{id}`: one object, under the grant of `Veil-Grant`
-/// at the end of `Veil-Chain`, the request signed in `Veil-Signature`;
-/// `Range` supported (a dropped download resumes), reading only the bytes
-/// asked for.
+/// `GET /v1/objects/{p}/{id}`: one object, under the grant of `Veil-Grant` at the end of `Veil-Chain`, the request signed in `Veil-Signature`; `Range` supported (a dropped download resumes), reading only the bytes asked for.
 pub async fn get_object(
     State(hub): State<HubState>,
     Path((p, id)): Path<(String, String)>,
@@ -456,16 +387,12 @@ pub async fn get_object(
     };
     let octets = (header::CONTENT_TYPE, "application/octet-stream".to_string());
     let Some((start, end)) = parse_range(&headers) else {
-        // Its share of the answers' budget before it is read (S24,
-        // BUG-1330): a request refused reads nothing.
         let paid = crate::limits::answers::prepay(&hub, asker.map(|e| e.0), total).await?;
         let raw = read(&hub, project, &id).await?.ok_or_else(not_reached)?;
         let mut resp = ([octets], raw).into_response();
         resp.extensions_mut().insert(paid);
         return Ok(resp);
     };
-    // Ranged object answers prepay their share before reading storage too
-    // (BUG-1785), so `Range: bytes=0-` cannot bypass S24's answer budget.
     let want = if start < total {
         (end.min(total - 1) - start).saturating_add(1)
     } else {
@@ -485,9 +412,7 @@ pub async fn get_object(
     Ok(resp)
 }
 
-/// `POST /v1/objects/{p}:batch`: the objects of the request its grant
-/// reaches, as object frames; the others are left out, alike whether they
-/// exist or not.
+/// `POST /v1/objects/{p}:batch`: the objects of the request its grant reaches, as object frames; the others are left out, alike whether they exist or not.
 pub async fn batch(State(hub): State<HubState>, Path(target): Path<String>, body: Bytes) -> Result<Response> {
     if crate::web::current_may_be_web() {
         return Err(Error::new(
@@ -508,7 +433,6 @@ pub async fn batch(State(hub): State<HubState>, Path(target): Path<String>, body
         return Err(Error::bad_request(format!("at most {MAX_WANTS} objects per request")));
     }
     let (grant, project) = check(&hub, p, &req.grant, req.ts, req.signature.as_deref(), &ids).await?;
-    // What a regional cache forwarding the request served itself (S9).
     let skip: std::collections::HashSet<ObjectId> = req.skip.into_iter().collect();
     let wants = req.wants.into_iter().filter(|w| !skip.contains(&w.id)).map(|w| (w.chain, w.id)).collect();
     let items = reached(&hub, project, &grant, wants).await?;
@@ -516,11 +440,7 @@ pub async fn batch(State(hub): State<HubState>, Path(target): Path<String>, body
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
 }
 
-/// `GET /v1/grant-key` (S6, `docs/HUB.md` §13.29): the public half of the
-/// server's grant key, to anyone. The Veil daemon holds no session, and
-/// checks the grants its clients present under the key it fetched itself,
-/// so a client cannot hand it a key of its own. A public key, already in
-/// every tips answer, anyone on Earth's included.
+/// `GET /v1/grant-key` (S6, `docs/HUB.md` §13.29): the public half of the server's grant key, to anyone. The Veil daemon holds no session, and checks the grants its clients present under the key it fetched itself, so a client cannot hand it a key of its own. A public key, already in every tips answer, anyone on Earth's included.
 pub async fn grant_key(State(hub): State<HubState>) -> Json<veil_core::hub::grant::GrantKey> {
     Json(veil_core::hub::grant::GrantKey { grant_key: hub.grants.key_hex().to_string() })
 }
@@ -532,13 +452,7 @@ pub struct EpochsQuery {
     projects: String,
 }
 
-/// `GET /v1/epochs?projects=a,b` (signed in, BUG-1081): the caller's own
-/// person epoch, and the current epoch of each named project the caller
-/// can see; a project they cannot see, or that does not exist, is left out
-/// alike. What the Veil daemon polls (S6); regional caches (S9) will
-/// authenticate as the server's own. Every key asked for is answered with
-/// its current epoch: nothing is paged, so no change is passed over
-/// (BUG-1082).
+/// `GET /v1/epochs?projects=a,b` (signed in, BUG-1081): the caller's own person epoch, and the current epoch of each named project the caller can see; a project they cannot see, or that does not exist, is left out alike. What the Veil daemon polls (S6); regional caches (S9) will authenticate as the server's own. Every key asked for is answered with its current epoch: nothing is paged, so no change is passed over (BUG-1082).
 pub async fn epochs(State(hub): State<HubState>, caller: Caller, Query(q): Query<EpochsQuery>) -> Result<Json<Epochs>> {
     caller.signed_in()?;
     let names: Vec<&str> = q.projects.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();

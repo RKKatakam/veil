@@ -1,16 +1,4 @@
-//! Passkey (WebAuthn + PRF) enrollment and sign-in (`docs/HUB.md` §13.40;
-//! `docs/design/server/phase-4-agent-scale.md` §4.12).
-//!
-//! * A browser device never receives or imports a `vl` private key.
-//! * Enrollment requires a short-lived single-use `web-enroll-` code minted by
-//!   an already signed-in `vl` device (`POST /v1/sessions/web-enroll` / `vl web`).
-//! * When the browser supports WebAuthn PRF, its WASM Worker generates a fresh
-//!   browser `Identity`, encrypts the private keys under the passkey's PRF
-//!   output in IndexedDB, and sends **only** `public_identity` here. The new
-//!   browser device starts `pending = TRUE` until confirmed (`vl identity confirm`).
-//! * When the browser lacks WebAuthn PRF, passkey sign-in still works for plain
-//!   files, diffs, search, and PR reviews, with a clear message that this
-//!   browser cannot open secrets.
+//! Passkey (WebAuthn + PRF) enrollment and sign-in (`docs/HUB.md` §13.40; `docs/design/server/phase-4-agent-scale.md` §4.12).
 
 use axum::{
     extract::State,
@@ -65,26 +53,17 @@ fn request_origin_and_rp_id(headers: &HeaderMap) -> Result<(String, String)> {
         Some(o) if !o.trim().is_empty() => o.trim().to_string(),
         _ => format!("https://{host_raw}"),
     };
-    // Both are stored with the challenge: no longer than a name can be.
     if origin.len() > MAX_ORIGIN_LEN || rp_id.len() > MAX_ORIGIN_LEN {
         return Err(Error::bad_request("the request's origin is too long"));
     }
     Ok((origin, rp_id))
 }
 
-/// A host name is at most 253 bytes; with the scheme and a port.
 const MAX_ORIGIN_LEN: usize = 300;
 
-/// Sign-ins one address may have started and not finished (BUG-1902). A
-/// challenge lasts two minutes (`WEBAUTHN_CHALLENGE_TTL_MS`), and expired ones are
-/// deleted by every ceremony that starts, so `webauthn_challenges` holds at
-/// most this many rows per address that asked within that time.
+/// Sign-ins one address may have started and not finished (BUG-1902). A challenge lasts two minutes (`WEBAUTHN_CHALLENGE_TTL_MS`), and expired ones are deleted by every ceremony that starts, so `webauthn_challenges` holds at most this many rows per address that asked within that time.
 pub const MAX_PENDING_LOGINS_PER_ADDRESS: i64 = 32;
 
-/// The user-present and user-verified flags of authenticator data. The pages
-/// ask for `userVerification: 'required'`; the server checks it (BUG-1903): a
-/// passkey is the web client's only factor, and a touch of a security key
-/// without its PIN or biometric is not its owner.
 const FLAGS_PRESENT_AND_VERIFIED: u8 = 0x01 | 0x04;
 
 fn require_user_verified(flags: u8) -> Result<()> {
@@ -96,8 +75,6 @@ fn require_user_verified(flags: u8) -> Result<()> {
     Ok(())
 }
 
-/// Every ceremony that starts deletes the challenges that expired, whoever
-/// started them (as `/v1/auth/challenge` does for `vl login`'s).
 async fn delete_expired_challenges(db: &sqlx::PgPool, now: i64) -> Result<()> {
     sqlx::query("DELETE FROM webauthn_challenges WHERE expires_at < $1").bind(now).execute(db).await?;
     Ok(())
@@ -142,8 +119,7 @@ struct ClientData {
     origin: String,
 }
 
-/// `POST /web/passkey/register/begin`: validate an unconsumed `vl web` code and
-/// issue a single-use WebAuthn creation challenge + PRF salt.
+/// `POST /web/passkey/register/begin`: validate an unconsumed `vl web` code and issue a single-use WebAuthn creation challenge + PRF salt.
 pub async fn register_begin_route(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -195,9 +171,7 @@ pub async fn register_begin_route(
     })))
 }
 
-/// `POST /web/passkey/register/finish`: verify WebAuthn attestation, consume
-/// the single-use `vl web` enrollment code, register the browser device
-/// (`pending = prf_supported`), and issue `__Host-veil_session`.
+/// `POST /web/passkey/register/finish`: verify WebAuthn attestation, consume the single-use `vl web` enrollment code, register the browser device (`pending = prf_supported`), and issue `__Host-veil_session`.
 pub async fn register_finish_route(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -253,7 +227,6 @@ pub async fn register_finish_route(
         return Err(Error::bad_request("attestation credential_id mismatch"));
     }
 
-    // Defense-in-depth: refuse any payload that looks like private key material.
     if let Some(raw_pub) = &req.public_identity {
         if raw_pub.contains('{') || raw_pub.contains("signing_seed") || raw_pub.contains("secret") {
             return Err(Error::bad_request("private device key material is never accepted by the server"));
@@ -274,15 +247,17 @@ pub async fn register_finish_route(
         let sk = parsed
             .signing_hex()
             .ok_or_else(|| Error::bad_request("browser public_identity missing Ed25519 key"))?;
+        let binding = parsed
+            .binding_hex()
+            .ok_or_else(|| Error::bad_request("browser public_identity missing key binding"))?;
+        let canonical = format!("{}{}{}", parsed.member_id(), sk, binding);
         let fp = device_fingerprint(&parsed)
             .ok_or_else(|| Error::bad_request("browser public_identity missing fingerprint"))?;
-        (sk, raw_pub.to_string(), Some(fp), true)
+        (sk, canonical, Some(fp), true)
     } else {
         if req.public_identity.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             return Err(Error::bad_request("non-PRF browser registration cannot carry a secret-capable public_identity"));
         }
-        // No device keys: the passkey is still a device its person lists
-        // and removes, by the fingerprint of its credential id (BUG-1901).
         let sk = format!("web-noprf:{}", hex::encode(sha256(req.credential_id.as_bytes())));
         (sk, String::new(), Some(veil_core::hub::wire::passkey_fingerprint(&req.credential_id)), false)
     };
@@ -326,7 +301,6 @@ pub async fn register_finish_route(
                 return Err(Error::unauthorized("enrollment code expired or already used"));
             };
 
-            // Refuse reusing any existing device's signing key or public identity (never copy a `vl` device key).
             let dup: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM devices WHERE signing_key = $1 OR ($2 <> '' AND public_identity = $2) LIMIT 1",
             )
@@ -475,9 +449,6 @@ pub async fn login_begin_route(
         }
     }
 
-    // Anyone starts a sign-in (the anonymous rate, S24, is all that admits
-    // it): expired challenges go first, and an address holds a bounded number
-    // of pending ones (BUG-1902).
     delete_expired_challenges(&hub.db, now).await?;
     let address = address.map(|a| format!("{:032x}", a.0 .0)).unwrap_or_default();
     let stored = sqlx::query(
@@ -509,9 +480,7 @@ pub async fn login_begin_route(
     })))
 }
 
-/// `POST /web/passkey/login/finish`: verify a WebAuthn assertion (challenge,
-/// origin, `rpIdHash`, UP flag, monotonic `signCount`, and ES256/EdDSA
-/// signature) and issue `__Host-veil_session`.
+/// `POST /web/passkey/login/finish`: verify a WebAuthn assertion (challenge, origin, `rpIdHash`, UP flag, monotonic `signCount`, and ES256/EdDSA signature) and issue `__Host-veil_session`.
 pub async fn login_finish_route(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -610,9 +579,6 @@ pub async fn login_finish_route(
         .execute(&hub.db)
         .await?;
 
-    // A pending device lasts a day unless it signs in again (`auth.rs`,
-    // `PENDING_TTL_MS`): a passkey sign-in is the browser device's sign-in,
-    // so `vl identity confirm` finds it for a day more (BUG-1904).
     if pending {
         sqlx::query("UPDATE devices SET created_at = $1 WHERE id = $2 AND pending AND removed_at IS NULL")
             .bind(now)
@@ -669,8 +635,6 @@ fn verify_webauthn_sig(alg: i32, public_key: &[u8], msg: &[u8], sig: &[u8]) -> R
     }
     Ok(())
 }
-
-// ---- Minimal RFC 8949 CBOR reader for WebAuthn attestationObject & COSE_Key ----
 
 struct ParsedAttestation {
     rp_id_hash: [u8; 32],
@@ -817,7 +781,6 @@ fn parse_attestation_object(bytes: &[u8]) -> Result<ParsedAttestation> {
     };
     let (alg, public_key) = match *alg_i64 {
         -7 => {
-            // ES256: kty = 2 (EC2), crv = 1 (P-256), -2 = x (32B), -3 = y (32B).
             if !matches!(map_int(&cose_map, 1), Some(CborVal::Int(2)))
                 || !matches!(map_int(&cose_map, -1), Some(CborVal::Int(1)))
             {
@@ -839,7 +802,6 @@ fn parse_attestation_object(bytes: &[u8]) -> Result<ParsedAttestation> {
             (COSE_ALG_ES256, uncompressed)
         }
         -8 => {
-            // EdDSA: kty = 1 (OKP), crv = 6 (Ed25519), -2 = x (32B).
             if !matches!(map_int(&cose_map, 1), Some(CborVal::Int(1)))
                 || !matches!(map_int(&cose_map, -1), Some(CborVal::Int(6)))
             {

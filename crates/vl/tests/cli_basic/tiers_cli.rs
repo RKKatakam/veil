@@ -1,4 +1,3 @@
-//! Tiers on the command line: `vl ls` and the tier marks of `vl status`.
 
 use crate::adversarial_support;
 
@@ -19,7 +18,6 @@ fn json(env: &Env, user: &str, dir: &Path, args: &[&str]) -> (Value, i32) {
     (v, out.status.code().unwrap())
 }
 
-/// `path → tier label` from the text of `vl ls`.
 fn ls(env: &Env, user: &str, dir: &Path, args: &[&str]) -> BTreeMap<String, String> {
     let mut a = vec!["ls"];
     a.extend_from_slice(args);
@@ -35,8 +33,6 @@ fn ls(env: &Env, user: &str, dir: &Path, args: &[&str]) -> BTreeMap<String, Stri
         .collect()
 }
 
-/// Alice's project: public, cloaked (a sealed secret file), isolated and
-/// executable files; a team remote and a public mirror.
 fn project(env: &Env) -> std::path::PathBuf {
     let dir = env.dir("alice");
     write(&dir, "src/main.rs", "fn main() {}\n");
@@ -67,15 +63,12 @@ fn ls_shows_every_tier_and_status_marks_every_file() {
     assert_eq!(files["cfg.js"], "quarantined");
     assert_eq!(files["target/"], "ignored", "{files:?}");
     assert!(!ls(&env, "alice", &dir, &[]).contains_key("target/"), "ignored files need --all");
-    // In tree order; filters by path, relative to the current directory.
     let only = ls(&env, "alice", &dir.join("src"), &["."]);
     assert_eq!(only.keys().collect::<Vec<_>>(), ["src/main.rs"]);
     let out = env.vl("alice", &dir, &["ls", "nope"]);
     assert!(!out.status.success() && text(&out).contains("matches no file"), "{}", text(&out));
-    // An older snapshot has no local-only files.
     let old = ls(&env, "alice", &dir, &["-r", "main"]);
     assert!(!old.contains_key(".netrc") && !old.contains_key("cfg.js"), "{old:?}");
-    // `vl files` keeps its format.
     let f = env.stdout("alice", &dir, &["files"]);
     assert!(f.lines().any(|l| l.starts_with("cloaked:team") && l.ends_with("secrets/.env.db")), "{f}");
 
@@ -88,8 +81,6 @@ fn ls_shows_every_tier_and_status_marks_every_file() {
     assert_eq!(change["tier"], "cloaked");
     assert_eq!(v["quarantined"][0]["tier"], "quarantined");
 
-    // Bob clones the team remote without a key for `team`.
-    // Pushed; `cfg.js` stays quarantined, so the push exits 3 (BUG-2140).
     env.quarantined("alice", &dir, &["push"]);
     env.ok("bob", &env.root, &["clone", "team", "bob"]);
     let bob = env.root.join("bob");

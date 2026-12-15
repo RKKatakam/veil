@@ -63,12 +63,7 @@ fn decode(data: &[u8]) -> Option<(ObjectId, Vec<ObjectId>)> {
     Some((op, missing))
 }
 
-/// After the commit of operation `op`, whose transaction ended with
-/// `Transaction::drop_ancestor_heads` (its heads are `repo`'s view's now),
-/// which read `voids` ([`crate::graph_index::GraphIndex::voids`]) before
-/// its walk: record them as apart. Best effort; nothing in a thin clone,
-/// nor when the index cannot say what could join them (dropped since the
-/// walk: a missing parent arrived meanwhile, BUG-2010).
+/// After the commit of operation `op`, whose transaction ended with `Transaction::drop_ancestor_heads` (its heads are `repo`'s view's now), which read `voids` ([`crate::graph_index::GraphIndex::voids`]) before its walk: record them as apart. Best effort; nothing in a thin clone, nor when the index cannot say what could join them (dropped since the walk: a missing parent arrived meanwhile, BUG-2010).
 pub(crate) fn record(repo: &Repo, op: &ObjectId, voids: u64) {
     if repo.store.is_partial() || !repo.graph_persists() {
         return;
@@ -78,8 +73,7 @@ pub(crate) fn record(repo: &Repo, op: &ObjectId, voids: u64) {
     let _ = repo.backend.write_unsynced(&path(), &encode(op, &missing));
 }
 
-/// Are the heads of operation `op` known apart still: a record for `op`,
-/// and none of the parents it lists in the store?
+/// Are the heads of operation `op` known apart still: a record for `op`, and none of the parents it lists in the store?
 pub(crate) fn still_apart(repo: &Repo, op: &ObjectId) -> bool {
     let Ok(Some(data)) = repo.backend.read_opt(&path()) else { return false };
     let Some((recorded, missing)) = decode(&data) else { return false };

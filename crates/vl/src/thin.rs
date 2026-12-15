@@ -36,8 +36,6 @@ pub struct HubPromisor {
     asked_grants: std::sync::atomic::AtomicBool,
 }
 
-// ---- reads through the Veil daemon (S6, `docs/HUB.md` §13.29) ----------------------
-
 /// Read grants this process received with the tips (`hub::pull`, or asked
 /// for by [`HubPromisor`]), by server and project: the grant key, and each
 /// grant by its projected root.
@@ -92,7 +90,6 @@ pub(crate) fn via_daemon(url: &HubUrl, identity: &Identity, wants: &[(ObjectId, 
             parts.push((token.clone(), grant.clone(), part.to_vec()));
         }
     }
-    // Up to 8 requests at once, as a fetch from the server.
     let mut got = std::collections::HashMap::new();
     for group in parts.chunks(8) {
         let answers: Vec<Vec<(ObjectId, Vec<u8>)>> = std::thread::scope(|s| {
@@ -107,8 +104,6 @@ pub(crate) fn via_daemon(url: &HubUrl, identity: &Identity, wants: &[(ObjectId, 
     got
 }
 
-/// The engine's error for a server that could not be reached or answered
-/// something else than an object or "not there".
 fn unavailable(url: &HubUrl, what: impl std::fmt::Display) -> VeilError {
     VeilError::Unavailable(format!("{}: {what}", url.authority))
 }
@@ -122,7 +117,6 @@ impl HubPromisor {
         Ok(c)
     }
 
-    /// POST `path` with `body`; the status and answer, or `Unavailable`.
     fn post(&self, path: &str, body: Vec<u8>) -> veil_core::Result<(u16, Vec<u8>)> {
         let c = self.client()?;
         c.as_ref().expect("made above").post_status(path, body).map_err(|e| unavailable(&self.url, format!("{e:#}")))
@@ -137,9 +131,6 @@ impl HubPromisor {
 }
 
 impl HubPromisor {
-    /// The objects of `wants` the daemon serves (by index), under grants of
-    /// the projected roots they were met at; the server's tips are asked
-    /// once per process for grants this process has none of.
     fn through_daemon(&self, wants: &[Located]) -> Vec<Option<Vec<u8>>> {
         let mut out = vec![None; wants.len()];
         if !daemon_on() {
@@ -170,8 +161,6 @@ impl HubPromisor {
 }
 
 impl Promisor for HubPromisor {
-    /// Through the daemon first (S6), then the server for whatever did not
-    /// arrive: only the server's own answer is ever "not there".
     fn fetch(&self, wants: &[Located]) -> veil_core::Result<Vec<Option<Vec<u8>>>> {
         let mut out = self.through_daemon(wants);
         let rest: Vec<Located> = wants.iter().zip(&out).filter(|(_, o)| o.is_none()).map(|(w, _)| w.clone()).collect();
@@ -207,7 +196,6 @@ impl Promisor for HubPromisor {
 }
 
 impl HubPromisor {
-    /// S1's `fetch` route, straight to the server.
     fn fetch_direct(&self, wants: &[Located]) -> veil_core::Result<Vec<Option<Vec<u8>>>> {
         let Some(first) = wants.first() else { return Ok(Vec::new()) };
         let req = FetchRequest {
@@ -226,9 +214,6 @@ impl HubPromisor {
                 }
                 Ok(objects.into_iter().map(|(_, raw)| Some(raw)).collect())
             }
-            // The server's own answer: no such object at that place that
-            // this person may see. One want refused refuses the request:
-            // each is asked for alone then.
             404 if wants.len() == 1 => Ok(vec![None]),
             404 => wants.iter().map(|w| Ok(self.fetch_direct(std::slice::from_ref(w))?.pop().flatten())).collect(),
             s => Err(self.refused(s, &out)),
@@ -241,8 +226,6 @@ impl HubPromisor {
         }
         let req = HistoryRequest { tips: tips.to_vec(), stop: Vec::new(), limit: Some(limit) };
         let body = serde_json::to_vec(&req)?;
-        // Any other 503 than `warming` (which `Client::send` has waited
-        // out, BUG-1913): ask again for about 10 s, as for any query.
         let mut answer = self.post("/history", body.clone())?;
         for _ in 0..20 {
             if answer.0 != 503 || crate::hub::is_warming(answer.0, &answer.1) {
@@ -254,7 +237,6 @@ impl HubPromisor {
         let (status, out) = answer;
         match status {
             200 => crate::hub::objects_of(&out).map_err(|e| unavailable(&self.url, format!("{e:#}"))),
-            // A tip this person's history does not have is left out.
             404 if tips.len() == 1 => Ok(Vec::new()),
             404 => {
                 let mut all = Vec::new();
@@ -271,28 +253,35 @@ impl HubPromisor {
     }
 
     fn generations_direct(&self, snapshots: &[ObjectId]) -> veil_core::Result<Option<Vec<Option<u64>>>> {
-        let body = serde_json::to_vec(&veil_core::hub::wire::GenerationsRequest { snapshots: snapshots.to_vec() })?;
-        for attempt in 0..20 {
-            let (status, out) = self.post("/q/generations", body.clone())?;
-            match status {
-                200 => {
-                    let g: veil_core::hub::wire::Generations = serde_json::from_slice(&out).map_err(|e| unavailable(&self.url, e))?;
-                    if g.generations.len() != snapshots.len() {
-                        return Err(unavailable(&self.url, "the server answered other generations than asked"));
+        let mut all = Vec::with_capacity(snapshots.len());
+        for chunk in snapshots.chunks(veil_core::hub::wire::MAX_GENERATIONS) {
+            let body = serde_json::to_vec(&veil_core::hub::wire::GenerationsRequest { snapshots: chunk.to_vec() })?;
+            let mut got = None;
+            for attempt in 0..20 {
+                let (status, out) = self.post("/q/generations", body.clone())?;
+                match status {
+                    200 => {
+                        let g: veil_core::hub::wire::Generations = serde_json::from_slice(&out).map_err(|e| unavailable(&self.url, e))?;
+                        if g.generations.len() != chunk.len() {
+                            return Err(unavailable(&self.url, "the server answered other generations than asked"));
+                        }
+                        got = Some(g.generations);
+                        break;
                     }
-                    return Ok(Some(g.generations));
+                    404 | 405 => return Ok(None),
+                    503 if attempt < 19 && !crate::hub::is_warming(status, &out) => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    s => return Err(self.refused(s, &out)),
                 }
-                // A server older than revision 6.
-                404 | 405 => return Ok(None),
-                503 if attempt < 19 && !crate::hub::is_warming(status, &out) => std::thread::sleep(std::time::Duration::from_millis(500)),
-                s => return Err(self.refused(s, &out)),
+            }
+            match got {
+                Some(g) => all.extend(g),
+                None => return Err(unavailable(&self.url, "the server kept preparing this history")),
             }
         }
-        Err(unavailable(&self.url, "the server kept preparing this history"))
+        Ok(Some(all))
     }
 
     fn resolve_direct(&self, prefix: &str, from: &[ObjectId]) -> veil_core::Result<Option<veil_core::hub::wire::Resolved>> {
-        // Only letters and digits reach the URL (a prefix is hex or k–z).
         if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Ok(Some(Default::default()));
         }
@@ -301,9 +290,6 @@ impl HubPromisor {
             let from: Vec<String> = from.iter().take(veil_core::hub::wire::MAX_RESOLVE_FROM).map(|f| f.hex()).collect();
             path.push_str(&format!("&from={}", from.join(",")));
         }
-        // A query past its deadline (503): ask again, as any client of the
-        // query API does, for about 10 s. (`warming`, the viewer's graph
-        // still filling, was waited out by `Client::send`: BUG-1913.)
         for attempt in 0..20 {
             let (status, out) = {
                 let c = self.client()?;
@@ -311,7 +297,6 @@ impl HubPromisor {
             };
             match status {
                 200 => return serde_json::from_slice(&out).map(Some).map_err(|e| unavailable(&self.url, e)),
-                // A server without the route (older than revision 5).
                 404 | 405 => return Ok(None),
                 503 if attempt < 19 && !crate::hub::is_warming(status, &out) => std::thread::sleep(std::time::Duration::from_millis(500)),
                 s => return Err(self.refused(s, &out)),
@@ -320,9 +305,6 @@ impl HubPromisor {
         Err(unavailable(&self.url, "the server kept preparing this history"))
     }
 
-    /// A query route (`/v1/projects/{p}/q/{route}`, S16, `docs/HUB.md`
-    /// §13.34), retrying `deadline` and `indexing` (`503`) up to 20 times
-    /// (`warming` was waited out by `Client::send`, BUG-1913).
     fn query_direct(&self, route: &str, params: &[(&str, String)]) -> veil_core::Result<std::result::Result<serde_json::Value, (String, String)>> {
         const RETRIES: usize = 19;
         for attempt in 0..=RETRIES {
@@ -354,8 +336,6 @@ pub fn attach(repo: &Repo, identity: &Identity) {
     let Some(Some(Ok(url))) = repo.config().remotes.get(&p.remote).map(|r| HubUrl::parse(&r.url)) else { return };
     let prefix = format!("{}/", p.remote);
     let tips = repo.view().remote_tags.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| *v).collect();
-    // The daemon keeps what the working copies check out (S6): the trees
-    // of each workspace's snapshot and of its parents (on the server).
     pin_working_copies(repo, &url);
     repo.store().set_promisor(Arc::new(HubPromisor {
         url,
@@ -366,8 +346,6 @@ pub fn attach(repo: &Repo, identity: &Identity) {
     }));
 }
 
-/// Tell a running daemon (it is not started for this) which trees this
-/// clone's working copies check out, so it never evicts them.
 fn pin_working_copies(repo: &Repo, url: &HubUrl) {
     #[cfg(unix)]
     {
@@ -457,19 +435,12 @@ fn status(ctx: &Ctx, remote: &str) -> Result<()> {
     Ok(())
 }
 
-/// `vl partial full`: every snapshot and object into the main store, then
-/// the marker removed (format 8). The marker goes last: until then the
-/// clone is a thin one, which reads what it lacks from the server, never
-/// as hidden.
 fn full(ctx: &mut Ctx, remote: &str) -> Result<()> {
     let (client, cfg) = crate::hub_cmd::client_for(ctx, remote)?;
     let r = crate::hub::pull_with(&mut ctx.repo, remote, &client, cfg.only.as_deref(), true)?;
     for w in &r.warnings {
         crate::render::warn(&crate::render::safe(w));
     }
-    // What this clone made itself, and what only its own commits reach
-    // (an object fetched from an older server tip): copied into the main
-    // store, from the cache or the server.
     let promoted = promote_local(&ctx.repo)?;
     ctx.repo.update_config(|c| {
         c.partial = None;
@@ -477,12 +448,7 @@ fn full(ctx: &mut Ctx, remote: &str) -> Result<()> {
         c.min_vl = Some(veil_core::repo::min_vl_for_format(c.format).to_string());
         Ok(())
     })?;
-    // The history index's entries at the thin boundary took their
-    // generation from the server and list no missing parents: computed
-    // again, so that history arriving below a head is noticed (BUG-1960).
     ctx.repo.discard_history_index();
-    // The cache is no longer read: removed (best effort; `.veil/cache/`
-    // is nothing but fetched copies).
     let cache = ctx.root.join(veil_core::promisor::CACHE_DIR);
     if cache.starts_with(&ctx.root) {
         let _ = std::fs::remove_dir_all(&cache);
@@ -496,13 +462,6 @@ fn full(ctx: &mut Ctx, remote: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copy into the main store every object that the history this clone now
-/// holds reaches and that only the cache holds (or nobody: fetched): every
-/// snapshot of the view and of every operation the op log keeps, every tree
-/// and file below. A working copy's snapshot reuses fetched files it did
-/// not change (BUG-1293), and the widening pull does not walk into a tree
-/// the main store already has, so both are covered here. Returns how many
-/// objects were copied.
 fn promote_local(repo: &Repo) -> Result<usize> {
     let store: &Arc<ObjectStore> = repo.store();
     let mut roots = repo.view().refs();
@@ -511,7 +470,6 @@ fn promote_local(repo: &Repo) -> Result<usize> {
     }
     roots.sort();
     roots.dedup();
-    // Held: after the widening pull every snapshot is.
     let mut stack: Vec<ObjectId> = Vec::new();
     for s in repo.held().topo_children_first(roots)? {
         if let Some(snap) = repo.held().snapshot(&s)? {
@@ -521,25 +479,28 @@ fn promote_local(repo: &Repo) -> Result<usize> {
     let mut seen = std::collections::HashSet::new();
     let mut incoming = veil_core::remote::Incoming::new(store);
     let mut copied = 0;
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
+    store.without_fetching(|| -> Result<()> {
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let in_main = store.has_main(&id);
+            let raw = match store.get_raw(&id) {
+                Ok(raw) => raw,
+                Err(e) if e.is_unreadable() => continue,
+                Err(e) => return Err(e.into()),
+            };
+            match veil_core::object::Object::decode(&raw)? {
+                veil_core::object::Object::Tree(t) => stack.extend(t.entries.iter().map(|e| e.id)),
+                veil_core::object::Object::Conflict(c) => stack.extend(c.referenced_ids()),
+                _ => {}
+            }
+            if !in_main && incoming.put(id, raw, "")? {
+                copied += 1;
+            }
         }
-        let in_main = store.has_main(&id);
-        let raw = match store.get_raw(&id) {
-            Ok(raw) => raw,
-            Err(e) if e.is_unreadable() => continue,
-            Err(e) => return Err(e.into()),
-        };
-        match veil_core::object::Object::decode(&raw)? {
-            veil_core::object::Object::Tree(t) => stack.extend(t.entries.iter().map(|e| e.id)),
-            veil_core::object::Object::Conflict(c) => stack.extend(c.referenced_ids()),
-            _ => {}
-        }
-        if !in_main && incoming.put(id, raw, "")? {
-            copied += 1;
-        }
-    }
+        Ok(())
+    })?;
     incoming.finish()?;
     Ok(copied)
 }

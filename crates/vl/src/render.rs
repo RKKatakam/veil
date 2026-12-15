@@ -18,32 +18,15 @@ use veil_core::{
     ObjectId, Repo, TreeEntry, VPath,
 };
 
-// ---- output streams ---------------------------------------------------------
-//
-// `println!` panics when stdout is gone, as in `vl log | head` once `head`
-// exits (Rust ignores SIGPIPE, so the write fails with EPIPE instead of
-// killing the process). Every line `vl` prints goes through [`Out`] / [`ErrOut`]
-// instead (`main.rs` shadows `println!` and `eprintln!`): a closed stream is
-// remembered and further output to it is dropped, so the command still runs
-// to completion and leaves the repository and working copy consistent, and
-// [`exit_status`] then exits with 141 (128 + SIGPIPE), the status a shell
-// reports for Git killed by SIGPIPE. Long listings stop early through
-// [`stdout_closed`].
-//
-// Restoring the default SIGPIPE disposition instead would also kill `vl`
-// mid-transaction when an `ssh` or `git` child it writes to exits.
-
 static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
 static STDERR_CLOSED: AtomicBool = AtomicBool::new(false);
 static PIPE_BROKEN: AtomicBool = AtomicBool::new(false);
-/// The first stdout write error that was not a closed pipe (a full disk...).
 static STDOUT_ERROR: OnceLock<String> = OnceLock::new();
 
 /// Exit status for output cut short by a closed pipe: 128 + SIGPIPE.
 pub const BROKEN_PIPE_STATUS: u8 = 141;
 
-/// Exit status of `vl commit`, `vl new`, `vl push` and `vl land` when the working copy
-/// holds quarantined files (BUG-2140): the work is done, without them.
+/// Exit status of `vl commit`, `vl new`, `vl push` and `vl land` when the working copy holds quarantined files (BUG-2140): the work is done, without them.
 pub const QUARANTINE_STATUS: u8 = 3;
 
 /// Standard output that never fails: see the module notes above.
@@ -94,8 +77,6 @@ pub fn out_line(args: std::fmt::Arguments<'_>) {
     if stdout_closed() {
         return;
     }
-    // Held for the whole line, so lines from several threads don't mix
-    // (the lock is reentrant: `Out` takes it again).
     let _line = io::stdout().lock();
     let _ = Out.write_fmt(args).and_then(|()| Out.write_all(b"\n"));
 }
@@ -114,10 +95,7 @@ pub fn stdout_closed() -> bool {
     STDOUT_CLOSED.load(Ordering::Relaxed)
 }
 
-/// The process exit status for a command that ended with `code`: output
-/// cut short by a closed pipe turns success into [`BROKEN_PIPE_STATUS`],
-/// and a failed write to stdout (not a closed pipe) into a failure.
-/// Failures keep their own status.
+/// The process exit status for a command that ended with `code`: output cut short by a closed pipe turns success into [`BROKEN_PIPE_STATUS`], and a failed write to stdout (not a closed pipe) into a failure. Failures keep their own status.
 pub fn exit_status(code: ExitCode) -> ExitCode {
     let _ = Out.flush();
     if code != ExitCode::SUCCESS {
@@ -133,27 +111,16 @@ pub fn exit_status(code: ExitCode) -> ExitCode {
     code
 }
 
-// ---- untrusted text -------------------------------------------------------
-
-/// Characters that must never reach the terminal raw: C0 and C1 controls
-/// (ESC, CSI, BEL, CR, newline, ...), DEL, and the Unicode bidirectional
-/// overrides and isolates ("Trojan Source").
 fn needs_escape(c: char) -> bool {
     c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Make repository data safe to print on one line: tag, author, signer,
-/// scope and file names and descriptions can come from a remote, and raw
-/// escape sequences could rewrite earlier output, set the window title or
-/// plant hyperlinks. Offending characters are shown as `\x1b`, `\n`,
-/// `\u{202e}`, ... Everything else, including our own colours (applied
-/// *after* escaping), is unchanged.
+/// Make repository data safe to print on one line: tag, author, signer, scope and file names and descriptions can come from a remote, and raw escape sequences could rewrite earlier output, set the window title or plant hyperlinks. Offending characters are shown as `\x1b`, `\n`, `\u{202e}`, ... Everything else, including our own colours (applied
 pub fn safe(s: &str) -> Cow<'_, str> {
     escape(s, false)
 }
 
-/// [`safe`] for one line of file content in a diff: tabs are kept, and a
-/// CRLF line ending is dropped rather than shown.
+/// [`safe`] for one line of file content in a diff: tabs are kept, and a CRLF line ending is dropped rather than shown.
 pub fn safe_content_line(s: &str) -> Cow<'_, str> {
     escape(s.strip_suffix('\r').unwrap_or(s), true)
 }
@@ -228,8 +195,7 @@ pub fn warn(msg: &str) {
     eprintln!("{} {msg}", yellow("warning:"));
 }
 
-/// Warning whose text comes from the engine and may quote repository data
-/// (tag names, paths). It is escaped as a whole; it carries no colours.
+/// Warning whose text comes from the engine and may quote repository data (tag names, paths). It is escaped as a whole; it carries no colours.
 pub fn warn_untrusted(msg: &str) {
     warn(&safe(msg));
 }
@@ -242,8 +208,7 @@ pub fn fmt_time(ms: i64) -> String {
     }
 }
 
-/// An absolute deadline, in local time with its UTC offset, plus UTC when
-/// the local zone is not UTC: `2026-11-11 09:00:00 +01:00 (08:00:00 UTC)`.
+/// An absolute deadline, in local time with its UTC offset, plus UTC when the local zone is not UTC: `2026-11-11 09:00:00 +01:00 (08:00:00 UTC)`.
 pub fn fmt_deadline(ms: i64) -> String {
     use chrono::{Local, TimeZone, Utc};
     let (Some(local), Some(utc)) = (Local.timestamp_millis_opt(ms).single(), Utc.timestamp_millis_opt(ms).single()) else {
@@ -277,11 +242,7 @@ pub fn one_line(repo: &Repo, id: &ObjectId) -> String {
     crate::api::text::one_line(&crate::api::snapshot_ref(repo, id))
 }
 
-/// The exit status of a command that recorded, finalised or pushed work
-/// (`vl commit`, `vl new`, `vl push`, `vl land`): [`QUARANTINE_STATUS`], with every
-/// file named on standard error, while the working copy holds files the
-/// scanner quarantined, which no snapshot has; success otherwise
-/// (BUG-2140: a script that commits and pushes must notice).
+/// The exit status of a command that recorded, finalised or pushed work (`vl commit`, `vl new`, `vl push`, `vl land`): [`QUARANTINE_STATUS`], with every file named on standard error, while the working copy holds files the scanner quarantined, which no snapshot has; success otherwise (BUG-2140: a script that commits and pushes must notice).
 pub fn quarantine_status(r: &BuildReport, done: &str) -> ExitCode {
     let files = left_out(r, false);
     if files.is_empty() {
@@ -305,9 +266,7 @@ pub struct LeftOut {
     held: bool,
 }
 
-/// The files `r`'s recording left out as secrets. `skip_injected`: not a
-/// copy of a secret injected into a sandbox, which the sandbox's cleanup
-/// takes out (`vl ws exec --with-isolated`): nothing of the command's own.
+/// The files `r`'s recording left out as secrets. `skip_injected`: not a copy of a secret injected into a sandbox, which the sandbox's cleanup takes out (`vl ws exec --with-isolated`): nothing of the command's own.
 pub fn left_out(r: &BuildReport, skip_injected: bool) -> Vec<LeftOut> {
     r.quarantined
         .iter()
@@ -321,9 +280,7 @@ pub fn left_out(r: &BuildReport, skip_injected: bool) -> Vec<LeftOut> {
         .collect()
 }
 
-/// `error: DONE, but without N quarantined file(s) …`, a line per file and
-/// `hint: HINT` (with `until`, `. Exit status 3 until then`): the message of
-/// every command a quarantine makes exit [`QUARANTINE_STATUS`].
+/// `error: DONE, but without N quarantined file(s) …`, a line per file and `hint: HINT` (with `until`, `. Exit status 3 until then`): the message of every command a quarantine makes exit [`QUARANTINE_STATUS`].
 pub fn print_left_out(files: &[LeftOut], done: &str, hint: &str, until: bool) {
     let n = files.len();
     let (noun, look) = if n == 1 { ("file", "it looks") } else { ("files", "they look") };
@@ -370,17 +327,12 @@ pub fn print_build_warnings(r: &BuildReport) {
     for (p, why) in &r.cloak_failures {
         warn_untrusted(&format!("could not cloak {p} ({why}); it was kept local-only"));
     }
-    // A command's held-back edit of `.veilpolicy`: the caller says where
-    // it stays and how to accept it (`policy_edit_held_message`).
     if r.policy_edit_held.is_none() {
         print_policy_held_back(&r.policy_held_back, r.policy_edit_pending);
     }
 }
 
-/// What to tell the member about an edit of `.veilpolicy` a command made
-/// that the recording held back (BUG-560), if there is one. `kept`: where
-/// the edit stays (`the sandbox (…)`, `the mount`) and the workspace to
-/// accept it in; `None` for a throwaway sandbox, where it is lost.
+/// What to tell the member about an edit of `.veilpolicy` a command made that the recording held back (BUG-560), if there is one. `kept`: where the edit stays (`the sandbox (…)`, `the mount`) and the workspace to accept it in; `None` for a throwaway sandbox, where it is lost.
 pub fn policy_edit_held_message(r: &BuildReport, kept: Option<(&str, &str)>) -> Option<String> {
     const SHOWN: usize = 5;
     let why = r.policy_edit_held.as_ref()?;
@@ -414,10 +366,7 @@ pub fn policy_edit_held_message(r: &BuildReport, kept: Option<(&str, &str)>) -> 
     ))
 }
 
-/// Local files kept under the accepted policy because `.veilpolicy` (as
-/// changed by a merge, pull, checkout, …) would weaken their protection.
-/// `own_edit_pending`: the member's own edit of `.veilpolicy` could not be
-/// applied on its own and waits too, so some of `held` may be theirs.
+/// Local files kept under the accepted policy because `.veilpolicy` (as changed by a merge, pull, checkout, …) would weaken their protection. `own_edit_pending`: the member's own edit of `.veilpolicy` could not be applied on its own and waits too, so some of `held` may be theirs.
 pub fn print_policy_held_back(held: &[HeldBack], own_edit_pending: bool) {
     const SHOWN: usize = 5;
     if held.is_empty() {
@@ -443,8 +392,6 @@ pub fn print_policy_held_back(held: &[HeldBack], own_edit_pending: bool) {
     ));
 }
 
-// ---- log -----------------------------------------------------------------
-
 /// Compact signature marker for `vl log`.
 pub fn signature_marker(status: &SignatureStatus, author: &str) -> String {
     match status {
@@ -456,8 +403,7 @@ pub fn signature_marker(status: &SignatureStatus, author: &str) -> String {
     }
 }
 
-/// The marker of a snapshot signed by the clone's own server (its key
-/// pinned at sign-in), in `vl log`.
+/// The marker of a snapshot signed by the clone's own server (its key pinned at sign-in), in `vl log`.
 pub fn server_marker() -> String {
     green("✓server")
 }
@@ -491,15 +437,7 @@ pub fn signature_detail(status: &SignatureStatus, s: &Snapshot) -> String {
     }
 }
 
-// `vl log` is rendered by `api::text::log`.
-
-// ---- content this reader cannot see ----------------------------------------
-
-/// What to tell someone who asked for the content of `path` (entry `e`),
-/// which this repository cannot show. `None`: no explanation beyond the
-/// engine's error (see `api::redaction_for_diff`).
-/// Why this reader cannot materialise `e`, in a few words (`cloaked:team;
-/// no key`, `cloaked:team; not received`), for listings; [`hidden_explanation`] says what to do.
+/// What to tell someone who asked for the content of `path` (entry `e`), which this repository cannot show. `None`: no explanation beyond the engine's error (see `api::redaction_for_diff`). Why this reader cannot materialise `e`, in a few words (`cloaked:team; no key`, `cloaked:team; not received`), for listings; [`hidden_explanation`] says what to do.
 pub fn hidden_reason(repo: &Repo, e: &TreeEntry) -> Option<String> {
     let present = repo.store().has(&e.id);
     Some(match &e.visibility {
@@ -533,8 +471,7 @@ pub fn hidden_explanation(repo: &Repo, path: &VPath, e: &TreeEntry) -> Option<St
     })
 }
 
-/// The entry at `path` in `tree`, for a reader: a folder on the way whose
-/// tree the server refuses (BUG-1508) is said so, never "not present".
+/// The entry at `path` in `tree`, for a reader: a folder on the way whose tree the server refuses (BUG-1508) is said so, never "not present".
 pub fn lookup_shown(repo: &Repo, tree: &ObjectId, path: &VPath) -> Result<Option<TreeEntry>> {
     veil_core::tree::lookup_to_read(repo.store(), tree, path).map_err(|err| match veil_core::tree::refused_tree(repo.store(), &err) {
         true => anyhow::anyhow!(
@@ -545,13 +482,9 @@ pub fn lookup_shown(repo: &Repo, tree: &ObjectId, path: &VPath) -> Result<Option
     })
 }
 
-/// The content of the file entry `e` at `path` below `root`, or an error
-/// that explains sealed and withheld secrets instead of the store's
-/// `object … is not present in this store`. In a thin clone, asked for at
-/// that path (BUG-1506).
+/// The content of the file entry `e` at `path` below `root`, or an error that explains sealed and withheld secrets instead of the store's `object … is not present in this store`. In a thin clone, asked for at that path (BUG-1506).
 pub fn read_file(repo: &Repo, root: &ObjectId, path: &VPath, e: &TreeEntry) -> Result<Vec<u8>> {
     veil_core::tree::prefetch_files(repo.store(), root, [(path, e)])?;
-    // A conflict: the file with markers this reader is shown.
     match veil_core::conflict::read_file_like(repo.store(), e) {
         Ok(d) => Ok(d),
         Err(err) if err.is_unreadable() => match hidden_explanation(repo, path, e) {
@@ -565,25 +498,17 @@ pub fn read_file(repo: &Repo, root: &ObjectId, path: &VPath, e: &TreeEntry) -> R
     }
 }
 
-// ---- diffs ---------------------------------------------------------------
-
-// `vl status`, `vl diff` and `vl show` are rendered by `api::text`.
-
 pub fn print_files(repo: &Repo, tree: &ObjectId) -> Result<()> {
     let (files, hidden) = veil_core::tree::walk_files_hiding(repo.store(), tree)?;
-    // A folder the server refuses (BUG-1508): its path only.
     for h in &hidden {
         println!("{} {:>9}  {}{}", dim(&format!("{:<18}", "redacted")), "-", safe(&crate::api::hidden_dir(h)), dim(" (you no longer have access to this folder)"));
     }
-    // Readability is read by id: in a thin clone, each asked for at its
-    // own path first (BUG-1506).
     veil_core::tree::prefetch_files(repo.store(), tree, files.iter().map(|(p, e)| (p, e)))?;
     for (path, e) in files {
         if stdout_closed() {
             break;
         }
         let readable = repo.store().entry_readable(&e);
-        // What the object proves, not the label alone (BUG-482).
         let shown = crate::api::verified_visibility(repo, &e);
         let vis = match &shown {
             Visibility::Public => "public".to_string(),

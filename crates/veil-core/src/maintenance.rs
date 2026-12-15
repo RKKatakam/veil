@@ -1,42 +1,4 @@
-//! Maintenance of the object store (`docs/design/scale/4-background-cleanup-streaming.md`)
-//! and how gc coexists with lock-free transactions.
-//!
-//! **The gc lease.** gc and maintenance on a lock-free repository (format
-//! ≥ 6, opened as a project) do not take `.veil/lock`, which writers
-//! never take either: they take `.veil/gc.lock` ([`GcLease`]), so only
-//! one runs at a time. Elsewhere (format ≤ 5, remotes) gc keeps
-//! `.veil/lock` for its whole run, as their transactions hold it.
-//!
-//! **The deletion fence (BUG-811).** A lock-free transaction references
-//! objects nothing names yet: what it staged and has renamed into the store
-//! but not named by an op head, what it found already present and reused,
-//! and its base view. gc's inventory and marking run beside it, so
-//! everything gc *deletes* is deleted under a fence:
-//! * every lock-free transaction registers itself
-//!   (`objects/incoming/live-<owner>`, [`Registration`]) before it reads
-//!   the heads, and stays registered until it has published its operation
-//!   or given up (opening and reloading a repository register too, while
-//!   they read the op log);
-//! * gc raises `.veil/local/gc/fence` (`Fence`) only once no live
-//!   transaction is registered, then reads its roots again and marks what
-//!   they reach before it deletes anything; a transaction that meets a
-//!   raised fence waits for it to be lowered before it registers.
-//!
-//! * with the fence raised and no transaction registered, gc also takes
-//!   `.veil/lock`: writers that take it instead of registering (a push
-//!   over SSH into a bare repository collected with `vl -R <hub> gc`, any
-//!   transaction over a network backend) are then finished or not
-//!   started either (BUG-814). If it is held for long, nothing is
-//!   deleted that run.
-//!
-//! The two sides write first and read second (registration, then fence;
-//! fence, then registrations), so whichever order they run in, one sees
-//! the other. A transaction is therefore either finished before the
-//! deletion step (its operation is a head, read by the second marking) or
-//! starts after it (the objects it finds are the ones that survived). What
-//! a transaction carries from before it started (an id from an older view)
-//! is checked at commit (`Transaction::commit`). A registration or fence
-//! whose owner is provably gone ([`crate::lock::owner_gone`]) is ignored.
+//! Maintenance of the object store (`docs/design/scale/4-background-cleanup-streaming.md`) and how gc coexists with lock-free transactions.
 
 use std::{cell::Cell, sync::Arc, time::Duration};
 
@@ -49,14 +11,9 @@ use crate::{
     vpath::VPath,
 };
 
-/// The prefix of a live transaction's registration under
-/// `objects/incoming/` (a directory, so that registering costs one
-/// `mkdir` and nothing to sync).
+/// The prefix of a live transaction's registration under `objects/incoming/` (a directory, so that registering costs one `mkdir` and nothing to sync).
 pub const LIVE_PREFIX: &str = "live-";
 
-/// gc's device-local files: the fence, the prune epoch (a random token
-/// written under the fence whenever gc deleted something) and when the
-/// last prune completed.
 const FENCE_FILE: &str = ".veil/local/gc/fence";
 const EPOCH_FILE: &str = ".veil/local/gc/epoch";
 const LAST_PRUNE_FILE: &str = ".veil/local/gc/last-prune";
@@ -68,21 +25,14 @@ fn local(path: &str) -> VPath {
 /// The gc lease (relative to the repository root).
 pub const GC_LEASE_PATH: &str = ".veil/gc.lock";
 
-/// How long a transaction waits for gc to lower its fence.
 #[cfg(feature = "os")]
 const FENCE_WAIT: Duration = Duration::from_secs(600);
-/// How long gc waits for a moment with no live transaction before it
-/// raises its fence anyway (new transactions then wait for it).
 #[cfg(feature = "os")]
 const QUIET_WAIT: Duration = Duration::from_secs(5);
-/// How long gc waits, fence raised, for the transactions still running to
-/// finish. After that it lowers the fence and deletes nothing this run.
 #[cfg(feature = "os")]
 const DRAIN_WAIT: Duration = Duration::from_secs(60);
 
 thread_local! {
-    /// Registrations held by this thread: a gc running on a thread that
-    /// holds a transaction cannot wait for it.
     static HELD: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -100,9 +50,6 @@ fn pause(backoff: &mut Duration) {
     *backoff = (*backoff * 2).min(Duration::from_millis(100));
 }
 
-/// The owner of a raised fence, unless there is none or its owner is
-/// provably gone. Without an operating system (WASM) nothing runs beside
-/// gc, so a fence is never waited for.
 fn fence_owner(store: &ObjectStore) -> Result<Option<String>> {
     if cfg!(not(feature = "os")) {
         return Ok(None);
@@ -132,15 +79,11 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// Register a new transaction on `store`, waiting while gc's fence is
-    /// raised.
+    /// Register a new transaction on `store`, waiting while gc's fence is raised.
     pub(crate) fn enter(store: &ObjectStore) -> Result<Registration> {
         let owner = Owner::new();
         let backend = store.backend().clone();
         let dir = incoming(store).join(&format!("{LIVE_PREFIX}{}", owner.tag()));
-        // A transaction this thread already holds (a merge started by a
-        // transaction's reload) keeps the deletion step out already, and a
-        // gc waiting for it would wait for us.
         let nested = HELD.with(|h| h.get()) > 0;
         #[cfg(feature = "os")]
         let started = crate::clock::monotonic();
@@ -182,7 +125,6 @@ impl Drop for Registration {
     }
 }
 
-/// The registrations of live transactions on `store` (owner tags).
 #[cfg(feature = "os")]
 fn live(store: &ObjectStore, ctx: &LockContext) -> Result<Vec<String>> {
     let entries = match store.backend().list_dir(&incoming(store)) {
@@ -198,8 +140,7 @@ fn live(store: &ObjectStore, ctx: &LockContext) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Remove the registrations whose owner is provably gone (a transaction
-/// killed before it unregistered). Returns how many.
+/// Remove the registrations whose owner is provably gone (a transaction killed before it unregistered). Returns how many.
 pub fn sweep_registrations(store: &ObjectStore, ctx: &LockContext) -> Result<usize> {
     let entries = match store.backend().list_dir(&incoming(store)) {
         Ok(e) => e,
@@ -216,8 +157,7 @@ pub fn sweep_registrations(store: &ObjectStore, ctx: &LockContext) -> Result<usi
     Ok(n)
 }
 
-/// gc's fence, raised: no lock-free transaction runs while it is held.
-/// Lowered on drop.
+/// gc's fence, raised: no lock-free transaction runs while it is held. Lowered on drop.
 #[derive(Debug)]
 pub(crate) struct Fence {
     backend: Arc<dyn StorageBackend>,
@@ -237,10 +177,7 @@ impl Drop for Fence {
 pub(crate) const FENCE_REFUSED_SELF: &str =
     "this thread holds a transaction, so gc cannot wait for it to finish";
 
-/// Raise the fence once no lock-free transaction is running ([`drain`]),
-/// then take `.veil/lock` (BUG-814: writers that do not register take it
-/// for their whole transaction). `Err(why)` if either did not happen in
-/// time (the fence is lowered again).
+/// Raise the fence once no lock-free transaction is running ([`drain`]), then take `.veil/lock` (BUG-814: writers that do not register take it for their whole transaction). `Err(why)` if either did not happen in time (the fence is lowered again).
 pub(crate) fn raise_fence(store: &ObjectStore) -> Result<std::result::Result<Fence, String>> {
     let mut fence = match drain(store)? {
         Ok(f) => f,
@@ -258,10 +195,6 @@ pub(crate) fn raise_fence(store: &ObjectStore) -> Result<std::result::Result<Fen
     Ok(Ok(fence))
 }
 
-/// Raise the fence once no lock-free transaction is running: wait up to
-/// [`QUIET_WAIT`] for a moment with none, then raise it anyway and wait up
-/// to [`DRAIN_WAIT`] for those still running. `Err(why)` if they did not
-/// finish (the fence is lowered again).
 fn drain(store: &ObjectStore) -> Result<std::result::Result<Fence, String>> {
     if HELD.with(|h| h.get()) > 0 {
         return Ok(Err(FENCE_REFUSED_SELF.into()));
@@ -302,8 +235,6 @@ fn drain(store: &ObjectStore) -> Result<std::result::Result<Fence, String>> {
     Ok(Ok(raise(store)?))
 }
 
-/// Write the fence file, naming a fresh [`Owner`] that the returned
-/// [`Fence`] keeps alive.
 fn raise(store: &ObjectStore) -> Result<Fence> {
     let owner = Owner::new();
     let path = fence_path(store);
@@ -316,14 +247,7 @@ fn raise(store: &ObjectStore) -> Result<Fence> {
     })
 }
 
-// ---- the gc lease -------------------------------------------------------------
-
-/// The gc lease: one gc or maintenance run at a time on a lock-free
-/// repository, without taking `.veil/lock` (so writers never wait for
-/// it). On a local disk it is an `flock` on [`GC_LEASE_PATH`], released by
-/// the kernel when its holder dies, so it is never stale. Elsewhere
-/// (memory, tests) it is held within this process only, which is all that
-/// can reach such a store.
+/// The gc lease: one gc or maintenance run at a time on a lock-free repository, without taking `.veil/lock` (so writers never wait for it). On a local disk it is an `flock` on [`GC_LEASE_PATH`], released by the kernel when its holder dies, so it is never stale. Elsewhere (memory, tests) it is held within this process only, which is all that can reach such a store.
 #[derive(Debug)]
 pub struct GcLease {
     #[cfg(all(feature = "os", unix))]
@@ -336,13 +260,11 @@ fn in_process_leases() -> std::sync::MutexGuard<'static, std::collections::BTree
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How long `vl gc` waits for another gc's lease.
 #[cfg(feature = "os")]
 const LEASE_WAIT: Duration = Duration::from_secs(15);
 
 impl GcLease {
-    /// Take the lease of the repository on `backend`. With `wait`, wait up
-    /// 15 seconds for another holder; `Ok(None)` if it is held.
+    /// Take the lease of the repository on `backend`. With `wait`, wait up 15 seconds for another holder; `Ok(None)` if it is held.
     pub fn acquire(backend: &Arc<dyn StorageBackend>, wait: bool) -> Result<Option<GcLease>> {
         #[cfg(all(feature = "os", unix))]
         if let Some(os) = backend.local_path(&VPath::new(GC_LEASE_PATH)?) {
@@ -350,7 +272,6 @@ impl GcLease {
         }
         let key = Arc::as_ptr(backend) as *const () as usize;
         let take = || {
-            // Lazily: a lease built and dropped would release the holder's.
             in_process_leases().insert(key).then(|| GcLease {
                 #[cfg(all(feature = "os", unix))]
                 _file: None,
@@ -373,13 +294,11 @@ impl GcLease {
         }
         #[cfg(not(feature = "os"))]
         {
-            // One thread: a held lease cannot be released while we wait.
             let _ = wait;
             Ok(take())
         }
     }
 
-    /// The lease as an `flock` on `os` (see [`GcLease`]).
     #[cfg(all(feature = "os", unix))]
     fn flock(os: &std::path::Path, wait: bool) -> Result<Option<GcLease>> {
         use std::os::unix::io::AsRawFd;
@@ -417,8 +336,7 @@ impl Drop for GcLease {
     }
 }
 
-/// What a gc run holds for its whole run: the gc lease on a lock-free
-/// repository, `.veil/lock` elsewhere (their transactions take it).
+/// What a gc run holds for its whole run: the gc lease on a lock-free repository, `.veil/lock` elsewhere (their transactions take it).
 #[derive(Debug)]
 #[allow(dead_code)] // held for what dropping it releases
 pub(crate) enum GcHold {
@@ -427,8 +345,7 @@ pub(crate) enum GcHold {
 }
 
 impl GcHold {
-    /// Take what `repo` needs ([`GcHold`]); with `wait`, wait for another
-    /// holder as `vl gc` does, else `Ok(None)` if it is held.
+    /// Take what `repo` needs ([`GcHold`]); with `wait`, wait for another holder as `vl gc` does, else `Ok(None)` if it is held.
     pub(crate) fn take(repo: &crate::repo::Repo, wait: bool) -> Result<Option<GcHold>> {
         if repo.lock_free() {
             return Ok(GcLease::acquire(&repo.backend, wait)?.map(GcHold::Lease));
@@ -440,8 +357,6 @@ impl GcHold {
         }
     }
 }
-
-// ---- consolidation and geometric merging -------------------------------------------
 
 /// What [`consolidate`] or [`merge_packs`] did.
 #[derive(Debug, Default)]
@@ -460,15 +375,7 @@ pub const CONSOLIDATE_AFTER: Duration = Duration::from_secs(10 * 60);
 const HINT_DIR: u8 = 0;
 const HINT_FILE: u8 = 1;
 
-/// Pack every loose object last written at least `min_age` ago into one
-/// new pack (reachable or not: pruning decides that), then remove the
-/// loose copies, **in this order**: the pack (fsynced, renamed, its
-/// directory fsynced), its index written durably, and only then each
-/// loose file (threat 1 of the design). Loose objects already in a pack
-/// are only removed. Successive versions of a path, found by walking the
-/// new snapshots' new trees, are delta candidates (the newest stored
-/// whole). Those in `apart` (what a prune just found unreachable) go into
-/// a pack of their own, which a later prune drops whole.
+/// Pack every loose object last written at least `min_age` ago into one new pack (reachable or not: pruning decides that), then remove the loose copies, **in this order**: the pack (fsynced, renamed, its directory fsynced), its index written durably, and only then each loose file (threat 1 of the design). Loose objects already in a pack are only removed. Successive versions of a path, found by walking the new snapshots' new trees, are delta candidates (the newest stored whole). Those in `apart` (what a prune just found unreachable) go into a pack of their own, which a later prune drops whole.
 pub(crate) fn consolidate(
     store: &ObjectStore,
     min_age: Duration,
@@ -482,8 +389,6 @@ pub(crate) fn consolidate(
     loose.sort();
     loose.dedup();
     if !min_age.is_zero() {
-        // Ages on the backend's own clock (nanoseconds on disk); a store
-        // whose stamps are not times (memory) packs everything.
         if let Some(clock) = backend.stat_clock().filter(|c| !c.exact) {
             let cutoff = clock.now.saturating_sub(min_age.as_nanos() as i64);
             loose.retain(|id| {
@@ -540,7 +445,6 @@ pub(crate) fn consolidate(
     stats.deltas += s.deltas;
     stats.raw_bytes += s.raw_bytes;
     stats.pack_bytes += s.pack_bytes;
-    // Durable now: the loose copies can go.
     for id in done.iter().chain(&already) {
         backend.remove_file(&store.loose_path(id))?;
     }
@@ -552,9 +456,6 @@ pub(crate) fn consolidate(
     })
 }
 
-/// Paths of the loose objects, from the loose snapshots' trees (only the
-/// trees that are themselves loose are entered): `(kind, path)` → ids,
-/// newest snapshot first.
 fn path_hints(
     store: &ObjectStore,
     loose: &[ObjectId],
@@ -607,11 +508,7 @@ fn path_hints(
     Ok(hints)
 }
 
-/// Where geometric merging splits packs sorted by size (ascending):
-/// everything before the result is merged, so that each remaining pack is
-/// at least twice the size of the next smaller one, the merged one
-/// included (Git's `repack --geometric=2`). The largest pack is merged
-/// only if it is less than twice the size of all the others together.
+/// Where geometric merging splits packs sorted by size (ascending): everything before the result is merged, so that each remaining pack is at least twice the size of the next smaller one, the merged one included (Git's `repack --geometric=2`). The largest pack is merged only if it is less than twice the size of all the others together.
 pub fn geometric_split(sizes: &[u64]) -> usize {
     let n = sizes.len();
     if n < 2 {
@@ -630,10 +527,7 @@ pub fn geometric_split(sizes: &[u64]) -> usize {
     split
 }
 
-/// Merge the smallest packs into one ([`geometric_split`]), copying every
-/// entry as stored (no new deltas), then remove the merged packs (index
-/// first): the big old pack is never rewritten unless it is no longer
-/// big. The new pack and its index are durable before anything goes.
+/// Merge the smallest packs into one ([`geometric_split`]), copying every entry as stored (no new deltas), then remove the merged packs (index first): the big old pack is never rewritten unless it is no longer big. The new pack and its index are durable before anything goes.
 pub(crate) fn merge_packs(store: &ObjectStore, level: i32) -> Result<Packed> {
     let mut packs = store.packs()?;
     packs.sort_by_key(|p| (p.disk_size(), p.name().to_string()));
@@ -646,8 +540,9 @@ pub(crate) fn merge_packs(store: &ObjectStore, level: i32) -> Result<Packed> {
     let mut out = crate::gc::GcPacks::new(level, &*backend, store.pack_dir());
     let none = std::collections::HashSet::new();
     for p in &packs[..split] {
+        let bases = crate::cache::LruCache::new(32 << 20);
         for id in p.ids_in_pack_order() {
-            crate::gc::copy_entry(store, p, &id, &mut out, &none)?;
+            crate::gc::copy_entry(store, p, &id, &mut out, &none, &bases)?;
         }
     }
     let (names, stats) = out.finish()?;
@@ -666,18 +561,9 @@ pub(crate) fn merge_packs(store: &ObjectStore, level: i32) -> Result<Packed> {
     })
 }
 
-// ---- crash debris -------------------------------------------------------------
-
-/// How old a temp file without an owner must be before it is removed.
 const OWNERLESS_TEMP_AGE: Duration = Duration::from_secs(24 * 3600);
 
-/// Remove what crashed writers left in the object store, never a live
-/// owner's: stream temp files (`.stream-<owner>.vltmp…`, BUG-800) whose
-/// owner is provably gone, and owner-less temp files (an interrupted
-/// atomic write, or a stream of an older vl) not touched for a day, in
-/// `pack/`, `incoming/` and the loose fan-out directories; the staging
-/// directories, pull spools and registrations of dead transactions.
-/// Returns how many were removed.
+/// Remove what crashed writers left in the object store, never a live owner's: stream temp files (`.stream-<owner>.vltmp…`, BUG-800) whose owner is provably gone, and owner-less temp files (an interrupted atomic write, or a stream of an older vl) not touched for a day, in `pack/`, `incoming/` and the loose fan-out directories; the staging directories, pull spools and registrations of dead transactions. Returns how many were removed.
 pub fn sweep_debris(store: &ObjectStore) -> Result<usize> {
     let ctx = LockContext::default();
     let mut n = store.sweep_staging(&ctx)? + sweep_registrations(store, &ctx)?;
@@ -701,12 +587,8 @@ pub fn sweep_debris(store: &ObjectStore) -> Result<usize> {
     Ok(n)
 }
 
-/// Where pushes keep their journals (device-local).
 const PUSH_JOURNALS: &str = ".veil/local/push";
 
-/// Remove the temp files in `dir` that a dead writer left: those naming
-/// an owner that is provably gone, and (when `now` is a time on the
-/// backend's stat clock) owner-less ones not touched for a day.
 fn remove_temps(backend: &dyn StorageBackend, dir: &VPath, ctx: &LockContext, now: Option<i64>) -> Result<usize> {
     let entries = match backend.list_dir(dir) {
         Ok(e) => e,
@@ -735,18 +617,13 @@ fn remove_temps(backend: &dyn StorageBackend, dir: &VPath, ctx: &LockContext, no
     Ok(n)
 }
 
-// ---- background maintenance ---------------------------------------------------------
-
-/// `vl gc --auto` runs when more loose objects than this exist (Git's
-/// `gc.auto`)…
+/// `vl gc --auto` runs when more loose objects than this exist (Git's `gc.auto`)…
 pub const AUTO_LOOSE: usize = 6_700;
 /// …or more packs than this…
 pub const AUTO_PACKS: usize = 50;
-/// …or this long has passed since the last prune, which `--auto` then
-/// runs too…
+/// …or this long has passed since the last prune, which `--auto` then runs too…
 pub const AUTO_PRUNE_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
-/// …as it does when the operations since the last prune rewrote more
-/// snapshots than this.
+/// …as it does when the operations since the last prune rewrote more snapshots than this.
 pub const AUTO_PRUNE_REWRITES: usize = 10_000;
 
 /// When the last prune completed (ms since the epoch), if known.
@@ -759,8 +636,6 @@ pub(crate) fn record_prune(store: &ObjectStore, now: i64) -> Result<()> {
     store.backend().write(&local(LAST_PRUNE_FILE), now.to_string().as_bytes())
 }
 
-/// The loose objects in the store, estimated from 16 of the 256 fan-out
-/// directories (`00`–`0f`), so that every command can afford the check.
 fn estimate_loose(store: &ObjectStore) -> Result<usize> {
     let mut n = 0;
     for i in 0..16u8 {
@@ -773,14 +648,7 @@ fn estimate_loose(store: &ObjectStore) -> Result<usize> {
     Ok(n * 16)
 }
 
-/// Why background maintenance is due on `repo`, if it is: too many loose
-/// objects or packs, or no prune for [`AUTO_PRUNE_AFTER`] since the last
-/// one (a repository never pruned waits for one of the others). Cheap: 17
-/// directory listings and one small file, writing nothing. The rewrite
-/// estimate ([`AUTO_PRUNE_REWRITES`]) needs the op log, so `vl gc --auto`
-/// checks it itself; rewriting that much leaves more loose objects than
-/// [`AUTO_LOOSE`] anyway. Only lock-free repositories (format ≥ 6, local)
-/// are maintained in the background.
+/// Why background maintenance is due on `repo`, if it is: too many loose objects or packs, or no prune for [`AUTO_PRUNE_AFTER`] since the last one (a repository never pruned waits for one of the others). Cheap: 17 directory listings and one small file, writing nothing. The rewrite estimate ([`AUTO_PRUNE_REWRITES`]) needs the op log, so `vl gc --auto` checks it itself; rewriting that much leaves more loose objects than [`AUTO_LOOSE`] anyway. Only lock-free repositories (format ≥ 6, local) are maintained in the background.
 pub fn auto_due(repo: &crate::repo::Repo, now: i64) -> Result<Option<String>> {
     if !repo.lock_free() {
         return Ok(None);
@@ -804,8 +672,6 @@ pub fn auto_due(repo: &crate::repo::Repo, now: i64) -> Result<Option<String>> {
     }
 }
 
-/// Snapshots rewritten by the operations since the last prune (format 6's
-/// `Operation::rewritten`).
 fn rewrites_since(repo: &crate::repo::Repo, since: i64) -> Result<usize> {
     let mut n = 0;
     let dir = VPath::new(".veil/ops")?;
@@ -833,14 +699,8 @@ pub struct AutoReport {
     pub gc: crate::gc::GcReport,
 }
 
-/// `vl gc --auto`: under the gc lease, without waiting for it, pack loose
-/// objects older than [`CONSOLIDATE_AFTER`] and merge packs, and prune
-/// (with the default grace period, keeping the whole op log) when the
-/// estimate is reached: [`AUTO_PRUNE_AFTER`] since the last prune, or
-/// [`AUTO_PRUNE_REWRITES`] snapshots rewritten since. Only lock-free
-/// repositories.
+/// `vl gc --auto`: under the gc lease, without waiting for it, pack loose objects older than [`CONSOLIDATE_AFTER`] and merge packs, and prune (with the default grace period, keeping the whole op log) when the estimate is reached: [`AUTO_PRUNE_AFTER`] since the last prune, or [`AUTO_PRUNE_REWRITES`] snapshots rewritten since. Only lock-free repositories.
 pub fn auto(repo: &mut crate::repo::Repo, now: i64) -> Result<Option<AutoReport>> {
-    // A thin clone's maintenance never fetches (see `gc::run`).
     let store = repo.store.clone();
     store.without_fetching(|| auto_here(repo, now))
 }

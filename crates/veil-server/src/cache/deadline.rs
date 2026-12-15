@@ -1,13 +1,4 @@
-//! A connection whose writes must make progress (BUG-1181, BUG-1183): a
-//! write that stays pending for longer than the stall limit (a client that
-//! stopped reading) fails, and so does one that would bring the time the
-//! connection's writes have waited past the grace plus one second per
-//! `min_rate` bytes written (a client that reads a little now and then).
-//! The connection is then closed and what its answer held (memory, its
-//! share of the cache's budget, its marks, its connection slot) is let go.
-//! A client that reads at `min_rate` or faster is never cut off; one that
-//! is idle between requests waits for nothing here (the HTTP layer's head
-//! timeout bounds that).
+//! A connection whose writes must make progress (BUG-1181, BUG-1183): a write that stays pending for longer than the stall limit (a client that stopped reading) fails, and so does one that would bring the time the connection's writes have waited past the grace plus one second per `min_rate` bytes written (a client that reads a little now and then). The connection is then closed and what its answer held (memory, its share of the cache's budget, its marks, its connection slot) is let go. A client that reads at `min_rate` or faster is never cut off; one that is idle between requests waits for nothing here (the HTTP layer's head timeout bounds that).
 
 use std::{
     future::Future,
@@ -26,8 +17,7 @@ pub struct Pace {
     pub stall: Duration,
     /// The time writes may wait in all, before `min_rate` counts.
     pub grace: Duration,
-    /// Bytes a second: each byte written allows writes to wait that much
-    /// longer.
+    /// Bytes a second: each byte written allows writes to wait that much longer.
     pub min_rate: u64,
 }
 
@@ -105,7 +95,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
 mod tests {
     use super::*;
 
-    /// A writer that takes `n` bytes every `every`, and is pending between.
     struct Trickle {
         n: usize,
         every: Duration,
@@ -138,9 +127,6 @@ mod tests {
         }
     }
 
-    /// Write 64 KiB to a client taking `n` bytes every 10 ms, under a
-    /// grace of 300 ms and a minimum of 16 KiB/s: the time until the write
-    /// fails, or `None` if it all went.
     async fn write_to(n: usize) -> Option<Duration> {
         use tokio::io::AsyncWriteExt;
         let pace = Pace { stall: Duration::from_secs(1), grace: Duration::from_millis(300), min_rate: 16 << 10 };
@@ -149,16 +135,10 @@ mod tests {
         w.write_all(&vec![0u8; 64 << 10]).await.err().map(|_| t.elapsed())
     }
 
-    /// BUG-1183's class: a client reading a little at a time (each write
-    /// well under the stall limit) is cut off once its writes waited past
-    /// the grace plus a second per 16 KiB written; one reading faster than
-    /// 16 KiB/s never is.
     #[tokio::test]
     async fn a_client_reading_below_the_minimum_rate_is_cut_off() {
-        // 1.6 KB/s: about 0.3 s / (1 - 0.1).
         let cut = write_to(16).await.expect("1.6 KB/s is cut off");
         assert!(cut >= Duration::from_millis(300) && cut < Duration::from_secs(1), "{cut:?}");
-        // 51 KB/s: 64 KiB in about 1.3 s, past the grace and the stall limit.
         assert_eq!(write_to(512).await, None, "a client faster than the minimum is served");
     }
 }

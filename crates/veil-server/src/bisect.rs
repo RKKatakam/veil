@@ -1,50 +1,4 @@
-//! Automatic bisect and revert (milestone S20; `docs/HUB.md` §13.36;
-//! `docs/design/server/phase-4-agent-scale.md` §3.2, §4.7, §4.10, §5.1, §5.2,
-//! §6 rows 9, 10, 14; product decision 11).
-//!
-//! When `<branch>@tested` stops advancing because a required check fails on a
-//! snapshot ahead of `<branch>@tested`, the server finds the first failing
-//! landing since `<branch>@tested` using the same CI runners and `checks`
-//! results as S19:
-//!
-//! 1. **Bounded, path-narrowed search:** Candidates between `<branch>@tested`
-//!    (`good`) and the failing snapshot (`bad`) on the branch's first-parent
-//!    chain are filtered to those that modified paths inside the check's
-//!    configured `[checks.<name>].paths` and inside the runner's readable
-//!    footprint (`session_paths`). Because a runner cannot read or observe
-//!    changes outside its footprint, bisect never asks for a check result a
-//!    runner cannot produce. With `k` parallel probes (`[checks.<name>].parallel`,
-//!    default `1`), bisect probes $k$ evenly spaced midpoints per round in at
-//!    most $\lceil \log_{k+1}(N) \rceil$ rounds via `check.requested` SSE
-//!    events.
-//! 2. **Confirmation before revert (Threat 14):** Once the search narrows to a
-//!    single candidate `C` with first parent `P`, bisect enters the
-//!    `confirming` phase and requests a confirmation re-run of the failing
-//!    check on `C` (and on `P` until `P` has passed twice). Only when `C` has
-//!    failed twice and `P` has passed twice is `C` confirmed; a flaky check
-//!    (where `C` passes on re-run or `P` fails) aborts the bisect (`flaky`) and
-//!    never reverts anything.
-//! 3. **Priority-lane revert through S17 (`landing_queue`, `priority = 1`):**
-//!    On a protected branch whose rules allow automatic revert (`protected =
-//!    true` and `auto_revert` not `false`, product decision 11), the server
-//!    creates a server-signed revert snapshot with `parents = [C]` and
-//!    `tree = P.tree`, attributed to `"server"` with `C`'s `change_id` named,
-//!    and queues it in `landing_queue` with `priority = 1` under the
-//!    deterministic ticket `revert-<project>-<branch>-<lineage>-<C>`. The
-//!    landing service lands it ahead of normal submissions (`priority DESC`),
-//!    reversing *only* `C`'s edits (via fast-path or S18 3-way content merge)
-//!    and never another change's.
-//! 4. **Visibility (`docs/VISIBILITY.md`, Threat 9):** Hidden branches
-//!    (`hidden_for_embargo IS NOT NULL`) and embargoed snapshots are never
-//!    bisected or reverted into public history before release. The revert
-//!    snapshot's description (`revert <change_id>`) names only the random
-//!    `change_id`, never any check name, summary, log or path; `check.requested`,
-//!    `reverted` and `GET /v1/projects/{p}/bisect/{branch}` filter and project
-//!    every field for each viewer.
-//! 5. **Fenced across servers and restarts:** `bisect_leases` and
-//!    `bisect_reverts` ensure at most one bisect per branch at a time and that
-//!    a revert for a given `(project, branch, lineage, culprit)` lands at most
-//!    once across multiple servers and restarts.
+//! Automatic bisect and revert (milestone S20; `docs/HUB.md` §13.36; `docs/design/server/phase-4-agent-scale.md` §3.2, §4.7, §4.10, §5.1, §5.2, §6 rows 9, 10, 14; product decision 11).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -56,7 +10,6 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use veil_core::{
     hub::{
-        access::AccessPolicy,
         ci::CheckState,
         land::LandState,
     },
@@ -72,17 +25,13 @@ use crate::{
     sync, Hub, HubState,
 };
 
-/// Most first-parent landings walked between `<branch>@tested` and the failing
-/// snapshot when starting a bisect.
+/// Most first-parent landings walked between `<branch>@tested` and the failing snapshot when starting a bisect.
 pub const MAX_BISECT_LANDINGS: usize = 1024;
 
-/// How long a bisect lease lasts unless renewed, in milliseconds.
 const BISECT_LEASE_MS: i64 = 5_000;
 
-/// Database clock in milliseconds.
 const DB_NOW: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT";
 
-/// Stored row in `bisects`.
 #[derive(Clone, Debug)]
 struct BisectRow {
     project_id: i64,
@@ -108,8 +57,7 @@ struct BisectRow {
     updated_at: i64,
 }
 
-/// Public response for `GET /v1/projects/{p}/bisect/{branch}`, projected and
-/// visibility-filtered for the caller.
+/// Public response for `GET /v1/projects/{p}/bisect/{branch}`, projected and visibility-filtered for the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BisectStatus {
     pub branch: String,
@@ -137,20 +85,13 @@ pub struct BisectStatus {
     pub updated_at: i64,
 }
 
-/// The reverts "reverted twice" counts, by each of the two names a reverted
-/// change has (BUG-1884, BUG-1921): its change id, which its submitter
-/// chooses, and what its edits were (`prs::edits_id`, recorded with the
-/// revert), which a new change id does not change. `$1` is the project.
 const REVERTED_KEYS: &str = "SELECT culprit_change_id AS k, branch FROM bisect_reverts \
      WHERE project_id = $1 AND culprit_change_id <> '' AND state = 'reverted' \
      UNION ALL \
      SELECT culprit_patch AS k, branch FROM bisect_reverts \
      WHERE project_id = $1 AND culprit_patch <> '' AND state = 'reverted'";
 
-/// Whether any of `ids` (the change ids of some changes, and what their
-/// edits are: `prs::edits_id`) names a change the server has automatically
-/// reverted at least twice in `project_id` (BUG-1884, BUG-1921). Counted
-/// across rebases and lineages, and never reset.
+/// Whether any of `ids` (the change ids of some changes, and what their edits are: `prs::edits_id`) names a change the server has automatically reverted at least twice in `project_id` (BUG-1884, BUG-1921). Counted across rebases and lineages, and never reset.
 pub async fn any_reverted_twice(hub: &Hub, project_id: i64, ids: &[String]) -> Result<bool> {
     if ids.is_empty() {
         return Ok(false);
@@ -160,9 +101,7 @@ pub async fn any_reverted_twice(hub: &Hub, project_id: i64, ids: &[String]) -> R
     any_reverted_twice_conn(&mut c, project_id, ids).await
 }
 
-/// [`any_reverted_twice`] on a connection, of the reverts as recorded: the
-/// caller has brought the queued ones up to date ([`settle_queued_reverts`]).
-/// A landing batch asks inside its transaction (BUG-1880).
+/// [`any_reverted_twice`] on a connection, of the reverts as recorded: the caller has brought the queued ones up to date ([`settle_queued_reverts`]). A landing batch asks inside its transaction (BUG-1880).
 pub async fn any_reverted_twice_conn(c: &mut sqlx::PgConnection, project_id: i64, ids: &[String]) -> Result<bool> {
     if ids.is_empty() {
         return Ok(false);
@@ -176,9 +115,7 @@ pub async fn any_reverted_twice_conn(c: &mut sqlx::PgConnection, project_id: i64
     Ok(hit.is_some())
 }
 
-/// Which of `ids` name a change the server has reverted at least twice
-/// ([`any_reverted_twice_conn`], for all the entries of a landing batch in
-/// one statement: BUG-1942).
+/// Which of `ids` name a change the server has reverted at least twice ([`any_reverted_twice_conn`], for all the entries of a landing batch in one statement: BUG-1942).
 pub async fn reverted_twice_among(c: &mut sqlx::PgConnection, project_id: i64, ids: &[String]) -> Result<std::collections::HashSet<String>> {
     if ids.is_empty() {
         return Ok(Default::default());
@@ -191,16 +128,12 @@ pub async fn reverted_twice_among(c: &mut sqlx::PgConnection, project_id: i64, i
     Ok(hit.into_iter().collect())
 }
 
-/// Record the outcome of every revert of `project_id` whose landing ended,
-/// before reverts are counted on a connection ([`any_reverted_twice_conn`]).
+/// Record the outcome of every revert of `project_id` whose landing ended, before reverts are counted on a connection ([`any_reverted_twice_conn`]).
 pub async fn settle_queued_reverts(hub: &Hub, project_id: i64) -> Result<()> {
     sync_queued_reverts(hub, project_id, None).await
 }
 
-/// Whether the server has reverted any change of the project twice, of the
-/// reverts as recorded. A landing batch that finds none reads nothing of
-/// its changes for the rule (BUG-1884), and checks in its transaction that
-/// there is still none (BUG-1880).
+/// Whether the server has reverted any change of the project twice, of the reverts as recorded. A landing batch that finds none reads nothing of its changes for the rule (BUG-1884), and checks in its transaction that there is still none (BUG-1880).
 pub async fn has_reverted_twice(c: &mut sqlx::PgConnection, project_id: i64) -> Result<bool> {
     Ok(sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM ({REVERTED_KEYS}) r GROUP BY k HAVING COUNT(*) >= 2)"))
         .bind(project_id)
@@ -208,15 +141,8 @@ pub async fn has_reverted_twice(c: &mut sqlx::PgConnection, project_id: i64) -> 
         .await?)
 }
 
-/// Whether `branch` itself has any change reverted twice by the server (by
-/// change id or by its edits), so even a direct fast-forward onto an
-/// unprotected branch still checks changes reverted twice there while
-/// leaving topic branches free.
+/// Whether `branch` itself has any change reverted twice by the server (by change id or by its edits), so even a direct fast-forward onto an unprotected branch still checks changes reverted twice there while leaving topic branches free.
 pub async fn branch_has_reverted_twice(hub: &Hub, project_id: i64, branch: &str) -> Result<bool> {
-    // Asked with whether any of the branch's reverts is still queued, in one
-    // statement: with none queued, there is nothing to bring up to date
-    // first (`sync_queued_reverts` reads only the queued ones), and the
-    // answer is the one read with it (every push to a branch asks).
     let (queued, hit): (bool, bool) = sqlx::query_as(&format!(
         "SELECT EXISTS (SELECT 1 FROM bisect_reverts WHERE project_id = $1 AND branch = $2 AND state = 'queued'), \
          EXISTS (SELECT k FROM ({REVERTED_KEYS}) r WHERE branch = $2 GROUP BY k HAVING COUNT(*) >= 2)"
@@ -238,7 +164,6 @@ pub async fn branch_has_reverted_twice(hub: &Hub, project_id: i64, branch: &str)
     Ok(hit.is_some())
 }
 
-/// Acquire a short database lease for `(project_id, branch)` in `bisect_leases`.
 async fn acquire_lease(hub: &Hub, project_id: i64, branch: &str) -> Result<Option<(String, i64)>> {
     let holder = format!("{}-{}", std::process::id(), hex::encode(veil_core::crypto::random_bytes::<8>()));
     let epoch: Option<i64> = sqlx::query_scalar(&format!(
@@ -270,7 +195,6 @@ async fn release_lease(hub: &Hub, project_id: i64, branch: &str, holder: &str, e
     .await;
 }
 
-/// Load the current `bisects` row for `(project_id, branch)`.
 async fn load_bisect(hub: &Hub, project_id: i64, branch: &str) -> Result<Option<BisectRow>> {
     use sqlx::Row;
     let row = sqlx::query(
@@ -334,7 +258,6 @@ async fn load_bisect(hub: &Hub, project_id: i64, branch: &str) -> Result<Option<
     }))
 }
 
-/// Save `b` in `bisects` under the lease `(holder, epoch)`. Returns `Ok(false)` if the lease was lost.
 async fn save_bisect(hub: &Hub, b: &BisectRow, holder: &str, epoch: i64) -> Result<bool> {
     let cand_json = serde_json::to_string(&b.candidates.iter().map(ObjectId::hex).collect::<Vec<_>>())
         .map_err(|e| Error::Other(e.into()))?;
@@ -466,10 +389,7 @@ async fn save_bisect(hub: &Hub, b: &BisectRow, holder: &str, epoch: i64) -> Resu
     .await
 }
 
-/// Compute the evenly-spaced probe indices in `(lo..hi)` for `k`-way bisect.
-/// With `k == 1` (standard binary search), picks the midpoint `(lo + hi) / 2`.
-/// With `k > 1`, picks up to `k` interior points dividing `lo..=hi` into `k + 1`
-/// roughly equal segments.
+/// Compute the evenly-spaced probe indices in `(lo..hi)` for `k`-way bisect. With `k == 1` (standard binary search), picks the midpoint `(lo + hi) / 2`. With `k > 1`, picks up to `k` interior points dividing `lo..=hi` into `k + 1` roughly equal segments.
 pub fn probe_indices(lo: usize, hi: usize, k: usize) -> Vec<usize> {
     if hi <= lo {
         return Vec::new();
@@ -487,7 +407,6 @@ pub fn probe_indices(lo: usize, hi: usize, k: usize) -> Vec<usize> {
     out
 }
 
-/// Does `path` fall within `prefix` (either equal to `prefix` or inside directory `prefix/`)?
 fn path_under(path: &str, prefix: &str) -> bool {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
@@ -526,8 +445,7 @@ pub async fn resume(hub: Arc<Hub>) {
     }
 }
 
-/// Reconcile an active (`searching` or `confirming`) bisect on `branch` against
-/// stored `checks` rows if its lease is currently free.
+/// Reconcile an active (`searching` or `confirming`) bisect on `branch` against stored `checks` rows if its lease is currently free.
 pub async fn reconcile_branch(hub: &Arc<Hub>, project: &Project, branch: &str) -> Result<()> {
     if branch.starts_with("embargo/") {
         return Ok(());
@@ -572,8 +490,7 @@ pub async fn reconcile_branch(hub: &Arc<Hub>, project: &Project, branch: &str) -
     res
 }
 
-/// Called by `ci::post_check_route` whenever a `pass` or `fail` check result is
-/// recorded on `real_snapshot`.
+/// Called by `ci::post_check_route` whenever a `pass` or `fail` check result is recorded on `real_snapshot`.
 #[allow(clippy::too_many_arguments)]
 pub async fn on_check_recorded(
     hub: &Arc<Hub>,
@@ -585,8 +502,6 @@ pub async fn on_check_recorded(
     admin_only: bool,
     recorded_at: i64,
 ) -> Result<()> {
-    // Only non-embargoed branches participate in bisect and automatic revert
-    // (Threat 9: an embargoed change is never bisected/reverted into public).
     let branches: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT name, target, lineage FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL ORDER BY name",
     )
@@ -607,7 +522,6 @@ pub async fn on_check_recorded(
             continue;
         }
         let Ok(target) = ObjectId::from_hex(&target_hex) else { continue };
-        // Check if this branch allows automatic revert and lists this check in `required_checks`.
         let is_required = rules
             .required_checks
             .get(&branch)
@@ -785,7 +699,6 @@ async fn step_branch_leased(
     holder: &str,
     epoch: i64,
 ) -> Result<()> {
-    // Look up current `<branch>@tested` in the current lineage.
     let tested_row: Option<String> = sqlx::query_scalar(
         "SELECT snapshot FROM tested WHERE project_id = $1 AND branch = $2 AND lineage = $3",
     )
@@ -800,10 +713,6 @@ async fn step_branch_leased(
 
     let mut cur = load_bisect(hub, project.id, branch).await?;
 
-    // If there is an active bisect (`searching` or `confirming`) in the current lineage
-    // and this check report is for one of its probes/candidates/culprit/parent, advance it first
-    // (even if a passing re-run on `b.bad` just caused `advance_tested` to advance `tested_snap`
-    // to `b.bad`, so `b` transitions cleanly to `flaky`).
     if let Some(b) = &mut cur {
         if b.lineage == lineage
             && matches!(b.phase.as_str(), "searching" | "confirming")
@@ -818,9 +727,6 @@ async fn step_branch_leased(
         }
     }
 
-    // If there is an existing bisect on this branch from an older lineage, or whose
-    // `bad` is now at or behind `<branch>@tested` (because `<branch>@tested` advanced past it),
-    // retire it.
     if let Some(b) = &cur {
         if b.lineage != lineage || b.bad == tested_snap {
             cur = None;
@@ -837,8 +743,6 @@ async fn step_branch_leased(
         }
     }
 
-    // If there is still an active bisect (`searching` or `confirming`) on this branch,
-    // reconcile it with stored `checks` rows first; if it remains active, wait for it.
     if let Some(mut b) = cur {
         if matches!(b.phase.as_str(), "searching" | "confirming") {
             drive_bisect(hub, project, rules, &mut b, true, holder, epoch).await?;
@@ -848,20 +752,14 @@ async fn step_branch_leased(
         }
     }
 
-    // Otherwise, no bisect is currently active on `branch`.
-    // Only start a new bisect when a required check FAILS on a snapshot strictly
-    // above `<branch>@tested` on `branch`'s first-parent chain!
     if state != CheckState::Fail {
         return Ok(());
     }
 
-    // Never start bisect on an unreleased embargo snapshot.
     if crate::embargo::is_withheld_for_query(hub, project.id, &reported_snap).await? {
         return Ok(());
     }
 
-    // Walk `branch_tip` down to `tested_snap` along first parents and verify `reported_snap`
-    // is on the branch's first-parent line above `tested_snap`.
     let check_paths = rules.checks.get(check_name).cloned().unwrap_or_default();
     let sess_paths = session_paths.to_vec();
     let tip = branch_tip;
@@ -874,15 +772,12 @@ async fn step_branch_leased(
     .await?;
 
     let Some(candidates) = walked else {
-        // `reported_snap` is not on `branch`'s first-parent chain above `tested_snap`,
-        // or no candidate in `(good..=bad]` could have been observed by the runner.
         return Ok(());
     };
     if candidates.is_empty() {
         return Ok(());
     }
 
-    // Check if the only candidate has already been reverted for this `(project, branch, lineage, culprit)`:
     if candidates.len() == 1 {
         let already: Option<String> = sqlx::query_scalar(
             "SELECT state FROM bisect_reverts WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND culprit = $4",
@@ -923,8 +818,6 @@ async fn step_branch_leased(
     };
     b.hi = b.candidates.len() - 1;
 
-    // Incorporate any existing check results on `b.candidates` and drive the state machine
-    // until it needs a runner probe or finishes.
     drive_bisect(hub, project, rules, &mut b, false, holder, epoch).await
 }
 
@@ -950,10 +843,6 @@ fn is_first_parent_above(src: &sync::Source, top: ObjectId, bottom: ObjectId) ->
     Ok(false)
 }
 
-/// Walk `branch_tip` down to `good` (`<branch>@tested` or root). Verify `bad` is
-/// on that first-parent chain above `good`, and return the oldest-first list of
-/// candidate snapshots in `(good..=bad]` that touched at least one path inside
-/// `check_paths` (if non-empty) and inside `session_paths` (unless `admin_only`).
 fn collect_candidates(
     src: &sync::Source,
     branch_tip: ObjectId,
@@ -964,7 +853,6 @@ fn collect_candidates(
     admin_only: bool,
 ) -> Result<Option<Vec<ObjectId>>> {
     let root = sync::root_snapshot_id();
-    // 1. Walk from `branch_tip` down to `bad` (so we know `bad` is on the branch).
     let mut cur = branch_tip;
     let mut found_bad = cur == bad;
     for _ in 0..MAX_BISECT_LANDINGS {
@@ -989,7 +877,6 @@ fn collect_candidates(
         return Ok(None);
     }
 
-    // 2. Walk from `bad` down to `good`, collecting `(snap_id, snap, parent_id)`.
     let mut chain = Vec::new();
     let mut x = bad;
     let mut reached_good = false;
@@ -1006,7 +893,6 @@ fn collect_candidates(
         }
         let Ok(s) = src.snapshot(&x) else { break };
         if s.embargo.is_some() {
-            // Never bisect across an embargoed snapshot.
             return Ok(None);
         }
         let parent = s.parents.first().copied().unwrap_or(root);
@@ -1021,13 +907,8 @@ fn collect_candidates(
         return Ok(None);
     }
 
-    // `chain` is newest-first (`bad` at 0); reverse to oldest-first.
     chain.reverse();
 
-    // 3. Filter candidates to those whose edits against their first parent touch
-    //    the check's path narrowing (`check_paths`) and the runner's readable
-    //    footprint (`session_paths`), so bisect never asks a runner for a check
-    //    result on a snapshot that collapsed or didn't touch its paths (Guarantee 1).
     let mut out = Vec::with_capacity(chain.len());
     for (id, snap, parent) in chain {
         let parent_tree = src.snapshot(&parent)?.tree;
@@ -1105,9 +986,6 @@ async fn load_known_checks(
     Ok(known)
 }
 
-/// Drive the bisect state machine forward as far as stored check results allow,
-/// emitting `check.requested` when waiting on a runner or landing a priority
-/// revert when the culprit is confirmed.
 async fn drive_bisect(
     hub: &Arc<Hub>,
     project: &Project,
@@ -1130,7 +1008,6 @@ async fn drive_bisect(
 
     if b.phase == "searching" {
         let prev_search = (b.good, b.bad, b.lo, b.hi, b.probes.clone());
-        // Apply any known pass/fail results inside `lo..=hi` to tighten `[lo, hi]`.
         loop {
             let mut progressed = false;
             for idx in b.lo..=b.hi {
@@ -1145,7 +1022,6 @@ async fn drive_bisect(
                                     progressed = true;
                                     break;
                                 } else {
-                                    // Even `hi` passed on re-run -> flaky!
                                     b.phase = "flaky".to_string();
                                     b.probes.clear();
                                     save_bisect(hub, b, holder, epoch).await?;
@@ -1169,7 +1045,6 @@ async fn drive_bisect(
         }
 
         if b.lo < b.hi {
-            // Need to probe `k` midpoints in `b.lo..b.hi`.
             let k = rules.check_parallel.get(&b.check_name).copied().unwrap_or(1);
             let indices = probe_indices(b.lo, b.hi, k);
             let new_probes: Vec<ObjectId> = indices.into_iter().map(|i| b.candidates[i]).collect();
@@ -1200,7 +1075,6 @@ async fn drive_bisect(
             return Ok(());
         }
 
-        // `b.lo == b.hi`: we have narrowed to a single culprit candidate `C = b.candidates[b.lo]`.
         let culprit = b.candidates[b.lo];
         let parent = sync::blocking(hub, project.id, move |src| {
             Ok(src
@@ -1235,7 +1109,6 @@ async fn drive_bisect(
 
         match known.get(&culprit).copied() {
             Some((CheckState::Pass, _)) => {
-                // Failed first, passed on confirmation re-run -> flaky! (Threat 14)
                 b.phase = "flaky".to_string();
                 b.probes.clear();
                 save_bisect(hub, b, holder, epoch).await?;
@@ -1252,7 +1125,6 @@ async fn drive_bisect(
         } else {
             match known.get(&parent_target).copied() {
                 Some((CheckState::Fail, _)) => {
-                    // Parent failed -> not introduced by `culprit` (or flaky check)!
                     b.phase = "flaky".to_string();
                     b.probes.clear();
                     save_bisect(hub, b, holder, epoch).await?;
@@ -1265,8 +1137,6 @@ async fn drive_bisect(
             }
         }
 
-        // `culprit` must fail at least twice (`checks.run_count >= 2` with `state = 'fail'`)
-        // and `parent_target` must pass at least once (`state = 'pass'`).
         let mut needed_probes = Vec::new();
         if b.parent_passes < 1 && parent_target != sync::root_snapshot_id() {
             needed_probes.push(parent_target);
@@ -1307,8 +1177,6 @@ async fn drive_bisect(
             return Ok(());
         }
 
-        // Both `b.culprit_fails >= 2` and `b.parent_passes >= 1`!
-        // The culprit is CONFIRMED!
         b.probes.clear();
         if !rules.allows_auto_revert(&b.branch) {
             b.phase = "confirmed".to_string();
@@ -1316,16 +1184,11 @@ async fn drive_bisect(
             return Ok(());
         }
 
-        // Revert the confirmed culprit on the protected branch via S17!
         revert_confirmed_culprit(hub, project, b, culprit, holder, epoch).await?;
     }
     Ok(())
 }
 
-/// If `parent` is visible to the runner's footprint (`session_paths`) and did
-/// not collapse into its parent for that footprint, return `parent`; otherwise
-/// walk down to `good` to find the nearest ancestor that changed something in
-/// `session_paths` (or `good` itself).
 async fn choose_confirm_parent(
     hub: &Arc<Hub>,
     project_id: i64,
@@ -1359,9 +1222,6 @@ async fn choose_confirm_parent(
     .await
 }
 
-/// Ensure any `bisect_reverts` rows on `project_id` (optionally filtered to
-/// `branch`) whose `landing_queue` ticket already finished are updated before
-/// checking `revert_snapshot` or revert counts.
 async fn sync_queued_reverts(hub: &Hub, project_id: i64, branch: Option<&str>) -> Result<()> {
     let pending: Vec<(String, i64, String, String)> = match branch {
         Some(br) => {
@@ -1419,13 +1279,6 @@ async fn sync_queued_reverts(hub: &Hub, project_id: i64, branch: Option<&str>) -
     Ok(())
 }
 
-/// Record that the server's revert of `culprit_hex` landed as `landed_hex`.
-/// `bisect_reverts.revert_snapshot` is a root, so the write waits behind
-/// GC's switch like every other root writer (BUG-1881): the guard is the
-/// transaction's first statement, and a switch in between reruns it under
-/// the new epoch. `only_queued`: only a row still `queued` changes (else any
-/// row not yet `reverted`). An empty `culprit_cid` leaves the stored one.
-/// Answers how many rows changed.
 #[allow(clippy::too_many_arguments)]
 async fn record_revert_landed(
     hub: &Hub,
@@ -1442,9 +1295,6 @@ async fn record_revert_landed(
     crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let (branch, culprit_hex, landed_hex, culprit_cid) = (branch.clone(), culprit_hex.clone(), landed_hex.clone(), culprit_cid.clone());
         Box::pin(async move {
-            // A change reverted twice needs a person's approval from
-            // now on: a batch that read the reverts before commits
-            // first (BUG-2061).
             crate::prs::close_review_gate(&mut *c, project_id).await?;
             Ok(sqlx::query(
                 "UPDATE bisect_reverts \
@@ -1468,10 +1318,6 @@ async fn record_revert_landed(
     .await
 }
 
-/// Remove deduplication rows for a reverted snapshot (`landed_changes`, and
-/// `landings` where `submitted <> landed`) so re-landing or rewriting the
-/// reverted `change_id` is judged afresh rather than skipped or rejected as
-/// already landed.
 async fn clear_reverted_landing_marks(
     hub: &Hub,
     project_id: i64,
@@ -1500,8 +1346,6 @@ async fn clear_reverted_landing_marks(
     Ok(())
 }
 
-/// If `culprit` is a revert the server made itself on `(project_id, branch)`,
-/// return the `(original_snapshot, original_change_id)` that revert undid.
 async fn server_revert_origin(
     hub: &Arc<Hub>,
     project_id: i64,
@@ -1531,9 +1375,6 @@ async fn server_revert_origin(
     Ok(Some((orig, orig_cid)))
 }
 
-/// Build and land the priority revert for confirmed `culprit` through S17
-/// (`landing_queue` with `priority = 1`), idempotently across servers and
-/// restarts.
 async fn revert_confirmed_culprit(
     hub: &Arc<Hub>,
     project: &Project,
@@ -1542,16 +1383,12 @@ async fn revert_confirmed_culprit(
     holder: &str,
     epoch: i64,
 ) -> Result<()> {
-    //Never revert an unreleased embargoed snapshot.
     if crate::embargo::is_withheld_for_query(hub, project.id, &culprit).await? {
         b.phase = "unconfirmed".to_string();
         save_bisect(hub, b, holder, epoch).await?;
         return Ok(());
     }
 
-    // BUG-1884: the server never reverts a revert it made itself. Stop the
-    // bisect as `needs a person` without reverting, and notify participants
-    // who see the culprit or original change through the event stream.
     if let Some((original, original_cid)) = server_revert_origin(hub, project.id, &b.branch, culprit).await? {
         let culprit_cid = sync::blocking(hub, project.id, move |src| {
             Ok(src.snapshot(&culprit)?.change_id.to_string())
@@ -1577,8 +1414,6 @@ async fn revert_confirmed_culprit(
         return Ok(());
     }
 
-    // Refuse to auto-revert changes to `.veilpolicy` or `.veilrules` (only an admin's
-    // explicit push/change may alter access or branch rules).
     let (culprit_parent, culprit_cid, culprit_patch, touches_policy_or_rules, revert_snap_id, revert_raw) =
         sync::blocking(hub, project.id, {
             let identity = hub.identity.clone();
@@ -1597,11 +1432,7 @@ async fn revert_confirmed_culprit(
                         || veil_core::hub::agent::decides_access(&c.path)
                 });
                 let cid_str = cs.change_id.to_string();
-                // What the culprit's edits were, whatever change id carries
-                // them (BUG-1921).
                 let patch = crate::prs::edits_id(src, culprit, p0)?.unwrap_or_default();
-                // Deterministic change_id for the revert of `(culprit, lineage)` so
-                // concurrent servers construct the exact same revertchange_id.
                 let mut h = blake3::Hasher::new();
                 h.update(b"veil-bisect-revert-1:");
                 h.update(&src.project.to_le_bytes());
@@ -1642,19 +1473,24 @@ async fn revert_confirmed_culprit(
         return Ok(());
     }
 
-    // Store the revert snapshot object in the object store.
     hub.objects.put(project.id, &revert_snap_id, revert_raw).await?;
 
-    // Find a project admin to stand for the queue row's `person_id` foreign key
-    // (as `embargo.rs` does for scheduled embargo releases).
     let (admin_id, admin_name, admin_device_key): (i64, String, String) = sqlx::query_as(
-        "SELECT p.id, p.name, COALESCE((SELECT d.signing_key FROM devices d WHERE d.person_id = p.id AND d.removed_at IS NULL LIMIT 1), '') \
+        "SELECT p.id, p.name, COALESCE(( \
+             SELECT d.signing_key FROM devices d \
+             WHERE d.person_id = p.id \
+               AND d.removed_at IS NULL \
+               AND NOT (d.pending AND NOT d.browser) \
+               AND NOT EXISTS (SELECT 1 FROM device_bars b WHERE b.project_id = $1 AND b.device_id = d.id) \
+             ORDER BY d.signing_key LIMIT 1 \
+         ), '') \
          FROM project_admins a JOIN people p ON p.id = a.person_id WHERE a.project_id = $1 ORDER BY a.person_id LIMIT 1",
     )
     .bind(project.id)
     .fetch_one(&hub.db)
     .await?;
 
+    let admin_req_epochs = crate::caches::read_epochs(&hub.db, admin_id, Some(project.id)).await?;
     let (_, _, epochs) = perm::open_at(
         hub,
         &project.name,
@@ -1665,13 +1501,11 @@ async fn revert_confirmed_culprit(
                 device_key: admin_device_key.clone(),
                 agent: None,
             }),
-            epochs: crate::caches::Epochs::default(),
+            epochs: admin_req_epochs,
         },
     )
     .await?;
 
-    // Deterministic ticket so that even across multiple servers or restarts, at most
-    // one revert is queued in `landing_queue` for `(project, branch, lineage, culprit)`.
     let ticket = format!(
         "revert-{}-{}-{}-{}",
         project.id,
@@ -1766,10 +1600,7 @@ async fn revert_confirmed_culprit(
     b.revert_ticket = Some(ticket.clone());
     save_bisect(hub, b, holder, epoch).await?;
 
-    // Wait for the landing service (unless its lease is held externally by a test,
-    // in which case we return after a short wait and `sync_revert_outcome` updates
-    // the row when the landing completes).
-    let w = hub.landing.register(&ticket);
+    let w = hub.landing.register(hub, &ticket);
     if let Some((_, cur)) = crate::landing::read(hub, project.id, admin_id, &ticket).await? {
         let outcome = if cur.state == LandState::Queued {
             crate::landing::ensure(hub, project.id, &b.branch);
@@ -1847,8 +1678,7 @@ async fn apply_revert_outcome(
     Ok(())
 }
 
-/// Synchronize a `reverting` bisect row with its `landing_queue` outcome if it
-/// finished after `revert_confirmed_culprit` returned.
+/// Synchronize a `reverting` bisect row with its `landing_queue` outcome if it finished after `revert_confirmed_culprit` returned.
 pub async fn sync_revert_outcome(hub: &Arc<Hub>, project_id: i64, branch: &str) -> Result<()> {
     let Some(mut b) = load_bisect(hub, project_id, branch).await? else {
         return Ok(());
@@ -1891,15 +1721,13 @@ pub async fn sync_revert_outcome(hub: &Arc<Hub>, project_id: i64, branch: &str) 
     r
 }
 
-/// `GET /v1/projects/{p}/bisect/{branch}`: the current or last bisect on
-/// `branch`, projected and visibility-filtered for the caller.
+/// `GET /v1/projects/{p}/bisect/{branch}`: the current or last bisect on `branch`, projected and visibility-filtered for the caller.
 pub async fn status_route(
     State(hub): State<HubState>,
     caller: Caller,
     Path((p, branch)): Path<(String, String)>,
 ) -> Result<Json<BisectStatus>> {
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    // Reconcile any stored check results or pending revert outcome before answering.
     let _ = reconcile_branch(&hub, &project, &branch).await;
     let _ = sync_revert_outcome(&hub, project.id, &branch).await;
 
@@ -1907,11 +1735,8 @@ pub async fn status_route(
         return Err(Error::not_found(format!("no bisect on branch '{branch}'")));
     };
 
-    // Check if the viewer can see the bisect's check or any of the bisect's snapshots.
     let sees_check = crate::ci::can_see_check(&project, &viewer, &b.session_paths, b.admin_only);
 
-    // Filter `b.candidates` and `b.probes` to snapshots that are visible to `viewer`
-    // (not withheld by an embargo and not collapsed into their parent's projection).
     let mut vis_candidates = Vec::new();
     for &c in &b.candidates {
         if let Some(pc) = visible_projection(&hub, &project, &viewer, c).await? {
@@ -1961,9 +1786,6 @@ pub async fn status_route(
         vis_revert = visible_projection(&hub, &project, &viewer, r).await?;
     }
 
-    // If the viewer cannot see the check AND neither a culprit nor a revert (nor
-    // the original change undid by a culprit revert) is visible to them, the
-    // bisect does not exist in their view (`404`).
     if !sees_check && vis_culprit.is_none() && vis_revert.is_none() && vis_original.is_none() {
         return Err(Error::not_found(format!("no bisect on branch '{branch}'")));
     }
@@ -2000,10 +1822,6 @@ pub async fn status_route(
     }))
 }
 
-/// Project `real` for `viewer`, returning `Some(proj)` only if `real` is not
-/// withheld by an embargo and did not collapse into its first parent's
-/// projection (and, for a narrowed session, touched at least one path inside
-/// the session's narrowing).
 async fn visible_projection(
     hub: &Arc<Hub>,
     project: &Project,
@@ -2020,21 +1838,13 @@ async fn visible_projection(
     if viewer.admin && viewer.only.is_none() {
         return Ok(Some(proj));
     }
-    let (policy_text, bindings, v) = (project.policy_text.clone(), project.bindings.clone(), viewer.clone());
+    let (p, v) = (project.clone(), viewer.clone());
     let (parent, touches_visible) = sync::blocking(hub, project.id, move |src| {
         let s = src.snapshot(&real)?;
         let Some(p0) = s.parents.first().copied() else {
             return Ok((None, false));
         };
         let ps = src.snapshot(&p0)?;
-        let p = Project {
-            id: src.project,
-            name: String::new(),
-            default_branch: String::new(),
-            policy: AccessPolicy::parse(&policy_text),
-            policy_text,
-            bindings,
-        };
         let view = p.view(&v);
         let step = edits::edit_set(src, s.tree, ps.tree)?;
         let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));

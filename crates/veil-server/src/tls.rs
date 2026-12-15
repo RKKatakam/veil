@@ -1,5 +1,4 @@
-//! TLS for every connection (`docs/HUB.md` §4.1): a certificate and key in
-//! PEM files, or a self-signed certificate for local development.
+//! TLS for every connection (`docs/HUB.md` §4.1): a certificate and key in PEM files, or a self-signed certificate for local development.
 
 use std::{path::Path, sync::Arc};
 
@@ -11,14 +10,11 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 pub enum TlsSource {
     /// PEM files: the certificate chain and its private key.
     Files { cert: std::path::PathBuf, key: std::path::PathBuf },
-    /// A self-signed certificate for `localhost` and `127.0.0.1`, created
-    /// in the data directory on first start (`self-signed-cert.pem`, which
-    /// `vl login --ca` is given) and reused after.
+    /// A self-signed certificate for `localhost` and `127.0.0.1`, created in the data directory on first start (`self-signed-cert.pem`, which `vl login --ca` is given) and reused after.
     SelfSigned,
 }
 
-/// The server's TLS configuration, the certificate's PEM and its leaf
-/// certificate (DER).
+/// The server's TLS configuration, the certificate's PEM and its leaf certificate (DER).
 pub fn server_config(source: &TlsSource, data_dir: &Path) -> Result<(Arc<rustls::ServerConfig>, String, CertificateDer<'static>)> {
     let (cert_pem, key_pem) = match source {
         TlsSource::Files { cert, key } => (
@@ -51,9 +47,7 @@ pub fn server_config(source: &TlsSource, data_dir: &Path) -> Result<(Arc<rustls:
     Ok((Arc::new(config), cert_pem, leaf))
 }
 
-/// Is the certificate `leaf` valid for the host of `authority`
-/// (`host[:port]`, `[v6]:port`)? This is the check a client made before it
-/// signed in: a name the certificate does not cover is another server's.
+/// Is the certificate `leaf` valid for the host of `authority` (`host[:port]`, `[v6]:port`)? This is the check a client made before it signed in: a name the certificate does not cover is another server's.
 pub fn names(leaf: &CertificateDer<'_>, authority: &str) -> bool {
     let a = authority.trim();
     let host = match a.strip_prefix('[') {

@@ -1,8 +1,3 @@
-//! Property tests for `vl undo` / `vl redo` (BUG-247, BUG-206): random
-//! sequences of commands, undos and redos land on the view a simple model
-//! predicts. The model is jj's: commands push onto a history, undo moves the
-//! newest state onto a redo stack (repeated undos go further back), redo
-//! moves it back, and any new command clears the redo stack.
 
 use std::sync::Arc;
 
@@ -19,8 +14,6 @@ enum Step {
     SetTag(u8),
     Undo,
     Redo,
-    /// An unrecorded edit, picked up by an automatic snapshot (not a
-    /// command: undo skips it and keeps it).
     Edit,
 }
 
@@ -44,7 +37,6 @@ fn wc_tree(repo: &Repo) -> ObjectId {
     repo.snapshot(&wc(repo)).unwrap().tree
 }
 
-/// Run one command; `true` if it recorded an operation.
 fn command(repo: &mut Repo, s: &Step, i: usize) -> bool {
     let before = repo.op_id();
     match s {
@@ -66,8 +58,6 @@ fn command(repo: &mut Repo, s: &Step, i: usize) -> bool {
     repo.op_id() != before
 }
 
-/// Bring `fs` (the "disk") to the working copy after an undo or redo, as
-/// the CLI does.
 fn materialise(repo: &Repo, fs: &MemoryBackend, from: &ObjectId) {
     repo.checkout_tree(fs, Some(from), &wc_tree(repo)).unwrap();
 }
@@ -75,9 +65,6 @@ fn materialise(repo: &Repo, fs: &MemoryBackend, from: &ObjectId) {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 128, failure_persistence: None, ..ProptestConfig::default() })]
 
-    /// Without unrecorded edits, every undo and redo restores exactly the
-    /// view the model predicts, and refuses exactly when it has nothing to
-    /// undo or redo.
     #[test]
     fn undo_and_redo_follow_the_jj_model(steps in prop::collection::vec(step(false), 1..24)) {
         let mut repo = Repo::init(Arc::new(MemoryBackend::new()), Some(Identity::generate("alice")), "alice").unwrap();
@@ -115,8 +102,6 @@ proptest! {
         }
     }
 
-    /// With unrecorded edits in between, undo and redo still succeed and
-    /// refuse as the model says, tags follow it, and no edit is lost.
     #[test]
     fn undo_and_redo_keep_every_unrecorded_edit(steps in prop::collection::vec(step(true), 1..24)) {
         let mut repo = Repo::init(Arc::new(MemoryBackend::new()), Some(Identity::generate("alice")), "alice").unwrap();
@@ -162,8 +147,6 @@ proptest! {
                     }
                 }
             }
-            // Tags point at committed changes, which carrying edits never
-            // rewrites: their names follow the model exactly.
             let names = |t: &std::collections::BTreeMap<String, _>| t.keys().cloned().collect::<Vec<_>>();
             prop_assert_eq!(names(&repo.view().tags), names(history.last().unwrap()), "after step {} of {:?}", i, steps);
         }
@@ -176,8 +159,6 @@ proptest! {
     }
 }
 
-/// What actor 1 (the `default` workspace) sees: its working copy and the
-/// tags (only actor 1 sets tags).
 fn actor1_state(repo: &Repo) -> (ObjectId, std::collections::BTreeMap<String, ObjectId>) {
     (wc(repo), repo.view().tags.iter().map(|(n, t)| (n.clone(), t.target)).collect())
 }
@@ -185,15 +166,10 @@ fn actor1_state(repo: &Repo) -> (ObjectId, std::collections::BTreeMap<String, Ob
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
 
-    /// The lock-free op log (format 6, threat 11): a second actor commits in
-    /// its own workspace between actor 1's commands. Undo and redo in
-    /// `default` follow the jj model for actor 1 (its working copy and the
-    /// tags), and never take back one of actor 2's commits.
     #[test]
     fn two_actor_undo_keeps_other_work(steps in prop::collection::vec((step(false), any::<bool>()), 1..20)) {
         let mut repo = Repo::init(Arc::new(MemoryBackend::new()), Some(Identity::generate("alice")), "alice").unwrap();
         let root = repo.root_id();
-        // Actor 2's workspace is its own (`vl ws new agent`, run there).
         repo.set_command_workspace(Some("agent".into()));
         repo.create_workspace("agent", vec![root]).unwrap();
         repo.set_command_workspace(Some(WS.into()));
@@ -202,13 +178,10 @@ proptest! {
         let mut agent_files: Vec<String> = Vec::new();
         for (i, (s, agent_works)) in steps.iter().enumerate() {
             if *agent_works {
-                // Actor 2, in its own workspace (its own `vl ws exec`).
                 repo.set_command_workspace(Some("agent".into()));
                 let ov = repo.workspace_overlay("agent").unwrap();
                 let name = format!("agent-{i}.txt");
                 ov.write(&VPath::new(&name).unwrap(), b"agent\n").unwrap();
-                // Recorded, not committed: a commit would advance a tag of
-                // actor 1's on the same parent, which is not this property.
                 repo.snapshot_workspace("agent", &ov).unwrap();
                 agent_files.push(name);
                 repo.set_command_workspace(Some(WS.into()));

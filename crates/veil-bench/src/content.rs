@@ -1,11 +1,4 @@
-//! Deterministic synthetic content: a seeded PRNG, file-size and shape
-//! distributions, and generators for source code (zstd ratio about 4),
-//! JSON/YAML configuration, and incompressible binaries.
-//!
-//! Everything here is a pure function of the seed, so two runs of
-//! `veil-bench gen` with the same profile and seed write the same files
-//! and the same history shape (snapshot and change ids still differ: they
-//! carry random change ids, timestamps and signatures).
+//! Deterministic synthetic content: a seeded PRNG, file-size and shape distributions, and generators for source code (zstd ratio about 4), JSON/YAML configuration, and incompressible binaries.
 
 /// SplitMix64: small, fast, and good enough for benchmark data.
 #[derive(Clone)]
@@ -191,9 +184,7 @@ pub fn binary_file(rng: &mut Rng, size: usize) -> Vec<u8> {
     v
 }
 
-/// Edit a text file in place, as a developer would: 1–3 hunks, each
-/// replacing, inserting or deleting a few lines. `needle`, when given, is
-/// planted in one inserted line (for `log -S`).
+/// Edit a text file in place, as a developer would: 1–3 hunks, each replacing, inserting or deleting a few lines. `needle`, when given, is planted in one inserted line (for `log -S`).
 pub fn edit_text(rng: &mut Rng, data: &[u8], ext: &str, needle: Option<&str>) -> Vec<u8> {
     let text = String::from_utf8_lossy(data);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();

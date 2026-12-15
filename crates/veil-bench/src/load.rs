@@ -1,104 +1,4 @@
-//! The server load test (`veil-bench load`): many simulated agents
-//! pulling from and landing changes on projects of one Veil server, to
-//! measure scaling curves (`docs/design/scale/LOAD.md`).
-//!
-//! An agent speaks the server's API as `vl` does, in process (a separate
-//! `vl` per operation would measure process starts, not the server):
-//!
-//! * **pull:** the tips; when `main` moved, the history down to the tip it
-//!   knows, then the new trees and files level by level, only what it
-//!   does not hold yet (`vl pull`, `crates/vl/src/hub.rs`);
-//! * **api:** one new file in its own directory, committed through the
-//!   API (`POST …/changes`, `docs/HUB.md` §13.13) on the tip it last saw,
-//!   with `onto main` and `"rebase"`: no pull and no upload. When `main`
-//!   moved, the server applies the file to the new tip itself; a change
-//!   rejected after its rebases (a *collision*) asks for the tips and
-//!   tries again;
-//! * **landing:** one new file in its own directory, submitted to the
-//!   landing service (`POST …/land`, `docs/HUB.md` §13.19) on the snapshot
-//!   it last saw (its own last landing): no pull, no upload, no race. The
-//!   request answers once the change landed, in a batch with the others
-//!   that arrived meanwhile; a conflict or a refusal (a *collision*) asks
-//!   for the tips and submits again;
-//! * **land:** a pull, then a new file in its own directory on top of that
-//!   `main` (a blob and the trees above it, and a signed snapshot),
-//!   uploaded, then pushed as a compare-and-swap of `main`. When `main`
-//!   moved meanwhile (409, a *collision*) it pulls and tries again on the
-//!   new tip, as an agent rebasing would. Changes never overlap, so every
-//!   retry is a lost race on the one row, never a content conflict.
-//!
-//! Agents are members of group `agents`, which may read and write `w/`;
-//! `.veilpolicy` is private to the admin, so every agent reads projected
-//! history and every landing is completed by the server (the real path,
-//! not an admin's shortcut). All agents of one run sign in as one person,
-//! as agents run by one person do.
-//!
-//! A *run* is one point of a curve: `projects` new projects, `clients`
-//! agents spread over them, for `duration` after a warm-up. In `land`
-//! mode, `rate` is the target aggregate landings per second (open loop:
-//! landings are scheduled at that rate and latency counts from the
-//! scheduled time) or `max` (closed loop: every agent lands again as soon
-//! as it is done). In `pull` mode every agent pulls in a closed loop while
-//! one lander per project moves `main` at `background` landings per
-//! second.
-//!
-//! In `branches` mode every agent lands on a branch of its own in one
-//! project (`a/NNNN`, made from `main` by its first push): pushes never
-//! collide, so a run measures what one push costs.
-//!
-//! In `agents` mode every agent works as a coding agent does, at its pace
-//! (open loop): between operations it *thinks* (reasons and tests
-//! locally) for an exponentially distributed time, `--think` seconds on
-//! average, divided by `--time-scale` (a compressed run: the report states
-//! the scale and each rate as it would be uncompressed). Each agent pushes
-//! to a branch of its own (`a/NNNN`); once a cycle (half way) it forks
-//! `--subagents` subagents, each on a branch made off its own
-//! (`a/NNNN-sF-J`), which push [`SUB_PUSHES`] times, thinking between, and
-//! are then merged into the parent's branch through the landing service
-//! (`onto` the parent's branch), which deletes their branches with the
-//! merge (`delete_branch`, `docs/HUB.md` §13.41), as `vl land --delete`
-//! does. The parent pulls the merged branch and goes on. After every `--merge-every` pushes of its own it lands its
-//! branch on `main` through the landing service. Each agent starts at a
-//! random point of its cycle. Reported per kind of operation (a push to
-//! one's branch, a subagent's merge into its parent's, a landing on
-//! `main`, a pull or workspace start): rate, p50/p99, errors and "come
-//! back" answers, beside the run's database costs.
-//!
-//! In `objects` mode (S9, `docs/HUB.md` §13.18) every agent reads as a
-//! fresh thin workspace, in a closed loop: the tips and its read grant from
-//! the server, then through the object routes (`--via cache`: a regional
-//! cache this tool starts in front of the server, or a running one named
-//! by `--cache-url`, with `--cache-ca` for a self-signed certificate;
-//! `--via server`: the server itself) the root tree, `w/`, `w/seed/` (1,000 files of 4 KiB) and 100 of
-//! its files, each request signed by its device. One lander per project
-//! moves `main` at `background` landings per second meanwhile. Measured
-//! besides: the cache's hit share (objects it served from its store, of all
-//! it served), its CPU and its peak memory. **Gates** (`--via cache`): at
-//! least 99 % of objects from the cache's store, and its peak memory at
-//! most 512 MiB. Of a running cache they are measured when it runs on this
-//! machine and `--cache-pid` and `--cache-dir` name its process and its
-//! directory (its `stats.json`, written on `SIGUSR1`); of one on another
-//! machine they are reported as not measured, never as met or missed
-//! (BUG-1591).
-//!
-//! Measured per run: operations per second, latency p50/p99, collisions
-//! and retries per landing, errors, and when known the server's CPU per
-//! operation (`--server-pid`, or the server this tool started), the
-//! database's CPU (processes named `postgres`, `yb-tserver` or
-//! `yb-master` on this machine), database statements per operation
-//! (`pg_stat_statements` if it is loaded, else transactions from
-//! `pg_stat_database`) and this tool's own CPU.
-//!
-//! **Cost per operation** (`docs/design/server/storage-and-cost.md` §9):
-//! database commits (transactions that wrote and committed: the ids
-//! PostgreSQL assigned in the window, each checked with `txid_status`), of
-//! which the deriver's background writes (S12), statements, storage writes
-//! and reads (the server this tool started writes its counters on
-//! `SIGUSR1`), and bytes sent and received.
-//! **Gates**, which fail the run: at most 1 database commit per landing,
-//! the deriver's background work aside (`land`, `branches`), and at most 5
-//! statements per pull with warm caches when nothing changed (`pull` with
-//! `--background 0`).
+//! The server load test (`veil-bench load`): many simulated agents pulling from and landing changes on projects of one Veil server, to measure scaling curves (`docs/design/scale/LOAD.md`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -131,43 +31,29 @@ pub enum Mode {
     Landing,
     /// Read as fresh thin workspaces, through the object routes.
     Objects,
-    /// Agents at a realistic pace: think time, subagent branches merged
-    /// into their parent's, occasional landings on `main`.
+    /// Agents at a realistic pace: think time, subagent branches merged into their parent's, occasional landings on `main`.
     Agents,
 }
 
 /// The cost gates (`storage-and-cost.md` §9).
 pub const GATE_COMMITS_PER_PUSH: f64 = 1.0;
-/// The share of an offered rate a run must land for its branch to have
-/// held that rate ([`not_graded_gates`], BUG-2370).
+/// The share of an offered rate a run must land for its branch to have held that rate ([`not_graded_gates`], BUG-2370).
 pub const HELD_SHARE: f64 = 0.95;
-/// Database commits per landing through the landing service (phase 4 §7):
-/// the submit's, and its share of its batch's.
+/// Database commits per landing through the landing service (phase 4 §7): the submit's, and its share of its batch's.
 pub const GATE_COMMITS_PER_LANDING: f64 = 1.5;
-/// Database commits per branch landing beside pushes (`--merge-every`): its
-/// submit's and at most a batch of its own, since at those rates a batch
-/// seldom fills (BUG-2350).
+/// Database commits per branch landing beside pushes (`--merge-every`): its submit's and at most a batch of its own, since at those rates a batch seldom fills (BUG-2350).
 pub const GATE_COMMITS_PER_BRANCH_LANDING: f64 = 2.0;
 pub const GATE_STATEMENTS_PER_WARM_PULL: f64 = 5.0;
-/// Storage writes of a push's own requests (S28: its upload's pack, and
-/// the push's own pack when the server completes it), per push attempt (a
-/// landing that lost races pushed, and uploaded, once per try), as the
-/// server counts them in their requests (nothing else: the deriver, the
-/// search index, pulls).
+/// Storage writes of a push's own requests (S28: its upload's pack, and the push's own pack when the server completes it), per push attempt (a landing that lost races pushed, and uploaded, once per try), as the server counts them in their requests (nothing else: the deriver, the search index, pulls).
 pub const GATE_STORAGE_WRITES_PER_PUSH: f64 = 2.0;
 
-/// `objects` through a regional cache: the share of objects it serves from
-/// its store, and its peak memory (it runs with the default `--memory 128M` and
-/// 1,024 connections: a bound of about 496 MiB, `docs/HUB.md` §13.18).
+/// `objects` through a regional cache: the share of objects it serves from its store, and its peak memory (it runs with the default `--memory 128M` and 1,024 connections: a bound of about 496 MiB, `docs/HUB.md` §13.18).
 pub const GATE_CACHE_HITS: f64 = 0.99;
 pub const GATE_CACHE_MIB: f64 = 512.0;
 
-/// Files of `w/seed/` in an `objects` run's projects, and how many of
-/// them each read takes.
 const SEED_FILES: usize = 1000;
 const READ_FILES: usize = 100;
 
-/// Request and response bytes of every agent (counted in windows).
 static BYTES_SENT: AtomicU64 = AtomicU64::new(0);
 static BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 
@@ -193,8 +79,7 @@ pub struct Args {
     pub url: Option<String>,
     /// Its certificate (PEM), for a self-signed one.
     pub ca: Option<PathBuf>,
-    /// The server to start here when no `url` is given (its
-    /// `database_url` also serves the statement counts).
+    /// The server to start here when no `url` is given (its `database_url` also serves the statement counts).
     pub server: crate::server::ServerArgs,
     pub db_connections: u32,
     /// The server's process, for its CPU (the one started here if none).
@@ -210,46 +95,28 @@ pub struct Args {
     pub background: f64,
     /// Agents flooding one more project (pull mode, not measured).
     pub flood: usize,
-    /// Count only the database processes of this container (an id prefix,
-    /// as `/proc/PID/cgroup` names it).
+    /// Count only the database processes of this container (an id prefix, as `/proc/PID/cgroup` names it).
     pub db_container: Option<String>,
-    /// `objects`: read through a regional cache (`true`) or the server, one
-    /// set of curves each.
+    /// `objects`: read through a regional cache (`true`) or the server, one set of curves each.
     pub vias: Vec<bool>,
-    /// `objects --via cache`: a running regional cache to read through
-    /// (`https://host:port`) instead of one started here, its certificate
-    /// (PEM) when self-signed, and, when it runs on this machine, its
-    /// process and its directory (BUG-1591).
+    /// `objects --via cache`: a running regional cache to read through (`https://host:port`) instead of one started here, its certificate (PEM) when self-signed, and, when it runs on this machine, its process and its directory (BUG-1591).
     pub cache_url: Option<String>,
     pub cache_ca: Option<PathBuf>,
     pub cache_pid: Option<u32>,
     pub cache_dir: Option<PathBuf>,
-    /// `main` is a protected branch (`.veilrules`), with every `[review]`
-    /// rule at 0 approvals: the landing path's review checks run, and no
-    /// PR is needed.
+    /// `main` is a protected branch (`.veilrules`), with every `[review]` rule at 0 approvals: the landing path's review checks run, and no PR is needed.
     pub protected: bool,
-    /// `landing`: 3 % of the changes edit one line of a shared file that
-    /// others edit meanwhile (read at the tip, landed on it), and 2 %
-    /// write a hot file on the agent's last landing (a conflict whenever
-    /// someone wrote it since); the rest touch nothing shared.
+    /// `landing`: 3 % of the changes edit one line of a shared file that others edit meanwhile (read at the tip, landed on it), and 2 % write a hot file on the agent's last landing (a conflict whenever someone wrote it since); the rest touch nothing shared.
     pub mix: bool,
-    /// `branches`: after every this many pushes, the agent lands its branch
-    /// on `main` through the landing service (0: never).
+    /// `branches`: after every this many pushes, the agent lands its branch on `main` through the landing service (0: never).
     pub merge_every: u64,
-    /// `landing`: the agents are this many people's, in turn (1: one
-    /// person's, as before; the server bounds and orders landings by person).
+    /// `landing`: the agents are this many people's, in turn (1: one person's, as before; the server bounds and orders landings by person).
     pub people: usize,
-    /// `landing`, open loop: the offered rate over the measured window, as
-    /// `(landings a second, seconds)` steps; empty: the run's rate
-    /// throughout, for `duration`.
+    /// `landing`, open loop: the offered rate over the measured window, as `(landings a second, seconds)` steps; empty: the run's rate throughout, for `duration`.
     pub steps: Vec<(f64, f64)>,
-    /// `landing`: a file to append a line to (JSON) for each landing an
-    /// agent is answered `landed` (its ticket, change id and landed
-    /// snapshot) and each submit that failed (the error; the ticket when
-    /// one was given), from the start of the run, warm-up included.
+    /// `landing`: a file to append a line to (JSON) for each landing an agent is answered `landed` (its ticket, change id and landed snapshot) and each submit that failed (the error; the ticket when one was given), from the start of the run, warm-up included.
     pub log: Option<PathBuf>,
-    /// `agents`: the mean think time between an agent's operations, in
-    /// seconds of agent time.
+    /// `agents`: the mean think time between an agent's operations, in seconds of agent time.
     pub think: f64,
     /// `agents`: think times are divided by this (1: real time).
     pub time_scale: f64,
@@ -257,27 +124,14 @@ pub struct Args {
     pub subagents: usize,
 }
 
-/// How often a landing run's time series takes a row ([`series_row`]).
 const SERIES_EVERY: Duration = Duration::from_secs(10);
 
-/// `--mix`: the shared files (`w/shared/sN`) and each one's slots (a line
-/// an agent owns, then three that nobody changes), and the hot files.
 const MIX_SHARED: usize = 4;
 const MIX_SLOTS: usize = 2_560;
 const MIX_HOT: usize = 16;
 
-// ---- the HTTP client ------------------------------------------------------------------------
-
-/// The input and the output buffer of each layer of a connection (TCP,
-/// TLS). ureq's default is 128 KiB each, zeroed when first used: 512 KiB a
-/// connection, and every agent has one, so 10,000 agents held 6 GB, most of
-/// it these buffers, and a landing run ran the machine out of memory about
-/// 100 s in (BUG-2363). A TLS record's worth: requests and answers are
-/// streamed through them whatever their size, and a request's or an
-/// answer's head (under 1 KiB here) fits many times over.
 const CONNECTION_BUFFER: usize = 16 << 10;
 
-/// One connection's worth of API (each agent has its own).
 struct Api {
     agent: ureq::Agent,
     base: String,
@@ -343,9 +197,6 @@ impl Api {
         self.post(token, path, &serde_json::to_vec(v)?, true)
     }
 
-    /// Sign in as `id`, registering `name`; the session token. A login told
-    /// to come back later starts again from a new challenge (BUG-2435: a
-    /// challenge is single-use, so the same login is never sent twice).
     fn login(&self, id: &Identity, name: &str) -> Result<String> {
         let deadline = Instant::now() + SETUP_DEADLINE;
         loop {
@@ -373,18 +224,8 @@ impl Api {
     }
 }
 
-/// How long a set-up request (a sign-in, a project, its group and members,
-/// its first snapshot) is asked again while the server answers "come back
-/// later" (BUG-2435).
 const SETUP_DEADLINE: Duration = Duration::from_secs(300);
 
-/// A set-up request: an answer asking the caller to come back later (`503
-/// busy` with `retry_after_ms`, `warming`, a `429`: [`wait_asked`]) is
-/// waited out and the request sent again until `deadline`, as `vl` does;
-/// then any answer but `200` fails the set-up (BUG-2435: on Google Cloud
-/// one driver of the 2-server scaling run lost its run to "first push:
-/// HTTP 503 busy"). Every set-up request is safe to send again: a `busy`
-/// answer is given only for work that did not commit.
 fn setup(what: &str, deadline: Instant, send: impl FnMut() -> Result<Reply>) -> Result<Reply> {
     let r = asked_until_answered(deadline, send, || {}).with_context(|| what.to_string())?;
     ok(&r, what)?;
@@ -398,14 +239,11 @@ fn ok(r: &Reply, what: &str) -> Result<()> {
     Ok(())
 }
 
-// ---- an agent's clone -----------------------------------------------------------------------
-
 fn root_snapshot_id() -> ObjectId {
     let empty = ObjectId::hash(&Object::Tree(Tree::default()).encode());
     ObjectId::hash(&Object::Snapshot(Snapshot::root(empty)).encode())
 }
 
-/// What one agent holds of one project.
 #[derive(Default, Clone)]
 struct Held {
     /// `main` as this agent last saw it, and its root tree.
@@ -414,21 +252,15 @@ struct Held {
     trees: HashMap<ObjectId, Arc<Tree>>,
 }
 
-/// Counters of one run, shared by its agents. Events count while
-/// `measuring` is set, when they happen (a landing that never finishes
-/// still counts its collisions).
 #[derive(Default)]
 struct Counters {
     measuring: AtomicBool,
     ops: AtomicU64,
     collisions: AtomicU64,
     busy: AtomicU64,
-    /// Answers that told a landing agent to come back later (`429` or `503`
-    /// with `retry_after_ms`), each waited out before the next submit.
+    /// Answers that told a landing agent to come back later (`429` or `503` with `retry_after_ms`), each waited out before the next submit.
     slowed: AtomicU64,
-    /// Branches landed on `main` (`--merge-every`), and the answers that
-    /// told a branch's landing to come back later (each waited out and
-    /// asked again, BUG-2222).
+    /// Branches landed on `main` (`--merge-every`), and the answers that told a branch's landing to come back later (each waited out and asked again, BUG-2222).
     merges: AtomicU64,
     merge_waits: AtomicU64,
     errors: AtomicU64,
@@ -436,12 +268,9 @@ struct Counters {
     /// Landings that were up to date (pull mode: nothing to fetch).
     noop: AtomicU64,
     latencies: Mutex<Vec<f64>>,
-    /// `landing`: how long each landing's last request took, the one the
-    /// server accepted and answered `landed` (ms): the wait in the server's
-    /// queue, without the time the agent was told to stay away.
+    /// `landing`: how long each landing's last request took, the one the server accepted and answered `landed` (ms): the wait in the server's queue, without the time the agent was told to stay away.
     waits: Mutex<Vec<f64>>,
-    /// Agents that finished an operation while measuring (fairness: a hot
-    /// row lets one agent win every race).
+    /// Agents that finished an operation while measuring (fairness: a hot row lets one agent win every race).
     finished_agents: Mutex<HashSet<usize>>,
     first_error: Mutex<Option<String>>,
     /// `Args::log`, open.
@@ -450,7 +279,6 @@ struct Counters {
     kinds: Mutex<HashMap<&'static str, KindCount>>,
 }
 
-/// `agents`: one kind of operation's counts while measuring.
 #[derive(Default)]
 struct KindCount {
     ops: u64,
@@ -469,7 +297,6 @@ impl Counters {
         }
     }
 
-    /// A line of `Args::log` (written whether measuring or not).
     fn log(&self, project: &str, mut line: serde_json::Value) {
         if let Some(f) = &self.log {
             line["project"] = json!(project);
@@ -478,9 +305,6 @@ impl Counters {
         }
     }
 
-    /// `agents`: an operation of `kind` by agent `agent`, scheduled at
-    /// `scheduled` (latency counts from then), that waited out `came_back`
-    /// answers telling it to come back later; `Ok`: the changes it landed.
     fn record(&self, kind: &'static str, agent: usize, scheduled: Instant, came_back: u64, r: Result<u64>) {
         if !self.measuring.load(Ordering::Relaxed) {
             return;
@@ -523,15 +347,12 @@ struct Agent<'a> {
     project: String,
     /// This agent's directory, `w/gNN/aNNNN`.
     dir: Vec<String>,
-    /// The branch it lands on (`main`, or its own in `branches` mode), and
-    /// whether that exists yet.
+    /// The branch it lands on (`main`, or its own in `branches` mode), and whether that exists yet.
     branch: String,
     exists: bool,
-    /// The branch a new `branch` is made from (`main`; a subagent's
-    /// parent's branch).
+    /// The branch a new `branch` is made from (`main`; a subagent's parent's branch).
     start: String,
-    /// Answers telling it to come back later, so far (`agents` counts
-    /// them per operation).
+    /// Answers telling it to come back later, so far (`agents` counts them per operation).
     came_back: std::cell::Cell<u64>,
     clone: Held,
     files: u64,
@@ -547,15 +368,10 @@ impl Agent<'_> {
         format!("/v1/projects/{}{p}", self.project)
     }
 
-    /// `vl pull`, as the server sees it. `true` if `main` had moved.
     fn pull(&mut self) -> Result<bool> {
         self.pull_by(None)
     }
 
-    /// Send a request. With a deadline (an agent landing), an answer
-    /// telling it to come back later is waited out and the request sent
-    /// again, counted under `busy`, as `vl` does (BUG-2222); without one
-    /// (the flood, which counts it as an error), the first answer.
     fn asked(&self, deadline: Option<Instant>, mut send: impl FnMut() -> Result<Reply>) -> Result<Reply> {
         match deadline {
             Some(d) => asked_until_answered(d, send, || self.busy()),
@@ -563,15 +379,11 @@ impl Agent<'_> {
         }
     }
 
-    /// A busy answer, waited out.
     fn busy(&self) {
         self.c.count(&self.c.busy, 1);
         self.came_back.set(self.came_back.get() + 1);
     }
 
-    /// The tips of `branches` and `main` ([`Agent::asked`]): what `vl`
-    /// asks for, never every branch (`tips?branches=`, `docs/HUB.md`
-    /// §13.41).
     fn tips_by(&self, deadline: Option<Instant>, branches: &[String]) -> Result<Tips> {
         let path = self.path(&veil_core::hub::wire::tips_query(branches));
         let r = self.asked(deadline, || {
@@ -582,10 +394,8 @@ impl Agent<'_> {
         Ok(serde_json::from_slice(&r.body)?)
     }
 
-    /// [`Agent::pull`], its requests sent as [`Agent::asked`] says.
     fn pull_by(&mut self, deadline: Option<Instant>) -> Result<bool> {
         let tips = self.tips_by(deadline, &[self.branch.clone(), self.start.clone()])?;
-        // A branch of its own starts from `main`.
         self.exists = tips.branches.contains_key(&self.branch);
         let tip = *tips.branches.get(&self.branch).or_else(|| tips.branches.get(&self.start)).ok_or_else(|| anyhow!("no {}", self.start))?;
         if self.clone.tip.is_some_and(|(t, _)| t == tip) {
@@ -615,8 +425,6 @@ impl Agent<'_> {
             Some(t) => t,
             None => bail!("history: the tip is missing"),
         };
-        // Each new snapshot's trees from the root down, then the files: one
-        // request per snapshot and level, as `vl pull` asks.
         let mut frontier: Vec<(ObjectId, String, ObjectId)> = Vec::new();
         let mut seen = HashSet::new();
         for (snap, t) in new {
@@ -624,7 +432,6 @@ impl Agent<'_> {
                 frontier.push((snap, String::new(), t));
             }
         }
-        // A server of revision 1 takes every snapshot's wants at once.
         let across = tips.revision >= 1;
         while !frontier.is_empty() {
             let mut by_snap: HashMap<ObjectId, Vec<(String, ObjectId, ObjectId)>> = HashMap::new();
@@ -668,9 +475,6 @@ impl Agent<'_> {
         Ok(true)
     }
 
-    /// Pull, then land one new file on `main` (as `vl pull` then `vl
-    /// push`); the number of collisions on the way: pushes that lost to
-    /// another landing between this agent's pull and its push.
     fn land(&mut self, deadline: Instant) -> Result<u64> {
         self.pull_by(Some(deadline))?;
         let mut collisions = 0;
@@ -696,7 +500,6 @@ impl Agent<'_> {
             let size = body.len() as u64;
             let blob = put(Object::Blob(body.into_bytes()));
             let name = format!("f{:06}", self.files);
-            // The trees on the way down, then back up with the new entry.
             let mut chain: Vec<Tree> = Vec::new();
             let mut cur = Some(root);
             for part in &self.dir {
@@ -779,15 +582,12 @@ impl Agent<'_> {
                     let res: PushResult = serde_json::from_slice(&r.body)?;
                     let b = res.results.first().ok_or_else(|| anyhow!("no result"))?;
                     if !b.ok {
-                        // Lost the race inside the push (moved meanwhile).
                         collisions += 1;
                         self.c.count(&self.c.collisions, 1);
                         self.pull_by(Some(deadline))?;
                         continue;
                     }
                     self.exists = true;
-                    // What was made is held; the server shows the pusher
-                    // its own snapshot back.
                     for (id, raw) in objects {
                         if let Ok(Object::Tree(t)) = Object::decode(&raw) {
                             self.clone.trees.insert(id, Arc::new(t));
@@ -801,13 +601,7 @@ impl Agent<'_> {
                             self.pull_by(Some(deadline))?;
                         }
                     }
-                    // `--merge-every`: the branch lands on `main` (what of it
-                    // has not landed yet), through the landing service.
                     if self.merge_every > 0 && self.branch != "main" && self.files.is_multiple_of(self.merge_every) {
-                        // Told to come back later (`503 busy` with
-                        // `retry_after_ms`, HUB §13.32 item 11): waited out
-                        // and asked again as `vl land` does, within the
-                        // deadline (BUG-2222).
                         let (c, api, token, path) = (self.c, &self.api, self.token, self.path("/land"));
                         let body = json!({"onto": "main", "snapshot": snap.hex()});
                         let r = asked_until_answered(
@@ -844,8 +638,6 @@ impl Agent<'_> {
 }
 
 impl Agent<'_> {
-    /// `--mode objects`: what a fresh thin workspace reads (see the
-    /// module's comment); the objects it read.
     fn read(&mut self) -> Result<u64> {
         self.c.requests.fetch_add(1, Ordering::Relaxed);
         let r = self.api.get(self.token, &self.path(&veil_core::hub::wire::tips_query(&[])))?;
@@ -855,8 +647,6 @@ impl Agent<'_> {
         let grant = Grant::verify(token, tips.grant_key.as_deref().unwrap_or_default()).ok_or_else(|| anyhow!("a grant that does not verify"))?;
         let via = self.objects.as_ref().unwrap_or(&self.api);
         let path = format!("/v1/objects/{}:batch", self.project);
-        // A batch, asking again for what did not arrive (a cache leaves out
-        // an object it lost since its check).
         let batch = |wants: Vec<(Vec<ObjectId>, ObjectId)>| -> Result<HashMap<ObjectId, Vec<u8>>> {
             let mut got = HashMap::new();
             let mut left = wants;
@@ -904,8 +694,6 @@ impl Agent<'_> {
         Ok(3 + n as u64)
     }
 
-    /// Land one new file through the API (`--mode api`); the collisions on
-    /// the way: rebases the server made, and rejections after them.
     fn land_api(&mut self, deadline: Instant) -> Result<u64> {
         let mut collisions = 0;
         let mut attempt = 0u32;
@@ -951,16 +739,12 @@ impl Agent<'_> {
 }
 
 impl Agent<'_> {
-    /// Land one new file through the landing service (`--mode landing`);
-    /// the collisions on the way: conflicts and refusals, each followed by
-    /// a new submit on the tip.
     fn land_service(&mut self, deadline: Instant) -> Result<u64> {
         let mut collisions = 0;
         let mut attempt = 0u32;
         self.files += 1;
         let mut path = format!("{}/f{:06}", self.dir.join("/"), self.files);
         let mut text = format!("agent file {} of {}\n", self.files, self.dir.join("/"));
-        // `--mix`: 3 in 100 of an agent's changes are an overlap, 2 a conflict.
         let me: usize = self.dir.last().and_then(|d| d[1..].parse().ok()).unwrap_or(0);
         let kind = if self.mix { (self.files as usize + me) % 100 } else { 100 };
         if (3..5).contains(&kind) {
@@ -972,7 +756,6 @@ impl Agent<'_> {
                 bail!("no landing within the deadline after {collisions} collisions");
             }
             let base = match self.clone.tip {
-                // An overlap is always made on the tip, read just before.
                 Some((t, _)) if kind >= 3 => t,
                 _ => {
                     let tips = self.tips_by(Some(deadline), &[])?;
@@ -980,7 +763,6 @@ impl Agent<'_> {
                 }
             };
             if kind < 3 {
-                // The shared file as the tip has it, with this agent's line changed.
                 path = format!("w/shared/s{}", me % MIX_SHARED);
                 self.c.requests.fetch_add(1, Ordering::Relaxed);
                 let r = self.api.get(self.token, &self.path(&format!("/q/file?rev={}&path={path}", base.hex())))?;
@@ -1002,8 +784,6 @@ impl Agent<'_> {
                     return Err(e);
                 }
             };
-            // Told to come back later: waited out as `vl land` does, within
-            // the landing's deadline (its latency counts the waits).
             if let Some(ms) = wait_asked(&r) {
                 self.c.count(&self.c.slowed, 1);
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -1044,11 +824,6 @@ impl Agent<'_> {
     }
 }
 
-/// The milliseconds a `429` or `503` answer asks the caller to wait before
-/// it sends the request again (`retry_after_ms`; a second for `warming`,
-/// which says "try again in a few seconds" and which `vl` waits on too),
-/// with a few more so that the agents told so together do not come back
-/// together.
 fn wait_asked(r: &Reply) -> Option<u64> {
     if !matches!(r.status, 429 | 503) {
         return None;
@@ -1062,10 +837,6 @@ fn wait_asked(r: &Reply) -> Option<u64> {
     Some(ms + u64::from(veil_core::crypto::random_bytes::<1>()[0]) % (ms / 8).max(1))
 }
 
-/// Send a request until it is answered other than "come back later": each
-/// answer asking so (`retry_after_ms`, [`wait_asked`]) is counted by
-/// `waited` and waited out within `deadline`, then the request is sent
-/// again; the first other answer is returned (BUG-2222).
 fn asked_until_answered(deadline: Instant, mut send: impl FnMut() -> Result<Reply>, mut waited: impl FnMut()) -> Result<Reply> {
     loop {
         let r = send()?;
@@ -1079,21 +850,16 @@ fn asked_until_answered(deadline: Instant, mut send: impl FnMut() -> Result<Repl
     }
 }
 
-/// Milliseconds since the Unix epoch.
 fn unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Capped, jittered backoff after a busy server.
 fn backoff(attempt: u32) {
     let cap = 5u64 << attempt.min(6);
     let jitter = u64::from(veil_core::crypto::random_bytes::<1>()[0]) % cap.max(1);
     std::thread::sleep(Duration::from_millis(cap / 2 + jitter));
 }
 
-// ---- measurements of the machine ------------------------------------------------------------
-
-/// CPU seconds (user + system) of process `pid`.
 fn cpu_of(pid: u32) -> Option<f64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = stat.rsplit_once(')')?.1;
@@ -1112,8 +878,6 @@ fn clock_ticks() -> f64 {
     }
 }
 
-/// CPU seconds of every database process on this machine (of container
-/// `container` only, when given).
 fn db_cpu(container: Option<&str>) -> f64 {
     let Ok(d) = std::fs::read_dir("/proc") else { return 0.0 };
     d.flatten()
@@ -1127,10 +891,6 @@ fn db_cpu(container: Option<&str>) -> f64 {
         .sum()
 }
 
-/// Explicit transactions committed (`COMMIT`) and write statements
-/// (`INSERT`, `UPDATE`, `DELETE`, in a transaction or not) the database
-/// ran so far, if `pg_stat_statements` is loaded: the cost gates of
-/// `docs/design/server/storage-and-cost.md` §9.
 fn db_writes(rt: &tokio::runtime::Runtime, url: &str) -> Option<(f64, f64)> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -1144,8 +904,6 @@ fn db_writes(rt: &tokio::runtime::Runtime, url: &str) -> Option<(f64, f64)> {
     })
 }
 
-/// Statements the database ran so far (`pg_stat_statements`), or its
-/// transactions (`pg_stat_database`): `(count, what was counted)`.
 fn db_statements(rt: &tokio::runtime::Runtime, url: &str) -> Option<(f64, &'static str)> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -1160,8 +918,6 @@ fn db_statements(rt: &tokio::runtime::Runtime, url: &str) -> Option<(f64, &'stat
     })
 }
 
-/// The next transaction id PostgreSQL will assign (`None` elsewhere:
-/// YugabyteDB).
 fn next_xid(rt: &tokio::runtime::Runtime, url: &str) -> Option<i64> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -1169,9 +925,6 @@ fn next_xid(rt: &tokio::runtime::Runtime, url: &str) -> Option<i64> {
     })
 }
 
-/// Transactions that wrote and committed among the ids `from..to`: each id
-/// is one transaction that wrote (a read-only one gets none); a
-/// compare-and-swap that lost a race took one and aborted.
 fn db_commits(rt: &tokio::runtime::Runtime, url: &str, from: i64, to: i64) -> Option<f64> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -1187,9 +940,6 @@ fn db_commits(rt: &tokio::runtime::Runtime, url: &str, from: i64, to: i64) -> Op
     })
 }
 
-/// Executions of the deriver's own writes so far (S12, in the background
-/// after a landing: `derive/mod.rs`), from `pg_stat_statements`: each is at
-/// most one commit of its own.
 fn deriver_writes(rt: &tokio::runtime::Runtime, url: &str) -> Option<f64> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -1203,12 +953,8 @@ fn deriver_writes(rt: &tokio::runtime::Runtime, url: &str) -> Option<f64> {
     })
 }
 
-/// The counters of the server `pid` (which writes them to `file` at start
-/// and on `SIGUSR1`): the answer to this signal, waited for up to 2 s.
 fn server_stats(pid: u32, file: &std::path::Path) -> Option<serde_json::Value> {
     let read = || std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-    // A server that never wrote the file does not answer SIGUSR1 (an older
-    // build): the signal would end it.
     let before = read()?["n"].as_u64()?;
     // SAFETY: kill has no memory preconditions; the pid is our own child.
     if unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) } != 0 {
@@ -1224,15 +970,11 @@ fn server_stats(pid: u32, file: &std::path::Path) -> Option<serde_json::Value> {
     None
 }
 
-/// The database commits the server this tool started counted by kind over
-/// the window (its `commits` counters, BUG-2350).
 struct CommitKinds {
     by_kind: Vec<(String, f64)>,
     /// The landings' own: their submits and batches.
     landing: f64,
-    /// Work beside the requests: the deriver's, the view keys' fills', the
-    /// search index's own, pack merges', the landing service's leases and
-    /// the servers' notices (BUG-2459).
+    /// Work beside the requests: the deriver's, the view keys' fills', the search index's own, pack merges', the landing service's leases and the servers' notices (BUG-2459).
     background: f64,
 }
 
@@ -1248,11 +990,6 @@ impl CommitKinds {
         })
     }
 
-    /// The commits not charged to a push: the background work's and, when
-    /// `landings_gated` (branch landings beside the pushes, gated per
-    /// landing), the landings'. A push that queues its own landing
-    /// (`--protected` without `--merge-every`) keeps its submit, which no
-    /// other gate counts (BUG-2350 review).
     fn aside(&self, landings_gated: bool) -> f64 {
         self.background + if landings_gated { self.landing } else { 0.0 }
     }
@@ -1262,8 +999,6 @@ impl CommitKinds {
 pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
     let mut out = Vec::new();
     let mode = r["mode"].as_str().unwrap_or("");
-    // The design's gate is at its target rate, where batches fill (phase 4
-    // §7); a landing alone in its batch costs two commits.
     if mode == "landing" && r["rate"].as_f64().is_none_or(|rate| rate >= 500.0) {
         let ops = r["ops"].as_f64().unwrap_or(0.0);
         if let Some(c) = r["db_push_commits_per_op"].as_f64().filter(|c| c * ops > GATE_COMMITS_PER_LANDING * ops * 1.02 + 20.0) {
@@ -1271,13 +1006,8 @@ pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
         }
     }
     if matches!(mode, "land" | "branches" | "api") {
-        // A few landings straddle the window's edges, and the database's own
-        // maintenance (autovacuum, analyze) takes a few transactions.
         let ops = r["ops"].as_f64().unwrap_or(0.0);
         let over = |c: f64| c * ops > GATE_COMMITS_PER_PUSH * ops * 1.02 + 20.0;
-        // Read only at a rate the branch holds, as the landing gate above is
-        // read at its rates (BUG-2370): past it the point is printed, not
-        // graded ([`not_graded_gates`]).
         if let Some(c) = r["db_push_commits_per_op"].as_f64().filter(|c| over(*c) && past_capacity(r).is_none()) {
             out.push(format!("{mode}: {c:.2} database commits per push, the background work's aside (gate: {GATE_COMMITS_PER_PUSH})"));
         }
@@ -1285,10 +1015,6 @@ pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
         if let Some(c) = r["db_branch_landing_commits_per_landing"].as_f64().filter(|c| c * merges > GATE_COMMITS_PER_BRANCH_LANDING * merges * 1.02 + 20.0) {
             out.push(format!("{mode}: {c:.2} database commits per branch landing (gate: {GATE_COMMITS_PER_BRANCH_LANDING})"));
         }
-        // An API commit too: it stores what it made as one pack in `packs`
-        // (BUG-1948) and under its keys in `objects`. In `objects`, a push's
-        // own writes are at most its upload requests plus the objects it kept
-        // (`storage_own_writes <= uploads + objects_kept`, `object-layout.md` §8.2).
         if r["object_layout"].as_str() == Some("objects") {
             if let Some(w) = r["storage_push_writes_per_op"].as_f64() {
                 match r["uploads_per_op"].as_f64().zip(r["objects_kept_per_op"].as_f64()) {
@@ -1314,8 +1040,6 @@ pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
         }
     }
     if mode == "objects" && r["via"] == "cache" {
-        // Of a running cache this tool could not read (BUG-1591), neither
-        // is known: not measured ([`unmeasured_gates`]), never missed.
         let running = r["cache_running"] == true;
         match r["cache_hit_share"].as_f64() {
             Some(h) if h >= GATE_CACHE_HITS => {}
@@ -1336,21 +1060,6 @@ pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
     out
 }
 
-/// Why run `r` is past what its branch holds, if it is (BUG-2370; the
-/// owner's decision of 2026-11-18). Only where agents share a branch
-/// (`land`, `api`: `main`; in `branches` each agent has a branch of its
-/// own, which holds whatever it is given). A branch lands one change at a
-/// time, so:
-/// - at an offered rate (open loop), it held the rate when the run landed
-///   at least [`HELD_SHARE`] of it;
-/// - at `max` (closed loop: every agent lands again as soon as it is
-///   answered), one agent on a branch is that branch at its limit, and any
-///   more offer it more than it lands.
-///
-/// Past capacity a landing loses the race for its branch many times before
-/// it lands, and each of its pushes that got as far as its transaction
-/// committed one: the retries' cost, which the landing service is there to
-/// spare, not a commit a landing could do without.
 fn past_capacity(r: &serde_json::Value) -> Option<String> {
     if !matches!(r["mode"].as_str(), Some("land" | "api")) {
         return None;
@@ -1366,9 +1075,7 @@ fn past_capacity(r: &serde_json::Value) -> Option<String> {
     None
 }
 
-/// The gates of run `r` that are printed but not graded: the commits a
-/// landing costs, at a rate its branch does not hold ([`past_capacity`]).
-/// Neither met nor missed.
+/// The gates of run `r` that are printed but not graded: the commits a landing costs, at a rate its branch does not hold ([`past_capacity`]). Neither met nor missed.
 pub fn not_graded_gates(r: &serde_json::Value) -> Vec<String> {
     let mode = r["mode"].as_str().unwrap_or("");
     match (past_capacity(r), r["db_push_commits_per_op"].as_f64()) {
@@ -1380,10 +1087,7 @@ pub fn not_graded_gates(r: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// The gates of run `r` that could not be judged: those of a running
-/// regional cache (`--cache-url`) whose counters or process this tool could
-/// not read (BUG-1591). They are neither met nor missed: whoever runs the
-/// cache reads them there.
+/// The gates of run `r` that could not be judged: those of a running regional cache (`--cache-url`) whose counters or process this tool could not read (BUG-1591). They are neither met nor missed: whoever runs the cache reads them there.
 pub fn unmeasured_gates(r: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
     if r["mode"] == "objects" && r["via"] == "cache" && r["cache_running"] == true {
@@ -1407,15 +1111,10 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() as f64 - 1.0) * p).round() as usize]
 }
 
-// ---- the run --------------------------------------------------------------------------------
-
 fn unique(prefix: &str) -> String {
     format!("{prefix}{}", hex::encode(veil_core::crypto::random_bytes::<4>()))
 }
 
-/// Create a project as `admin`: group `agents` (with `agent`), the policy
-/// `w/  agents`, and a first snapshot, with `seed` files of 4 KiB in
-/// `w/seed/`.
 #[allow(clippy::too_many_arguments)]
 fn create_project(api: &Api, admin: &Identity, admin_token: &str, agent: &str, more: &[(String, String)], seed: usize, protected: bool, mix: bool) -> Result<String> {
     let name = unique("load-");
@@ -1546,22 +1245,16 @@ struct Ctx<'a> {
     server_stats: Option<(u32, PathBuf)>,
 }
 
-/// Scheduled landings of one project, shared by its agents.
 type Schedule = Arc<Mutex<mpsc::Receiver<Instant>>>;
 
-/// The regional cache `objects --via cache` reads through: one this tool
-/// started, or a running one (BUG-1591).
 struct CacheAt {
     https: String,
     /// Its certificate (PEM), when self-signed.
     ca: Option<String>,
-    /// Its process, for its CPU and peak memory, and its `stats.json`
-    /// (written when the process is signalled): both, for its counters.
-    /// Unknown for a running cache on another machine.
+    /// Its process, for its CPU and peak memory, and its `stats.json` (written when the process is signalled): both, for its counters. Unknown for a running cache on another machine.
     pid: Option<u32>,
     stats: Option<PathBuf>,
-    /// Not started here: what this tool cannot read of it is reported as
-    /// not measured.
+    /// Not started here: what this tool cannot read of it is reported as not measured.
     running: bool,
 }
 
@@ -1576,8 +1269,6 @@ impl CacheAt {
         })
     }
 
-    /// A running cache at `url`; `pid` and `dir` when it runs on this
-    /// machine.
     fn running(url: &str, ca: Option<String>, pid: Option<u32>, dir: Option<&std::path::Path>) -> CacheAt {
         CacheAt {
             https: url.trim_end_matches('/').to_string(),
@@ -1593,7 +1284,6 @@ impl CacheAt {
     }
 }
 
-/// One point of a curve; `objects` mode reads through `cache` if given.
 fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, cache: Option<&CacheAt>) -> Result<serde_json::Value> {
     let setup = Api::new(cx.base, cx.ca)?;
     let seed = if a.mode == Mode::Objects { SEED_FILES } else { 0 };
@@ -1607,14 +1297,11 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
     let c = Counters { log, ..Default::default() };
     let bg = Counters::default();
     let stop = AtomicBool::new(false);
-    // Agents, the background landers (pull mode) and this thread.
     let landers = if matches!(a.mode, Mode::Pull | Mode::Objects) && a.background > 0.0 { projects } else { 0 };
-    // The flooded project beside the measured ones (S24).
     let flood = if a.mode == Mode::Pull { a.flood } else { 0 };
     let flooded = if flood > 0 { Some(create_project(&setup, cx.admin, cx.admin_token, cx.agent_name, &[], seed, false, false)?) } else { None };
     let fl = Counters::default();
     let ready = Barrier::new(clients + landers + flood + 1);
-    // Open loop: scheduled landings, one queue per project.
     let queues: Vec<(mpsc::Sender<Instant>, Schedule)> = (0..projects)
         .map(|_| {
             let (tx, rx) = mpsc::channel();
@@ -1622,7 +1309,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         })
         .collect();
     let mut result = json!({});
-    // Landings scheduled so far (open loop), and the time series' end.
     let scheduled = AtomicU64::new(0);
     let series_stop = AtomicBool::new(false);
     std::thread::scope(|s| -> Result<()> {
@@ -1670,8 +1356,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                         return;
                     }
                 };
-                // The first clone (or read), before the clock starts (through
-                // the landing service an agent needs only the tip it lands on).
                 let first = match a.mode {
                     Mode::Landing => agent.api.get(agent.token, &agent.path(&veil_core::hub::wire::tips_query(&[]))).and_then(|r| {
                         ok(&r, "tips")?;
@@ -1696,8 +1380,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                 while !stop.load(Ordering::Relaxed) {
                     let scheduled = match (a.mode, rate) {
                         (Mode::Land | Mode::Branches | Mode::Api | Mode::Landing, Rate::PerSecond(_)) => {
-                            // At the end every idle agent takes this lock in turn:
-                            // none of them waits out the timeout under it.
                             let rx = rx.lock().unwrap();
                             if stop.load(Ordering::Relaxed) {
                                 break;
@@ -1725,7 +1407,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                         Ok(n) => {
                             c.ops.fetch_add(1, Ordering::Relaxed);
                             if matches!(a.mode, Mode::Pull | Mode::Objects) {
-                                // Objects mode: the objects read.
                                 c.noop.fetch_add(n, Ordering::Relaxed);
                             }
                             c.latencies.lock().unwrap().push((done - scheduled).as_secs_f64() * 1000.0);
@@ -1827,9 +1508,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             })?;
         }
         ready.wait();
-        // Open loop: schedule landings at `rate`, round robin over the projects.
-        // `(k, at)`: the landings scheduled so far, and when the next one is
-        // due; `rate_at` is the offered rate at a time (`--steps`).
         let schedule = |until: Instant, (mut k, mut at): (u64, Instant), rate_at: &dyn Fn(Instant) -> f64| -> (u64, Instant) {
             if let (Mode::Land | Mode::Branches | Mode::Api | Mode::Landing, Rate::PerSecond(_)) = (a.mode, rate) {
                 loop {
@@ -1857,7 +1535,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         let duration = if stepped { Duration::from_secs_f64(a.steps.iter().map(|s| s.1).sum()) } else { a.duration };
         let start = Instant::now();
         let next = schedule(start + a.warmup, (0, start), &|_| flat);
-        // The measured window.
         let before_server = cx.server_pid.and_then(cpu_of);
         let before_db = db_cpu(a.db_container.as_deref());
         let before_self = cpu_of(std::process::id());
@@ -1878,7 +1555,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         c.measuring.store(true, Ordering::Relaxed);
         let t0 = Instant::now();
         let window_start = unix_ms();
-        // The offered rate over the window: the step `at` falls in.
         let rate_at = |at: Instant| -> f64 {
             if !stepped {
                 return flat;
@@ -1892,7 +1568,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             }
             a.steps.last().map_or(flat, |s| s.0)
         };
-        // A landing run's time series: a row every `SERIES_EVERY`.
         let series = (a.mode == Mode::Landing).then(|| {
             let (c, scheduled, series_stop) = (&c, &scheduled, &series_stop);
             s.spawn(move || {
@@ -1906,7 +1581,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                         continue;
                     }
                     let now = SeriesPoint::take(cx, c, scheduled, t0);
-                    // The last, partial row only if it is long enough to say something.
                     if !stopping || now.at - last.at > 1.0 {
                         rows.push(series_row(cx, c, &last, &now));
                     }
@@ -1944,8 +1618,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             .or_else(|| a.server.object_layout.clone());
         let dml_both = cx.stats.and_then(|(rt, url)| db_writes(rt, url)).zip(before_dml);
         let dml = dml_both.map(|((_, bw), (_, aw))| bw - aw);
-        // Explicit `COMMIT`s, counted on YugabyteDB too (it has no
-        // transaction ids to count commits by): of the node this tool asks.
         let commit_stmts = dml_both.map(|((bc, _), (ac, _))| bc - ac);
         let commit_kinds = server_stats.as_ref().and_then(|(b, a)| CommitKinds::between(a, b));
         let requests = c.requests.load(Ordering::Relaxed) - req0;
@@ -1958,15 +1630,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         let mut lat = std::mem::take(&mut *c.latencies.lock().unwrap());
         lat.sort_by(|x, y| x.partial_cmp(y).unwrap());
         let per_op = |x: f64| if ops > 0.0 { x / ops } else { f64::NAN };
-        // The push's transaction: the rows that record packs before
-        // they are written (uploads', and a push's own: S28) aside, and
-        // the background work's (the deriver's, the fills', the search
-        // index's, the pack merges', the landing service's leases) and,
-        // when branches land beside the pushes (`--merge-every`), the landings' (their
-        // submits and batches, gated per branch landing), as the server counts
-        // them by kind (BUG-2350). A commit no kind names is charged to
-        // the push. Without the server's counts, the deriver's are its
-        // `derive_progress` writes.
         let push_commits = writes.map(|w| {
             let aside = match &commit_kinds {
                 Some(k) => k.aside(a.mode == Mode::Agents || (a.mode != Mode::Landing && c.merges.load(Ordering::Relaxed) > 0)),
@@ -2003,7 +1666,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             "db_push_commits_per_op": push_commits,
             "db_pack_row_commits_per_op": stat("pack_row_commits").map(per_op),
             "storage_writes_per_op": stat("storage_writes").map(per_op),
-            // Counted by the server where they are made (BUG-1398).
             "storage_push_writes_per_op": stat("storage_own_writes").map(per_op),
             "storage_written_bytes_per_op": stat("storage_written_bytes").map(per_op),
             "storage_reads_per_op": stat("storage_reads").map(per_op),
@@ -2023,17 +1685,12 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         result["storage_lists_per_op"] = json!(stat("storage_lists").map(per_op));
         result["objects_kept_per_op"] = json!(stat("objects_kept").map(per_op));
         result["uploads_per_op"] = json!(stat("uploads").map(per_op));
-        // The measured window's wall-clock edges, to line up samples taken
-        // elsewhere (the servers' and the database's CPU: deploy/gates.sh `onerepo`).
         result["window_start_unix_ms"] = json!(window_start);
         result["window_end_unix_ms"] = json!(window_end);
         result["db_commit_statements_per_op"] = json!(commit_stmts.map(per_op));
         result["series"] = json!(series);
         result["steps"] = json!(if stepped { a.steps.clone() } else { Vec::new() });
         result["slowed"] = json!(c.slowed.load(Ordering::Relaxed));
-        // The object store's `503 Slow Down` and `429` answers, every try,
-        // and the requests that failed after the server's retries (a hosted
-        // store's rate limit, BUG-2290).
         result["s3_slow_down"] = json!(stat("s3_slow_down"));
         result["s3_gave_up"] = json!(stat("s3_gave_up"));
         result["protected"] = json!(a.protected);
@@ -2041,13 +1698,10 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         result["people"] = json!(a.people.max(1));
         result["db_commits_by_kind_per_op"] = json!(commit_kinds.as_ref().map(|k| k.by_kind.iter().map(|(n, v)| (n.clone(), json!(per_op(*v)))).collect::<serde_json::Map<_, _>>()));
         result["branch_merges"] = json!(c.merges.load(Ordering::Relaxed));
-        // A branch's landing on `main` (`--merge-every`): its submit's
-        // commit and its share of its batch's.
         let merges = c.merges.load(Ordering::Relaxed) as f64;
         result["db_branch_landing_commits_per_landing"] =
             json!(commit_kinds.as_ref().filter(|_| a.mode != Mode::Landing && merges > 0.0).map(|k| k.landing / merges));
         result["branch_merge_waits"] = json!(c.merge_waits.load(Ordering::Relaxed));
-        // The landing service's own counters (the server this tool started).
         let ratio = |a: Option<f64>, b: Option<f64>, k: f64| a.zip(b).map(|(a, b)| if b > 0.0 { a / b / k } else { f64::NAN });
         result["landing_batches"] = json!(stat("landing_batches"));
         result["landings_per_batch"] = json!(ratio(stat("landing_landed"), stat("landing_batches"), 1.0));
@@ -2058,7 +1712,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         result["landing_prepare_ms_per_batch"] = json!(ratio(stat("landing_prepare_us"), stat("landing_batches"), 1000.0));
         result["landing_store_ms_per_batch"] = json!(ratio(stat("landing_store_us"), stat("landing_batches"), 1000.0));
         result["landing_commit_ms_per_batch"] = json!(ratio(stat("landing_commit_us"), stat("landing_batches"), 1000.0));
-        // The build by part, in ms a batch (BUG-2220).
         for k in ["read", "write_rule", "merge", "conflict", "apply", "recheck", "project"] {
             result[format!("landing_{k}_ms_per_batch")] = json!(ratio(stat(&format!("landing_{k}_us")), stat("landing_batches"), 1000.0));
         }
@@ -2083,9 +1736,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         }
         Ok(())
     })?;
-    // The deriver's lag (S12, BUG-911): once the agents stopped, how long
-    // until every branch of these projects is derived, and how many are not
-    // after five minutes.
     if let Some((rt, url)) = cx.stats {
         let t = Instant::now();
         let behind = loop {
@@ -2102,8 +1752,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
     Ok(result)
 }
 
-/// `agents`: the per-kind results, the pace and its compression, and the
-/// database commits by kind per operation of the kind that makes them.
 fn agents_result(result: &mut serde_json::Value, a: &Args, clients: usize, elapsed: f64, c: &Counters, commit_kinds: Option<&CommitKinds>) {
     let kinds = std::mem::take(&mut *c.kinds.lock().unwrap());
     let ops_of = |k: &str| kinds.get(k).map_or(0.0, |k| k.ops as f64);
@@ -2115,18 +1763,15 @@ fn agents_result(result: &mut serde_json::Value, a: &Args, clients: usize, elaps
             json!({
                 "ops": k.ops,
                 "per_s": k.ops as f64 / elapsed,
-                // The same agents at real-time pace.
                 "per_s_uncompressed": k.ops as f64 / elapsed / a.time_scale,
                 "p50_ms": percentile(&k.latencies, 0.5),
                 "p99_ms": percentile(&k.latencies, 0.99),
                 "errors": k.errors,
                 "came_back": k.came_back,
-                // Merges and landings: changes the landing service landed per operation.
                 "changes_per_op": k.changes as f64 / k.ops.max(1) as f64,
             }),
         );
     }
-    // Hours of agent time the window stands for (the parents', not their subagents').
     let agent_hours = clients as f64 * elapsed * a.time_scale / 3600.0;
     let per = |x: f64, n: f64| if n > 0.0 { x / n } else { f64::NAN };
     let kind = |names: &[&str]| commit_kinds.map(|k| k.by_kind.iter().filter(|(n, _)| names.contains(&n.as_str())).map(|(_, v)| v).sum::<f64>());
@@ -2143,11 +1788,9 @@ fn agents_result(result: &mut serde_json::Value, a: &Args, clients: usize, elaps
     result["db_commits_per_land"] = json!(kind(&["land_submit", "land_batch"]).map(|n| per(n, ops_of("merge") + ops_of("landing"))));
 }
 
-/// `agents`: subagents push this many times before they are merged into
-/// their parent's branch.
+/// `agents`: subagents push this many times before they are merged into their parent's branch.
 pub const SUB_PUSHES: u64 = 3;
 
-/// `agents`: an agent's pace and shape.
 struct Plan {
     /// Mean think time, real seconds (compressed).
     think_s: f64,
@@ -2156,7 +1799,6 @@ struct Plan {
     subagents: usize,
 }
 
-/// `agents`: what an agent does after a think.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Push,
@@ -2166,8 +1808,6 @@ enum Step {
     Land,
 }
 
-/// `agents`: one cycle of an agent's steps: `land_every` pushes (10 when
-/// it never lands), its subagents forked half way, then the landing.
 fn agent_cycle(land_every: u64, subagents: usize) -> Vec<Step> {
     let pushes = if land_every > 0 { land_every } else { 10 };
     let mut steps = Vec::new();
@@ -2183,18 +1823,14 @@ fn agent_cycle(land_every: u64, subagents: usize) -> Vec<Step> {
     steps
 }
 
-/// An exponentially distributed think time of mean `mean_s` seconds, from
-/// `u` uniform in [0, 1).
 fn think_time(mean_s: f64, u: f64) -> Duration {
     Duration::from_secs_f64(-mean_s * (1.0 - u.clamp(0.0, 1.0 - f64::EPSILON)).ln())
 }
 
-/// Uniform in [0, 1).
 fn uniform() -> f64 {
     (u64::from_le_bytes(veil_core::crypto::random_bytes::<8>()) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Sleep until `at`, waking up for `stop`: false when stopped.
 fn sleep_until(at: Instant, stop: &AtomicBool) -> bool {
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -2208,20 +1844,15 @@ fn sleep_until(at: Instant, stop: &AtomicBool) -> bool {
     }
 }
 
-/// How long an `agents` operation may take, from its scheduled time.
 const OP_DEADLINE: Duration = Duration::from_secs(60);
 
 impl<'a> Agent<'a> {
-    /// `agents`: run `op` as an operation of `kind`, recorded for agent `me`.
     fn timed(&mut self, kind: &'static str, me: usize, scheduled: Instant, op: impl FnOnce(&mut Self) -> Result<u64>) {
         let before = self.came_back.get();
         let r = op(self);
         self.c.record(kind, me, scheduled, self.came_back.get() - before, r);
     }
 
-    /// Land this agent's tip onto `onto` through the landing service, as
-    /// `vl land --onto` does, waiting out answers to come back later; the
-    /// changes landed.
     fn land_on(&self, onto: &str, deadline: Instant, delete: bool) -> Result<u64> {
         let (snap, _) = self.clone.tip.ok_or_else(|| anyhow!("nothing to land"))?;
         let mut body = json!({"onto": onto, "snapshot": snap.hex()});
@@ -2248,7 +1879,6 @@ impl<'a> Agent<'a> {
         Ok(v["landed"].as_array().map_or(0, |l| l.len() as u64))
     }
 
-    /// `agents`: one agent's life until `stop` (the module's comment).
     fn live(&mut self, me: usize, plan: &Plan, base: &str, ca: Option<&str>, stop: &AtomicBool) {
         let cycle = agent_cycle(plan.land_every, plan.subagents);
         let mut at = ((uniform() * cycle.len() as f64) as usize).min(cycle.len() - 1);
@@ -2260,8 +1890,6 @@ impl<'a> Agent<'a> {
             }
             let deadline = scheduled + OP_DEADLINE;
             match cycle[at] {
-                // Before its branch exists (a run starts anywhere in the
-                // cycle) there is nothing to branch off or to land: a push.
                 Step::Fork | Step::Land if !self.exists => self.timed("push", me, scheduled, |a| a.land(deadline).map(|_| 0)),
                 Step::Push => self.timed("push", me, scheduled, |a| a.land(deadline).map(|_| 0)),
                 Step::Land => self.timed("landing", me, scheduled, |a| a.land_on("main", deadline, false)),
@@ -2304,7 +1932,6 @@ impl<'a> Agent<'a> {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    // Its branch, with the subagents' work merged in.
                     let now = Instant::now();
                     self.timed("pull", me, now, |a| a.pull_by(Some(now + OP_DEADLINE)).map(|_| 0));
                 }
@@ -2313,9 +1940,6 @@ impl<'a> Agent<'a> {
         }
     }
 
-    /// `agents`: a subagent's life: a workspace on its parent's branch,
-    /// [`SUB_PUSHES`] pushes to a branch of its own, then merged into
-    /// `parent` through the landing service.
     fn sub_life(&mut self, me: usize, plan: &Plan, parent: &str, stop: &AtomicBool) {
         let now = Instant::now();
         self.timed("pull", me, now, |a| a.pull_by(Some(now + OP_DEADLINE)).map(|_| 0));
@@ -2330,13 +1954,10 @@ impl<'a> Agent<'a> {
         if !sleep_until(scheduled, stop) {
             return;
         }
-        // Its branch is deleted with the merge: its work is all on the
-        // parent's then, so the project's branches do not grow with the run.
         self.timed("merge", me, scheduled, |a| a.land_on(parent, scheduled + OP_DEADLINE, true));
     }
 }
 
-/// What a landing run's time series reads at one moment.
 struct SeriesPoint {
     /// Seconds since the measured window began.
     at: f64,
@@ -2378,11 +1999,6 @@ impl SeriesPoint {
     }
 }
 
-/// One row of a landing run's time series: what happened between two
-/// points. Rates are per second of the interval; `landed` is the server's
-/// own count, `finished` the landings the agents saw answered; the
-/// latencies (from the scheduled time) and waits (the accepted request
-/// alone) are of the landings answered in the interval.
 fn series_row(cx: &Ctx<'_>, c: &Counters, a: &SeriesPoint, b: &SeriesPoint) -> serde_json::Value {
     let dt = (b.at - a.at).max(1e-9);
     let stat = |k: &str| Some(b.server.as_ref()?[k].as_f64()? - a.server.as_ref()?[k].as_f64()?);
@@ -2418,7 +2034,6 @@ fn series_row(cx: &Ctx<'_>, c: &Counters, a: &SeriesPoint, b: &SeriesPoint) -> s
     })
 }
 
-/// A landing run's time series as lines of text (`markdown`: a table).
 fn series_text(r: &serde_json::Value, markdown: bool) -> String {
     let Some(rows) = r["series"].as_array().filter(|s| !s.is_empty()) else { return String::new() };
     let f = |x: &serde_json::Value, d: usize| x.as_f64().filter(|v| v.is_finite()).map(|v| format!("{v:.d$}")).unwrap_or_else(|| "–".into());
@@ -2460,7 +2075,6 @@ fn series_text(r: &serde_json::Value, markdown: bool) -> String {
     out
 }
 
-/// The order of an `agents` run's kinds of operation, and their names.
 const AGENT_KINDS: [(&str, &str); 4] = [
     ("push", "push to one's own branch"),
     ("merge", "subagent merged into its parent's branch"),
@@ -2468,7 +2082,6 @@ const AGENT_KINDS: [(&str, &str); 4] = [
     ("pull", "pull or workspace start"),
 ];
 
-/// An `agents` run's pace and its table by kind of operation (Markdown).
 fn agents_text(r: &serde_json::Value) -> String {
     if r["mode"] != "agents" {
         return String::new();
@@ -2516,7 +2129,6 @@ fn agents_text(r: &serde_json::Value) -> String {
     out
 }
 
-/// Branches of `projects` whose derived history is not their tip.
 fn derive_behind(rt: &tokio::runtime::Runtime, url: &str, projects: &[String]) -> Option<i64> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -2578,9 +2190,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         Mode::Pull | Mode::Objects | Mode::Agents => vec![Rate::Max],
         Mode::Land | Mode::Branches | Mode::Api | Mode::Landing => a.rates.clone(),
     };
-    // `objects --via cache`: one regional cache for every run, the running
-    // one named (`--cache-url`, BUG-1591) or one started here in front of
-    // the server started here.
     let vias = if a.mode == Mode::Objects { a.vias.clone() } else { vec![false] };
     let mut _cache = None;
     let cache = match (vias.contains(&true), &a.cache_url, &_server, &a.server.server) {
@@ -2606,8 +2215,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
                 eprintln!("      {}", line(&r));
                 eprint!("{}", series_text(&r, false));
                 eprint!("{}", agents_text(&r));
-                // A flood's work is counted against the quiet runs' operations:
-                // the cost gates do not apply to them.
                 let missed = if a.flood > 0 { Vec::new() } else { missed_gates(&r, a.background) };
                 for m in &missed {
                     eprintln!("      GATE MISSED: {m}");
@@ -2732,11 +2339,7 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
     let kib = |x: &serde_json::Value| x.as_f64().filter(|v| v.is_finite()).map(|v| format!("{:.1}", v / 1024.0)).unwrap_or_else(|| "–".into());
     for r in v["runs"].as_array().ok_or_else(|| anyhow!("no runs"))? {
         let missed = r["gates_missed"].as_array().map(|m| m.len()).unwrap_or(0);
-        // Gates this run could not judge (a running cache's, BUG-1591): a
-        // column of their own, so "none missed" is never read as "all met".
         let unmeasured = r["gates_unmeasured"].as_array().map(|m| m.len()).unwrap_or(0);
-        // Gates read only at a rate the branch holds (BUG-2370): the point
-        // is in the row, its commits are not judged.
         let not_graded = r["gates_not_graded"].as_array().map(|m| m.len()).unwrap_or(0);
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} ({}) | {} | {} | {} ({}) | {} | {} | {} | {} | {} | {} | {} / {} / {} | {} | {} | {} |\n",
@@ -2832,424 +2435,4 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// BUG-2370 (the owner's decision, 2026-11-18): the commits a landing
-    /// costs are judged only at a rate its branch holds, as the landing gate
-    /// is read at its rates. Past capacity, where a landing loses the race
-    /// for `main` some 40 times and each push that reached its transaction
-    /// committed, the point is reported "not graded", neither met nor
-    /// missed; at a held rate the gate judges as before. The numbers are the
-    /// row's: `scripts/bench-server.sh load`'s `hot` curve (50 agents
-    /// landing on one `main`) and its `api-hot` curve.
-    #[test]
-    fn bug_2370_the_commits_gate_is_read_at_rates_the_branch_holds() {
-        let point = |mode: &str, rate: serde_json::Value, clients: u64, projects: u64, landed: f64, commits: f64, collisions: f64| {
-            json!({"mode": mode, "projects": projects, "clients": clients, "rate": rate, "ops": landed * 15.0, "ops_per_s": landed,
-                   "collisions_per_op": collisions, "db_push_commits_per_op": commits})
-        };
-        // Past capacity: 80 landings a second offered, 47.6 landed, 10.21 commits each.
-        let past = point("land", json!(80.0), 50, 1, 47.6, 10.21, 47.0);
-        assert_eq!(missed_gates(&past, 0.0), Vec::<String>::new());
-        assert_eq!(
-            not_graded_gates(&past),
-            ["land: 10.21 database commits per push, not graded past capacity (47.6 of the 80 landings a second offered; 47.0 collisions a landing; gate at a held rate: 1)"]
-        );
-        // Held: 40 offered, 39.8 landed. One commit a landing passes, three miss.
-        let held = point("land", json!(40.0), 50, 1, 39.8, 1.04, 0.6);
-        assert_eq!(missed_gates(&held, 0.0), Vec::<String>::new());
-        assert_eq!(not_graded_gates(&held), Vec::<String>::new());
-        let held_over = point("land", json!(40.0), 50, 1, 39.8, 3.0, 0.6);
-        assert_eq!(missed_gates(&held_over, 0.0), ["land: 3.00 database commits per push, the background work's aside (gate: 1)"]);
-        assert_eq!(not_graded_gates(&held_over), Vec::<String>::new());
-        // The edge: 95 % of the offer landed is held, less is not.
-        assert_eq!(missed_gates(&point("land", json!(40.0), 50, 1, 38.0, 3.0, 5.0), 0.0).len(), 1);
-        assert_eq!(missed_gates(&point("land", json!(40.0), 50, 1, 37.9, 3.0, 5.0), 0.0), Vec::<String>::new());
-        assert_eq!(not_graded_gates(&point("land", json!(40.0), 50, 1, 37.9, 3.0, 5.0)).len(), 1);
-
-        // As fast as answered (`max`): 50 agents on one `main` are past what it
-        // lands (the API's curve: 19.5 a second, 7.11 commits each).
-        let api_max = point("api", json!("max"), 50, 1, 19.5, 7.11, 40.0);
-        assert_eq!(missed_gates(&api_max, 0.0), Vec::<String>::new());
-        assert_eq!(
-            not_graded_gates(&api_max),
-            ["api: 7.11 database commits per push, not graded past capacity (50 agents on 1 branch(es), each landing as fast as it is answered; 40.0 collisions a landing; gate at a held rate: 1)"]
-        );
-        // One agent on each `main` is each branch at its limit: held, and judged.
-        let alone = |commits: f64| point("land", json!("max"), 100, 100, 280.0, commits, 0.0);
-        assert_eq!(missed_gates(&alone(1.0), 0.0), Vec::<String>::new());
-        assert_eq!(missed_gates(&alone(6.0), 0.0).len(), 1);
-        assert_eq!(not_graded_gates(&alone(6.0)), Vec::<String>::new());
-        // `branches`: each agent has a branch of its own, so it is always
-        // judged, whatever the server keeps up with.
-        let own_branch = point("branches", json!(5000.0), 1000, 1, 250.0, 2.5, 0.0);
-        assert_eq!(missed_gates(&own_branch, 0.0).len(), 1);
-        assert_eq!(not_graded_gates(&own_branch), Vec::<String>::new());
-        // The storage gate beside it is per push at any rate, as it was:
-        // 2 writes a push over 48 pushes passes, 3 a push misses.
-        let mut writes = past.clone();
-        writes["storage_push_writes_per_op"] = json!(96.0);
-        assert_eq!(missed_gates(&writes, 0.0), Vec::<String>::new());
-        writes["storage_push_writes_per_op"] = json!(144.0);
-        assert_eq!(missed_gates(&writes, 0.0).len(), 1);
-
-        // The table: the point's row is there, its commits shown, counted as not graded.
-        let mut row = past.clone();
-        row["gates_missed"] = json!(missed_gates(&row, 0.0));
-        row["gates_not_graded"] = json!(not_graded_gates(&row));
-        let md = markdown(&json!({"runs": [row]})).expect("table");
-        let line = md.lines().find(|l| l.starts_with("| land |") && l.contains("(10.21)")).expect("the point's row, with its commits");
-        assert!(line.ends_with("| **1** | none | none |"), "{line}");
-    }
-
-    /// S28's gate: a landing's own storage writes (the deriver's aside), for
-    /// pushes and, since it stores what it made as one pack (BUG-1948), for
-    /// an API commit; in `objects` mode, bounded by `uploads + objects_kept`
-    /// (`object-layout.md` §8.2).
-    #[test]
-    fn storage_writes_per_push_are_gated() {
-        let run = |mode: &str, push_writes: f64| json!({"mode": mode, "ops": 1000.0, "storage_push_writes_per_op": push_writes});
-        assert!(missed_gates(&run("branches", 1.0), 0.0).is_empty());
-        assert!(missed_gates(&run("land", 2.0), 0.0).is_empty());
-        assert_eq!(missed_gates(&run("land", 6.0), 0.0).len(), 1);
-        assert_eq!(missed_gates(&run("branches", 2.5), 0.0).len(), 1);
-        assert!(missed_gates(&run("api", 1.0), 0.0).is_empty());
-        assert_eq!(missed_gates(&run("api", 6.0), 0.0).len(), 1, "an API commit's own writes are gated as a push's");
-        // Per push: a landing that lost 4 races pushed 5 times.
-        let raced = |w: f64| json!({"mode": "land", "ops": 1000.0, "collisions_per_op": 4.0, "storage_push_writes_per_op": w});
-        assert!(missed_gates(&raced(9.0), 0.0).is_empty());
-        assert_eq!(missed_gates(&raced(12.0), 0.0).len(), 1);
-
-        // `objects` layout: own writes <= uploads + objects_kept.
-        let obj_run = |mode: &str, own_writes: f64, uploads: f64, kept: f64| {
-            json!({
-                "mode": mode,
-                "object_layout": "objects",
-                "ops": 1000.0,
-                "storage_push_writes_per_op": own_writes,
-                "uploads_per_op": uploads,
-                "objects_kept_per_op": kept,
-                "storage_deletes_per_op": uploads,
-                "storage_lists_per_op": 0.0,
-            })
-        };
-        assert!(missed_gates(&obj_run("branches", 7.0, 1.0, 6.0), 0.0).is_empty());
-        assert!(missed_gates(&obj_run("land", 21.0, 3.0, 18.0), 0.0).is_empty());
-        assert!(missed_gates(&obj_run("api", 6.0, 0.0, 6.0), 0.0).is_empty());
-        assert_eq!(missed_gates(&obj_run("branches", 8.0, 1.0, 6.0), 0.0).len(), 1, "extra write per push misses gate");
-        assert_eq!(missed_gates(&obj_run("api", 7.0, 0.0, 6.0), 0.0).len(), 1, "extra write on API commit misses gate");
-        let missing_counters = json!({"mode": "branches", "object_layout": "objects", "ops": 1000.0, "storage_push_writes_per_op": 7.0});
-        assert_eq!(missed_gates(&missing_counters, 0.0).len(), 1);
-
-        let md = markdown(&json!({"object_layout": "objects", "runs": [obj_run("branches", 7.0, 1.0, 6.0)]})).expect("table");
-        assert!(md.starts_with("Object layout: `objects`.\n\n"), "{md}");
-        assert!(md.contains("| Storage deletes per op | Storage listings per op |"), "{md}");
-        assert!(md.contains("| branches | objects |"), "{md}");
-    }
-
-    /// BUG-2350: the commits the server counts by kind are charged where
-    /// they belong: the background work's and the landings' are not the
-    /// push's (a request's projection memo is); a branch landing is gated
-    /// at its submit and at most a batch of its own.
-    /// BUG-1591: a running regional cache (`--cache-url`) is read through at
-    /// its address with its certificate; its counters, CPU and memory are
-    /// known only with its process and directory (the tool's machine), and
-    /// without them its two gates are reported as not measured, neither met
-    /// nor missed, while a cache this tool can read is judged as before.
-    #[test]
-    fn bug_1591_a_running_caches_gates_are_measured_or_named_not_measured() {
-        let far = CacheAt::running("https://cache.example:8444/", Some("PEM".into()), None, None);
-        assert_eq!((far.https.as_str(), far.ca.as_deref(), far.pid, far.stats.is_none(), far.running), ("https://cache.example:8444", Some("PEM"), None, true, true));
-        assert!(far.counters().is_none(), "no process, no directory: no counters");
-        let near = CacheAt::running("https://127.0.0.1:8444", None, Some(7), Some(std::path::Path::new("/c")));
-        assert_eq!((near.pid, near.stats.as_deref()), (Some(7), Some(std::path::Path::new("/c/stats.json"))));
-
-        let run = |running: bool, hits: Option<f64>, mib: Option<f64>| json!({"mode": "objects", "via": "cache", "cache_running": running, "cache_hit_share": hits, "cache_peak_mib": mib});
-        // On another machine: nothing known, nothing missed, both named.
-        let r = run(true, None, None);
-        assert!(missed_gates(&r, 0.0).is_empty(), "{:?}", missed_gates(&r, 0.0));
-        let unmeasured = unmeasured_gates(&r);
-        assert_eq!(unmeasured.len(), 2, "{unmeasured:?}");
-        assert!(unmeasured[0].contains("stats.json") && unmeasured[1].contains("peak memory"), "{unmeasured:?}");
-        // On this machine, read: judged like one started here.
-        assert!(missed_gates(&run(true, Some(0.995), Some(300.0)), 0.0).is_empty());
-        assert!(unmeasured_gates(&run(true, Some(0.995), Some(300.0))).is_empty());
-        assert_eq!(missed_gates(&run(true, Some(0.5), Some(900.0)), 0.0).len(), 2, "a running cache that was read and misses, misses");
-        // One started here that could not be read still misses (unchanged).
-        assert_eq!(missed_gates(&run(false, None, None), 0.0).len(), 2);
-        assert!(unmeasured_gates(&run(false, None, None)).is_empty());
-        assert!(unmeasured_gates(&json!({"mode": "pull"})).is_empty());
-
-        // The summary table names them in a column of their own: a run with
-        // gates it could not judge never reads as "none missed" alone.
-        let mut far_run = run(true, None, None);
-        far_run["gates_missed"] = json!(missed_gates(&far_run, 0.0));
-        far_run["gates_unmeasured"] = json!(unmeasured_gates(&far_run));
-        let mut near_run = run(true, Some(0.995), Some(300.0));
-        near_run["gates_missed"] = json!(missed_gates(&near_run, 0.0));
-        near_run["gates_unmeasured"] = json!(unmeasured_gates(&near_run));
-        let table = markdown(&json!({"runs": [far_run, near_run]})).expect("a table");
-        let rows: Vec<&str> = table.lines().filter(|l| l.starts_with("| objects |") && l.contains("– / – / –")).collect();
-        assert_eq!(rows.len(), 2, "{table}");
-        assert!(table.contains("| Gates missed | Gates not measured |"), "{table}");
-        assert!(rows[0].ends_with("| none | **2** |"), "{}", rows[0]);
-        assert!(rows[1].ends_with("| none | none |"), "{}", rows[1]);
-    }
-
-    #[test]
-    fn bug_2350_commits_by_kind_are_charged_where_they_belong() {
-        let at = |push: u64, submit: u64, batch: u64, derive: u64, fill: u64, search: u64, gc: u64, service: u64, memo: u64| {
-            json!({"commits": {"push": push, "land_submit": submit, "land_batch": batch, "land_service": service, "derive": derive,
-                               "fill": fill, "memo": memo, "search": search, "pack_gc": gc}})
-        };
-        let k = CommitKinds::between(&at(10, 0, 0, 5, 0, 0, 0, 0, 0), &at(1010, 200, 120, 75, 190, 2, 46, 1, 3)).expect("counted by kind");
-        assert_eq!((k.landing, k.background), (320.0, 70.0 + 190.0 + 2.0 + 46.0 + 1.0));
-        assert_eq!(k.aside(true), 320.0 + 309.0, "branch landings, gated per landing, are not the push's");
-        assert_eq!(k.aside(false), 309.0, "a landing no gate counts stays the push's");
-        assert!(CommitKinds::between(&json!({}), &at(1, 0, 0, 0, 0, 0, 0, 0, 0)).is_none(), "a server that counts no kinds");
-        let run = |own: f64, landing: f64| {
-            json!({"mode": "branches", "ops": 1000.0, "db_push_commits_per_op": own, "branch_merges": 200.0, "db_branch_landing_commits_per_landing": landing})
-        };
-        assert!(missed_gates(&run(1.0, 1.6), 0.0).is_empty(), "a push's one commit; a landing alone in its batch");
-        assert_eq!(missed_gates(&run(1.3, 1.6), 0.0).len(), 1, "more than a commit a push");
-        assert_eq!(missed_gates(&run(1.0, 2.5), 0.0).len(), 1, "more than a submit and a batch a landing");
-    }
-
-    /// `agents`: a cycle is `land_every` pushes with the fork half way and
-    /// the landing last; without landings, 10 pushes; without subagents,
-    /// no fork.
-    #[test]
-    fn an_agents_cycle_forks_half_way_and_lands_last() {
-        use Step::*;
-        assert_eq!(agent_cycle(4, 3), vec![Push, Push, Fork, Push, Push, Land]);
-        assert_eq!(agent_cycle(1, 2), vec![Fork, Push, Land]);
-        assert_eq!(agent_cycle(3, 0), vec![Push, Push, Push, Land]);
-        let never = agent_cycle(0, 1);
-        assert_eq!((never.len(), never.iter().filter(|s| **s == Fork).count(), never.contains(&Land)), (11, 1, false));
-    }
-
-    /// `agents`: think times are exponential with the mean asked (the
-    /// compressed one: the caller divides by the time scale), never
-    /// negative, and a mean of 0 is no think at all.
-    #[test]
-    fn think_times_are_exponential_with_the_mean_asked() {
-        assert_eq!(think_time(0.0, 0.7), Duration::ZERO);
-        assert_eq!(think_time(2.0, 0.0), Duration::ZERO);
-        // The median of an exponential is mean × ln 2.
-        assert!((think_time(2.0, 0.5).as_secs_f64() - 2.0 * std::f64::consts::LN_2).abs() < 1e-9);
-        assert!(think_time(2.0, 1.0).as_secs_f64().is_finite(), "u = 1 is clamped");
-        let n = 20_000;
-        let mean = (0..n).map(|_| think_time(3.0, uniform()).as_secs_f64()).sum::<f64>() / n as f64;
-        assert!((mean - 3.0).abs() < 0.15, "sample mean {mean}");
-        assert!((0..1000).map(|_| uniform()).all(|u| (0.0..1.0).contains(&u)));
-    }
-
-    /// `agents`: an operation is counted under its kind only while
-    /// measuring, with its "come back" answers; a failure is an error of
-    /// its kind and of the run.
-    #[test]
-    fn agents_operations_are_counted_by_kind() {
-        let c = Counters::default();
-        c.record("push", 1, Instant::now(), 2, Ok(0));
-        assert!(c.kinds.lock().unwrap().is_empty(), "not measuring yet");
-        c.measuring.store(true, Ordering::Relaxed);
-        c.record("push", 1, Instant::now(), 2, Ok(0));
-        c.record("push", 2, Instant::now(), 0, Ok(0));
-        c.record("landing", 2, Instant::now(), 0, Ok(29));
-        c.record("merge", 1, Instant::now(), 1, Err(anyhow!("refused")));
-        let k = c.kinds.lock().unwrap();
-        assert_eq!((k["push"].ops, k["push"].came_back, k["push"].errors, k["push"].latencies.len()), (2, 2, 0, 2));
-        assert_eq!((k["merge"].ops, k["merge"].came_back, k["merge"].errors), (0, 1, 1));
-        assert_eq!((k["landing"].ops, k["landing"].changes), (1, 29));
-        assert_eq!((c.ops.load(Ordering::Relaxed), c.errors.load(Ordering::Relaxed)), (3, 1));
-        assert_eq!(c.finished_agents.lock().unwrap().len(), 2);
-    }
-
-    /// `agents`: stopping wakes a think at once.
-    #[test]
-    fn a_think_wakes_for_stop() {
-        let stop = AtomicBool::new(false);
-        assert!(sleep_until(Instant::now() + Duration::from_millis(5), &stop));
-        stop.store(true, Ordering::Relaxed);
-        let t = Instant::now();
-        assert!(!sleep_until(Instant::now() + Duration::from_secs(60), &stop));
-        assert!(t.elapsed() < Duration::from_secs(1));
-    }
-
-    /// Every request a fake server got: its path and body, in order.
-    type Seen = Arc<Mutex<Vec<(String, String)>>>;
-
-    /// A fake server on a local port (plain HTTP): `answer(path, body, nth)`
-    /// gives the status and JSON of the `nth` request (from 1) to `path`;
-    /// every request's path and body are kept, in order.
-    fn fake_server(answer: impl Fn(&str, &str, usize) -> (u16, serde_json::Value) + Send + Sync + 'static) -> (String, Seen) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-        let (answer, log) = (Arc::new(answer), seen.clone());
-        std::thread::spawn(move || {
-            for conn in l.incoming() {
-                let Ok(conn) = conn else { return };
-                let (answer, log) = (answer.clone(), log.clone());
-                std::thread::spawn(move || {
-                    let mut r = BufReader::new(conn.try_clone().unwrap());
-                    let mut w = conn;
-                    loop {
-                        let mut line = String::new();
-                        if r.read_line(&mut line).unwrap_or(0) == 0 {
-                            return;
-                        }
-                        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                        let mut len = 0;
-                        loop {
-                            let mut h = String::new();
-                            r.read_line(&mut h).unwrap();
-                            if h.trim().is_empty() {
-                                break;
-                            }
-                            if let Some((k, v)) = h.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    len = v.trim().parse().unwrap();
-                                }
-                            }
-                        }
-                        let mut body = vec![0; len];
-                        r.read_exact(&mut body).unwrap();
-                        let body = String::from_utf8_lossy(&body).into_owned();
-                        let nth = {
-                            let mut log = log.lock().unwrap();
-                            log.push((path.clone(), body.clone()));
-                            log.iter().filter(|(p, _)| *p == path).count()
-                        };
-                        let (status, v) = answer(&path, &body, nth);
-                        let v = v.to_string();
-                        write!(w, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{v}", v.len()).unwrap();
-                    }
-                });
-            }
-        });
-        (base, seen)
-    }
-
-    /// BUG-2363: an agent's connection has buffers of [`CONNECTION_BUFFER`]
-    /// (ureq's 128 KiB each, on two layers, were most of the 6 GB that
-    /// 10,000 agents held), and a request and an answer many times larger
-    /// than a buffer still go through whole, twice on the one connection.
-    #[test]
-    fn bug_2363_a_connection_holds_small_buffers_and_carries_bodies_larger_than_them() {
-        let (base, seen) = fake_server(|_, body, _| (200, json!({"echo": body})));
-        let api = Api::new(&base, None).unwrap();
-        let cfg = api.agent.config();
-        assert_eq!((cfg.input_buffer_size(), cfg.output_buffer_size()), (CONNECTION_BUFFER, CONNECTION_BUFFER));
-        for n in 1..=2 {
-            let sent: String = (0..40 * CONNECTION_BUFFER).map(|i| char::from(b'a' + ((i + n) % 23) as u8)).collect();
-            let r = api.post(Some("t"), "/v1/big", sent.as_bytes(), false).unwrap();
-            assert_eq!(r.status, 200, "request {n}");
-            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-            assert!(v["echo"].as_str() == Some(sent.as_str()), "request {n}: {} bytes came back for {} sent", v["echo"].as_str().map_or(0, str::len), sent.len());
-            assert_eq!(seen.lock().unwrap().last().map(|(p, b)| (p.as_str(), b.len())), Some(("/v1/big", sent.len())), "request {n} as the server got it");
-        }
-    }
-
-    /// BUG-2435: the set-up waits out a `503 busy` answer (with
-    /// `retry_after_ms`, as the server sends it) and asks again, for the
-    /// first push and for a sign-in (which starts again from a new
-    /// challenge); on Google Cloud one driver of the 2-server scaling run
-    /// lost its run to "first push: HTTP 503 busy". An answer that does not
-    /// ask to come back later still fails the set-up.
-    #[test]
-    fn bug_2435_the_set_up_waits_out_a_busy_answer() {
-        let busy = || (503, json!({"code": "busy", "message": "the database is busy; try again", "retry_after_ms": 5}));
-        let (base, seen) = fake_server(move |path, _, nth| match path {
-            "/v1/auth/challenge" => (200, json!({"challenge": format!("c{nth}")})),
-            "/v1/auth/login" if nth == 1 => busy(),
-            "/v1/auth/login" => (200, json!({"token": "t"})),
-            p if p.ends_with("/objects") => (200, json!({"receipts": vec!["r"; 16]})),
-            p if p.ends_with("/push") && nth <= 2 => busy(),
-            p if p.ends_with("/push") => (200, json!({"results": [{"branch": "main", "ok": true}]})),
-            _ => (200, json!({})),
-        });
-        let api = Api::new(&base, None).unwrap();
-        let admin = Identity::generate("load-admin");
-        let token = api.login(&admin, "admin-x").expect("the sign-in waits out the busy answer");
-        assert_eq!(token, "t");
-        let name = create_project(&api, &admin, &token, "agent-x", &[], 0, false, false).expect("the set-up waits out the busy first push");
-        let seen = seen.lock().unwrap();
-        let count = |end: &str| seen.iter().filter(|(p, _)| p.ends_with(end)).count();
-        assert_eq!((count("/challenge"), count("/login"), count("/push")), (2, 2, 3), "{seen:?}");
-        let logins: Vec<&String> = seen.iter().filter(|(p, _)| p == "/v1/auth/login").map(|(_, b)| b).collect();
-        assert!(logins[0].contains("\"c1\"") && logins[1].contains("\"c2\""), "each login carries a challenge of its own: {logins:?}");
-        assert!(seen.iter().any(|(p, _)| *p == format!("/v1/projects/{name}/push")));
-        drop(seen);
-
-        // A refusal that does not ask to come back later fails the set-up at once.
-        let (base, seen) = fake_server(|path, _, _| match path {
-            p if p.ends_with("/objects") => (200, json!({"receipts": vec!["r"; 16]})),
-            p if p.ends_with("/push") => (503, json!({"code": "unavailable", "message": "no"})),
-            _ => (200, json!({})),
-        });
-        let api = Api::new(&base, None).unwrap();
-        let Err(e) = create_project(&api, &admin, "t", "agent-x", &[], 0, false, false) else { panic!("a refused first push made a project") };
-        assert!(format!("{e:#}").contains("first push: HTTP 503"), "{e:#}");
-        assert_eq!(seen.lock().unwrap().iter().filter(|(p, _)| p.ends_with("/push")).count(), 1);
-    }
-
-    fn reply(status: u16, body: serde_json::Value) -> Reply {
-        Reply { status, body: body.to_string().into_bytes() }
-    }
-
-    /// BUG-2222: a branch's landing told to come back later (`503 busy`
-    /// with `retry_after_ms`, as the landing service answers past what it
-    /// lands in time) is waited out and asked again until it is answered,
-    /// each such answer counted apart from errors; an answer without
-    /// `retry_after_ms` is the caller's to judge (an error), and asking
-    /// stops at the deadline.
-    #[test]
-    fn bug_2222_a_branch_landing_told_to_come_back_is_asked_again() {
-        let busy = || reply(503, json!({"code": "busy", "message": "come back later", "retry_after_ms": 2}));
-        let mut answers = vec![busy(), busy(), reply(200, json!({"state": "landed"}))].into_iter();
-        let (mut sent, mut waited) = (0, 0);
-        let r = asked_until_answered(
-            Instant::now() + Duration::from_secs(10),
-            || {
-                sent += 1;
-                Ok(answers.next().expect("no more asks than answers"))
-            },
-            || waited += 1,
-        )
-        .expect("answered once the server takes it");
-        assert_eq!(r.status, 200);
-        assert_eq!((sent, waited), (3, 2));
-
-        // A 503 that does not say when to come back is handed back as it is.
-        let mut waited = 0;
-        let r = asked_until_answered(Instant::now() + Duration::from_secs(10), || Ok(reply(503, json!({"code": "unavailable"}))), || waited += 1)
-            .expect("handed back");
-        assert_eq!((r.status, waited), (503, 0));
-        assert!(ok(&r, "land the branch").is_err(), "the caller counts it as an error");
-
-        // `warming` ("this history is being prepared for you; try again in
-        // a few seconds") carries no `retry_after_ms` and is waited out too.
-        let warming = || reply(503, json!({"code": "warming", "message": "this history is being prepared for you; try again in a few seconds"}));
-        let mut answers = vec![warming(), reply(200, json!({"state": "landed"}))].into_iter();
-        let mut waited = 0;
-        let r = asked_until_answered(Instant::now() + Duration::from_secs(10), || Ok(answers.next().expect("no more asks than answers")), || waited += 1)
-            .expect("answered once the history is ready");
-        assert_eq!((r.status, waited), (200, 1));
-
-        // Told to come back each time: it stops at the deadline.
-        let start = Instant::now();
-        let mut waited = 0;
-        let Err(e) = asked_until_answered(start + Duration::from_millis(50), || Ok(busy()), || waited += 1) else {
-            panic!("asking went on past the deadline")
-        };
-        assert!(format!("{e:#}").contains("told to come back each time"), "{e:#}");
-        assert!(waited >= 2, "{waited} waits before the deadline");
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
 }

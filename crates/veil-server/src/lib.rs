@@ -1,30 +1,5 @@
-//! The Veil server (the Hub): projects, people, groups and folder access,
-//! and sync for `vl` (`docs/HUB.md`; milestone S1).
-//!
-//! | Module | |
-//! |---|---|
-//! | [`api`] | the HTTPS routes |
-//! | [`auth`] | challenge-response sign-in, session tokens |
-//! | [`caches`] | sessions, permissions, snapshot resolution and tips in memory, versioned by access epochs |
-//! | [`perm`] | the permission model: admins, groups, the accepted policy |
-//! | [`shares`] | person-to-person secret shares (ciphertext and the admins' audit) |
-//! | [`sync`] | projected history, fetch by id, push validation, branch CAS |
-//! | [`changes`] | commits through the API: edits on a revision, the push's checks, one commit |
-//! | [`grant`] | read grants, the object routes, the access-epoch feed |
-//! | [`cache`] | the regional cache (`veil-server cache`, S9), and the epoch feed it polls |
-//! | [`landing`] | the landing service: the queue, leases, batches, the fast path, content merges, protected branches (S17, S18) |
-//! | [`events`] | the project event stream: SSE outcomes and branch moves per viewer (S18) |
-//! | [`mod@derive`] | derived history data: commit graph, changed paths, per-rule lists (S12) |
-//! | [`query`] | the query API: history answered per viewer (S13) |
-//! | [`prs`] | PRs and review: visibility classes, revisions, threads, approvals (S21) |
-//! | [`limits`] | rate limits, request bodies under a budget, per-project bulkheads, shedding, health metrics (S24) |
-//! | [`db`] | PostgreSQL / YugabyteDB, migrations, serialisable retries |
-//! | [`store`] | object storage: local directory or S3 |
-//! | [`pack`] | packs: a push's objects in one storage object, read by range (S28) |
-//! | [`tls`] | TLS configuration |
+//! The Veil server (the Hub): projects, people, groups and folder access, and sync for `vl` (`docs/HUB.md`; milestone S1).
 
-// `stats_json`'s `serde_json::json!` has more fields than the default macro
-// recursion limit allows (BUG-2220's and BUG-2221's counters).
 #![recursion_limit = "256"]
 
 pub mod api;
@@ -64,33 +39,17 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use veil_core::{cache::LruCache, object::Tree, object::TreeEncoding, Identity};
 
-/// The stack of every thread that runs the server's work (the runtime's
-/// workers and blocking threads): enough for the walks that recurse once
-/// per folder level (projection, the graft, an API commit's edits) at
-/// `veil_core::tree::MAX_TREE_DEPTH` levels, the deepest a tree may be
-/// (BUG-1052). Whoever builds the runtime `start` runs on sets it
-/// (`main.rs`, the tests). Address space only: a thread uses what it
-/// touches.
+/// The stack of every thread that runs the server's work (the runtime's workers and blocking threads): enough for the walks that recurse once per folder level (projection, the graft, an API commit's edits) at `veil_core::tree::MAX_TREE_DEPTH` levels, the deepest a tree may be (BUG-1052). Whoever builds the runtime `start` runs on sets it (`main.rs`, the tests). Address space only: a thread uses what it touches.
 pub const THREAD_STACK: usize = 64 << 20;
 
-/// Spawn `f` on a scoped thread of [`THREAD_STACK`]: every thread the
-/// server starts itself runs on one (BUG-2410: `std::thread::scope`'s
-/// threads have 2 MiB, and the deriver's read-ahead walked a tree 600
-/// folders deep on one and aborted the server). Panics, as
-/// `Scope::spawn` does, if the thread cannot be started.
+/// Spawn `f` on a scoped thread of [`THREAD_STACK`]: every thread the server starts itself runs on one (BUG-2410: `std::thread::scope`'s threads have 2 MiB, and the deriver's read-ahead walked a tree 600 folders deep on one and aborted the server). Panics, as `Scope::spawn` does, if the thread cannot be started.
 pub fn spawn_scoped<'s, 'e, T: Send + 's>(s: &'s std::thread::Scope<'s, 'e>, f: impl FnOnce() -> T + Send + 's) -> std::thread::ScopedJoinHandle<'s, T> {
     std::thread::Builder::new().stack_size(THREAD_STACK).spawn_scoped(s, f).expect("failed to spawn a thread")
 }
 
-/// Combined ceiling on [`Hub::objects`], [`Hub::trees`], and [`Hub::segments`]
-/// (BUG-2663): `objects` and `trees` each keep their 256 MiB cap, `segments`
-/// is capped at [`SEGMENT_CACHE_BYTES`] (160 MiB, so `objects` + `trees`
-/// always retain at least 352 MiB under competing search + pull load), and
-/// their sum stays at or below 512 MiB regardless of background indexing or
-/// query order.
+/// Combined ceiling on [`Hub::objects`], [`Hub::trees`], and [`Hub::segments`] (BUG-2663): `objects` and `trees` each keep their 256 MiB cap, `segments` is capped at [`SEGMENT_CACHE_BYTES`] (160 MiB, so `objects` + `trees` always retain at least 352 MiB under competing search + pull load), and their sum stays at or below 512 MiB regardless of background indexing or query order.
 pub const HUB_CACHE_BYTES: usize = 512 << 20;
-/// Individual ceiling on [`Hub::segments`] within [`HUB_CACHE_BYTES`]
-/// (BUG-2663).
+/// Individual ceiling on [`Hub::segments`] within [`HUB_CACHE_BYTES`] (BUG-2663).
 pub const SEGMENT_CACHE_BYTES: usize = 160 << 20;
 
 /// Shared server state.
@@ -99,31 +58,24 @@ pub struct Hub {
     pub objects: Arc<store::Objects>,
     /// Decoded trees, by [`store::Objects::tree_key`].
     pub trees: LruCache<(Arc<Tree>, TreeEncoding)>,
-    /// Decoded search segments, capped at [`SEGMENT_CACHE_BYTES`] and sharing
-    /// [`HUB_CACHE_BYTES`] with [`Hub::objects`] and [`Hub::trees`] (BUG-2663).
+    /// Decoded search segments, capped at [`SEGMENT_CACHE_BYTES`] and sharing [`HUB_CACHE_BYTES`] with [`Hub::objects`] and [`Hub::trees`] (BUG-2663).
     pub segments: LruCache<Arc<search::segment::Segment>>,
-    /// The server's own signing identity: projected snapshots are signed
-    /// with it.
+    /// The server's own signing identity: projected snapshots are signed with it.
     pub identity: Identity,
-    /// The MAC key of upload receipts (`sync::receipt`), derived from the
-    /// random secret in `<data>/hub-receipt-key`.
+    /// The MAC key of upload receipts (`sync::receipt`), derived from the random secret in `<data>/hub-receipt-key`.
     pub receipt_key: [u8; 32],
-    /// The grant key (`<data>/hub-grant-key`) and what it needs
-    /// (`grant`).
+    /// The grant key (`<data>/hub-grant-key`) and what it needs (`grant`).
     pub grants: grant::Grants,
-    /// The hash of the regional caches' token (`<data>/hub-cache-token`):
-    /// what `POST /v1/cache/epochs` accepts (`cache::feed`).
+    /// The hash of the regional caches' token (`<data>/hub-cache-token`): what `POST /v1/cache/epochs` accepts (`cache::feed`).
     pub cache_token: blake3::Hash,
     pub session_ttl_ms: i64,
-    /// The TLS certificate (leaf, DER): sign-in accepts only signatures
-    /// for a server name it is valid for.
+    /// The TLS certificate (leaf, DER): sign-in accepts only signatures for a server name it is valid for.
     pub certificate: rustls::pki_types::CertificateDer<'static>,
     /// Request-path caches (`caches`): never stale for a permission.
     pub caches: caches::Caches,
     /// The derive workers (`derive::landed`).
     pub derive: derive::Workers,
-    /// The query API's caches and the viewer-graph fills running here
-    /// (`query::graph`).
+    /// The query API's caches and the viewer-graph fills running here (`query::graph`).
     pub query: query::graph::State,
     /// The landing services running here, and the submitters waiting here.
     pub landing: landing::Services,
@@ -165,15 +117,9 @@ pub struct Config {
     /// The server's identity and the self-signed certificate live here.
     pub data_dir: PathBuf,
     pub session_ttl: Duration,
-    /// The requests' connections; the background deriver has its own
-    /// `derive::DERIVE_CONNECTIONS` more.
+    /// The requests' connections; the background deriver has its own `derive::DERIVE_CONNECTIONS` more.
     pub db_connections: u32,
-    /// Derive, in the background once serving, every branch a landing left
-    /// underived (`derive::resume`), start the landing services of every
-    /// branch with queued landings (`landing::resume`), and sweep the packs
-    /// left to sweep (`pack_gc::sweep_scan`). Servers do;
-    /// tests that count their own derive runs, or share a database between
-    /// servers with separate object stores, turn it off.
+    /// Derive, in the background once serving, every branch a landing left underived (`derive::resume`), start the landing services of every branch with queued landings (`landing::resume`), and sweep the packs left to sweep (`pack_gc::sweep_scan`). Servers do; tests that count their own derive runs, or share a database between servers with separate object stores, turn it off.
     pub catch_up_at_start: bool,
     /// Rate limits, connections and the request budget (S24).
     pub limits: limits::Settings,
@@ -182,8 +128,7 @@ pub struct Config {
 /// A running server.
 pub struct Running {
     pub addr: SocketAddr,
-    /// The certificate's PEM (what `vl login --ca` is given for a
-    /// self-signed one).
+    /// The certificate's PEM (what `vl login --ca` is given for a self-signed one).
     pub cert_pem: String,
     pub hub: HubState,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -191,11 +136,7 @@ pub struct Running {
 }
 
 impl Running {
-    /// A clean stop: the server stops taking connections, then its landing
-    /// services end and give their leases up (`landing::stop`, BUG-1970),
-    /// and its background derivers, viewer-graph fills, search index updates,
-    /// and upload-container sweepers end (`derive::stop`, `query::graph::stop`,
-    /// `search::index::stop`, `pack_gc::stop`, BUG-1990, BUG-2635).
+    /// A clean stop: the server stops taking connections, then its landing services end and give their leases up (`landing::stop`, BUG-1970), and its background derivers, viewer-graph fills, search index updates, and upload-container sweepers end (`derive::stop`, `query::graph::stop`, `search::index::stop`, `pack_gc::stop`, BUG-1990, BUG-2635).
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
@@ -210,7 +151,6 @@ impl Running {
     }
 }
 
-/// Load or create the server's signing identity in `data_dir`.
 fn server_identity(data_dir: &std::path::Path) -> Result<Identity> {
     let path = data_dir.join("hub-identity.json");
     if path.exists() {
@@ -221,9 +161,6 @@ fn server_identity(data_dir: &std::path::Path) -> Result<Identity> {
     Ok(id)
 }
 
-/// Load or create the server's upload-receipt secret in `data_dir`, and
-/// derive the receipt MAC key from it. Servers sharing the data directory
-/// accept each other's receipts.
 fn receipt_key(data_dir: &std::path::Path) -> Result<[u8; 32]> {
     let path = data_dir.join("hub-receipt-key");
     if !path.exists() {
@@ -250,8 +187,6 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
     let db = db::connect(&config.database_url, config.db_connections).await.context("connecting to the database")?;
     db::read_committed_is_read_committed(&db).await.context("checking the database's isolation")?;
     db::migrate(&db).await.context("migrating the database")?;
-    // The background deriver's own connections (BUG-911), opened when a
-    // run first needs one.
     let derive_db = db::connect_lazy(&config.database_url, derive::DERIVE_CONNECTIONS)?;
     let blob: Arc<dyn store::BlobStore> = match store_override {
         Some(s) => s,
@@ -299,11 +234,8 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
     let addr = listener.local_addr()?;
     let (tx, rx) = tokio::sync::watch::channel(false);
     let app = api::router(hub.clone());
-    // Push notices drop other servers' cached tips (`caches::listen`).
     tokio::spawn(caches::listen(hub.clone(), rx.clone()));
-    // ... sent after each commit, many projects in one (BUG-2459).
     tokio::spawn(caches::send_notices(hub.clone(), rx.clone()));
-    // Scheduled embargo releases (S22).
     tokio::spawn(embargo::run_loop(hub.clone(), rx.clone()));
     let pace = cache::deadline::Pace { stall: ANSWER_STALL, grace: ANSWER_STALL, min_rate: limits::body::MIN_RATE };
     let connections = ConnectionLimits { pace, max_connections: config.limits.max_connections, buffer: HTTP_BUFFER };
@@ -314,17 +246,13 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
             let hub = hub.clone();
             async move {
                 derive::resume(hub.clone(), None).await;
-                // The search index follows (S15, BUG-1231).
                 if !hub.landing.stopping() {
                     crate::search::index::resume(hub, None).await;
                 }
             }
         });
-        // Landings queued when a server stopped are landed.
         tokio::spawn(landing::resume(hub.clone()));
         tokio::spawn(bisect::resume(hub.clone()));
-        // Staged/discarded upload containers left to sweep, then a look every
-        // few minutes.
         tokio::spawn(pack_gc::sweep_scan(hub.clone(), sweep_stop));
     }
     Ok(Running {
@@ -336,48 +264,29 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
     })
 }
 
-/// How long a connection may take to finish its TLS handshake, or to send
-/// a request's head.
 const IDLE_LIMIT: Duration = Duration::from_secs(20);
 
-/// What a regional cache bounds per connection (BUG-1181, BUG-1183), so
-/// that its memory is `--memory` plus `max_connections` times what one
-/// connection holds (`docs/HUB.md` §13.18), and every connection slot is
-/// given back in bounded time.
+/// What a regional cache bounds per connection (BUG-1181, BUG-1183), so that its memory is `--memory` plus `max_connections` times what one connection holds (`docs/HUB.md` §13.18), and every connection slot is given back in bounded time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConnectionLimits {
-    /// A connection whose writes stall, or fall below the minimum rate, is
-    /// closed.
+    /// A connection whose writes stall, or fall below the minimum rate, is closed.
     pub pace: cache::deadline::Pace,
-    /// At most this many are open at once; the next waits in the
-    /// listener's queue until one closes.
+    /// At most this many are open at once; the next waits in the listener's queue until one closes.
     pub max_connections: usize,
-    /// The HTTP layer's read and write buffers per connection. HTTP/1.1
-    /// only: HTTP/2 would keep a send buffer per stream.
+    /// The HTTP layer's read and write buffers per connection. HTTP/1.1 only: HTTP/2 would keep a send buffer per stream.
     pub buffer: usize,
 }
 
-/// TLS records waiting to be sent per connection, with [`ConnectionLimits`]:
-/// one record (rustls's default is 64 KiB).
 const TLS_SEND_BUFFER: usize = 16 << 10;
 
-/// The server's answers (S24, as the regional cache's, BUG-1183): a write
-/// pending this long closes the connection, and so does one that brings
-/// the time writes waited past this plus a second per 16 KiB written.
 const ANSWER_STALL: Duration = Duration::from_secs(30);
-/// The server's HTTP/1.1 buffer per connection: a request head with the
-/// longest `Veil-Chain` (`MAX_CHAIN` ids, about 67 KB) fits.
 const HTTP_BUFFER: usize = 128 << 10;
-/// HTTP/2 per connection (S24): streams at once, and the bytes a client
-/// may send ahead on the connection and on one stream, and the answer bytes
-/// queued per stream.
 const H2_STREAMS: u32 = 16;
 const H2_CONNECTION_WINDOW: u32 = 256 << 10;
 const H2_STREAM_WINDOW: u32 = 64 << 10;
 const H2_SEND_BUFFER: usize = 32 << 10;
 
-/// Serve `app` over TLS until `stop`, with `limits` (the regional cache's,
-/// HTTP/1.1 only) or none.
+/// Serve `app` over TLS until `stop`, with `limits` (the regional cache's, HTTP/1.1 only) or none.
 pub(crate) async fn serve_tls(
     listener: tokio::net::TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -388,11 +297,8 @@ pub(crate) async fn serve_tls(
     serve(listener, tls, app, stop, limits, None).await
 }
 
-/// Requests of one connection whose answers are not finished, and since
-/// when it has had none: what the idle limit reads (BUG-1337).
 struct Activity(std::sync::Mutex<(usize, tokio::time::Instant)>);
 
-/// One request's part of [`Activity`], until its answer's body is done.
 struct Active(Arc<Activity>);
 
 impl Activity {
@@ -419,7 +325,6 @@ impl Drop for Active {
     }
 }
 
-/// An answer's body that keeps its request [`Active`] until it is done.
 struct Answering {
     body: axum::body::Body,
     _active: Active,
@@ -442,7 +347,6 @@ impl hyper::body::Body for Answering {
     }
 }
 
-/// A request's body that records whether it was read to its end.
 struct Tracked {
     body: axum::body::Body,
     done: Arc<std::sync::atomic::AtomicBool>,
@@ -469,13 +373,6 @@ impl hyper::body::Body for Tracked {
     }
 }
 
-/// An HTTP/1.1 answer given before its request's body was read to its end
-/// says `Connection: close` (BUG-2531). hyper closes such a connection once
-/// the answer is written, as the unread rest of the body cannot be told from
-/// the next request, but it decides only after the answer's head is sent:
-/// the client kept the connection for its next request and found it closed
-/// (`Broken pipe`, or the end of the stream), when the body (two bytes to a
-/// cache route that refuses before reading) arrived after its head.
 async fn close_if_unread(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use hyper::body::Body as _;
     if req.version() >= axum::http::Version::HTTP_2 || req.body().is_end_stream() {
@@ -491,16 +388,7 @@ async fn close_if_unread(req: axum::extract::Request, next: axum::middleware::Ne
     resp
 }
 
-/// Serve `app` over TLS until `stop`. With `limits`: at most
-/// `max_connections` open, bounded buffers, answers that must keep the
-/// minimum rate, and a connection with no request in flight for
-/// [`IDLE_LIMIT`] closed, HTTP/1.1 or HTTP/2 (BUG-1337: a graceful close,
-/// then at once after as long again). With `server` (the Veil server's
-/// listener, S24): HTTP/2 too (bounded per connection by [`H2_STREAMS`] and
-/// its windows), and an address opens at most its share of the connections
-/// (`limits::Connections`; past it a connection is closed at once).
-/// Without (a regional cache): HTTP/1.1 only, and each request carries its
-/// client's address to the cache's routes (`limits::CLIENT_ADDRESS`).
+/// Serve `app` over TLS until `stop`. With `limits`: at most `max_connections` open, bounded buffers, answers that must keep the minimum rate, and a connection with no request in flight for [`IDLE_LIMIT`] closed, HTTP/1.1 or HTTP/2 (BUG-1337: a graceful close, then at once after as long again). With `server` (the Veil server's listener, S24): HTTP/2 too (bounded per connection by [`H2_STREAMS`] and its windows), and an address opens at most its share of the connections (`limits::Connections`; past it a connection is closed at once). Without (a regional cache): HTTP/1.1 only, and each request carries its client's address to the cache's routes (`limits::CLIENT_ADDRESS`).
 pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -509,8 +397,6 @@ pub(crate) async fn serve(
     limits: Option<ConnectionLimits>,
     server: Option<Arc<limits::Connections>>,
 ) {
-    // A listener offers only what it serves (BUG-1592): a client that was
-    // offered `h2` here and took it got a broken stream.
     let tls = match server {
         Some(_) => tls,
         None => {
@@ -533,7 +419,6 @@ pub(crate) async fn serve(
         let (tcp, peer) = tokio::select! {
             r = listener.accept() => match r {
                 Ok(c) => c,
-                // Out of file descriptors, say: back off instead of spinning.
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
@@ -545,7 +430,6 @@ pub(crate) async fn serve(
         let address = match &server {
             Some(c) => match c.open(peer.ip()) {
                 Some(a) => Some(a),
-                // Past its address's share: closed at once.
                 None => continue,
             },
             None => None,
@@ -555,14 +439,10 @@ pub(crate) async fn serve(
         let h2 = server.is_some();
         tokio::spawn(async move {
             let _slot = (slot, address);
-            // A connection that never finishes its handshake, or never sends
-            // a request's head, is closed: idle sockets cannot pile up.
             let Ok(Ok(mut stream)) = tokio::time::timeout(IDLE_LIMIT, acceptor.accept(tcp)).await else { return };
             if limits.is_some() {
                 stream.get_mut().1.set_buffer_limit(Some(TLS_SEND_BUFFER));
             }
-            // Each request knows its client's address (`limits::Peer`); a
-            // cache's routes pass it on to the server.
             let ip = peer.ip();
             let app = tower::ServiceExt::map_request(app, move |mut r: axum::http::Request<hyper::body::Incoming>| {
                 r.extensions_mut().insert(limits::Peer(ip));

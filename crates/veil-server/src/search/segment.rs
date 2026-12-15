@@ -1,20 +1,4 @@
 //! Search segments (milestone S15): immutable pieces of one shard's index.
-//!
-//! A segment holds **documents** (a path, its entry id, size and flags),
-//! **tombstones** (paths it deletes from older segments of its shard) and a
-//! **trigram index**: for each trigram of the documents' text (content for
-//! code segments, the path for name segments), ASCII case folded, the
-//! sorted ordinals of the documents holding it. Documents are sorted in
-//! tree order ([`tree_cmp`]), so ordinals are in path order.
-//!
-//! A shard is a list of segments, oldest first. A document of segment `i`
-//! is **live** unless a newer segment of the same shard holds a document or
-//! a tombstone at its path ([`Segment::shadows`]). Answers count, rank and
-//! page live documents only; dead ones are only a cost, bounded by
-//! compaction (`index`).
-//!
-//! The encoding is not an object encoding (it starts with
-//! [`MAGIC`]), so no push can name one, and nothing serves it to a client.
 
 use std::{
     cmp::Ordering,
@@ -36,12 +20,9 @@ pub const KIND_CONFLICT: u8 = 3;
 pub const KIND_MASK: u8 = 3;
 /// A secret (sealed entry): its path only, never its content.
 pub const SEALED: u8 = 4;
-/// A plain file of at most [`MAX_TEXT_BYTES`]: its content is searched
-/// (unless [`BINARY`]). Decided by the entry alone, so the shard's counts
-/// follow from its tree.
+/// A plain file of at most [`MAX_TEXT_BYTES`]: its content is searched (unless [`BINARY`]). Decided by the entry alone, so the shard's counts follow from its tree.
 pub const TEXT: u8 = 8;
-/// A [`TEXT`] file whose content holds a NUL byte (or is not a blob): not
-/// searched.
+/// A [`TEXT`] file whose content holds a NUL byte (or is not a blob): not searched.
 pub const BINARY: u8 = 16;
 
 /// Most bytes of a file whose content is indexed (as a diff shows lines).
@@ -51,8 +32,7 @@ pub const MAX_TEXT_BYTES: u64 = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Doc {
     pub path: String,
-    /// The entry's id (a blob, a secret's sealed object, a sealed folder…);
-    /// zero in name segments.
+    /// The entry's id (a blob, a secret's sealed object, a sealed folder…); zero in name segments.
     pub id: ObjectId,
     pub size: u64,
     pub flags: u8,
@@ -65,13 +45,11 @@ impl Doc {
     }
 }
 
-/// Compare paths in tree order: component by component, as a walk of the
-/// trees (sorted by name) meets them.
+/// Compare paths in tree order: component by component, as a walk of the trees (sorted by name) meets them.
 pub fn tree_cmp(a: &str, b: &str) -> Ordering {
     a.split('/').cmp(b.split('/'))
 }
 
-/// The trigram of three bytes, ASCII case folded.
 fn gram(a: u8, b: u8, c: u8) -> u32 {
     (a.to_ascii_lowercase() as u32) << 16 | (b.to_ascii_lowercase() as u32) << 8 | c.to_ascii_lowercase() as u32
 }
@@ -105,8 +83,7 @@ impl Builder {
         self.docs.len()
     }
 
-    /// Add `doc` with the trigrams of its text (sorted, distinct). Docs
-    /// come in tree order.
+    /// Add `doc` with the trigrams of its text (sorted, distinct). Docs come in tree order.
     pub fn add(&mut self, doc: Doc, grams: &[u32]) {
         debug_assert!(self.docs.last().is_none_or(|d| tree_cmp(&d.path, &doc.path) == Ordering::Less));
         let n = self.docs.len() as u32;
@@ -280,8 +257,7 @@ impl Segment {
         })
     }
 
-    /// Does this segment hold a document or a tombstone at `path` (so that
-    /// every older segment's document there is dead)?
+    /// Does this segment hold a document or a tombstone at `path` (so that every older segment's document there is dead)?
     pub fn shadows(&self, path: &str) -> bool {
         self.by_path.contains_key(path) || self.dead.contains(path)
     }
@@ -320,13 +296,11 @@ impl Segment {
         out
     }
 
-    /// Ordinals of the documents holding every trigram of `want` (sorted,
-    /// distinct): `None` when `want` is empty (no narrowing).
+    /// Ordinals of the documents holding every trigram of `want` (sorted, distinct): `None` when `want` is empty (no narrowing).
     pub fn holding(&self, want: &[u32]) -> Option<Vec<u32>> {
         if want.is_empty() {
             return None;
         }
-        // The rarest trigram first.
         let mut order: Vec<u32> = want.to_vec();
         order.sort_by_key(|g| self.count(*g));
         let mut set = self.postings(order[0]);
@@ -347,9 +321,7 @@ impl Segment {
     }
 }
 
-/// Work a query does on postings and documents, checked against its
-/// deadline every 4,096 steps (BUG-1232): not part of an answer's `work`
-/// (its amount depends on how segments are laid out), only bounded by time.
+/// Work a query does on postings and documents, checked against its deadline every 4,096 steps (BUG-1232): not part of an answer's `work` (its amount depends on how segments are laid out), only bounded by time.
 pub struct Budget {
     pub deadline: std::time::Instant,
     steps: std::cell::Cell<u64>,
@@ -423,10 +395,7 @@ impl Segment {
         })
     }
 
-    /// The ordinals of the documents at or under `dir` (`""`: all) whose
-    /// path is after `after` in tree order (`""`: from the first): one
-    /// range, since documents are in tree order and a folder's paths are
-    /// next to each other in it.
+    /// The ordinals of the documents at or under `dir` (`""`: all) whose path is after `after` in tree order (`""`: from the first): one range, since documents are in tree order and a folder's paths are next to each other in it.
     pub fn range(&self, dir: &str, after: &str) -> (u32, u32) {
         let (mut lo, mut hi) = (0usize, self.docs.len());
         if !dir.is_empty() {
@@ -441,10 +410,7 @@ impl Segment {
     }
 }
 
-/// The ordinals in `[lo, hi)` of the documents holding every trigram of a
-/// set, in increasing order: the postings are intersected as they are
-/// decoded (each list advanced to the largest head), so taking the first
-/// `k` costs what reaching them costs, not every posting (BUG-1232).
+/// The ordinals in `[lo, hi)` of the documents holding every trigram of a set, in increasing order: the postings are intersected as they are decoded (each list advanced to the largest head), so taking the first `k` costs what reaching them costs, not every posting (BUG-1232).
 pub struct Holding<'a> {
     lists: Vec<Posts<'a>>,
     heads: Vec<u32>,
@@ -465,7 +431,6 @@ impl<'a> Holding<'a> {
                 None => done = true,
             }
         }
-        // Drive intersection from the rarest trigram first.
         weighted.sort_unstable_by_key(|(c, _)| *c);
         let lists: Vec<Posts<'a>> = weighted.into_iter().map(|(_, p)| p).collect();
         Holding {
@@ -479,7 +444,6 @@ impl<'a> Holding<'a> {
         }
     }
 
-    /// Advance list `i` to its first ordinal at or after `to`.
     fn advance(&mut self, i: usize, to: u32, b: &Budget) -> Result<Option<u32>> {
         let mut n = 0;
         while self.heads[i] < to {
@@ -501,7 +465,6 @@ impl<'a> Holding<'a> {
             return Ok(None);
         }
         if self.lists.is_empty() {
-            // No trigram to narrow by: every document of the range.
             if self.next >= self.hi {
                 self.done = true;
                 return Ok(None);
@@ -526,7 +489,6 @@ impl<'a> Holding<'a> {
                 }
             }
         } else {
-            // Past the ordinal last returned.
             let past = self.heads[0] + 1;
             if self.advance(0, past, b)?.is_none() {
                 self.done = true;
@@ -560,13 +522,7 @@ impl<'a> Holding<'a> {
     }
 }
 
-/// Merge consecutive segments `inputs` (oldest first) of one shard into
-/// one: live documents only (a document is dropped when a newer input, or
-/// `newer` — the segments after the inputs — shadows its path; in name
-/// segments also when an equal path is kept already), and tombstones
-/// unless `oldest` (the inputs include the shard's oldest segment, so
-/// nothing older is left to shadow). Returns the encoding and how many
-/// documents were dropped.
+/// Merge consecutive segments `inputs` (oldest first) of one shard into one: live documents only (a document is dropped when a newer input, or `newer` — the segments after the inputs — shadows its path; in name segments also when an equal path is kept already), and tombstones unless `oldest` (the inputs include the shard's oldest segment, so nothing older is left to shadow). Returns the encoding and how many documents were dropped.
 pub fn merge(inputs: &[Arc<Segment>], newer: &dyn Fn(&str) -> bool, oldest: bool) -> (Vec<u8>, u64) {
     let mut kept: Vec<(usize, u32)> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
@@ -602,9 +558,6 @@ pub fn merge(inputs: &[Arc<Segment>], newer: &dyn Fn(&str) -> bool, oldest: bool
     drop(docs);
     drop(dead);
 
-    // Each input's `grams` table is sorted by trigram: advance cursors across
-    // them in trigram order so merge streams postings into `postings` without
-    // holding all decoded posting vectors in a HashMap (BUG-2663).
     let mut cursors = vec![0usize; inputs.len()];
     let mut table = Vec::new();
     let mut postings = Vec::new();
@@ -667,9 +620,7 @@ pub fn load(src: &crate::sync::Source, id: &ObjectId) -> Result<Arc<Segment>> {
     Ok(s)
 }
 
-/// Segment `id` of `project` for background compaction or migration: hits
-/// [`crate::Hub::segments`] when already resident, otherwise decodes without
-/// inserting transient inputs into the cache (BUG-2663).
+/// Segment `id` of `project` for background compaction or migration: hits [`crate::Hub::segments`] when already resident, otherwise decodes without inserting transient inputs into the cache (BUG-2663).
 pub fn load_uncached(src: &crate::sync::Source, id: &ObjectId) -> Result<Arc<Segment>> {
     let k = cache_key(src.project, id);
     if let Some(s) = src.hub.segments.get(&k) {

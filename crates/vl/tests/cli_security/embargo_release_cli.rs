@@ -1,6 +1,3 @@
-//! `vl embargo release` through the real binary: a previewed, confirmed
-//! release that `vl undo` takes back until the next push, and only until
-//! then (BUG-109).
 
 use crate::adversarial_support;
 
@@ -10,8 +7,6 @@ use adversarial_support::{text, write, Env};
 
 const U: &str = "alice";
 
-/// A project with `main` carrying an embargoed fix, a public mirror that
-/// already has `main`, and the embargo id.
 fn embargoed(env: &Env) -> (PathBuf, PathBuf, String) {
     let proj = env.dir("proj");
     env.ok(U, &proj, &["init"]);
@@ -61,9 +56,6 @@ fn undo_refuses_a_pushed_release_and_changes_nothing() {
     env.ok(U, &proj, &["embargo", "release", &id, "--yes"]);
     let push = env.ok(U, &proj, &["push", "mirror"]);
     assert!(push.contains(&format!("published embargo {id}")), "{push}");
-    // The push is an operation of its own (it records `mirror/<tag>`,
-    // BUG-248): the first undo takes back only that record, never the
-    // published release.
     let out = env.ok(U, &proj, &["undo"]);
     assert!(out.contains("Undid: push to mirror") && out.contains("remote still has"), "{out}");
     assert!(!out.contains("unreleased"), "{out}");
@@ -75,7 +67,6 @@ fn undo_refuses_a_pushed_release_and_changes_nothing() {
     assert!(!t.contains("Undid"), "{t}");
     let list = env.stdout(U, &proj, &["embargo", "list"]);
     assert!(list.contains("released") && !list.contains("not pushed yet"), "{list}");
-    // The refused undo recorded nothing (the automatic snapshot aside).
     let ops_after = env.stdout(U, &proj, &["op", "log"]);
     assert_eq!(ops_after.matches("undo:").count(), 1, "{ops_after}\n(before:\n{ops_before})");
 }
@@ -92,12 +83,6 @@ fn op_restore_before_a_staged_release_takes_it_back() {
     assert!(!released(&env, &proj), "the release survived the restore");
 }
 
-/// Op log merges review, cycle 5: `vl op restore` past a staged release,
-/// stopped before it takes the release back (the staged release written
-/// back by hand, as the stopped process leaves it). Neither `vl embargo
-/// list` nor `vl show --json` says the next push publishes it; the push
-/// does not, and names it with what to run; `vl embargo release` releases
-/// it again, and the next push publishes it.
 #[test]
 fn a_release_the_op_log_took_back_is_never_shown_as_publishing_and_releases_again() {
     for release_again in [false, true] {

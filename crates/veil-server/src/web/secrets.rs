@@ -1,19 +1,4 @@
-//! Browser secret opening, project opt-in (`projects.web_secrets`), key-ring
-//! filtering, and isolated Worker assets (`docs/HUB.md` §13.40;
-//! `docs/design/server/phase-4-agent-scale.md` §4.12, §11 item 6, threat 18).
-//!
-//! * Off by default (`projects.web_secrets = FALSE`). With the setting off:
-//!   - `device_list(?project=...)` omits browser devices from active `identities`
-//!     and lists confirmed browser devices in `removed` so `vl` never wraps keys
-//!     to them (and rotates away if turned off);
-//!   - `post_ring` refuses any ring granting a browser device (`403 web_secrets_disabled`);
-//!   - no HTML page renders a decrypt path, and `/v1/projects/{p}/web/*` plus
-//!     `/p/{p}/web/*` all return `403 web_secrets_disabled`.
-//! * Unconfirmed browser devices (`pending = TRUE` or lacking a `device_vouches`
-//!   row) never receive a wrapped key (`403 unconfirmed_browser_device`).
-//! * Confirmed PRF browser devices receive only verified `KeyRing`s of scopes
-//!   their person may read right now, and decryption runs exclusively inside a
-//!   dedicated Web Worker (`web_secret_worker.wasm`).
+//! Browser secret opening, project opt-in (`projects.web_secrets`), key-ring filtering, and isolated Worker assets (`docs/HUB.md` §13.40; `docs/design/server/phase-4-agent-scale.md` §4.12, §11 item 6, threat 18).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -77,8 +62,7 @@ pub async fn is_project_web_secrets_enabled(db: &sqlx::PgPool, project_id: i64) 
     Ok(enabled.unwrap_or(false))
 }
 
-/// Exact set of secret key-ring scopes `viewer` is entitled to open in `project`
-/// right now under the server's accepted `.veilpolicy` and live group memberships.
+/// Exact set of secret key-ring scopes `viewer` is entitled to open in `project` right now under the server's accepted `.veilpolicy` and live group memberships.
 pub fn readable_scopes(project: &Project, viewer: &Viewer) -> HashSet<String> {
     let mut out = HashSet::new();
     if !project.participant(viewer) {
@@ -114,16 +98,15 @@ pub fn readable_scopes(project: &Project, viewer: &Viewer) -> HashSet<String> {
                 if r.names.is_empty() || project.policy.rules[i + 1..].iter().any(|l| l.path == r.path) {
                     continue;
                 }
-                // `view.write(&r.path)` holds iff `viewer` matches a group or person
-                // named on `r` (never merely `public` read access).
                 if view.write(&r.path) {
                     out.insert(rule_scope_of(&r.path));
                 }
             }
         }
+        let view_scopes = policy.scopes_for_view(&view, viewer.only.as_deref().map(Vec::as_slice));
         for r in policy.rules() {
             if let Tier::Cloaked(s) = &r.tier {
-                if s != RULE_SCOPE && !(per_rule && s == DEFAULT_SCOPE) && view.sees_anything() {
+                if s != RULE_SCOPE && !(per_rule && s == DEFAULT_SCOPE) && view.sees_anything() && view_scopes.contains(s) {
                     out.insert(s.clone());
                 }
             }
@@ -136,8 +119,6 @@ pub fn readable_scopes(project: &Project, viewer: &Viewer) -> HashSet<String> {
     out
 }
 
-/// A device that **is** a ring member: the member's own person's device, with
-/// the member's signing key and encryption key.
 struct MemberDevice {
     id: i64,
     browser: bool,
@@ -146,55 +127,59 @@ struct MemberDevice {
     vouched: bool,
 }
 
-/// The devices that are members of a ring, each `(member id, signing key,
-/// person)`. A ring member is matched to a device by all three (BUG-1900):
-/// the signing key is unique to one device, the encryption key (the member
-/// id) is not, since anyone can register a device whose identity names
-/// someone else's encryption key under their own signing key, and a sign-in
-/// under a taken name is a pending device of that name. So a pending device
-/// or another person's device that only shares a member's encryption key is
-/// not that member, and is never looked at.
-async fn member_devices(db: &sqlx::PgPool, members: &HashSet<(String, String, String)>) -> Result<Vec<MemberDevice>> {
+async fn member_devices<'e, E>(db: E, members: &HashSet<(String, String, String)>) -> Result<Vec<MemberDevice>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     if members.is_empty() {
         return Ok(Vec::new());
     }
     let keys: Vec<String> = members.iter().map(|(_, key, _)| key.clone()).collect();
     type Row = (i64, String, String, String, bool, bool, bool, bool);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT d.id, LEFT(d.public_identity, 69), d.signing_key, p.name, d.browser, d.pending, d.prf_supported, \
+        "SELECT d.id, d.public_identity, LOWER(d.signing_key), p.name, d.browser, d.pending, d.prf_supported, \
                 EXISTS (SELECT 1 FROM device_vouches v WHERE v.device_id = d.id) \
          FROM devices d JOIN people p ON p.id = d.person_id \
-         WHERE d.removed_at IS NULL AND d.public_identity <> '' AND d.signing_key = ANY($1)",
+         WHERE d.removed_at IS NULL AND d.public_identity <> '' AND LOWER(d.signing_key) = ANY($1)",
     )
     .bind(&keys)
     .fetch_all(db)
     .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(id, member, key, person, browser, pending, prf_supported, vouched)| {
+        .filter_map(|(id, pub_id, key, person, browser, pending, prf_supported, vouched)| {
+            let member = veil_core::identity::parse_public_identity(&pub_id)
+                .ok()
+                .map(|p| p.member_id())
+                .unwrap_or_else(|| pub_id.chars().take(69).collect());
             members.contains(&(member, key, person)).then_some(MemberDevice { id, browser, pending, prf_supported, vouched })
         })
         .collect())
 }
 
 fn member_of(id: &str, signing_key: Option<&String>, name: &str) -> Option<(String, String, String)> {
-    Some((id.to_string(), signing_key?.clone(), name.to_string()))
+    let member = veil_core::identity::parse_public_key(id)
+        .ok()
+        .map(|k| veil_core::identity::format_public_key(&k))
+        .unwrap_or_else(|| id.trim().to_ascii_lowercase());
+    Some((member, signing_key?.trim().to_ascii_lowercase(), name.to_string()))
 }
 
 /// Enforce S26's two server-side ring-upload invariants on `POST /v1/projects/{p}/rings/{scope}`:
 /// 1. No ring ever wraps a key to an unconfirmed (`pending`) device or unvouched browser device.
 /// 2. When `projects.web_secrets` is `false`, no ring wraps a key to a browser device.
 ///
-/// Both are about the members' own devices (`member_devices`). A member
-/// without a signing key is no device of this server's: a browser device's
-/// identity always has one, and the server hands a browser session no ring
-/// that [`sync_browser_rings_for_scope`] did not store for its device.
-pub async fn validate_ring_browser_members(
-    db: &sqlx::PgPool,
-    project_id: i64,
+/// Called inside `merge_ring`'s DB transaction after locking `projects.web_secrets` `FOR SHARE` so
+/// `web_secrets` cannot flip between validation and commit. Both checks match members strictly via
+/// `member_devices` on `(member id, signing key, person)` (BUG-1900): an attacker can register a
+/// device claiming someone else's X25519 key under their own signing key, so matching by X25519
+/// prefix alone would let them DoS all ring uploads for the victim. A browser session only receives
+/// rings that [`sync_browser_rings_in_tx`] stored via the same `member_devices`.
+pub async fn validate_ring_browser_members_in_tx(
+    c: &mut sqlx::PgConnection,
+    web_secrets: bool,
     ring: &KeyRing,
-) -> Result<bool> {
-    let web_secrets = is_project_web_secrets_enabled(db, project_id).await?;
+) -> Result<()> {
     let mut members: HashSet<(String, String, String)> = HashSet::new();
     if let Ok(st) = ring.verify() {
         members.extend(st.members.iter().filter_map(|(id, m)| member_of(id, m.signing_key.as_ref(), &m.name)));
@@ -211,56 +196,77 @@ pub async fn validate_ring_browser_members(
             }
         }
     }
-    let devices = member_devices(db, &members).await?;
+    let devices = member_devices(&mut *c, &members).await?;
     if devices.iter().any(|d| d.pending || (d.browser && !d.vouched)) {
         return Err(unconfirmed_browser_device_err());
     }
     if !web_secrets && devices.iter().any(|d| d.browser) {
         return Err(web_secrets_disabled_err());
     }
-    Ok(web_secrets)
+    Ok(())
 }
 
-/// Synchronize `browser_device_rings` for one `(project_id, scope)` after `merge_ring`.
-pub async fn sync_browser_rings_for_scope(
-    db: &sqlx::PgPool,
+/// Synchronize `browser_device_rings` for one `(project_id, scope)` atomically inside an existing
+/// transaction after locking the project row and reading the authoritative `(web_secrets, rings.body)`.
+pub async fn sync_browser_rings_in_tx(
+    c: &mut sqlx::PgConnection,
     project_id: i64,
     scope: &str,
-    body: &str,
+    web_secrets: bool,
+    body: Option<&str>,
 ) -> Result<()> {
-    let Ok(ring) = serde_json::from_str::<KeyRing>(body) else {
-        return Ok(());
-    };
-    let Ok(state) = ring.verify() else {
-        return Ok(());
-    };
-    let members: HashSet<(String, String, String)> =
-        state.members.iter().filter_map(|(id, m)| member_of(id, m.signing_key.as_ref(), &m.name)).collect();
-    sqlx::query("DELETE FROM browser_device_rings WHERE project_id = $1 AND scope = $2")
-        .bind(project_id)
-        .bind(scope)
-        .execute(db)
-        .await?;
-    let barred: Vec<i64> = sqlx::query_scalar("SELECT device_id FROM device_bars WHERE project_id = $1")
-        .bind(project_id)
-        .fetch_all(db)
-        .await?;
-    for d in member_devices(db, &members).await? {
-        if !(d.browser && d.prf_supported && !d.pending && d.vouched) || barred.contains(&d.id) {
-            continue;
+    let valid_ids: Vec<i64> = if web_secrets {
+        if let Some(body) = body {
+            if let Some(state) = serde_json::from_str::<KeyRing>(body).ok().and_then(|r| r.verify().ok()) {
+                let members: HashSet<(String, String, String)> =
+                    state.members.iter().filter_map(|(id, m)| member_of(id, m.signing_key.as_ref(), &m.name)).collect();
+                let barred: Vec<i64> = sqlx::query_scalar("SELECT device_id FROM device_bars WHERE project_id = $1")
+                    .bind(project_id)
+                    .fetch_all(&mut *c)
+                    .await?;
+                member_devices(&mut *c, &members)
+                    .await?
+                    .into_iter()
+                    .filter(|d| d.browser && d.prf_supported && !d.pending && d.vouched && !barred.contains(&d.id))
+                    .map(|d| d.id)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
         }
-        sqlx::query(
-            "INSERT INTO browser_device_rings (device_id, project_id, scope, body) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (device_id, project_id, scope) DO UPDATE SET body = EXCLUDED.body",
-        )
-        .bind(d.id)
-        .bind(project_id)
-        .bind(scope)
-        .bind(body)
-        .execute(db)
-        .await?;
+    } else {
+        Vec::new()
+    };
+    if valid_ids.is_empty() {
+        sqlx::query("DELETE FROM browser_device_rings WHERE project_id = $1 AND scope = $2")
+            .bind(project_id)
+            .bind(scope)
+            .execute(&mut *c)
+            .await?;
+        return Ok(());
     }
+    let body = body.expect("valid_ids non-empty implies body is Some");
+    sqlx::query(
+        "DELETE FROM browser_device_rings WHERE project_id = $1 AND scope = $2 AND NOT (device_id = ANY($3))",
+    )
+    .bind(project_id)
+    .bind(scope)
+    .bind(&valid_ids)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "INSERT INTO browser_device_rings (device_id, project_id, scope, body) \
+         SELECT id, $2, $3, $4 FROM UNNEST($1::bigint[]) AS t(id) \
+         ON CONFLICT (device_id, project_id, scope) DO UPDATE SET body = EXCLUDED.body",
+    )
+    .bind(&valid_ids)
+    .bind(project_id)
+    .bind(scope)
+    .bind(body)
+    .execute(&mut *c)
+    .await?;
     Ok(())
 }
 
@@ -283,25 +289,32 @@ async fn queue_project_key_requests(db: &sqlx::PgPool, project_id: i64) -> Resul
 }
 
 async fn set_project_web_secrets(hub: &HubState, project: &Project, actor_id: i64, enabled: bool) -> Result<()> {
-    sqlx::query("UPDATE projects SET web_secrets = $1 WHERE id = $2")
-        .bind(enabled)
-        .bind(project.id)
-        .execute(&hub.db)
-        .await?;
-    if enabled {
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT scope, body FROM rings WHERE project_id = $1")
-            .bind(project.id)
-            .fetch_all(&hub.db)
-            .await?;
-        for (scope, body) in rows {
-            sync_browser_rings_for_scope(&hub.db, project.id, &scope, &body).await?;
-        }
-    } else {
-        sqlx::query("DELETE FROM browser_device_rings WHERE project_id = $1")
-            .bind(project.id)
-            .execute(&hub.db)
-            .await?;
-    }
+    let pid = project.id;
+    crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+        Box::pin(async move {
+            sqlx::query("UPDATE projects SET web_secrets = $1 WHERE id = $2")
+                .bind(enabled)
+                .bind(pid)
+                .execute(&mut *c)
+                .await?;
+            if enabled {
+                let rows: Vec<(String, String)> = sqlx::query_as("SELECT scope, body FROM rings WHERE project_id = $1 ORDER BY scope FOR UPDATE")
+                    .bind(pid)
+                    .fetch_all(&mut *c)
+                    .await?;
+                for (scope, body) in rows {
+                    sync_browser_rings_in_tx(&mut *c, pid, &scope, true, Some(&body)).await?;
+                }
+            } else {
+                sqlx::query("DELETE FROM browser_device_rings WHERE project_id = $1")
+                    .bind(pid)
+                    .execute(&mut *c)
+                    .await?;
+            }
+            Ok(())
+        })
+    })
+    .await?;
     queue_project_key_requests(&hub.db, project.id).await?;
     crate::audit(
         &hub.db,
@@ -379,8 +392,7 @@ pub struct BrowserDeviceStatus {
     pub barred: bool,
     pub confirmed: bool,
     pub fingerprint: Option<String>,
-    /// The id of the passkey this session's browser device was enrolled
-    /// with: what names the device's sealed key in the browser's store.
+    /// The id of the passkey this session's browser device was enrolled with: what names the device's sealed key in the browser's store.
     pub credential_id: Option<String>,
 }
 
@@ -440,22 +452,25 @@ async fn require_confirmed_browser_device(
     if !browser {
         return Err(unconfirmed_browser_device_err());
     }
-    if !prf_supported || pub_id.len() < 69 {
+    let parsed = if prf_supported {
+        veil_core::identity::parse_public_identity(&pub_id).ok()
+    } else {
+        None
+    };
+    let Some(parsed) = parsed else {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
             NON_PRF_BROWSER_CODE,
             "this browser can't open secrets (WebAuthn PRF extension is unavailable)",
         ));
-    }
+    };
     if pending || !has_vouch {
         return Err(unconfirmed_browser_device_err());
     }
-    Ok((dev_id, pub_id[..69].to_string()))
+    Ok((dev_id, parsed.member_id()))
 }
 
-/// `GET /v1/projects/{p}/web/rings`: return only the verified `KeyRing`s of
-/// folders the signed-in person may read right now, wrapped to their confirmed
-/// browser device.
+/// `GET /v1/projects/{p}/web/rings`: return only the verified `KeyRing`s of folders the signed-in person may read right now, wrapped to their confirmed browser device.
 pub async fn web_rings_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -519,9 +534,7 @@ pub async fn web_rings_route(
     })))
 }
 
-/// `GET /v1/projects/{p}/web/ciphertext`: serve the encrypted `Object::Sealed`
-/// bytes of one readable secret file to a confirmed PRF browser device so its
-/// isolated Worker can decrypt it locally. Plain `Object::Blob` files are refused.
+/// `GET /v1/projects/{p}/web/ciphertext`: serve the encrypted `Object::Sealed` bytes of one readable secret file to a confirmed PRF browser device so its isolated Worker can decrypt it locally. Plain `Object::Blob` files are refused.
 pub async fn web_ciphertext_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -581,8 +594,7 @@ async fn guard_project_worker_asset(hub: &HubState, caller: &Caller, p: &str) ->
     Ok(project.name)
 }
 
-/// `GET /p/{p}/web/secrets.js`: project-gated main-thread controller for "Show secret".
-/// Served ONLY when `projects.web_secrets = TRUE`.
+/// `GET /p/{p}/web/secrets.js`: project-gated main-thread controller for "Show secret". Served ONLY when `projects.web_secrets = TRUE`.
 pub async fn project_secrets_js_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -598,9 +610,7 @@ pub async fn project_secrets_js_route(
     Ok(resp)
 }
 
-/// `GET /p/{p}/web/secret-worker.js`: project-gated dedicated Web Worker script.
-/// Served ONLY when `projects.web_secrets = TRUE`, with its own strict Worker CSP
-/// and locked-down `fetch` allowing ONLY `rings`, `ciphertext`, and `secret-worker.wasm`.
+/// `GET /p/{p}/web/secret-worker.js`: project-gated dedicated Web Worker script. Served ONLY when `projects.web_secrets = TRUE`, with its own strict Worker CSP and locked-down `fetch` allowing ONLY `rings`, `ciphertext`, and `secret-worker.wasm`.
 pub async fn project_secret_worker_js_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -620,8 +630,7 @@ pub async fn project_secret_worker_js_route(
     Ok(resp)
 }
 
-/// `GET /p/{p}/web/secret-worker.wasm`: project-gated `web_secret_worker.wasm` binary.
-/// Served ONLY when `projects.web_secrets = TRUE`.
+/// `GET /p/{p}/web/secret-worker.wasm`: project-gated `web_secret_worker.wasm` binary. Served ONLY when `projects.web_secrets = TRUE`.
 pub async fn project_secret_worker_wasm_route(
     State(hub): State<HubState>,
     caller: Caller,

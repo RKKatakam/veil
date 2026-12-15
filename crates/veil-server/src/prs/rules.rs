@@ -57,24 +57,17 @@ pub struct Review {
     pub normal: Need,
     pub high: Need,
     pub high_risk_paths: Vec<String>,
-    /// Paths the admins say need checks only (BUG-1325): `*` within a
-    /// name, `**` for any folders, a trailing `/` for everything below.
+    /// Paths the admins say need checks only (BUG-1325): `*` within a name, `**` for any folders, a trailing `/` for everything below.
     pub checks_only: Vec<String>,
     /// Why the file was not used as written, if it was not.
     pub warnings: Vec<String>,
-    /// The file did not parse: these are the strict rules, or the state
-    /// recorded at the last landing (`state::review_of`).
+    /// The file did not parse: these are the strict rules, or the state recorded at the last landing (`state::review_of`).
     pub broken: bool,
 }
 
 impl Default for Review {
     fn default() -> Self {
         Review {
-            // Product decision 12 (as decided under the owner's delegation,
-            // 2026-11-08, BUG-1325): low risk needs one approval from
-            // someone other than the author, an agent's counting; normal
-            // and high need a person's. Only the paths the admins list as
-            // `checks_only` need none.
             low: Need { approvals: 1, people_only: false },
             normal: Need { approvals: 1, people_only: true },
             high: Need { approvals: 1, people_only: true },
@@ -116,10 +109,7 @@ impl Risk {
 }
 
 impl Review {
-    /// What a revision's risk class depends on ([`classify`] reads only
-    /// `high_risk_paths` and `checks_only`): the key a stored class is
-    /// cached under (BUG-1424). Two rules with the same key rate every
-    /// revision the same.
+    /// What a revision's risk class depends on ([`classify`] reads only `high_risk_paths` and `checks_only`): the key a stored class is cached under (BUG-1424). Two rules with the same key rate every revision the same.
     pub fn risk_key(&self) -> String {
         let mut h = blake3::Hasher::new_derive_key("veil 2026 hub pr risk rules v1");
         for list in [&self.high_risk_paths, &self.checks_only] {
@@ -141,9 +131,7 @@ impl Review {
         }
     }
 
-    /// Every risk needs one person's approval: what a file that does not
-    /// parse gives when no earlier version of it did (the strictest of the
-    /// defaults).
+    /// Every risk needs one person's approval: what a file that does not parse gives when no earlier version of it did (the strictest of the defaults).
     pub fn strict(why: String) -> Review {
         let one = Need { approvals: 1, people_only: true };
         Review {
@@ -157,8 +145,7 @@ impl Review {
         }
     }
 
-    /// The `[review]` section of a `.veilrules`; [`Review::default`] for
-    /// `None` (no file).
+    /// The `[review]` section of a `.veilrules`; [`Review::default`] for `None` (no file).
     pub fn parse(text: Option<&[u8]>) -> Review {
         let Some(bytes) = text else { return Review::default() };
         let Ok(text) = std::str::from_utf8(bytes) else { return Review::strict("not UTF-8".into()) };
@@ -183,8 +170,6 @@ impl Review {
                             _ => return Review::strict(format!("review.{key}.{k}: expected approvals = 0..={MAX_APPROVALS} or people_only = true|false")),
                         }
                     }
-                    // Agents' approvals never count for high risk
-                    // (product decision 12), whatever the file says.
                     if key == "high" {
                         need.people_only = true;
                     }
@@ -213,7 +198,6 @@ impl Review {
                         }
                     }
                 }
-                // Keys of later milestones are not this parser's to judge.
                 other => out.warnings.push(format!("{RULES_FILE}: review.{other} is not a review rule; ignored")),
             }
         }
@@ -221,8 +205,7 @@ impl Review {
     }
 }
 
-/// One changed file of a revision, as risk sees it (kept with the revision,
-/// so that it can be rated under the rules in force later: BUG-1424).
+/// One changed file of a revision, as risk sees it (kept with the revision, so that it can be rated under the rules in force later: BUG-1424).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileChange {
     pub path: String,
@@ -230,8 +213,7 @@ pub struct FileChange {
     pub secret: bool,
     /// Executable on the new side, in any change.
     pub executable: bool,
-    /// A regular file on every side, in every change (BUG-1324: never a
-    /// link, a folder or a conflict).
+    /// A regular file on every side, in every change (BUG-1324: never a link, a folder or a conflict).
     pub regular: bool,
 }
 
@@ -269,8 +251,6 @@ fn name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Build and configuration files, whatever their name looks like: never
-/// documentation or tests (BUG-1252).
 fn is_build(path: &str) -> bool {
     let name = name_of(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
@@ -283,11 +263,6 @@ fn is_build(path: &str) -> bool {
     ) || matches!(ext.as_str(), "cmake" | "mk" | "bzl" | "gradle" | "nix")
 }
 
-/// Documentation, an allow-list (BUG-1276): Markdown, reStructuredText,
-/// AsciiDoc or an image under the top-level `docs/` folder (not inside a
-/// dot-folder there, and not an agent's instructions), or `README*`,
-/// `LICENSE*`, `CHANGELOG*`, `CONTRIBUTING*` at the project root with no
-/// extension or a text one. Nothing else, wherever it sits.
 fn is_docs(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let name = name_of(path);
@@ -307,9 +282,6 @@ fn is_docs(path: &str) -> bool {
         && matches!(ext.as_str(), "md" | "markdown" | "rst" | "adoc" | "asciidoc" | "png" | "jpg" | "jpeg" | "gif" | "webp")
 }
 
-/// Instructions agents execute (`CLAUDE.md`, `AGENTS.md`, `.claude/`,
-/// `SKILL.md`, …): code for agents, never documentation (owner, 2026-11-07,
-/// BUG-1257).
 fn is_agent_instructions(path: &str) -> bool {
     let name = name_of(path);
     let upper = name.to_ascii_uppercase();
@@ -318,20 +290,11 @@ fn is_agent_instructions(path: &str) -> bool {
         || matches!(name, ".cursorrules" | ".windsurfrules" | ".clinerules" | ".aider.conf.yml")
 }
 
-/// Source code of a programming language (by extension): what a test may
-/// be. Data, configuration, specifications and Markdown never are.
 const SOURCE: &[&str] = &[
     "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "rb", "java", "kt", "scala", "swift", "c", "cc", "cpp", "cxx", "h",
     "hpp", "cs", "fs", "php", "ex", "exs", "erl", "hs", "ml", "lua", "dart", "zig", "nim", "jl", "r", "clj", "go",
 ];
 
-/// Test source code, an allow-list (BUG-1277): a source file of a
-/// programming language under a `tests`, `test` or `__tests__` folder that
-/// is not inside `src/` (where a test module may be compiled into the
-/// program), or a Go `*_test.go` (the Go compiler builds those for tests
-/// only). Never anything under `spec/`, `testdata/` or `fixtures/`
-/// (specifications and inputs the build may read), and a Go file under a
-/// tests folder only if it is a `_test.go`.
 fn is_test(path: &str) -> bool {
     let name = name_of(path);
     let dirs: Vec<&str> = path.split('/').collect();
@@ -347,8 +310,6 @@ fn is_test(path: &str) -> bool {
     under_tests && !dirs.contains(&"src") && SOURCE.contains(&ext.as_str())
 }
 
-/// CI and container configuration, anywhere (BUG-1257): run by the CI on
-/// every push, with its secrets.
 fn is_ci(path: &str) -> bool {
     let name = name_of(path);
     let first = path.split('/').next().unwrap_or(path);
@@ -364,9 +325,6 @@ fn is_ci(path: &str) -> bool {
         )
 }
 
-/// A `checks_only` pattern: `/`-separated names, `*` within a name, `**`
-/// as a whole name for any folders; a trailing `/` stands for `/**`. No
-/// empty, `.` or `..` names.
 fn valid_glob(p: &str) -> bool {
     let p = p.strip_suffix('/').unwrap_or(p);
     !p.is_empty() && p.len() <= 1024 && p.split('/').all(|n| !n.is_empty() && n != "." && n != ".." && (n == "**" || !n.contains("**")))
@@ -381,7 +339,6 @@ pub fn glob_matches(p: &str, path: &str) -> bool {
     let pat: Vec<&str> = p.split('/').collect();
     let names: Vec<&str> = path.split('/').collect();
     fn name_matches(p: &str, n: &str) -> bool {
-        // `*` matches any run of characters within one name.
         let parts: Vec<&str> = p.split('*').collect();
         if parts.len() == 1 {
             return p == n;
@@ -402,7 +359,6 @@ pub fn glob_matches(p: &str, path: &str) -> bool {
     fn go(pat: &[&str], names: &[&str]) -> bool {
         match pat.first() {
             None => names.is_empty(),
-            // A trailing `**` is everything below: at least one name.
             Some(&"**") if pat.len() == 1 => !names.is_empty(),
             Some(&"**") => (0..=names.len()).any(|k| go(&pat[1..], &names[k..])),
             Some(p) => !names.is_empty() && name_matches(p, names[0]) && go(&pat[1..], &names[1..]),
@@ -411,7 +367,6 @@ pub fn glob_matches(p: &str, path: &str) -> bool {
     go(&pat, &names)
 }
 
-/// Why `f` makes a revision high risk, if it does.
 fn high_reason(f: &FileChange, rules: &Review) -> Option<String> {
     let p = f.path.as_str();
     if p == ".veilpolicy" || p == RULES_FILE || name_of(p) == "CODEOWNERS" {
@@ -442,17 +397,9 @@ pub fn classify(files: &[FileChange], rules: &Review) -> (Risk, Vec<String>) {
         high.truncate(20);
         return (Risk::High, high);
     }
-    // Low, an allow-list: every file documentation or test source code;
-    // never a build file, agent instructions or anything executable.
-    // Everything else is normal. Whitespace changes are rated like any
-    // other (BUG-1256: they change what scripts do).
-    // A revision that changes no file (only folders) is never below normal
-    // (BUG-1328): "every file is …" holds for no files at all.
     if files.is_empty() {
         return (Risk::Normal, vec!["changes no file".into()]);
     }
-    // Only regular, non-executable files are ever below normal (BUG-1324:
-    // a link is rated by what it points at, which the name does not say).
     let plain = |f: &FileChange| f.regular && !f.executable;
     if files.iter().all(|f| plain(f) && rules.checks_only.iter().any(|p| glob_matches(p, &f.path))) {
         return (Risk::ChecksOnly, vec!["only paths the admins list as checks_only".into()]);
@@ -482,7 +429,6 @@ mod tests {
         ));
         assert_eq!(r.low, Need { approvals: 1, people_only: false });
         assert_eq!(r.normal, Need { approvals: 2, people_only: true });
-        // Agents never count for high risk, whatever the file says.
         assert_eq!(r.high, Need { approvals: 3, people_only: true });
         assert_eq!(r.high_risk_paths, vec!["src/auth".to_string(), "infra".to_string()]);
         assert!(r.warnings.is_empty());
@@ -514,11 +460,9 @@ mod tests {
         assert_eq!(classify(&[f("docs/guide.md"), f("tests/a.rs"), f("README")], &rules).0, Risk::Low);
         assert_eq!(classify(&[f("pkg/lib_test.go"), f("web/__tests__/a.ts"), f("tests/x.rs"), f("crates/vl/tests/cli.rs")], &rules).0, Risk::Low);
         assert_eq!(classify(&[f("src/lib.rs"), f("docs/a.md")], &rules).0, Risk::Normal);
-        // BUG-1257: names alone, and test folders inside src/, are code.
         for p in ["src/tests/a.rs", "web/a.test.ts", "pub/src/test_mode.rs", "lib/test_utils.py", "a.spec.js", "src/__tests__/a.ts"] {
             assert_eq!(classify(&[f(p)], &rules).0, Risk::Normal, "{p}");
         }
-        // Agent instructions are code for agents.
         for p in ["CLAUDE.md", "AGENTS.md", ".claude/skills/review/SKILL.md", "tools/SKILL.md", ".claude/settings.json", "docs/.cursor/rules.md", ".cursorrules"] {
             assert_eq!(classify(&[f(p)], &rules).0, Risk::Normal, "{p}");
         }
@@ -530,7 +474,6 @@ mod tests {
             assert_eq!(classify(&[f(p), f("docs/a.md")], &rules).0, Risk::High, "{p}");
         }
         assert_eq!(classify(&[f("src/authx.rs")], &rules).0, Risk::Normal);
-        // BUG-1252: build inputs that look like documentation or tests.
         for p in ["pub/CMakeLists.txt", "notes.txt", "docs/conf.py", "docs/Makefile", "tests/CMakeLists.txt", "tests/build.rs", "README.sh", "docs/x.svg", "cmake/x.cmake"] {
             assert_eq!(classify(&[f(p)], &rules).0, Risk::Normal, "{p}");
         }
@@ -545,9 +488,6 @@ mod tests {
         assert_eq!(classify(&many, &rules).0, Risk::High);
     }
 
-    /// The allow-list against a corpus of real layouts (BUG-1276, 1277):
-    /// low is only documentation under the top-level `docs/`, the root's
-    /// README-like files, and test source code in test folders.
     #[test]
     fn low_is_an_allow_list() {
         let rules = Review::default();
@@ -558,16 +498,13 @@ mod tests {
             "internal/x/x_linux_test.go", "tests/unit/a.spec.ts",
         ];
         let normal = [
-            // Markdown agents execute or programs include.
             "skills/deploy/reference.md", "skills/deploy/SKILL.md", "plugins/ops/commands/release.md", "plugins/ops/agents/reviewer.md",
             ".clinerules/security.md", ".roo/rules/deploy.md", ".kiro/steering/tech.md", ".junie/guidelines.md", "AGENTS.override.md",
             "app/src/prompts/system.md", "prompts/system.md", "CLAUDE.md", "docs/CLAUDE.md", "docs/SKILL.md", "docs/.vitepress/x.md",
             "docs/.claude/commands/ship.md", "sub/README.md", "crates/x/README.md", "book/src/intro.md", "notes.md", "README.sh",
-            // Build inputs in test-named folders.
             "api/spec/openapi.yaml", "spec/openapi.json", "spec/models/user_spec.rb", "internal/assets/testdata/default_policy.json",
             "crates/server/tests/fixtures/default.toml", "tests/fixtures/a.rs", "tests/data/x.csv", "tests/snapshots/x.snap",
             "testdata/x_test.go", "tests/a.json", "tests/a.yaml", "tests/a.md", "tests/helpers.sh", "tests/pkg/main.go",
-            // Test configuration, build scripts, sources.
             "tests/conftest.py", "build.rs", "tests/build.rs", "tests/Makefile", "tests/CMakeLists.txt", "benches/scale.rs", "examples/a.rs",
             "src/tests/a.rs", "crates/x/src/tests.rs", "packages/web/src/__tests__/login.ts", "pub/src/test_mode.rs", "lib/test_utils.py",
             "a.test.ts", "docs/conf.py", "docs/index.html", "docs/x.svg", "notes.txt", "pub/CMakeLists.txt",
@@ -582,9 +519,6 @@ mod tests {
         assert_eq!(classify(&[exe], &rules).0, Risk::Normal);
     }
 
-    /// BUG-1324, BUG-1325: links are never below normal; `checks_only`
-    /// paths (admins') need checks only; the defaults' low needs one
-    /// approval, an agent's counting, and normal a person's.
     #[test]
     fn checks_only_links_and_the_defaults() {
         let d = Review::default();
@@ -603,7 +537,6 @@ mod tests {
         for p in ["docs", "site/a/x.md", "site/x.mdx", "src/docs/a.md", "CHANGELOG.md.sh"] {
             assert_ne!(classify(&[f(p)], &r).0, Risk::ChecksOnly, "{p}");
         }
-        // High wins; one file outside makes it the next class down.
         assert_eq!(classify(&[f("docs/a.md"), f(".github/CODEOWNERS")], &r).0, Risk::High);
         assert_eq!(classify(&[f("docs/a.md"), f("src/a.rs")], &r).0, Risk::Normal);
         let exe = FileChange { executable: true, ..f("docs/run.md") };
@@ -611,7 +544,6 @@ mod tests {
         for bad in [&b"[review]\nchecks_only = [\"../x\"]\n"[..], b"[review]\nchecks_only = [\"a/**b\"]\n", b"[review]\nchecks_only = \"docs\"\n", b"[review]\nchecks_only = [\"\"]\n"] {
             assert!(Review::parse(Some(bad)).broken, "{}", String::from_utf8_lossy(bad));
         }
-        // BUG-1328: no file at all is never checks-only or low.
         assert_eq!(classify(&[], &r).0, Risk::Normal);
         assert_eq!(classify(&[], &d).0, Risk::Normal);
         assert!(glob_matches("**", "a/b") && glob_matches("a/**/z.md", "a/z.md") && glob_matches("a/**/z.md", "a/b/c/z.md") && !glob_matches("a/*", "a/b/c"));

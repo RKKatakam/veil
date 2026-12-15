@@ -1,22 +1,4 @@
-//! CI through the API and `main@tested` (`docs/HUB.md` §13.35;
-//! `docs/design/server/phase-4-agent-scale.md` §4.6, §4.7, §5.2):
-//!
-//! * `POST /v1/sessions/ci`: mints a narrow CI runner session from a person's
-//!   session (`agent_runner = TRUE`). If `check` is named in `.veilrules`
-//!   (`[checks.<name>] paths = [...]`) and `only` is empty, the session is
-//!   narrowed to those paths automatically. A runner session reads only what
-//!   its grant allows and writes only check results.
-//! * `POST /v1/projects/{p}/checks`: records a check result on a snapshot.
-//!   Stores the paths the runner's session could read (`session_paths`,
-//!   `admin_only`) so a result is shown only to viewers who may read every
-//!   path the runner could read. Enforces per-result, per-tip and per-runner
-//!   bounds on results and logs.
-//! * `GET /v1/projects/{p}/checks?rev=…`: lists the check results on `rev`
-//!   that the caller may see, with `snapshot` projected for the caller.
-//! * `GET /v1/projects/{p}/tested/{branch}`: returns `<branch>@tested`, the
-//!   newest snapshot on the branch (within its current lineage) whose
-//!   required checks all passed. `tested` moves only forward (`depth` from
-//!   the root increases monotonically).
+//! CI through the API and `main@tested` (`docs/HUB.md` §13.35; `docs/design/server/phase-4-agent-scale.md` §4.6, §4.7, §5.2):
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -195,11 +177,6 @@ pub async fn post_check_route(
                     .bind(&real_hex)
                     .fetch_one(&mut *c)
                     .await?;
-                // Results that count for nothing never take the places of
-                // those that count (BUG-1925): a poster whose result does not
-                // count is bounded by all the snapshot's rows, one whose
-                // result counts by the rows that count now. A snapshot then
-                // keeps fewer than twice the bound.
                 let mut full = tip_count >= MAX_CHECKS_PER_SNAPSHOT as i64;
                 if full && counts {
                     let rows: Vec<(String, i64, String, bool)> = sqlx::query_as(
@@ -285,7 +262,6 @@ pub async fn post_check_route(
             .execute(&mut *c)
             .await?;
 
-            // Bound total log bytes on this tip.
             sqlx::query(
                 "UPDATE checks SET log = NULL \
                  WHERE project_id = $1 AND snapshot = $2 AND log IS NOT NULL AND name IN ( \
@@ -301,7 +277,6 @@ pub async fn post_check_route(
             .execute(&mut *c)
             .await?;
 
-            // Bound total log bytes and total rows for this runner in this project.
             sqlx::query(
                 "UPDATE checks SET log = NULL \
                  WHERE project_id = $1 AND runner_id = $2 AND log IS NOT NULL AND (snapshot, name) IN ( \
@@ -372,8 +347,7 @@ pub struct ChecksQuery {
     pub rev: Option<String>,
 }
 
-/// `GET /v1/projects/{p}/checks?rev=…`: list the check results on `rev`
-/// that the caller may see.
+/// `GET /v1/projects/{p}/checks?rev=…`: list the check results on `rev` that the caller may see.
 pub async fn list_checks_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -435,8 +409,7 @@ pub async fn checks_for(
     Ok(checks)
 }
 
-/// `GET /v1/projects/{p}/tested/{branch}`: the newest snapshot on `branch`
-/// whose required checks all passed, projected for the caller.
+/// `GET /v1/projects/{p}/tested/{branch}`: the newest snapshot on `branch` whose required checks all passed, projected for the caller.
 pub async fn tested_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -476,9 +449,7 @@ async fn tested_real(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, branch:
     Ok(Some(real))
 }
 
-/// `<branch>@tested` as `viewer` sees it (`None` when the branch does not
-/// exist, is a hidden embargo line invisible to `viewer`, or has no tested
-/// snapshot in its current lineage).
+/// `<branch>@tested` as `viewer` sees it (`None` when the branch does not exist, is a hidden embargo line invisible to `viewer`, or has no tested snapshot in its current lineage).
 pub async fn tested_for(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, branch: &str) -> Result<Option<ObjectId>> {
     let Some(real) = tested_real(hub, project, viewer, branch).await? else {
         return Ok(None);
@@ -501,8 +472,7 @@ pub async fn all_tested_for(
     tested_from_rows(hub, project, viewer, &crate::caches::Epochs::default(), &rows, only).await
 }
 
-/// Project `<branch>@tested` pointers from cached [`crate::caches::BranchRow`]s
-/// with live embargo checks (`embargo::can_see` and `embargo::is_withheld_in`).
+/// Project `<branch>@tested` pointers from cached [`crate::caches::BranchRow`]s with live embargo checks (`embargo::can_see` and `embargo::is_withheld_in`).
 pub(crate) async fn tested_from_rows(
     hub: &Arc<Hub>,
     project: &Project,
@@ -533,9 +503,6 @@ pub(crate) async fn tested_from_rows(
     Ok(out)
 }
 
-/// What paths `viewer`'s session could read in `project`. A check result is
-/// shown only to readers whose view can read every one of these paths (and
-/// who are unnarrowed admins when `admin_only` is true).
 fn readable_footprint(project: &Project, viewer: &Viewer) -> Result<(Vec<String>, bool)> {
     let view = project.view(viewer);
     if let Some(only) = &viewer.only {
@@ -584,8 +551,7 @@ fn same_access(project: &Project, a: &str, b: &str) -> bool {
     project.policy.deciding(a) == project.policy.deciding(b)
 }
 
-/// May `viewer` see a check result posted by a session whose readable paths
-/// were `(session_paths, admin_only)`?
+/// May `viewer` see a check result posted by a session whose readable paths were `(session_paths, admin_only)`?
 pub(crate) fn can_see_check(project: &Project, viewer: &Viewer, session_paths: &[String], admin_only: bool) -> bool {
     if admin_only {
         return viewer.admin && viewer.only.is_none();
@@ -597,9 +563,6 @@ pub(crate) fn can_see_check(project: &Project, viewer: &Viewer, session_paths: &
     session_paths.iter().all(|p| view.read(p) && viewer.within_narrowing(p))
 }
 
-/// Resolve a projected snapshot `id` in `viewer`'s view to a real snapshot via
-/// [`sync::resolve_exact_for`], enforcing S22 embargo withholding on reads and
-/// writes while attaching historical checks to the uncollapsed commit `id` stands for.
 async fn resolve_snapshot(
     hub: &Arc<Hub>,
     project: &Project,
@@ -615,8 +578,6 @@ async fn resolve_snapshot(
     Ok(Some(real))
 }
 
-/// Resolve `rev` (a branch name, `<branch>@tested`, or a 64-hex snapshot id
-/// in `viewer`'s view) to `(proj_id, real_candidates)`.
 async fn resolve_rev_for_read(
     hub: &Arc<Hub>,
     project: &Project,
@@ -707,13 +668,9 @@ async fn visible_branch_tip(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, 
     Ok(Some(real))
 }
 
-/// Most first-parent steps walked above `<branch>@tested` (or the root) when
-/// evaluating `<branch>@tested`.
 const MAX_TESTED_WALK: usize = 1024;
 
-/// Re-evaluate `<branch>@tested` for every branch of `project`, advancing
-/// `tested` monotonically to the newest snapshot on the branch's
-/// first-parent chain whose required checks have all passed.
+/// Re-evaluate `<branch>@tested` for every branch of `project`, advancing `tested` monotonically to the newest snapshot on the branch's first-parent chain whose required checks have all passed.
 pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
     let branches: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT name, target, lineage FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL ORDER BY name",
@@ -739,21 +696,23 @@ pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
         .filter_map(|(b, l, s, d)| Some((b, (l, ObjectId::from_hex(&s).ok()?, d))))
         .collect();
 
-    // Walk first-parent chains in `blocking`: for each branch, collect the
-    // snapshots from `target` down to `cur_tested` (with their exact
-    // first-parent depth from `sync::root_snapshot_id()`).
     let branches_for_walk = branches.clone();
     let cur_for_walk = cur_map.clone();
-    let (rules, chains) = sync::blocking(hub, project.id, move |src| {
+    let (rules, mut chains, deep_pending) = sync::blocking(hub, project.id, move |src| {
         let rules = crate::landing::rules(src, default_tip)?;
         let root = sync::root_snapshot_id();
         let mut chains: BTreeMap<String, (i64, Vec<(ObjectId, i64)>)> = BTreeMap::new();
+        let mut deep_pending: Vec<(String, i64, ObjectId, Vec<ObjectId>)> = Vec::new();
         for (name, target_hex, lineage) in branches_for_walk {
+            if !rules.required_checks.get(&name).is_some_and(|r| !r.is_empty()) {
+                continue;
+            }
             let Ok(target) = ObjectId::from_hex(&target_hex) else { continue };
             let stop_at = cur_for_walk.get(&name).and_then(|(l, s, d)| (*l == lineage).then_some((*s, *d)));
             let mut above = Vec::new();
             let mut cur = target;
             let mut base_depth = None;
+            let mut hit_cap = false;
             loop {
                 if let Some((stop_snap, stop_depth)) = stop_at {
                     if cur == stop_snap {
@@ -766,6 +725,7 @@ pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
                     break;
                 }
                 if above.len() >= MAX_TESTED_WALK {
+                    hit_cap = true;
                     break;
                 }
                 let Ok(snap) = src.snapshot(&cur) else { break };
@@ -779,8 +739,6 @@ pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
                 }
             }
             if let Some(d0) = base_depth {
-                // `above` is newest first (`target` at index 0, child of
-                // `stop` at `above.len() - 1`).
                 let len = above.len() as i64;
                 let with_depths: Vec<(ObjectId, i64)> = above
                     .into_iter()
@@ -788,11 +746,87 @@ pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
                     .map(|(i, id)| (id, d0 + (len - i as i64)))
                     .collect();
                 chains.insert(name, (lineage, with_depths));
+            } else if hit_cap {
+                deep_pending.push((name, lineage, cur, above));
             }
         }
-        Ok((rules, chains))
+        Ok((rules, chains, deep_pending))
     })
     .await?;
+
+    if !deep_pending.is_empty() {
+        let curs: Vec<String> = deep_pending.iter().map(|(_, _, cur, _)| cur.hex()).collect();
+        let known: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+            "SELECT snapshot, depth FROM graph WHERE project_id = $1 AND snapshot = ANY($2)",
+        )
+        .bind(project.id)
+        .bind(&curs)
+        .fetch_all(&hub.db)
+        .await?
+        .into_iter()
+        .collect();
+        let mut need_walk: Vec<(String, i64, ObjectId, Vec<ObjectId>)> = Vec::new();
+        for (name, lineage, cur, above) in deep_pending {
+            if let Some(&d0) = known.get(&cur.hex()) {
+                let len = above.len() as i64;
+                let with_depths: Vec<(ObjectId, i64)> = above
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| (id, d0 + (len - i as i64)))
+                    .collect();
+                chains.insert(name, (lineage, with_depths));
+            } else {
+                need_walk.push((name, lineage, cur, above));
+            }
+        }
+        if !need_walk.is_empty() {
+            let cur_for_deep = cur_map.clone();
+            let resolved = sync::blocking(hub, project.id, move |src| {
+                let root = sync::root_snapshot_id();
+                let mut out = Vec::new();
+                for (name, lineage, mut cur, above) in need_walk {
+                    let stop_at = cur_for_deep.get(&name).and_then(|(l, s, d)| (*l == lineage).then_some((*s, *d)));
+                    let mut extra: i64 = 0;
+                    let mut d0: Option<i64> = None;
+                    loop {
+                        if let Some((stop_snap, stop_depth)) = stop_at {
+                            if cur == stop_snap {
+                                d0 = Some(stop_depth + extra);
+                                break;
+                            }
+                        }
+                        if cur == root {
+                            d0 = Some(extra);
+                            break;
+                        }
+                        let Ok(snap) = src.snapshot(&cur) else { break };
+                        extra += 1;
+                        match snap.parents.first().copied() {
+                            Some(p) => cur = p,
+                            None => {
+                                d0 = Some(extra);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(d0) = d0 {
+                        let len = above.len() as i64;
+                        let with_depths: Vec<(ObjectId, i64)> = above
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, id)| (id, d0 + (len - i as i64)))
+                            .collect();
+                        out.push((name, lineage, with_depths));
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+            for (name, lineage, with_depths) in resolved {
+                chains.insert(name, (lineage, with_depths));
+            }
+        }
+    }
 
     let mut all_cands: HashSet<String> = HashSet::new();
     for (_, chain) in chains.values() {
@@ -837,8 +871,6 @@ pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
         let Some(reqs) = rules.required_checks.get(&branch).filter(|r| !r.is_empty()) else {
             continue;
         };
-        // `chain` is newest first (`target` first): pick the first snapshot
-        // whose required checks all passed.
         let passed = chain.into_iter().find(|(id, _)| {
             let Some(states) = by_snap.get(&id.hex()) else { return false };
             reqs.iter().all(|r| states.get(r).map(String::as_str) == Some("pass"))
@@ -857,7 +889,7 @@ pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
                              depth = EXCLUDED.depth, \
                              updated_at = EXCLUDED.updated_at \
                          WHERE (tested.lineage = EXCLUDED.lineage AND tested.depth < EXCLUDED.depth) \
-                            OR (tested.lineage < EXCLUDED.lineage AND tested.depth < EXCLUDED.depth)",
+                            OR tested.lineage < EXCLUDED.lineage",
                     )
                     .bind(pid)
                     .bind(&branch)
@@ -893,15 +925,7 @@ pub(crate) async fn default_branch_rules(hub: &Arc<Hub>, project: &Project) -> R
     sync::blocking(hub, project.id, move |src| crate::landing::rules(src, tip)).await
 }
 
-/// May `viewer` (a person, agent, or CI runner session) post authoritative
-/// results for `check_name` — results that count toward `<branch>@tested`,
-/// bisect, and automatic revert?
-///
-/// Allowed when the caller's person (narrowed by `viewer.only`, if any) may
-/// write every path `[checks.<check_name>].paths` names, or is an unnarrowed
-/// admin when the check names no paths (so it covers the whole tree). CI
-/// runner sessions (`Caller::is_runner`) keep their minting person's write
-/// scope (`for_agent(false)`), even though code-writing routes refuse them.
+/// May `viewer` (a person, agent, or CI runner session) post authoritative results for `check_name` — results that count toward `<branch>@tested`, bisect, and automatic revert?
 pub(crate) fn can_post_check_results(
     project: &Project,
     viewer: &Viewer,
@@ -915,9 +939,7 @@ pub(crate) fn can_post_check_results(
     }
 }
 
-/// Whether a stored `checks` row (recorded by `poster_id` with
-/// `(session_paths, admin_only)`) counts under the current permissions and
-/// `rules`.
+/// Whether a stored `checks` row (recorded by `poster_id` with `(session_paths, admin_only)`) counts under the current permissions and `rules`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stored_check_counts(
     project: &Project,

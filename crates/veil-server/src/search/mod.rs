@@ -1,35 +1,4 @@
-//! Search (milestone S15; `docs/design/server/phase-3-server-history.md`
-//! §3.5): code and names, answered per viewer.
-//!
-//! | Route (`/v1/projects/{p}/q/…`) | Answers |
-//! |---|---|
-//! | `GET search?q=&rev=&kind=&path=&lang=&n=&after=` | ranked files: by content (`kind=code`, the default) at a branch tip, or by name over every path the project's history held (`kind=path`) |
-//! | `GET grep?pattern=&rev=&i=&path=&n=&after=` | the lines matching a regular expression, file by file in tree order: through the index at a branch tip, by a scan of the viewer's tree at any other revision |
-//!
-//! **Per viewer, by construction.** The index ([`index`]) is sharded by
-//! access line; a query opens only the shards of the lines the viewer
-//! reads. Every number in an answer is computed from those shards' live
-//! documents alone: the hits, `files` (how many matched), `complete`
-//! (whether every candidate was read), the ranking's statistics (how many
-//! documents there are, their average length, how many hold each word),
-//! the order, the pages and `work` (the files and trees read). A copy of
-//! the project holding only the viewer's projected history gives the same
-//! answer, byte for byte (`search_projection_equivalence`): nothing hidden
-//! is found, counted, ranked or paid for in a way the answer shows.
-//!
-//! **What the work does not show** (the stated bound): the postings read,
-//! which include documents dead in the viewer's shards (old versions of
-//! readable files, bounded by compaction to half the live ones) and
-//! depend on how the shards' segments happen to be laid out (by landing
-//! batches); the number of shards the viewer reads; and the segments'
-//! loading. None of them depends on hidden content: a hidden file is in a
-//! shard the viewer never opens.
-//!
-//! **Secrets** are found by path, never by content (their documents have
-//! none). **Embargo lines** are never indexed, and a withheld revision is
-//! no revision. Every query has a deadline (2 s), past which it fails
-//! (never answers less), and bounds on what it reads, a function of the
-//! viewer's data, so the copy cuts at the same place.
+//! Search (milestone S15; `docs/design/server/phase-3-server-history.md` §3.5): code and names, answered per viewer.
 
 pub mod index;
 pub mod pattern;
@@ -113,8 +82,7 @@ impl Default for Limits {
     }
 }
 
-/// The branch's index is not built yet under the accepted policy (a new
-/// branch, a new policy): it is being built; the caller tries again.
+/// The branch's index is not built yet under the accepted policy (a new branch, a new policy): it is being built; the caller tries again.
 pub fn indexing() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -127,7 +95,6 @@ fn parse_id(s: &str) -> Option<ObjectId> {
     (s.len() == 64).then(|| ObjectId::from_hex(s).ok()).flatten()
 }
 
-/// Reads counted as work, with the deadline.
 struct Work {
     n: Cell<u64>,
     deadline: Instant,
@@ -143,7 +110,6 @@ impl Work {
     }
 }
 
-/// A line as answers show it: lossy UTF-8, at most `max` bytes.
 fn shown(line: &[u8], max: usize) -> String {
     let s = String::from_utf8_lossy(line);
     if s.len() <= max {
@@ -156,11 +122,9 @@ fn shown(line: &[u8], max: usize) -> String {
     s[..end].to_string()
 }
 
-/// The shards of one viewer, opened: each with its segments, oldest first.
 struct Opened(Vec<(Shard, Vec<Arc<Segment>>)>);
 
 impl Opened {
-    /// Load the segments, checking the deadline before each (BUG-1232).
     fn open(src: &Source, shards: BTreeMap<String, Shard>, b: &Budget) -> Result<Opened> {
         let mut out = Vec::new();
         for (_, s) in shards {
@@ -174,7 +138,6 @@ impl Opened {
         Ok(Opened(out))
     }
 
-    /// Is the code document at `path` live in one of the shards?
     fn holds(&self, path: &str) -> bool {
         self.0.iter().any(|(_, segs)| {
             for s in segs.iter().rev() {
@@ -189,8 +152,6 @@ impl Opened {
         })
     }
 
-    /// The live searchable documents at or below `only`'s paths, and their
-    /// bytes: a narrowed session's corpus (BUG-1536).
     fn live_text_in(&self, only: &[String], b: &Budget) -> Result<(i64, i64)> {
         let (mut docs, mut bytes) = (0i64, 0i64);
         for (_, segs) in &self.0 {
@@ -211,10 +172,6 @@ impl Opened {
         Ok((docs, bytes))
     }
 
-    /// How many live documents `keep` accepts hold every trigram of
-    /// `want`, counting no further than `cap`: the same number whatever
-    /// order the segments are counted in, so a saturated count is still a
-    /// function of the viewer's documents alone.
     fn count(&self, want: &[u32], keep: &dyn Fn(&Doc) -> bool, cap: u64, b: &Budget) -> Result<u64> {
         let mut n = 0;
         for (_, segs) in &self.0 {
@@ -232,8 +189,6 @@ impl Opened {
     }
 }
 
-/// One segment's candidates, in tree order: live documents of the range
-/// holding every trigram, that `keep` accepts.
 struct Stream<'a> {
     seg: &'a Segment,
     newer: &'a [Arc<Segment>],
@@ -264,10 +219,6 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// The candidates of every segment of the viewer's shards, merged in tree
-/// order (a path once: name segments may repeat one), taken one at a time:
-/// a query stops at its bound having read what comes before it, never
-/// collecting or sorting the rest (BUG-1232).
 struct Merge<'a> {
     streams: Vec<Stream<'a>>,
     heap: BinaryHeap<Reverse<Head<'a>>>,
@@ -325,8 +276,6 @@ impl<'a> Merge<'a> {
     }
 }
 
-/// The branch a search is for: a branch name (the default one if none);
-/// a snapshot id is refused (search covers branch tips; `grep -r` scans).
 fn branch_of(ask: &Ask, rev: Option<&str>) -> Result<String> {
     let b = rev.unwrap_or(&ask.project.default_branch).to_string();
     if parse_id(&b).is_some() {
@@ -335,11 +284,6 @@ fn branch_of(ask: &Ask, rev: Option<&str>) -> Result<String> {
     Ok(b)
 }
 
-/// The viewer's readable shards of an index, with the snapshot it covers
-/// for `branch` (the code index's head; for names, the branch's walked
-/// tip), if it is built under the accepted policy. An index behind the
-/// branch tip, missing or built under another policy is brought up to date
-/// in the background (BUG-1231); only the last answers `None`.
 async fn shards(hub: &Arc<Hub>, ask: &Ask, kind: &'static str, branch: &str) -> Result<Option<(String, BTreeMap<String, Shard>)>> {
     let lines = Lines::new(&ask.project.policy);
     let ident = identity(&lines);
@@ -348,10 +292,6 @@ async fn shards(hub: &Arc<Hub>, ask: &Ask, kind: &'static str, branch: &str) -> 
     let (head, covered, target, shards) = blocking(hub, ask.project.id, move |cx| {
         let pool = &cx.hub().db;
         let shard_branch = if kind == NAMES { "" } else { b.as_str() };
-        // Names: the branch's walked tip is read before the shards (BUG-1233).
-        // An update commits both together, so shards read afterwards are at
-        // least as new as that tip: a race can only make an answer say it is
-        // behind when it is not, never call an older answer current.
         let walked = if kind == NAMES { Some(read_head(cx, pool, index::WALK, &b)?.map(|w| w.snapshot)) } else { None };
         let (head, shards) = read_state(cx, pool, kind, shard_branch, Some(&keys))?;
         let covered = match walked {
@@ -377,8 +317,6 @@ async fn shards(hub: &Arc<Hub>, ask: &Ask, kind: &'static str, branch: &str) -> 
     })
 }
 
-// ---- search ----------------------------------------------------------------------------
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct SearchParams {
     pub q: Option<String>,
@@ -390,7 +328,6 @@ pub struct SearchParams {
     pub after: Option<String>,
 }
 
-/// BM25's constants, and the weight of a word in the file's name.
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 const NAME_BOOST: f64 = 1.5;
@@ -401,14 +338,12 @@ fn parse_cursor(s: &str) -> Result<(i64, String)> {
     Ok((score.parse().map_err(|_| bad())?, path.to_string()))
 }
 
-/// One ranked hit.
 struct Hit {
     path: String,
     score: i64,
     v: Value,
 }
 
-/// A hit's place in the ranking: by score, then path.
 struct Rank(Hit);
 
 impl Rank {
@@ -434,8 +369,6 @@ impl Ord for Rank {
     }
 }
 
-/// The page of `n` hits ranked after `after` (score, path), and the cursor
-/// past it: the best `n + 1` kept in a bounded heap, never every hit sorted.
 fn page(hits: Vec<Hit>, after: Option<(i64, String)>, n: usize) -> (Vec<Value>, Option<String>) {
     let mut best: BinaryHeap<Rank> = BinaryHeap::with_capacity(n + 2);
     for h in hits {
@@ -454,8 +387,7 @@ fn page(hits: Vec<Hit>, after: Option<(i64, String)>, n: usize) -> (Vec<Value>, 
     (rest.into_iter().take(n).map(|h| h.v).collect(), next)
 }
 
-/// Most documents a word's ranking statistic counts (BM25's document
-/// frequency saturates there, so counting it is bounded too: BUG-1232).
+/// Most documents a word's ranking statistic counts (BM25's document frequency saturates there, so counting it is bounded too: BUG-1232).
 pub const DF_CAP: u64 = 10_000;
 
 /// A ranked search.
@@ -490,12 +422,8 @@ pub async fn search(hub: &Arc<Hub>, ask: &Ask, q: SearchParams, limits: Limits) 
     let covers: Vec<ObjectId> = covers.iter().map(|c| ObjectId::from_hex(c).map_err(|e| Error::Other(anyhow::anyhow!("{e}")))).collect::<Result<_>>()?;
     let projected = graph::ensure(hub, &ask.project, &ask.viewer, &covers, Some(deadline)).await?;
     let snapshot = projected[0];
-    // Behind: what the index covers is not the viewer's tip (compared in
-    // the viewer's ids, so a landing they cannot see moves nothing).
     let behind = projected.iter().any(|p| *p != tip);
     let version = ask.policy_version;
-    // A narrowed session's scores are a function of its paths alone: every
-    // statistic is taken over them (BUG-1536).
     let narrowing = ask.viewer.only.clone();
     blocking(hub, ask.project.id, move |cx| {
         let src = &cx.src;
@@ -529,11 +457,6 @@ pub async fn search(hub: &Arc<Hub>, ask: &Ask, q: SearchParams, limits: Limits) 
     .await
 }
 
-/// Code hits: candidates (live documents holding every word's trigrams) in
-/// tree order, taken until the bounds, scored by BM25 over the viewer's
-/// shards, or, for a narrowed session (`only`), over the documents at or
-/// below its paths alone: the number of documents, their bytes and each
-/// trigram's document frequency (BUG-1536).
 #[allow(clippy::too_many_arguments)]
 fn code_hits(
     src: &Source,
@@ -604,9 +527,6 @@ fn code_hits(
     Ok((hits, files, complete))
 }
 
-/// Name hits: every path ever held whose trigrams hold every word's, in
-/// tree order, checked until the bound; a word in the file's name weighs
-/// more, a path at the revision more still, a long path less.
 #[allow(clippy::too_many_arguments)]
 fn name_hits(
     names: &Opened,
@@ -650,8 +570,6 @@ fn name_hits(
     Ok((hits, files, complete))
 }
 
-// ---- grep --------------------------------------------------------------------------------
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct GrepParams {
     pub pattern: String,
@@ -662,7 +580,6 @@ pub struct GrepParams {
     pub after: Option<String>,
 }
 
-/// One grep page being filled.
 struct GrepPage<'l> {
     limits: &'l Limits,
     deadline: Instant,
@@ -677,8 +594,6 @@ struct GrepPage<'l> {
 }
 
 impl GrepPage<'_> {
-    /// Would reading a file of `size` bytes pass a bound? Then the page is
-    /// full, and ends after the last file examined.
     fn stop(&mut self, size: u64) -> bool {
         if self.files.len() == self.want || self.bytes >= self.limits.page_bytes || self.read == self.limits.grep_files || self.read_bytes + size > self.limits.grep_bytes {
             self.full = true;
@@ -686,24 +601,25 @@ impl GrepPage<'_> {
         self.full
     }
 
-    /// Search one file line by line, checking the deadline before each
-    /// line (BUG-1230). A line longer than the pattern allows
-    /// (`Pattern::max_line`: one search of it could take seconds, and
-    /// cannot be stopped) is not searched; the file says how many were not.
     fn examine(&mut self, path: &str, content: Option<Vec<u8>>, size: u64, pat: &Pattern) -> Result<()> {
         self.read += 1;
         self.read_bytes += size;
         self.last = Some(path.to_string());
         let Some(content) = content else { return Ok(()) };
         let (mut matches, mut long, mut lines) = (0u64, 0u64, Vec::new());
+        let mut work_since_check = 0u64;
         for (no, line) in content.split(|b| *b == b'\n').enumerate() {
-            if (no & 0xff) == 0 && Instant::now() > self.deadline {
+            if ((no & 0xff) == 0 || work_since_check >= (1 << 24)) && Instant::now() > self.deadline {
                 return Err(too_slow());
+            }
+            if work_since_check >= (1 << 24) {
+                work_since_check = 0;
             }
             if line.len() > pat.max_line {
                 long += 1;
                 continue;
             }
+            work_since_check = work_since_check.saturating_add((line.len() as u64).saturating_mul(pat.cost));
             if pat.regex.is_match(line) {
                 matches += 1;
                 if lines.len() < self.limits.grep_lines {
@@ -740,8 +656,6 @@ pub async fn grep(hub: &Arc<Hub>, ask: &Ask, q: GrepParams, limits: Limits) -> R
     let want = q.n.unwrap_or(100).clamp(1, 1_000);
     let rev = q.rev.clone().unwrap_or_else(|| ask.project.default_branch.clone());
     let resolved = query::resolve(hub, ask, &rev, deadline).await?;
-    // At a branch tip whose index is built, the index narrows the files
-    // read; anywhere else, the viewer's tree is scanned.
     let indexed = if parse_id(&rev).is_none() {
         match shards(hub, ask, CODE, &rev).await? {
             Some((covered, s)) => {
@@ -853,8 +767,6 @@ fn scan_leaf(t: &Trees, path: &str, e: &veil_core::TreeEntry, page: &mut GrepPag
     page.examine(path, text, e.size, pat)
 }
 
-/// Walk folder `id` at `dir` of the viewer's tree in tree order, after
-/// `after`, examining its text files until the page is full.
 #[allow(clippy::too_many_arguments)]
 fn scan(t: &Trees, viewer: & crate::perm::Viewer, dir: &str, id: ObjectId, after: &str, page: &mut GrepPage, pat: &Pattern, depth: usize) -> Result<()> {
     if depth > veil_core::tree::MAX_TREE_DEPTH {
@@ -870,9 +782,6 @@ fn scan(t: &Trees, viewer: & crate::perm::Viewer, dir: &str, id: ObjectId, after
         let p = join(dir, &e.name);
         let later = after.is_empty() || tree_cmp(&p, after) == std::cmp::Ordering::Greater;
         if e.kind == EntryKind::Dir {
-            // A folder before the cursor is skipped, unless the cursor is
-            // inside it. For a narrowed session, skip folders that cannot
-            // overlap any narrowed path.
             let may_overlap = viewer.only.as_ref().is_none_or(|only| {
                 let prefix = format!("{p}/");
                 only.iter().any(|o| {
@@ -889,8 +798,6 @@ fn scan(t: &Trees, viewer: & crate::perm::Viewer, dir: &str, id: ObjectId, after
     }
     Ok(())
 }
-
-// ---- routes --------------------------------------------------------------------------------
 
 pub async fn search_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<SearchParams>) -> Result<Json<Value>> {
     let ask = Ask::open(&hub, &p, &caller).await?;

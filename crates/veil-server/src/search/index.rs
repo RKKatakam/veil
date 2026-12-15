@@ -1,48 +1,4 @@
-//! Building the search index (milestone S15): derived data, computed on
-//! real history (the server is trusted with code), read per viewer.
-//!
-//! **Two indexes, sharded by access line** (S12's line keys,
-//! `derive::lines`): a file's document is in the shard of the line that
-//! decides its path, so a viewer opens exactly the shards of the lines
-//! they read.
-//! * **code** (per branch): every file at the branch tip, with the
-//!   trigrams of its content when it is plain text of at most 1 MiB. A
-//!   secret's (sealed entry's) document holds its path only: the server
-//!   holds ciphertext and never decodes it.
-//! * **names** (per project): every path any snapshot of any branch ever
-//!   held, with the trigrams of the path.
-//!
-//! **Incremental.** A branch's code index moves from the snapshot it
-//! covers to the new tip by the diff of their trees: one new segment per
-//! shard the diff touched (more, if it is large), holding the new
-//! documents and tombstones for deleted paths. A new branch starts from
-//! the default branch's segments (shared objects). The names index walks
-//! the snapshots the new tip brought (`rev_list`: those not below the
-//! branch's last walked tip, nor the default branch's) and adds the paths
-//! each one introduced (its S12 changed-paths object).
-//!
-//! **Embargo lines are never indexed:** a withheld tip is skipped (the
-//! index stays where it was), and nothing walked is on an embargo line.
-//!
-//! **Policy changes.** A shard is named by its line key, which names the
-//! set of paths the line decides: a new policy keeps every shard whose key
-//! it keeps, builds the others from the tip tree (code) or from every old
-//! name (names), and drops the rest. Until a branch's index is built
-//! under the accepted policy, queries answer `indexing` (never a result
-//! outside the new access).
-//!
-//! **Bounded.** A segment is written once it holds 32 MiB of content, 4
-//! million postings or 100,000 documents; segments are merged when the
-//! newest two are of similar size (sizes stay geometric), when a shard
-//! has more than 64, and a shard is rewritten when more of its documents
-//! are dead than half its live ones; a merge's inputs stay under 64 MiB,
-//! and a rewrite holds one group of them and the shard's paths.
-//!
-//! **Consistent.** Segments are immutable objects (content-addressed,
-//! written before their rows); a head row and its shards' rows change in
-//! one transaction, which compares and swaps the head's version: two
-//! servers updating at once never mix states (the loser starts again), and
-//! readers read the head, the shards, then the head again.
+//! Building the search index (milestone S15): derived data, computed on real history (the server is trusted with code), read per viewer.
 
 use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
@@ -76,8 +32,7 @@ pub const NAMES: &str = "names";
 /// How far each branch's history was walked for names.
 pub const WALK: &str = "walk";
 
-/// A segment is written once it holds this much content, postings or
-/// documents.
+/// A segment is written once it holds this much content, postings or documents.
 pub const FLUSH_BYTES: u64 = 32 << 20;
 pub const FLUSH_POSTINGS: usize = 4 << 20;
 pub const FLUSH_DOCS: usize = 100_000;
@@ -85,9 +40,7 @@ pub const FLUSH_DOCS: usize = 100_000;
 pub const MERGE_CAP: u64 = 64 << 20;
 /// Most segments a shard keeps before its smallest neighbours merge.
 pub const MAX_SEGMENTS: usize = 64;
-/// Names gathered by a walk before they are written as segments.
 const NAMES_HELD: usize = 500_000;
-/// Index updates at once in a server process.
 const UPDATERS: usize = 2;
 
 /// One segment of a shard.
@@ -129,8 +82,7 @@ pub struct Stats {
     pub walked: usize,
 }
 
-/// The identity of an accepted policy's lines: an index built under
-/// another answers nothing.
+/// The identity of an accepted policy's lines: an index built under another answers nothing.
 pub fn identity(lines: &Lines) -> String {
     let mut h = blake3::Hasher::new_derive_key("veil 2026 hub search lines v1");
     for k in lines.all() {
@@ -148,8 +100,6 @@ fn oid(s: &str) -> Result<ObjectId> {
     ObjectId::from_hex(s).map_err(bad)
 }
 
-// ---- rows -------------------------------------------------------------------------
-
 pub fn read_head(cx: &Cx, pool: &PgPool, kind: &str, branch: &str) -> Result<Option<Head>> {
     let row: Option<(String, String, i64)> = cx.db(|| {
         sqlx::query_as("SELECT snapshot, lines, version FROM search_heads WHERE project_id = $1 AND kind = $2 AND branch = $3")
@@ -161,7 +111,6 @@ pub fn read_head(cx: &Cx, pool: &PgPool, kind: &str, branch: &str) -> Result<Opt
     Ok(row.map(|(snapshot, lines, version)| Head { snapshot, lines, version }))
 }
 
-/// The shards of `(kind, branch)`: those of `keys`, or all.
 fn read_shards(cx: &Cx, pool: &PgPool, kind: &str, branch: &str, keys: Option<&[String]>) -> Result<BTreeMap<String, Shard>> {
     let all = keys.is_none();
     let keys: Vec<String> = keys.map(|k| k.to_vec()).unwrap_or_default();
@@ -194,8 +143,7 @@ fn read_shards(cx: &Cx, pool: &PgPool, kind: &str, branch: &str, keys: Option<&[
     Ok(out)
 }
 
-/// A head and its shards as of one committed write: the head is read
-/// before and after the shards, and again until both agree.
+/// A head and its shards as of one committed write: the head is read before and after the shards, and again until both agree.
 pub fn read_state(cx: &Cx, pool: &PgPool, kind: &str, branch: &str, keys: Option<&[String]>) -> Result<(Option<Head>, BTreeMap<String, Shard>)> {
     for _ in 0..100 {
         let before = read_head(cx, pool, kind, branch)?;
@@ -334,8 +282,6 @@ pub(crate) async fn apply_write(
     Ok(true)
 }
 
-// ---- segments ----------------------------------------------------------------------
-
 /// The flags of entry `e` ([`segment`]).
 pub fn flags_of(e: &TreeEntry) -> u8 {
     let kind = match e.kind {
@@ -365,8 +311,7 @@ fn decode_text(raw: &[u8]) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// The content of a [`TEXT`] entry, if it is searchable: a blob with no
-/// NUL byte (the same test a grep's scan makes).
+/// The content of a [`TEXT`] entry, if it is searchable: a blob with no NUL byte (the same test a grep's scan makes).
 pub fn text_of(src: &Source, id: &ObjectId) -> Result<Option<Vec<u8>>> {
     decode_text(&src.raw(id)?)
 }
@@ -375,7 +320,6 @@ fn text_of_ephemeral(src: &Source, id: &ObjectId) -> Result<Option<Vec<u8>>> {
     decode_text(&src.raw_ephemeral(id)?)
 }
 
-/// Writes segments for one shard, flushing at the caps.
 struct Writer<'a> {
     src: &'a Source,
     b: Builder,
@@ -403,9 +347,6 @@ impl Writer<'_> {
     }
 }
 
-/// A stopping server (`landing::stop` has said so) does no more of an
-/// update (BUG-1990): it ends here, and the next start brings the index up
-/// to date ([`resume`]).
 fn stopping(hub: &Hub) -> Result<()> {
     match hub.landing.stopping() {
         true => Err(Error::Other(anyhow::anyhow!("the server is stopping: the search index is brought up to date at its next start"))),
@@ -425,8 +366,6 @@ fn put(src: &Source, raw: Vec<u8>, stats: &mut Stats) -> Result<SegRef> {
     Ok(SegRef { id: id.hex(), bytes })
 }
 
-/// Code documents of `adds` (sorted in tree order) and tombstones `dead`:
-/// new segments.
 fn code_segments(src: &Source, adds: &[(String, TreeEntry)], dead: Vec<String>, stats: &mut Stats) -> Result<Vec<SegRef>> {
     let mut w = Writer {
         src,
@@ -464,7 +403,6 @@ fn code_segments(src: &Source, adds: &[(String, TreeEntry)], dead: Vec<String>, 
     Ok(w.out)
 }
 
-/// Name documents (sorted, distinct).
 fn name_segments(src: &Source, names: &BTreeMap<String, u8>, stats: &mut Stats) -> Result<Vec<SegRef>> {
     let mut sorted: Vec<(&String, &u8)> = names.iter().collect();
     sorted.sort_by(|a, b| tree_cmp(a.0, b.0));
@@ -515,13 +453,11 @@ fn merge_loaded(
     Ok(())
 }
 
-/// Merge `shard.segments[a..b]` into one segment.
 fn merge_range(src: &Source, shard: &mut Shard, a: usize, b: usize, newer: &dyn Fn(&str) -> bool, stats: &mut Stats) -> Result<()> {
     let inputs = load_all(src, &shard.segments[a..b])?;
     merge_loaded(src, shard, a, b, inputs, newer, stats)
 }
 
-/// Keep a shard's segments few and its dead documents bounded.
 fn compact(src: &Source, shard: &mut Shard, code: bool, stats: &mut Stats) -> Result<()> {
     if code && shard.dead >= 64 && shard.dead * 2 > shard.docs {
         rewrite(src, shard, stats)?;
@@ -548,9 +484,6 @@ fn compact(src: &Source, shard: &mut Shard, code: bool, stats: &mut Stats) -> Re
     Ok(())
 }
 
-/// Rewrite every segment of a code shard without its dead documents:
-/// groups of consecutive segments under [`MERGE_CAP`], newest first,
-/// each shadowed by the paths of those after it.
 fn rewrite(src: &Source, shard: &mut Shard, stats: &mut Stats) -> Result<()> {
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut end = shard.segments.len();
@@ -564,10 +497,6 @@ fn rewrite(src: &Source, shard: &mut Shard, stats: &mut Stats) -> Result<()> {
         groups.push((start, end));
         end = start;
     }
-    // The paths (documents and tombstones) of the segments after the
-    // group being merged. Newest group first: each is replaced by at most
-    // one segment, and only lower groups remain to do, so their indexes
-    // stay valid.
     let mut shadow: HashSet<String> = HashSet::new();
     for (a, b) in groups {
         let inputs = load_all(src, &shard.segments[a..b])?;
@@ -581,10 +510,6 @@ fn rewrite(src: &Source, shard: &mut Shard, stats: &mut Stats) -> Result<()> {
     Ok(())
 }
 
-// ---- updating -----------------------------------------------------------------------
-
-/// Index updates running in this process, per (hub, project), with the
-/// branches landed on meanwhile.
 type Active = Mutex<HashMap<(usize, i64), BTreeSet<String>>>;
 
 fn active() -> &'static Active {
@@ -597,17 +522,11 @@ fn permits() -> &'static Arc<crate::limits::fair::FairPool<i64>> {
     P.get_or_init(|| crate::limits::fair::FairPool::new(UPDATERS, 1))
 }
 
-/// The updates at work in this process, per hub (by its address): what a
-/// stopping server waits for ([`stop`]).
 fn at_work() -> &'static Mutex<HashMap<usize, usize>> {
     static W: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
     W.get_or_init(Default::default)
 }
 
-/// One update at work: a landing's background task from the moment the
-/// landing asks for it to its end, and each [`update`] from its first line
-/// until its blocking thread is done (the two counts overlap: only none
-/// matters).
 struct AtWork(usize);
 
 impl AtWork {
@@ -636,17 +555,9 @@ pub fn updates_at_work(hub: &Arc<Hub>) -> usize {
     at_work().lock().unwrap().get(&(Arc::as_ptr(hub) as usize)).copied().unwrap_or(0)
 }
 
-/// How long a stopping server waits for its updates to end ([`stop`]).
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The server is stopping (`landing::stop` has said so): wait for this
-/// hub's updates at work to end, at most `STOP_WAIT`. None starts from
-/// then on, and one at work ends at its next step (before its turn, its
-/// next branch, the next segment it would store). An update runs on a blocking
-/// thread and stores its segments through the runtime; one still at it
-/// when the runtime shuts down made a timer on a runtime that had none
-/// any more, and its thread panicked (BUG-1990: "A Tokio 1.x context was
-/// found, but it is being shutdown", seen as tests' servers were dropped).
+/// The server is stopping (`landing::stop` has said so): wait for this hub's updates at work to end, at most `STOP_WAIT`. None starts from then on, and one at work ends at its next step (before its turn, its next branch, the next segment it would store). An update runs on a blocking thread and stores its segments through the runtime; one still at it when the runtime shuts down made a timer on a runtime that had none any more, and its thread panicked (BUG-1990: "A Tokio 1.x context was found, but it is being shutdown", seen as tests' servers were dropped).
 pub async fn stop(hub: &Arc<Hub>) {
     let until = std::time::Instant::now() + STOP_WAIT;
     while updates_at_work(hub) > 0 {
@@ -658,9 +569,7 @@ pub async fn stop(hub: &Arc<Hub>) {
     }
 }
 
-/// A landing moved `branches` of `project` (derived already): update their
-/// indexes in the background. One update per project at a time here;
-/// landings meanwhile make it run again for their branches.
+/// A landing moved `branches` of `project` (derived already): update their indexes in the background. One update per project at a time here; landings meanwhile make it run again for their branches.
 pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
     if branches.is_empty() {
         return;
@@ -675,14 +584,11 @@ pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
         a.insert(key, BTreeSet::new());
     }
     let hub = hub.clone();
-    // Counted from here, before its task starts, to the task's end: a
-    // stopping server waits for it whichever step it is at ([`stop`]).
     let at_work = AtWork::new(&hub);
     tokio::spawn(async move {
         let _at_work = at_work;
         let mut branches = branches;
         loop {
-            // A stopping server starts no update: the next start resumes.
             if hub.landing.stopping() {
                 active().lock().unwrap().remove(&key);
                 break;
@@ -711,10 +617,8 @@ pub async fn catch_up_project(hub: &Arc<Hub>, project: i64) -> Result<Stats> {
     update(hub, project, None).await
 }
 
-/// Update the indexes of `branches` (every branch when `None`) of
-/// `project` to their tips, deriving them first if needed.
+/// Update the indexes of `branches` (every branch when `None`) of `project` to their tips, deriving them first if needed.
 pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>) -> Result<Stats> {
-    // Counted through all of it, its wait for a turn included ([`stop`]).
     let at_work = AtWork::new(hub);
     stopping(hub)?;
     let targets: Vec<(String, String)> =
@@ -728,10 +632,6 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
         .await?;
     let (default, policy) = row.unwrap_or_else(|| ("main".into(), String::new()));
     let ident = identity(&Lines::new(&veil_core::hub::access::AccessPolicy::parse(&policy)));
-    // Every branch whose index is behind its tip, missing, or built under
-    // another policy is taken too, whatever was asked (BUG-1231, as S12's
-    // BUG-982): an update that failed or was cut is done by the next one,
-    // and a branch that never landed since the index began is walked.
     let lagging: Vec<String> = sqlx::query_scalar(
         "SELECT b.name FROM branches b \
          LEFT JOIN search_heads c ON c.project_id = b.project_id AND c.kind = 'code' AND c.branch = b.name \
@@ -748,12 +648,8 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
         .filter(|(n, _)| branches.as_ref().is_none_or(|b| b.contains(n)) || lagging.contains(n) || *n == default)
         .filter_map(|(n, t)| ObjectId::from_hex(&t).ok().map(|t| (n, t)))
         .collect();
-    // The default branch first: other new branches start from it.
     let mut wanted = wanted;
     wanted.sort_by_key(|(n, _)| *n != default);
-    // Derive any missing tips *before* taking a search updater permit so a
-    // slow derive never holds a search slot hostage (and avoids nested
-    // permit waits across pools).
     for (_, tip) in &wanted {
         stopping(hub)?;
         let derived: Option<i32> = sqlx::query_scalar("SELECT 1 FROM graph WHERE project_id = $1 AND snapshot = $2")
@@ -786,24 +682,16 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
         },
     };
     tokio::task::spawn_blocking(move || {
-        // Held by the blocking thread to its end, whoever stops waiting.
         let _at_work = at_work;
         let lines = cx.lines()?;
-        // Every branch in one transaction (BUG-2350: an update of the
-        // branches many pushes moved cost two commits a branch); when a
-        // compare-and-swap is lost to another update, or anything fails,
-        // they are taken one at a time, as before.
         let mut stats = Stats::default();
         if let Ok(true) = all_at_once(&cx, &lines, &wanted, &default, &mut stats) {
             stats.branches = wanted.iter().map(|(n, _)| n.clone()).collect();
             return Ok(stats);
         }
         let mut stats = Stats::default();
-        // One branch's failure does not stop the others; the first error
-        // is returned once all were tried (the next update tries again).
         let mut first_error = None;
         for (name, tip) in &wanted {
-            // Not one branch after another once the server stops.
             stopping(&cx.src.hub)?;
             match code(&cx, &lines, name, *tip, &default, &mut stats).and_then(|()| names(&cx, &lines, name, *tip, &default, &mut stats)) {
                 Ok(()) => stats.branches.push(name.clone()),
@@ -821,11 +709,7 @@ pub async fn update(hub: &Arc<Hub>, project: i64, branches: Option<Vec<String>>)
     .map_err(|e| Error::Other(e.into()))?
 }
 
-/// At start-up: bring up to date every project (or only `project`) with a
-/// branch whose index is behind its tip or missing (an update cut by a
-/// restart, or a project from before the index), one project at a time,
-/// in the background (BUG-1231). A project whose policy changed since is
-/// taken at its next landing or query.
+/// At start-up: bring up to date every project (or only `project`) with a branch whose index is behind its tip or missing (an update cut by a restart, or a project from before the index), one project at a time, in the background (BUG-1231). A project whose policy changed since is taken at its next landing or query.
 pub async fn resume(hub: Arc<Hub>, project: Option<i64>) {
     let projects: Result<Vec<i64>> = sqlx::query_scalar(
         "SELECT DISTINCT b.project_id FROM branches b \
@@ -860,7 +744,6 @@ fn tree_of(src: &Source, s: &ObjectId) -> Result<ObjectId> {
     Ok(src.snapshot(s)?.tree)
 }
 
-/// Per shard: what a diff adds and deletes, and how its counts move.
 #[derive(Default)]
 struct Plan {
     adds: Vec<(String, TreeEntry)>,
@@ -879,14 +762,8 @@ fn textlike(e: &TreeEntry) -> (i64, i64) {
     }
 }
 
-/// In-memory `(snapshot, lines_ident, shards)` of the default branch
-/// during [`all_at_once`], so new branches/tags prepared in the same batch diff
-/// against `default` instead of re-indexing from [`empty_tree_id`] (BUG-2663).
 type DefaultCodeState = (ObjectId, String, BTreeMap<String, Shard>);
 
-/// Move the code index of each of `wanted` (`(branch, tip)`) and the names
-/// index to their tips in one transaction: `false` (nothing written) if a
-/// head moved meanwhile.
 fn all_at_once(cx: &Cx, lines: &Lines, wanted: &[(String, ObjectId)], default: &str, stats: &mut Stats) -> Result<bool> {
     let pool = &cx.hub().derive.db;
     let g = Graph::new(cx);
@@ -914,7 +791,6 @@ fn all_at_once(cx: &Cx, lines: &Lines, wanted: &[(String, ObjectId)], default: &
     })
 }
 
-/// Move `branch`'s code index to `tip`.
 fn code(cx: &Cx, lines: &Lines, branch: &str, tip: ObjectId, default: &str, stats: &mut Stats) -> Result<()> {
     let pool = &cx.hub().derive.db;
     let g = Graph::new(cx);
@@ -965,10 +841,6 @@ fn prepare_code(
         }
         return Ok(None);
     }
-    // Where to start: this branch's index under the same lines, else
-    // the default branch's (committed or prepared earlier in this batch),
-    // else nothing; under other lines, the shards whose keys are kept (the
-    // rest are built from the tip).
     let (mut shards, base, fresh, removed): (BTreeMap<String, Shard>, Option<ObjectId>, BTreeSet<String>, Vec<String>) = match &head {
         Some(h) if h.lines == ident => (old, Some(oid(&h.snapshot)?), BTreeSet::new(), Vec::new()),
         Some(h) => {
@@ -1043,7 +915,6 @@ fn prepare_code(
             }
         }
     }
-    // A new branch takes the default branch's shards as its own.
     let mut touched: BTreeSet<String> = if head.is_none() { shards.keys().cloned().collect() } else { BTreeSet::new() };
     for (k, mut p) in plans {
         p.adds.sort_by(|a, b| tree_cmp(&a.0, &b.0));
@@ -1085,16 +956,11 @@ fn prepare_code(
     )))
 }
 
-/// The snapshots below `tip` (itself included) that are not below any of
-/// `stops`: newest first by generation, so that every child is taken before
-/// its parents and flags are final when a snapshot is taken (`rev-list
-/// TIP ^STOP…`). One pass, whatever the shape of the history.
 fn rev_list(g: &Graph, tip: ObjectId, stops: &[ObjectId]) -> Result<Vec<ObjectId>> {
     const NEW: u8 = 1;
     const STOP: u8 = 2;
     let mut flags: HashMap<ObjectId, u8> = HashMap::new();
     let mut heap: BinaryHeap<(i64, ObjectId)> = BinaryHeap::new();
-    // Snapshots in the heap marked NEW only.
     let mut open = 0usize;
     let push = |id: ObjectId, f: u8, flags: &mut HashMap<ObjectId, u8>, heap: &mut BinaryHeap<(i64, ObjectId)>, open: &mut usize| -> Result<()> {
         match flags.get_mut(&id) {
@@ -1134,8 +1000,6 @@ fn rev_list(g: &Graph, tip: ObjectId, stops: &[ObjectId]) -> Result<Vec<ObjectId
     Ok(out)
 }
 
-/// The leaves snapshot `s` introduced against its first parent: from its
-/// changed-paths object, or its trees when it has none (`many`).
 fn introduced(cx: &Cx, g: &Graph, s: &ObjectId) -> Result<Vec<(String, TreeEntry)>> {
     let row = g.get(s)?;
     let changed = row.changed.as_deref().unwrap_or(MANY);
@@ -1155,7 +1019,6 @@ fn introduced(cx: &Cx, g: &Graph, s: &ObjectId) -> Result<Vec<(String, TreeEntry
     Ok(changes::diff(&cx.src, before, snap.tree)?.0.into_iter().filter_map(|c| c.new.map(|e| (c.path, e))).collect())
 }
 
-/// Add to the names index every path the snapshots `tip` brought hold.
 fn names(cx: &Cx, lines: &Lines, branch: &str, tip: ObjectId, default: &str, stats: &mut Stats) -> Result<()> {
     let pool = &cx.hub().derive.db;
     let g = Graph::new(cx);
@@ -1184,17 +1047,12 @@ fn prepare_names(cx: &Cx, g: &Graph, lines: &Lines, branch: &str, tip: ObjectId,
     prepare_names_of(cx, g, lines, &[(branch.to_string(), tip)], default, stats)
 }
 
-/// [`prepare_names`] for several branches at once: the names index is the
-/// project's one (its head a compare-and-swap), so an update of many
-/// branches moves it once, each snapshot walked once, and moves every
-/// branch's walk with it (BUG-2350).
 fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId)], default: &str, stats: &mut Stats) -> Result<Option<PreparedWrite>> {
     let src = &cx.src;
     let pool = &cx.hub().derive.db;
     let ident = identity(lines);
     let all: BTreeSet<String> = lines.all().into_iter().collect();
     let (head, old) = read_state(cx, pool, NAMES, "", None)?;
-    // The branches whose walk is behind their tip (a withheld tip waits).
     let mut todo = Vec::new();
     for (branch, tip) in tips {
         if withheld(g, tip)? {
@@ -1213,13 +1071,9 @@ fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut removed: Vec<String> = Vec::new();
     if head.as_ref().is_some_and(|h| h.lines != ident) {
-        // A new policy: shards of kept keys stay; new keys are built
-        // from every old name.
         removed = old.keys().filter(|k| !all.contains(*k)).cloned().collect();
         shards.retain(|k, _| all.contains(k));
         let fresh: BTreeSet<String> = all.iter().filter(|k| !shards.contains_key(*k)).cloned().collect();
-        // Written every NAMES_HELD names, as the walk is, and one old
-        // segment loaded at a time.
         let mut moved: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
         let mut held = 0usize;
         let write = |moved: &mut BTreeMap<String, BTreeMap<String, u8>>, shards: &mut BTreeMap<String, Shard>, touched: &mut BTreeSet<String>, stats: &mut Stats| -> Result<()> {
@@ -1328,10 +1182,7 @@ fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId
     )))
 }
 
-/// Prepare search index updates for a single-branch landing so they can commit
-/// in the deriver's single database transaction (BUG-1593). Returns `Ok(None)`
-/// if another branch is lagging or if multiple branches were moved, falling back
-/// to [`landed`].
+/// Prepare search index updates for a single-branch landing so they can commit in the deriver's single database transaction (BUG-1593). Returns `Ok(None)` if another branch is lagging or if multiple branches were moved, falling back to [`landed`].
 pub(crate) fn prepare_for_landing(
     cx: &Cx,
     g: &Graph,
@@ -1348,8 +1199,6 @@ pub(crate) fn prepare_for_landing(
     let default: String = cx
         .db(|| sqlx::query_scalar::<_, String>("SELECT default_branch FROM projects WHERE id = $1").bind(project).fetch_optional(pool))?
         .unwrap_or_else(|| "main".into());
-    // If any OTHER branch is lagging or if the default branch is not yet indexed
-    // and we are landing on a non-default branch, fall back to `landed`.
     let other_lagging: Option<String> = cx.db(|| {
         sqlx::query_scalar(
             "SELECT b.name FROM branches b \
@@ -1379,8 +1228,7 @@ pub(crate) fn prepare_for_landing(
     Ok(Some(out))
 }
 
-/// A tree entry standing for document `d` (its kind and whether it is
-/// sealed: all a line key needs).
+/// A tree entry standing for document `d` (its kind and whether it is sealed: all a line key needs).
 pub fn entry_of(d: &Doc) -> TreeEntry {
     TreeEntry {
         name: String::new(),

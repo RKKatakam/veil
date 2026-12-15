@@ -1,15 +1,4 @@
-//! A regional cache's objects on disk: immutable objects by `(project,
-//! id)`, bounded in bytes and in number, least recently used out first
-//! (`docs/HUB.md` §13.18).
-//!
-//! Every object is checked against its id when it is written and again
-//! each time it is read: a file that does not match (a flipped byte, a torn
-//! write) is removed and read as absent, so the cache asks the server
-//! again and never serves wrong bytes. Objects are kept as the server sends
-//! them (their canonical encodings); secret files are ciphertext, as the
-//! server holds them. Nothing else is kept: losing the directory loses
-//! nothing but warmth. Files are named by a hash of the project's name and
-//! the id, so the directory names no project.
+//! A regional cache's objects on disk: immutable objects by `(project, id)`, bounded in bytes and in number, least recently used out first (`docs/HUB.md` §13.18).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -22,8 +11,7 @@ use veil_core::ObjectId;
 
 type Key = [u8; 32];
 
-/// What the store holds in memory per object (its index entry and its
-/// place in the recency order), for its bound on entries.
+/// What the store holds in memory per object (its index entry and its place in the recency order), for its bound on entries.
 pub const ENTRY_BYTES: u64 = 128;
 
 /// The store's key of object `id` of project `project`.
@@ -83,9 +71,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// The store in `dir` (made if missing), holding at most `max_bytes` of
-    /// objects and `max_entries` of them. What an earlier run left there is
-    /// kept, up to the bounds; anything else in it is removed.
+    /// The store in `dir` (made if missing), holding at most `max_bytes` of objects and `max_entries` of them. What an earlier run left there is kept, up to the bounds; anything else in it is removed.
     pub fn open(dir: &Path, max_bytes: u64, max_entries: usize, max_object: u64) -> std::io::Result<Store> {
         let objects = dir.join("objects");
         let tmp = dir.join("tmp");
@@ -136,7 +122,6 @@ impl Store {
         ix.bytes += size as u64;
     }
 
-    /// Remove least recently used objects until within the bounds.
     fn evict(&self) {
         let mut gone = Vec::new();
         {
@@ -154,14 +139,12 @@ impl Store {
         }
     }
 
-    /// The size of object `id` of `project` if the store holds it (it may
-    /// still turn out unreadable: [`Store::get`]).
+    /// The size of object `id` of `project` if the store holds it (it may still turn out unreadable: [`Store::get`]).
     pub fn has(&self, project: &str, id: &ObjectId) -> Option<u64> {
         self.index.lock().unwrap().map.get(&key(project, id)).map(|e| e.0 as u64)
     }
 
-    /// Object `id` of `project`, checked against its id; `None` if not
-    /// held, or if its file does not match (then it is removed).
+    /// Object `id` of `project`, checked against its id; `None` if not held, or if its file does not match (then it is removed).
     pub fn get(&self, project: &str, id: &ObjectId) -> Option<Vec<u8>> {
         let k = key(project, id);
         self.index.lock().unwrap().touch(&k)?;
@@ -179,9 +162,7 @@ impl Store {
         }
     }
 
-    /// Object `id` of `project`, opened to be read in pieces
-    /// ([`Store::read_some`]); `None` if not held or not openable (then it is
-    /// removed).
+    /// Object `id` of `project`, opened to be read in pieces ([`Store::read_some`]); `None` if not held or not openable (then it is removed).
     pub fn open_object(&self, project: &str, id: &ObjectId) -> Option<Reading> {
         let k = key(project, id);
         let size = self.index.lock().unwrap().touch(&k)? as u64;
@@ -194,11 +175,7 @@ impl Store {
         }
     }
 
-    /// The next bytes of `r`, at most `n`, hashed as they are read. **The
-    /// last of them come back only once the whole object matched its id**
-    /// (its recorded length, then nothing more, then its hash): otherwise it
-    /// is removed and this is an error, so an answer sending it in pieces
-    /// ends unfinished, never with wrong bytes whole (BUG-1186).
+    /// The next bytes of `r`, at most `n`, hashed as they are read. **The last of them come back only once the whole object matched its id** (its recorded length, then nothing more, then its hash): otherwise it is removed and this is an error, so an answer sending it in pieces ends unfinished, never with wrong bytes whole (BUG-1186).
     pub fn read_some(&self, r: &mut Reading, n: usize) -> std::io::Result<Vec<u8>> {
         let want = (n as u64).min(r.size - r.read) as usize;
         let mut buf = vec![0u8; want];
@@ -222,15 +199,12 @@ impl Store {
         Ok(buf)
     }
 
-    /// Forget object `k` and remove its file.
     fn discard(&self, k: &Key) {
         self.index.lock().unwrap().remove(k);
         let _ = std::fs::remove_file(self.path(k));
     }
 
-    /// Keep `raw` as object `id` of `project` if it is that object and no
-    /// larger than [`Store::max_object`]; `true` if kept. Written whole to a
-    /// temporary file, then renamed into place.
+    /// Keep `raw` as object `id` of `project` if it is that object and no larger than [`Store::max_object`]; `true` if kept. Written whole to a temporary file, then renamed into place.
     pub fn put(&self, project: &str, id: &ObjectId, raw: &[u8]) -> bool {
         if raw.len() as u64 > self.max_object || ObjectId::hash(raw) != *id {
             return false;
@@ -267,9 +241,6 @@ impl Store {
 mod tests {
     use super::*;
 
-    /// BUG-1186: an object read in pieces is checked as a whole before its
-    /// last piece comes back; a damaged one (a flipped byte, a longer or a
-    /// shorter file) fails at its end and is removed.
     #[test]
     fn an_object_read_in_pieces_is_checked_before_its_last_piece() {
         let dir = tempfile::tempdir().unwrap();
@@ -332,7 +303,6 @@ mod tests {
         let objs: Vec<_> = (0..30).map(|i| obj(i, 1000)).collect();
         for (i, (id, raw)) in objs.iter().enumerate() {
             assert!(s.put("p", id, raw));
-            // Keep the first one in use.
             assert!(s.get("p", &objs[0].0).is_some(), "after {i}");
             assert!(s.usage().1 <= 10_000 && files(d.path()).1 <= 10_000);
         }
@@ -340,13 +310,10 @@ mod tests {
         assert_eq!(files(d.path()), (10, 10_000));
         assert!(s.get("p", &objs[1].0).is_none(), "evicted");
         assert_eq!(s.get("p", &objs[29].0).as_deref(), Some(&objs[29].1[..]));
-        // Not the object its id names, or too large: not kept.
         assert!(!s.put("p", &objs[3].0, &objs[4].1));
         let big = obj(99, 2001);
         assert!(!s.put("p", &big.0, &big.1));
-        // Projects never share an entry.
         assert!(s.get("q", &objs[29].0).is_none());
-        // A bound on entries alone.
         let d2 = tempfile::tempdir().unwrap();
         let s2 = Store::open(d2.path(), u64::MAX, 3, 2000).unwrap();
         for (id, raw) in &objs[..8] {
@@ -373,11 +340,9 @@ mod tests {
             assert!(s.has("p", &id).is_none());
             assert!(s.put("p", &id, &raw), "written again");
             assert_eq!(s.get("p", &id).unwrap(), raw);
-            // A file removed under it reads as absent.
             std::fs::remove_file(s.path(&key("p", &id2))).unwrap();
             assert!(s.get("p", &id2).is_none() && s.has("p", &id2).is_none());
         }
-        // Junk in the directory is removed at open; objects stay.
         std::fs::write(d.path().join("objects").join("zz"), b"junk").unwrap();
         std::fs::create_dir_all(d.path().join("objects/ab")).unwrap();
         std::fs::write(d.path().join("objects/ab/not-a-key"), b"junk").unwrap();

@@ -49,8 +49,7 @@ use crate::{
     object::{Object, Text},
 };
 
-/// Largest message (in bytes) an atag may carry: a
-/// hostile object carrying more is corrupt.
+/// Largest message (in bytes) an atag may carry: a hostile object carrying more is corrupt.
 pub const MAX_TAG_MESSAGE: usize = 1 << 20;
 /// Largest tagger string.
 pub const MAX_TAGGER: usize = 1024;
@@ -89,9 +88,7 @@ fn atag_corrupt(m: impl Into<String>) -> VeilError {
 /// What [`Atag::verify`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AtagVerification {
-    /// A valid Veil signature by `signer` (hex X25519 member id) with
-    /// signing key `key` (hex Ed25519). Whether that key belongs to a
-    /// trusted member is for the caller (the ring) to decide.
+    /// A valid Veil signature by `signer` (hex X25519 member id) with signing key `key` (hex Ed25519). Whether that key belongs to a trusted member is for the caller (the ring) to decide.
     Signed { signer: String, key: String },
     /// No signature at all.
     Unsigned,
@@ -104,8 +101,7 @@ pub enum AtagVerification {
 }
 
 impl AtagVerification {
-    /// True only for a valid Veil signature (the caller still checks the
-    /// key against the ring).
+    /// True only for a valid Veil signature (the caller still checks the key against the ring).
     pub fn is_signed(&self) -> bool {
         matches!(self, AtagVerification::Signed { .. })
     }
@@ -151,8 +147,7 @@ impl Atag {
         Ok(a)
     }
 
-    /// Structural checks every reader applies (the object comes from
-    /// remotes and from `.veil/`: hostile).
+    /// Structural checks every reader applies (the object comes from remotes and from `.veil/`: hostile).
     pub fn validate(&self) -> Result<()> {
         validate_tag_name(&self.name).map_err(|_| atag_corrupt("invalid tag name"))?;
         let message_len = self.message.as_str().len();
@@ -182,16 +177,13 @@ impl Atag {
         self.signature = Some(Signature::create(identity, SIG_CONTEXT_TAG, &id.0));
     }
 
-    /// `None` if unsigned, else whether the signature is cryptographically
-    /// valid (says nothing about who the key belongs to).
+    /// `None` if unsigned, else whether the signature is cryptographically valid (says nothing about who the key belongs to).
     pub fn signature_valid(&self) -> Option<bool> {
         let sig = self.signature.as_ref()?;
         Some(sig.verify(SIG_CONTEXT_TAG, &self.unsigned_id().0))
     }
 
-    /// Check this atag as the annotation of the view entry `name → target`.
-    /// The name and target are checked first: a transplanted or re-targeted
-    /// atag is never reported as signed, whatever its signature.
+    /// Check this atag as the annotation of the view entry `name → target`. The name and target are checked first: a transplanted or re-targeted atag is never reported as signed, whatever its signature.
     pub fn verify(&self, name: &str, target: &ObjectId) -> AtagVerification {
         if self.name != name {
             return AtagVerification::NameMismatch { atag: self.name.clone() };
@@ -231,7 +223,6 @@ mod tests {
             signer: id.public_hex(),
             key: id.verifying_hex()
         });
-        // Whitespace, reordered fields or unknown fields: not canonical.
         let text = std::str::from_utf8(&raw[10..]).unwrap();
         for bad in [
             text.replacen(",", ", ", 1),
@@ -249,18 +240,14 @@ mod tests {
         let id = Identity::generate("alice");
         let mut a = sample();
         a.sign(&id);
-        // Re-targeted: same signature, edited target.
         let mut moved = a.clone();
         moved.target = ObjectId([8; 32]);
         assert_eq!(moved.verify("v1.0", &ObjectId([8; 32])), AtagVerification::BadSignature);
-        // Renamed: same signature, edited name.
         let mut renamed = a.clone();
         renamed.name = "v2.0".into();
         assert_eq!(renamed.verify("v2.0", &ObjectId([7; 32])), AtagVerification::BadSignature);
-        // Transplanted: the genuine atag under another view name or target.
         assert!(matches!(a.verify("v2.0", &ObjectId([7; 32])), AtagVerification::NameMismatch { .. }));
         assert!(matches!(a.verify("v1.0", &ObjectId([9; 32])), AtagVerification::TargetMismatch { .. }));
-        // Forged: another key's signature with the victim's signer id.
         let mallory = Identity::generate("mallory");
         let mut forged = sample();
         forged.sign(&mallory);
@@ -268,13 +255,10 @@ mod tests {
         sig.key = id.verifying_hex();
         forged.signature = Some(sig);
         assert_eq!(forged.verify("v1.0", &ObjectId([7; 32])), AtagVerification::BadSignature);
-        // Cross-context replay: a snapshot-context signature over the same
-        // unsigned id is not a tag signature.
         let mut replay = sample();
         let uid = replay.unsigned_id();
         replay.signature = Some(Signature::create(&id, crate::crypto::domains::SIG_CONTEXT_SNAPSHOT, &uid.0));
         assert_eq!(replay.verify("v1.0", &ObjectId([7; 32])), AtagVerification::BadSignature);
-        // Stripping the signature changes the id (the id commits to it).
         let mut stripped = a.clone();
         stripped.signature = None;
         assert_ne!(ObjectId::hash(&Object::Atag(stripped).encode()), ObjectId::hash(&Object::Atag(a).encode()));
@@ -298,11 +282,9 @@ mod tests {
         let mut a = sample();
         a.tagger = "t".repeat(MAX_TAGGER + 1);
         assert!(bad(a));
-        // A reserved encoding byte is "needs a newer vl".
         let mut r = b"veil:atag\n".to_vec();
         r.push(0x05);
         assert!(matches!(Object::decode(&r), Err(VeilError::Unsupported(_))));
-        // Truncated JSON, empty payload.
         assert!(Object::decode(b"veil:atag\n{\"name\"").is_err());
         assert!(Object::decode(b"veil:atag\n").is_err());
     }

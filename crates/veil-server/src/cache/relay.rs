@@ -1,11 +1,4 @@
-//! Passing a server's answer of object frames on as it arrives, in chunks
-//! of any size: frames already sent are dropped, frames are copied to the
-//! client as their bytes come, and the objects small enough to keep are
-//! collected for the store. Before each frame it sends, it stops and names
-//! it, so the cache can first send the objects of its own that come before
-//! it: the answer keeps the order of the request, as the server's does.
-//! Memory: what the caller has not sent yet; the frame being collected to
-//! keep is the caller's ([`Keeping`]), so it can let it go at any time.
+//! Passing a server's answer of object frames on as it arrives, in chunks of any size: frames already sent are dropped, frames are copied to the client as their bytes come, and the objects small enough to keep are collected for the store. Before each frame it sends, it stops and names it, so the cache can first send the objects of its own that come before it: the answer keeps the order of the request, as the server's does. Memory: what the caller has not sent yet; the frame being collected to keep is the caller's ([`Keeping`]), so it can let it go at any time.
 
 use std::collections::HashSet;
 
@@ -13,18 +6,14 @@ use veil_core::{hub::wire::MAX_FRAME_OBJECT, ObjectId};
 
 const HEADER: usize = 36;
 
-/// The frame about to be sent: its id, its length, and whether it may be
-/// kept (asked for, and small enough): it is, if the caller passes a
-/// [`Keeping`] for it.
+/// The frame about to be sent: its id, its length, and whether it may be kept (asked for, and small enough): it is, if the caller passes a [`Keeping`] for it.
 pub struct Next {
     pub id: ObjectId,
     pub len: usize,
     pub keeping: bool,
 }
 
-/// An object being collected to keep, its bytes so far, and their share of
-/// the cache's budget: the caller's, given to [`Relay::feed`] while it
-/// lasts.
+/// An object being collected to keep, its bytes so far, and their share of the cache's budget: the caller's, given to [`Relay::feed`] while it lasts.
 pub struct Keeping {
     pub id: ObjectId,
     pub bytes: Vec<u8>,
@@ -36,8 +25,7 @@ pub struct Relay {
     head: Vec<u8>,
     /// The header of the frame just named, written at the next call.
     pending: Vec<u8>,
-    /// The frame being read: its id, bytes still to come, and whether it is
-    /// sent on.
+    /// The frame being read: its id, bytes still to come, and whether it is sent on.
     body: Option<(ObjectId, usize, bool)>,
     /// Ids already sent (by the cache itself, or earlier in this answer).
     pub sent: HashSet<ObjectId>,
@@ -58,12 +46,7 @@ impl Relay {
         }
     }
 
-    /// Take bytes from `chunk`: append what is sent on to `out`, the frame
-    /// being read to `keep` if it is that frame's, and move `keep` to `kept`
-    /// once its frame is whole (unchecked: the store checks it). Returns
-    /// `Some(next)` when frame `next.id` is next to be sent, before any of it
-    /// is in `out` (call again, with the rest of `chunk`, to go on); `None`
-    /// once `chunk` is used up.
+    /// Take bytes from `chunk`: append what is sent on to `out`, the frame being read to `keep` if it is that frame's, and move `keep` to `kept` once its frame is whole (unchecked: the store checks it). Returns `Some(next)` when frame `next.id` is next to be sent, before any of it is in `out` (call again, with the rest of `chunk`, to go on); `None` once `chunk` is used up.
     pub fn feed(&mut self, chunk: &mut &[u8], out: &mut Vec<u8>, keep: &mut Option<Keeping>, kept: &mut Vec<Keeping>) -> Result<Option<Next>, &'static str> {
         out.append(&mut self.pending);
         loop {
@@ -126,14 +109,11 @@ mod tests {
 
     type Kept = Vec<(ObjectId, Vec<u8>)>;
 
-    /// Feed `body` in chunks of `step`; what was sent, the ids named, and
-    /// what was kept.
     fn run(r: &mut Relay, body: &[u8], step: usize) -> (Vec<u8>, Vec<ObjectId>, Kept) {
         let (mut out, mut named, mut keep, mut kept) = (Vec::new(), Vec::new(), None, Vec::new());
         for c in body.chunks(step) {
             let mut rest = c;
             while let Some(next) = r.feed(&mut rest, &mut out, &mut keep, &mut kept).unwrap() {
-                // Nothing of the frame named is out yet.
                 assert!(!out.ends_with(&next.id.0));
                 if next.keeping {
                     keep = Some(Keeping { id: next.id, bytes: Vec::new(), share: None });
@@ -155,11 +135,8 @@ mod tests {
         for (id, raw) in &objs {
             put_frame(&mut body, id, raw);
         }
-        // The second object again: sent once.
         put_frame(&mut body, &objs[1].0, &objs[1].1);
         for step in [1, 3, 35, 36, 37, 1000, body.len()] {
-            // The first was sent by the cache already; the third is too
-            // large to keep; the fourth was not asked for.
             let mut r = Relay::new([objs[0].0].into(), [objs[0].0, objs[1].0, objs[2].0].into(), 4096);
             let (out, named, kept) = run(&mut r, &body, step);
             assert!(r.whole(), "{step}");

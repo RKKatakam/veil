@@ -31,4 +31,4 @@ Options:
 
 ---
 
-[All commands](README.md) · [User guide](../guide/README.md)
+[All commands](README.md) · [User guide](../guide/getting-started.md)

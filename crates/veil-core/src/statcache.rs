@@ -1,37 +1,4 @@
-//! Device-local stat cache: lets snapshots skip re-reading and re-hashing
-//! files whose stat data has not changed.
-//!
-//! A cache belongs to one working copy (the CLI keeps one per workspace under
-//! `.veil/local/statcache/`). It maps each file path to its *stamp* (mtime,
-//! ctime, inode, size, executable bit) and to **content facts** learned the
-//! last time the file was read:
-//!
-//! * `content`: the BLAKE3 blob id of the plaintext;
-//! * `scanned_clean`: the secret scanner ran on that content and found
-//!   nothing;
-//! * `sealed`: under scope `s` (with the current key), the content seals to
-//!   object `id`;
-//! * `eol`: for content holding a CR, the line-ending facts
-//!   (`.veilattributes`, see [`EolFact`]): a fingerprint of the attributes
-//!   files in force when it was read, whether `vl renormalize` would record it otherwise, and the
-//!   blob recorded for it when that is not the content itself (a file
-//!   checkout wrote with CRLF for an LF version).
-//!
-//! Records hold facts, not policy decisions. The builder still classifies
-//! every path against the current policy on every run and only uses a fact
-//! where it would otherwise have needed the bytes. As a second line of
-//! defence the whole cache is keyed on the `.veilpolicy` content id and on a
-//! fingerprint of the key state, and it is dropped when either
-//! changes.
-//!
-//! **Racy mtime.** A file written in the same timestamp tick in which it was
-//! verified could change again without its stamp moving. Each record stores
-//! the clock reading taken *before* the file was stat'ed and read
-//! (`verified_at`). A record is trusted only if its stamp is older than
-//! `verified_at` by more than the backend's timestamp granularity, otherwise
-//! the file is re-read (and the re-read records a later `verified_at`). For
-//! [`MemoryBackend`](crate::MemoryBackend) the stamp is a generation counter
-//! and there is no window at all.
+//! Device-local stat cache: lets snapshots skip re-reading and re-hashing files whose stat data has not changed.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -50,18 +17,11 @@ use crate::{
 
 const MAGIC: &[u8] = b"veil:statcache\n";
 const VERSION: u32 = 2;
-/// Racy window when stamps have whole-second precision (ext3, HFS+, FAT's
-/// 2 s mtime, many network filesystems).
 const COARSE_WINDOW_NS: i64 = 2_000_000_000;
-/// Racy window when stamps have sub-second precision. Covers the kernel's
-/// coarse timestamp clock lagging the precise wall clock (one tick, at most
-/// 10 ms at HZ=100) and 10 ms granularity filesystems (exFAT), with margin.
 const FINE_WINDOW_NS: i64 = 100_000_000;
 
 /// Where the CLI keeps the cache for workspace `ws` (device-local).
 pub fn cache_path(ws: &str) -> VPath {
-    // Workspace names are `[A-Za-z0-9._-]{1,64}`, so the suffix keeps even
-    // `.` and `..` from being path components.
     VPath::new(&format!(".veil/local/statcache/{ws}.cache")).expect("validated workspace name")
 }
 
@@ -90,9 +50,7 @@ impl Stamp {
         })
     }
 
-    /// The earliest clock reading at which a record of a file stat'ing
-    /// as this, verified then, is trusted (see the racy-mtime rule in the
-    /// module documentation).
+    /// The earliest clock reading at which a record of a file stat'ing as this, verified then, is trusted (see the racy-mtime rule in the module documentation).
     pub fn trusted_from(&self, exact: bool) -> i64 {
         let window = match (exact, self.whole_seconds()) {
             (true, _) => 0,
@@ -120,33 +78,24 @@ pub struct Record {
     pub content: ObjectId,
     /// The secret scanner ran on `content` and found nothing.
     pub scanned_clean: bool,
-    /// `(scope, id)`: the recorded version of `content` sealed under
-    /// `scope` is object `id`.
+    /// `(scope, id)`: the recorded version of `content` sealed under `scope` is object `id`.
     pub sealed: Option<(String, ObjectId)>,
-    /// Line-ending facts, for content that holds a CR (`None`: it holds
-    /// none, so no attribute can change how it is recorded).
+    /// Line-ending facts, for content that holds a CR (`None`: it holds none, so no attribute can change how it is recorded).
     pub eol: Option<EolFact>,
 }
 
-/// What `.veilattributes` made of a file's content when it was read (see
-/// [`crate::attributes`]). Only valid for the parent entry it was learned
-/// against: the builder trusts such a record only where the parent entry
-/// is still the recorded version.
+/// What `.veilattributes` made of a file's content when it was read (see [`crate::attributes`]). Only valid for the parent entry it was learned against: the builder trusts such a record only where the parent entry is still the recorded version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EolFact {
-    /// The attributes in force ([`crate::attributes::Attrs::fingerprint`]
-    /// of the files the path is under).
+    /// The attributes in force ([`crate::attributes::Attrs::fingerprint`] of the files the path is under).
     pub attributes: crate::attributes::Fingerprint,
     /// `vl renormalize` would record other bytes.
     pub renormalize: bool,
-    /// The blob recorded for this content when it is not `content` itself
-    /// (checkout wrote it with CRLF, or it was normalised).
+    /// The blob recorded for this content when it is not `content` itself (checkout wrote it with CRLF, or it was normalised).
     pub recorded: Option<ObjectId>,
 }
 
-
 impl Record {
-    /// Can this record vouch for a file currently stat'ing as `stamp`?
     fn vouches_for(&self, stamp: &Stamp, exact: bool) -> bool {
         if self.stamp != *stamp {
             return false;
@@ -163,7 +112,6 @@ impl Record {
         latest.saturating_add(window) <= self.verified_at
     }
 
-    /// Facts about the same content accumulate across runs.
     fn absorb(&mut self, old: &Record) {
         if old.content != self.content {
             return;
@@ -204,13 +152,10 @@ impl CacheKey {
     }
 }
 
-/// Fingerprint of everything in the keychain that can change what a file's
-/// tree entry looks like: who we are, which scope keys we hold (and which
-/// key).
+/// Fingerprint of everything in the keychain that can change what a file's tree entry looks like: who we are, which scope keys we hold (and which key).
 pub fn key_state(keys: &Keychain) -> Result<ObjectId> {
     let mut h = blake3::Hasher::new();
     h.update(b"veil statcache key-state v1\0");
-    // "Scanned clean" facts only hold for the scanner that produced them.
     h.update(&crate::secrets::RULES_VERSION.to_le_bytes());
     if let Some(id) = keys.identity() {
         h.update(id.public_hex().as_bytes());
@@ -227,45 +172,39 @@ pub fn key_state(keys: &Keychain) -> Result<ObjectId> {
                 .unwrap_or_default()
                 .as_bytes(),
         );
+        h.update(b"/");
+        if let Ok((kid, k)) = keys.sealing_key(&r.scope) {
+            h.update(kid.as_bytes());
+            h.update(b":");
+            h.update(key_fingerprint(&k).as_bytes());
+        }
         h.update(b"\0");
     }
     Ok(ObjectId(*h.finalize().as_bytes()))
 }
 
 /// A working copy's stat cache. See the module docs.
-///
-/// A loaded cache keeps its records encoded until something needs them
-/// all: a build the file watcher narrows decodes only the directories it
-/// inspects (`StatCache::begin_watched_run`), and a command that records
-/// nothing new decodes none. (Decoding 35,000 records
-/// is 10 ms, and dropping them 4 ms, of every command; BUG-1944.)
 #[derive(Clone, Debug, Default)]
 pub struct StatCache {
     key: Option<CacheKey>,
     /// Every record, decoded from `loaded` when first needed.
     records: OnceLock<HashMap<VPath, Record>>,
-    /// The cache file's records, not decoded yet (`records` is unset), with
-    /// what watched builds found since.
+    /// The cache file's records, not decoded yet (`records` is unset), with what watched builds found since.
     loaded: Option<Loaded>,
+    /// Lazily populated on first `invalidate`: ancestor directory -> count of descendant records, so leaf invalidation is O(1).
+    dir_counts: Option<HashMap<VPath, usize>>,
     dirty: bool,
 }
 
-/// The records of a cache file, encoded. Its header (the key) is read at
-/// load; its checksum, which covers the whole file, is verified before
-/// any record is decoded (`Loaded::intact`), so a command that decodes
-/// none (the file watcher vouching that nothing changed) never hashes it
-/// (BUG-1944). Records of a file that fails it are no records.
 #[derive(Clone, Debug)]
 struct Loaded {
     file: Arc<Vec<u8>>,
     /// The checksum's verdict, once verified (shared by clones).
     intact: Arc<OnceLock<bool>>,
-    /// Where the first record starts in `file` (the last ends at its
-    /// checksum).
+    /// Where the first record starts in `file` (the last ends at its checksum).
     start: usize,
     count: u64,
-    /// What watched builds that left the cache as it is on disk replaced,
-    /// oldest first: applied when the records are decoded.
+    /// What watched builds that left the cache as it is on disk replaced, oldest first: applied when the records are decoded.
     patches: Vec<Patch>,
 }
 
@@ -274,8 +213,6 @@ impl Loaded {
         &self.file[self.start..self.file.len() - 32]
     }
 
-    /// Does the file's checksum hold? Verified once, before the first
-    /// record is decoded.
     fn intact(&self) -> bool {
         *self.intact.get_or_init(|| {
             let (body, sum) = self.file.split_at(self.file.len() - 32);
@@ -283,9 +220,6 @@ impl Loaded {
         })
     }
 
-    /// Every record, as the builds since the load left them. Records that
-    /// do not decode, or of a file whose checksum fails, are no records:
-    /// an empty cache.
     fn decode(&self) -> HashMap<VPath, Record> {
         let mut records = match self.intact() {
             true => decode_records(self.encoded(), self.count, None).unwrap_or_default(),
@@ -298,9 +232,6 @@ impl Loaded {
     }
 }
 
-/// What one watched build ([`StatCache::begin_watched_run`]) found: the
-/// records of the directories it listed, and of the directories that are
-/// gone, are replaced by `new`.
 #[derive(Clone, Debug)]
 struct Patch {
     visited: HashSet<VPath>,
@@ -316,25 +247,19 @@ impl Patch {
     }
 }
 
-/// The directory of `path`, as text (the root: empty).
 fn dir_of(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
 }
 
-/// [`VPath::starts_with`], on text.
 fn below(path: &str, prefix: &str) -> bool {
     prefix.is_empty() || path == prefix || (path.len() > prefix.len() && path.starts_with(prefix) && path.as_bytes()[prefix.len()] == b'/')
 }
 
-/// Does a watched build that listed the directories `visited` and found
-/// the directories `deleted` gone keep the last run's record for `path`?
-/// (Not one in a directory it listed: those it carried over itself.)
 fn kept_by_watched_run(path: &str, visited: &HashSet<&str>, deleted: &[VPath]) -> bool {
     !visited.contains(dir_of(path)) && !deleted.iter().any(|p| below(path, p.as_str()))
 }
 
-/// The records a watched build looks up: of the files directly in `dirs`,
-/// and of everything below `subtrees` (`WatchPlan::inspect_leaves`).
+/// The records a watched build looks up: of the files directly in `dirs`, and of everything below `subtrees` (`WatchPlan::inspect_leaves`).
 pub(crate) struct Lookups<'a> {
     pub(crate) dirs: HashSet<&'a str>,
     pub(crate) subtrees: Vec<&'a str>,
@@ -364,8 +289,6 @@ impl StatCache {
         }
     }
 
-    /// Every record (decoded now, if the cache was loaded and nothing
-    /// needed them all yet).
     fn all(&self) -> &HashMap<VPath, Record> {
         self.records.get_or_init(|| self.loaded.as_ref().map(Loaded::decode).unwrap_or_default())
     }
@@ -376,10 +299,10 @@ impl StatCache {
         self.records.get_mut().expect("decoded by `all`")
     }
 
-    /// Forget every record, decoding none.
     fn drop_all(&mut self) {
         self.loaded = None;
         self.records = OnceLock::new();
+        self.dir_counts = None;
     }
 
     /// Persist if anything changed since the last load or save.
@@ -418,19 +341,63 @@ impl StatCache {
         self.all().get(path).filter(|r| r.vouches_for(&stamp, exact))
     }
 
-    /// Forget `path` and everything below it (called for every path a
-    /// checkout writes or removes).
+    /// Forget `path` and everything below it (called for every path a checkout writes or removes).
     pub fn invalidate(&mut self, path: &VPath) {
-        let records = self.all_mut();
-        let before = records.len();
         if path.is_root() {
-            records.clear();
-        } else {
-            records.remove(path);
-            let prefix = path.child_prefix();
-            records.retain(|p, _| !p.as_str().starts_with(&prefix));
+            let before = self.all().len();
+            self.all_mut().clear();
+            self.dir_counts = None;
+            self.dirty |= before != 0;
+            return;
         }
-        self.dirty |= self.all().len() != before;
+        let _ = self.all_mut();
+        if self.dir_counts.is_none() {
+            let mut counts: HashMap<VPath, usize> = HashMap::new();
+            for p in self.all().keys() {
+                let mut cur = p.parent();
+                while let Some(d) = cur.filter(|d| !d.is_root()) {
+                    *counts.entry(d.clone()).or_insert(0) += 1;
+                    cur = d.parent();
+                }
+            }
+            self.dir_counts = Some(counts);
+        }
+        let dec = |counts: &mut HashMap<VPath, usize>, p: &VPath| {
+            let mut cur = p.parent();
+            while let Some(d) = cur.filter(|d| !d.is_root()) {
+                if let Some(c) = counts.get_mut(&d) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        counts.remove(&d);
+                    }
+                }
+                cur = d.parent();
+            }
+        };
+        let records = self.records.get_mut().expect("decoded");
+        let mut counts = self.dir_counts.take().expect("built");
+        let before = records.len();
+        if records.remove(path).is_some() {
+            dec(&mut counts, path);
+        }
+        if counts.contains_key(path) {
+            let prefix = path.child_prefix();
+            let mut removed = Vec::new();
+            records.retain(|p, _| {
+                if p.as_str().starts_with(&prefix) {
+                    removed.push(p.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for p in &removed {
+                dec(&mut counts, p);
+            }
+        }
+        let after = records.len();
+        self.dir_counts = Some(counts);
+        self.dirty |= after != before;
     }
 
     /// Every record, in no particular order.
@@ -438,19 +405,14 @@ impl StatCache {
         self.all().iter()
     }
 
-    /// Vouch for files whose content the caller knows without reading them
-    /// (a sandbox's checkout just wrote them, and nothing else can have
-    /// written them since). Each record must be one the racy-mtime rule
-    /// trusts at once: its `verified_at` a clock reading taken after
-    /// [`Stamp::trusted_from`] and before the file was stat'ed as `stamp`.
-    /// Records kept under another key are dropped first, as at the start
-    /// of a build.
+    /// Vouch for files whose content the caller knows without reading them (a sandbox's checkout just wrote them, and nothing else can have written them since). Each record must be one the racy-mtime rule trusts at once: its `verified_at` a clock reading taken after [`Stamp::trusted_from`] and before the file was stat'ed as `stamp`. Records kept under another key are dropped first, as at the start of a build.
     pub fn vouch(&mut self, key: CacheKey, records: impl IntoIterator<Item = (VPath, Record)>) {
         if self.key.as_ref() != Some(&key) {
             self.drop_all();
             self.key = Some(key);
         }
         let exact = self.key.as_ref().is_some_and(|k| k.exact);
+        self.dir_counts = None;
         let all = self.all_mut();
         for (path, rec) in records {
             if rec.vouches_for(&rec.stamp, exact) {
@@ -465,8 +427,7 @@ impl StatCache {
         self.drop_all();
     }
 
-    /// Start a build: drop everything if the key changed, then hand the
-    /// records to a [`CacheRun`]. Finish with [`StatCache::end_run`].
+    /// Start a build: drop everything if the key changed, then hand the records to a [`CacheRun`]. Finish with [`StatCache::end_run`].
     pub(crate) fn begin_run(&mut self, key: CacheKey, clock: StatClock) -> CacheRun {
         let key_changed = self.key.as_ref() != Some(&key);
         if key_changed {
@@ -474,6 +435,7 @@ impl StatCache {
             self.key = Some(key);
             self.dirty = true;
         }
+        self.dir_counts = None;
         let old = std::mem::take(self.all_mut());
         CacheRun {
             new: HashMap::new(),
@@ -487,12 +449,7 @@ impl StatCache {
         }
     }
 
-    /// [`StatCache::begin_run`] for a build the file watcher narrows to
-    /// `lookups`, under an unchanged `key`: only the directories the build
-    /// lists are replaced at [`StatCache::end_run`], the records of every
-    /// other stay. When the cache is as it was loaded, only the records
-    /// the build can look up are decoded, and the others stay encoded
-    /// unless the build ends with something to save.
+    /// [`StatCache::begin_run`] for a build the file watcher narrows to `lookups`, under an unchanged `key`: only the directories the build lists are replaced at [`StatCache::end_run`], the records of every other stay. When the cache is as it was loaded, only the records the build can look up are decoded, and the others stay encoded unless the build ends with something to save.
     pub(crate) fn begin_watched_run(&mut self, key: CacheKey, clock: StatClock, lookups: &Lookups<'_>) -> CacheRun {
         let narrowed = match &self.loaded {
             Some(l) if self.records.get().is_none() && l.patches.is_empty() && self.key.as_ref() == Some(&key) => match lookups.is_empty() {
@@ -520,23 +477,18 @@ impl StatCache {
     }
 
     pub(crate) fn end_run(&mut self, mut run: CacheRun) {
+        self.dir_counts = None;
         if let Some((visited, deleted)) = run.visited_dirs.take() {
             let untouched = visited.is_empty() && deleted.is_empty() && run.new.is_empty() && !run.changed;
             if let Some(decoded) = run.encoded.take() {
-                // The other records are still encoded (`self.loaded`).
                 if untouched {
                     return;
                 }
-                // How many records the run leaves: those it decoded are all
-                // the cache holds for the directories it listed. A
-                // directory that is gone may hold others: counted below.
                 let names: HashSet<&str> = visited.iter().map(VPath::as_str).collect();
                 let replaced = decoded.iter().filter(|p| !kept_by_watched_run(p.as_str(), &names, &deleted)).count();
                 let same = !run.changed && deleted.is_empty() && run.old_len - replaced + run.new.len() == run.old_len;
                 let patch = Patch { visited, deleted, new: run.new };
                 match (&mut self.loaded, same) {
-                    // Nothing to save: the file stays the cache, with what
-                    // this run found for this process.
                     (Some(l), true) => l.patches.push(patch),
                     _ => {
                         let records = self.all_mut();
@@ -562,8 +514,7 @@ impl StatCache {
     }
 }
 
-/// One build's view of the cache: lookups go to the records from the last
-/// run, and only paths seen in this run survive into the next one.
+/// One build's view of the cache: lookups go to the records from the last run, and only paths seen in this run survive into the next one.
 pub(crate) struct CacheRun {
     /// The last run's records not yet used by this one.
     old: HashMap<VPath, Record>,
@@ -573,14 +524,9 @@ pub(crate) struct CacheRun {
     verified_at: i64,
     exact: bool,
     changed: bool,
-    /// When set (a watched partial build): the directories actually listed
-    /// during this run, and the directory prefixes deleted from the tree.
-    /// Records in `old` outside these directories are kept untouched.
+    /// When set (a watched partial build): the directories actually listed during this run, and the directory prefixes deleted from the tree. Records in `old` outside these directories are kept untouched.
     pub(crate) visited_dirs: Option<(std::collections::HashSet<VPath>, Vec<VPath>)>,
-    /// A watched build on a cache still encoded
-    /// ([`StatCache::begin_watched_run`]): the paths whose records were
-    /// decoded into `old` (all it holds for the directories the build can
-    /// list).
+    /// A watched build on a cache still encoded ([`StatCache::begin_watched_run`]): the paths whose records were decoded into `old` (all it holds for the directories the build can list).
     encoded: Option<Vec<VPath>>,
 }
 
@@ -603,9 +549,7 @@ impl CacheRun {
         }
     }
 
-    /// [`CacheRun::trusted`], moved out of the last run's records: carried
-    /// into the next run with [`CacheRun::keep_taken`] once used, or given
-    /// back with [`CacheRun::give_back`] (no copy of the path or the record).
+    /// [`CacheRun::trusted`], moved out of the last run's records: carried into the next run with [`CacheRun::keep_taken`] once used, or given back with [`CacheRun::give_back`] (no copy of the path or the record).
     pub(crate) fn take_trusted(&mut self, path: &VPath, meta: &Metadata) -> Option<(VPath, Record)> {
         let stamp = Stamp::of(meta)?;
         let (path, rec) = self.old.remove_entry(path)?;
@@ -637,14 +581,12 @@ impl CacheRun {
         self.new.insert(path.clone(), rec);
     }
 
-    /// Drop what this run learnt about `path` (the builder recorded it
-    /// otherwise than the facts say, e.g. sealed after a move).
+    /// Drop what this run learnt about `path` (the builder recorded it otherwise than the facts say, e.g. sealed after a move).
     pub(crate) fn forget(&mut self, path: &VPath) {
         self.changed |= self.new.remove(path).is_some();
     }
 
-    /// Record facts learned by reading a file that stat'ed as `meta` (stat
-    /// taken before the read).
+    /// Record facts learned by reading a file that stat'ed as `meta` (stat taken before the read).
     pub(crate) fn learn(
         &mut self,
         path: &VPath,
@@ -666,23 +608,11 @@ impl CacheRun {
         if let Some(old) = self.old.get(path) {
             rec.absorb(old);
         }
-        // A record verified within the racy window of the file's last
-        // change (a file edited just before the command, as in every `vl
-        // commit` right after an edit) can never vouch for it: both
-        // stamps are fixed. It is kept for this run, but is no reason to
-        // rewrite the whole cache (a 1 MB fsynced write at 10,000 files);
-        // the next run reads the file again either way.
         let useful = rec.vouches_for(&rec.stamp, self.exact);
         self.changed |= useful && self.old.get(path) != Some(&rec);
         self.new.insert(path.clone(), rec);
     }
 }
-
-// ---- encoding --------------------------------------------------------------
-//
-// A small binary format: with ~20k entries JSON costs more to parse than the
-// stat calls the cache saves. Integrity is checked with a trailing BLAKE3
-// hash; any mismatch just yields an empty cache.
 
 fn encode(c: &StatCache) -> Vec<u8> {
     let records = c.all();
@@ -741,10 +671,7 @@ fn encode(c: &StatCache) -> Vec<u8> {
     out
 }
 
-/// The cache in file `raw`: its checksum, header and key are checked now,
-/// its records when they are decoded ([`Loaded::decode`]).
 fn decode(raw: Vec<u8>) -> Option<StatCache> {
-    // The checksum is verified before any record is read (`Loaded::intact`).
     let (body, _) = raw.split_at(raw.len().checked_sub(32)?);
     let mut r = Reader(body);
     if r.take(MAGIC.len())? != MAGIC || r.u32()? != VERSION {
@@ -771,13 +698,11 @@ fn decode(raw: Vec<u8>) -> Option<StatCache> {
             count,
             patches: Vec::new(),
         }),
+        dir_counts: None,
         dirty: false,
     })
 }
 
-/// The `n` records encoded in `raw`: all of them, or those `only` covers
-/// (the others are checked for their shape, and skipped). `None` if they
-/// are not `n` well-formed records and nothing else.
 fn decode_records(raw: &[u8], n: u64, only: Option<&Lookups<'_>>) -> Option<HashMap<VPath, Record>> {
     let mut r = Reader(raw);
     let mut records = HashMap::with_capacity(if only.is_some() { 0 } else { n.min(1 << 20) as usize });
@@ -952,12 +877,10 @@ mod tests {
         assert!(!r.vouches_for(&r.stamp, false), "whole-second stamps get a 2 s window");
         let r = rec(coarse, coarse + COARSE_WINDOW_NS);
         assert!(r.vouches_for(&r.stamp, false));
-        // Exact (generation) clocks have no window.
         let r = rec(10, 10);
         assert!(r.vouches_for(&r.stamp, true));
         let r = rec(11, 10);
         assert!(!r.vouches_for(&r.stamp, true));
-        // Any stamp difference is a miss.
         let r = rec(fine, fine + COARSE_WINDOW_NS);
         let mut other = r.stamp.clone();
         other.inode = Some(8);
@@ -997,13 +920,9 @@ mod tests {
         let raw = encode(&c);
         let back = decode(raw.clone()).unwrap();
         assert_eq!(back.key, c.key);
-        // Decoded when first needed, not when the file is read.
         assert!(back.records.get().is_none());
         assert_eq!(back.all(), c.all());
         assert_eq!(back.len(), 4);
-        // A flipped bit anywhere is no records: a cache refused at load
-        // (its header), or one whose checksum fails when its records are
-        // first needed.
         for at in [MAGIC.len() + 10, raw.len() / 2, raw.len() - 40, raw.len() - 1] {
             let mut bad = raw.clone();
             bad[at] ^= 1;
@@ -1013,14 +932,10 @@ mod tests {
         assert!(decode(Vec::new()).is_none());
     }
 
-    /// A file whose checksum holds but whose records are not records (only
-    /// a writer of `.veil/local` makes one): an empty cache under its key,
-    /// for a full build and for a watched one.
     #[test]
     fn records_that_do_not_decode_are_no_records() {
         let c = sample();
         let raw = encode(&c);
-        // The count says one record more than there are.
         let at = MAGIC.len() + 4 + 1 + 1 + 32 + 32 + 1;
         let mut body = raw[..raw.len() - 32].to_vec();
         let n = u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
@@ -1039,23 +954,15 @@ mod tests {
         assert!(back.is_empty());
     }
 
-    /// The checksum covers the whole file and is verified before any
-    /// record is decoded, never skipped: a watched build that looks up
-    /// nothing never hashes the file, one that looks up a directory of a
-    /// file whose records were corrupted (the checksum fails) finds no
-    /// records, and so do a full build and a save (BUG-1944).
     #[test]
     fn the_checksum_is_verified_before_the_first_record_is_read() {
         let c = sample();
         let raw = encode(&c);
-        // Nothing looked up: nothing hashed, nothing decoded, nothing to save.
         let mut back = decode(raw.clone()).unwrap();
         let run = back.begin_watched_run(c.key.clone().unwrap(), CLOCK, &Lookups { dirs: HashSet::new(), subtrees: vec![] });
         back.end_run(run);
         assert!(back.loaded.as_ref().unwrap().intact.get().is_none(), "the file was hashed for a build that read no record");
         assert!(!back.dirty);
-        // A record's byte flipped, the header intact: the key loads, the
-        // records do not.
         let mut bad = raw.clone();
         bad[raw.len() - 40] ^= 1;
         let lookups = Lookups { dirs: HashSet::from(["a"]), subtrees: vec![] };
@@ -1071,7 +978,6 @@ mod tests {
         assert!(run.old.is_empty(), "a full run read records of a file whose checksum fails");
         back.end_run(run);
         assert!(decode(encode(&back)).unwrap().is_empty());
-        // Intact: the same lookups find the records.
         let mut back = decode(raw).unwrap();
         let run = back.begin_watched_run(c.key.clone().unwrap(), CLOCK, &lookups);
         assert_eq!(run.old.len(), 2);
@@ -1081,7 +987,6 @@ mod tests {
 
     const CLOCK: StatClock = StatClock { now: 9, exact: false };
 
-    /// Records in the root, in `a`, below it, beside it (`ab`), and in `b`.
     fn sample() -> StatCache {
         let mut c = StatCache {
             key: Some(CacheKey {
@@ -1121,18 +1026,10 @@ mod tests {
         assert!(!Lookups { dirs: HashSet::new(), subtrees: vec![] }.covers("top"));
     }
 
-    /// A watched build on a cache as loaded (its records encoded, only
-    /// those it can look up decoded) ends exactly as on a cache whose
-    /// records were all decoded first: the same records, and the same
-    /// answer to "is there something to save".
     #[test]
     fn a_watched_run_on_a_loaded_cache_ends_as_one_on_decoded_records() {
         type Script = fn(&mut CacheRun);
-        // Each build does what the builder does in a directory it lists:
-        // notes it, takes the records it trusts and carries them over,
-        // learns the others.
         let scripts: Vec<(&str, Lookups<'static>, Script, bool, bool)> = vec![
-            // name, what the plan inspects, the build, something to save?, still encoded after?
             ("nothing changed anywhere", Lookups { dirs: HashSet::new(), subtrees: vec![] }, |_| {}, false, true),
             (
                 "a directory listed, every record carried over",
@@ -1154,7 +1051,6 @@ mod tests {
                     run.note_visited_dir(&vp("a"));
                     let (path, kept) = run.old.remove_entry(&vp("a/x")).unwrap();
                     run.keep_taken(path, kept);
-                    // `a/y` read again: its old record stays behind in `old`.
                     run.new.insert(vp("a/y"), rec(77, 9));
                 },
                 false,
@@ -1229,7 +1125,6 @@ mod tests {
         for (name, lookups, script, saves, encoded_after) in scripts {
             let raw = encode(&sample());
             let key = sample().key.unwrap();
-            // As loaded.
             let mut loaded = decode(raw.clone()).unwrap();
             let mut run = loaded.begin_watched_run(key.clone(), CLOCK, &lookups);
             assert!(run.encoded.is_some(), "{name}: the run decodes only what it looks up");
@@ -1237,7 +1132,6 @@ mod tests {
             script(&mut run);
             loaded.end_run(run);
             assert_eq!(loaded.records.get().is_none(), encoded_after, "{name}: records still encoded after the run");
-            // With every record decoded first.
             let mut decoded = decode(raw).unwrap();
             assert_eq!(decoded.len(), 8);
             let mut run = decoded.begin_watched_run(key, CLOCK, &lookups);
@@ -1247,10 +1141,7 @@ mod tests {
             assert_eq!(loaded.dirty, saves, "{name}: something to save");
             assert_eq!(decoded.dirty, saves, "{name}: something to save (decoded first)");
             assert_eq!(loaded.all(), decoded.all(), "{name}");
-            // And what is saved, or kept for the next build of this
-            // process, reads back the same.
             assert_eq!(decode(encode(&loaded)).unwrap().all(), decoded.all(), "{name}");
-            // A second watched build of the process sees what the first left.
             let mut again = loaded.clone();
             let run = again.begin_watched_run(sample().key.unwrap(), CLOCK, &Lookups { dirs: HashSet::from(["a"]), subtrees: vec![] });
             let seen: HashSet<&VPath> = run.old.keys().collect();

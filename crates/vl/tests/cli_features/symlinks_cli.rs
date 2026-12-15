@@ -1,8 +1,3 @@
-//! Symlinks in the CLI (repository format 5): how `vl ls`, `status`, `diff`,
-//! `show` and `cat` display them, that targets are escaped for terminals
-//! and raw in JSON, that a cloaked link's target is never shown to someone
-//! without the key, and that a `ws exec` sandbox never hands its command a
-//! link that leads out of it (symlinks design, threats 7 and 15).
 
 use crate::adversarial_support;
 
@@ -48,8 +43,6 @@ fn links_are_listed_diffed_and_catted_as_links() {
     assert_eq!((f["old"]["mode"].as_str(), f["new"]["mode"].as_str(), f["new"]["target"].as_str()), (Some("100644"), Some("120000"), Some("config.d/default.yml")));
 }
 
-/// Threat 15: a target is raw data. The text output escapes it; the JSON
-/// output keeps it exactly (escaped as JSON).
 #[test]
 fn link_targets_are_escaped_for_terminals() {
     let env = Env::new();
@@ -68,9 +61,6 @@ fn link_targets_are_escaped_for_terminals() {
     assert_eq!(e["target"].as_str(), Some(EVIL));
 }
 
-/// A link the policy cloaks: its target is sealed content. A clone without
-/// the key lists the link as redacted, never its target, and a public
-/// mirror never receives it.
 #[test]
 fn a_cloaked_links_target_is_never_shown_without_the_key() {
     let env = Env::new();
@@ -112,9 +102,6 @@ fn a_cloaked_links_target_is_never_shown_without_the_key() {
     }
 }
 
-/// Threat 7: a tree link that climbs out of the sandbox (to the project's
-/// isolated `.env`), or points into the project by absolute path, is never
-/// materialised in a `ws exec` sandbox; the run says so.
 #[test]
 fn ws_exec_never_hands_its_command_a_link_out_of_the_sandbox() {
     let env = Env::new();
@@ -134,7 +121,6 @@ fn ws_exec_never_hands_its_command_a_link_out_of_the_sandbox() {
     }
     let out = env.ok("alice", &proj, &["ws", "exec", "agent", "--", "cat", "fine"]);
     assert!(out.contains("a\n"), "{out}");
-    // The ephemeral and sparse sandboxes too.
     for extra in [&["--ephemeral"][..], &["--only", "x"]] {
         let mut args = vec!["ws", "exec", "agent"];
         args.extend_from_slice(extra);
@@ -143,9 +129,7 @@ fn ws_exec_never_hands_its_command_a_link_out_of_the_sandbox() {
         assert!(!out.status.success(), "{extra:?}: {}", text(&out));
         assert!(!text(&out).contains("super-secret-isolated-value"), "{extra:?}: {}", text(&out));
     }
-    // The recorded links are untouched by the run.
     assert_eq!(env.stdout("alice", &proj, &["cat", "-r", "agent@", "x"]), "../../../../../.env");
-    // A link the command makes is recorded as a link (never followed).
     env.ok("alice", &proj, &["ws", "exec", "agent", "--", "ln", "-s", "a.txt", "made"]);
     assert_eq!(env.stdout("alice", &proj, &["cat", "-r", "agent@", "made"]), "a.txt");
     let ls = env.stdout("alice", &proj, &["ls", "-r", "agent@"]);

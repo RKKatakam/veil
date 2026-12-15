@@ -1,21 +1,9 @@
-//! Confidentiality: nobody receives a file, or a name, from a folder they
-//! have no access to, by any route (`docs/VISIBILITY.md`; brief S1 §5).
-//!
-//! The project has one folder per rule kind, each with a unique marker in
-//! its content and in a name: the private root (no rule), a group's folder,
-//! a person's folder, a restricted folder nested inside a public one, and a
-//! sealed `.env`. Each viewer clones, logs and lists, and then crawls the
-//! API with their session, including with the real ids an admin sees; every
-//! byte they obtain is searched for every marker they may not see (whole
-//! markers only). Safety is checked before liveness.
 
 use serde_json::json;
 use veil_core::{hub::wire::read_frames, ObjectId};
 
 use crate::support::*;
 
-/// Everything `who` (with `token`, or anyone on Earth) gets from the API
-/// for `project`, given the real paths and snapshot ids an admin sees.
 fn crawl(api: &Api, token: Option<&str>, project: &str, real: &[(String, ObjectId)], snaps: &[ObjectId]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut keep = |what: String, r: Reply| {
@@ -28,7 +16,6 @@ fn crawl(api: &Api, token: Option<&str>, project: &str, real: &[(String, ObjectI
         .as_object()
         .map(|m| m.values().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    // History from the tips the viewer was given, and from every real id.
     let h = api.post_json(token, &format!("/v1/projects/{project}/history"), &json!({"tips": tip_ids, "stop": []}));
     let mut viewer_snaps: Vec<ObjectId> = Vec::new();
     if h.status == 200 {
@@ -44,8 +31,6 @@ fn crawl(api: &Api, token: Option<&str>, project: &str, real: &[(String, ObjectI
         let r = api.post_json(token, &format!("/v1/projects/{project}/history"), &json!({"tips": [s.hex()], "stop": []}));
         keep(format!("history of real {}", s.short()), r);
     }
-    // Fetch: every real object at its real path, under every snapshot
-    // the viewer knows and every real one, and at the root path.
     let mut under: Vec<ObjectId> = snaps.to_vec();
     under.extend(viewer_snaps.iter().copied());
     for snap in &under {
@@ -69,8 +54,6 @@ fn crawl(api: &Api, token: Option<&str>, project: &str, real: &[(String, ObjectI
     out
 }
 
-/// What `who` gets by cloning (all of it, and each restricted folder with
-/// `--only`), logging and listing.
 fn through_vl(hub: &TestHub, who: &Person, project: &str, only: &[&str]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let dir = who.dir("clone");
@@ -85,8 +68,6 @@ fn through_vl(hub: &TestHub, who: &Person, project: &str, only: &[&str]) -> Vec<
         let d = who.dir(&format!("only{i}"));
         let r = who.run(who.home.path(), &["clone", &hub.url(project), d.to_str().unwrap(), "--only", o]);
         assert_eq!(r.status.success(), d.exists());
-        // The clone's own message repeats the name the caller typed: only
-        // what the server sent counts.
         let said = String::from_utf8_lossy(&[r.stdout, r.stderr].concat()).replace(o, "<asked>");
         out.push((format!("clone --only {o}"), said.into_bytes()));
         if d.exists() {
@@ -106,7 +87,6 @@ fn no_viewer_receives_bytes_or_names_of_a_folder_they_cannot_see() {
     let only = [BILL_DIR, PERSON_DIR, &format!("src/{NESTED_DIR}") as &str, ""];
     let only: Vec<&str> = only.into_iter().filter(|o| !o.is_empty()).collect();
 
-    // (viewer, the markers they may see)
     let anyone = hub.anyone();
     let cases: Vec<(&Person, Option<String>, Vec<&str>)> = vec![
         (&anyone, None, vec![]),
@@ -117,22 +97,17 @@ fn no_viewer_receives_bytes_or_names_of_a_folder_they_cannot_see() {
     ];
     for (who, token, allowed) in &cases {
         let forbidden: Vec<&str> = restricted_markers().into_iter().filter(|m| !allowed.contains(m)).collect();
-        // Safety first: every route.
         let mut got = through_vl(&hub, who, &p.name, &only);
         got.extend(crawl(&api, token.as_deref(), &p.name, &real, &snaps));
         assert_no_marker(&got, &forbidden, &who.name);
-        // Then liveness: what they may see, they have.
         let clone = everything_in(&who.dir("clone"));
         assert!(has_marker(&clone, PUBLIC_MARK), "{} lacks the public folder", who.name);
         for m in allowed.iter().filter(|m| **m != ENV_MARK && **m != DESC_MARK) {
             assert!(has_marker(&clone, m), "{} lacks {m}", who.name);
         }
     }
-    // The finance member holds the secret key (granted by the admin's
-    // `vl group add`): the .env opens on their device only.
     let env = std::fs::read_to_string(p.fin.dir("clone").join(BILL_DIR).join(".env")).unwrap();
     assert!(env.contains(ENV_MARK), "{env}");
-    // The server never holds the secret in plain text.
     let hubref = hub.hub();
     let project_id: i64 = hub
         .rt
@@ -173,15 +148,12 @@ fn anyone_on_earth_sees_public_folders_only_and_private_projects_not_at_all() {
         }
     }
     assert_eq!(files, ["src/lib.rs"]);
-    // Anyone cannot upload, push, create groups or read rings.
     let api = hub.api();
     assert_eq!(api.upload_anon(&p.name).status, 401);
     let r = api.post_json(None, &format!("/v1/projects/{}/push", p.name), &json!({"updates": []}));
     assert_eq!(r.status, 401);
     assert_eq!(api.get(None, &format!("/v1/projects/{}/rings", p.name)).status, 401);
     assert_eq!(api.post_json(None, &format!("/v1/projects/{}/groups/x", p.name), &json!({})).status, 401);
-    // A project with nothing public does not exist for anyone on Earth,
-    // nor for a signed-in stranger.
     let admin = hub.person("solo");
     let d = admin.dir("solo");
     std::fs::create_dir_all(&d).unwrap();
@@ -221,10 +193,6 @@ fn removing_someone_from_a_group_stops_serving_at_once() {
     assert_no_marker(&[("after removal".into(), r.body)], &[BILL_MARK], &p.fin.name);
 }
 
-/// Revision 1: one fetch names objects of several snapshots
-/// (`Want::snapshot`). Each want is checked in its own snapshot, as its
-/// viewer sees it: what another snapshot holds is not served through it,
-/// and nothing restricted is served through any.
 #[test]
 fn fetch_across_snapshots_checks_each_want_in_its_own_snapshot() {
     let hub = TestHub::start();
@@ -241,14 +209,10 @@ fn fetch_across_snapshots_checks_each_want_in_its_own_snapshot() {
     let after = veil_core::ObjectId::from_hex(r.json()["results"][0]["tip"].as_str().unwrap()).unwrap();
     let id = veil_core::ObjectId::hash(&veil_core::object::Object::Blob(b"across snapshots".to_vec()).encode());
     let fetch = |wants: serde_json::Value| api.post_json(Some(&token), &format!("/v1/projects/{}/fetch", p.name), &json!({"snapshot": before.hex(), "objects": wants}));
-    // In the snapshot it names: served.
     let got = fetch(json!([{"path": "src/across.txt", "id": id.hex(), "snapshot": after.hex()}]));
     assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
     assert_eq!(got.frames()[0].0, id);
-    // In the request's snapshot, where it is not: refused.
     assert_eq!(fetch(json!([{"path": "src/across.txt", "id": id.hex()}])).status, 404);
-    // Restricted objects, named in any snapshot the viewer was shown, or
-    // in a real one: never.
     let real = real_paths(&p.dir);
     let admin_tip = api.tips(Some(&p.admin.token()), &p.name).unwrap().branches["main"];
     for (path, oid) in real.iter().filter(|(q, _)| q.starts_with(BILL_DIR) || q.starts_with(ROOT_FILE)) {
