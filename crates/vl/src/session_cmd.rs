@@ -7,10 +7,7 @@ use veil_core::{hub::agent::AgentSessionRequest, object::Attribution};
 
 use crate::{agent::AgentArgs, ctx::Ctx, hub_cmd::client_for};
 
-pub fn agent(ctx: &mut Ctx, only: &[String], a: &AgentArgs) -> Result<ExitCode> {
-    let Some(agent) = a.agent.clone() else {
-        bail!("name the agent: `vl session agent --agent NAME [--task T] [--prompt-ref R] [--run ID] [--only PATH…]`");
-    };
+fn attribution(agent: String, a: &AgentArgs) -> Result<Attribution> {
     let attribution = Attribution {
         agent,
         task: a.task.clone(),
@@ -20,6 +17,14 @@ pub fn agent(ctx: &mut Ctx, only: &[String], a: &AgentArgs) -> Result<ExitCode> 
     if let Err(why) = attribution.validate() {
         bail!("--agent: {why}");
     }
+    Ok(attribution)
+}
+
+pub fn agent(ctx: &mut Ctx, only: &[String], a: &AgentArgs) -> Result<ExitCode> {
+    let Some(agent) = a.agent.clone() else {
+        bail!("name the agent: `vl session agent --agent NAME [--task T] [--prompt-ref R] [--run ID] [--only PATH…]`");
+    };
+    let attribution = attribution(agent, a)?;
     let only: Vec<String> = only.iter().map(|p| p.trim_start_matches("./").to_string()).collect();
     let (client, _) = client_for(ctx, "origin")?;
     let session = client.agent_session(&AgentSessionRequest {
@@ -34,21 +39,7 @@ pub fn agent(ctx: &mut Ctx, only: &[String], a: &AgentArgs) -> Result<ExitCode> 
 }
 
 pub fn ci(ctx: &mut Ctx, check: Option<&str>, only: &[String], a: &AgentArgs) -> Result<ExitCode> {
-    let attribution = match a.agent.clone().or_else(|| check.map(str::to_string)) {
-        Some(agent) => {
-            let attr = Attribution {
-                agent,
-                task: a.task.clone(),
-                prompt: a.prompt_ref.clone(),
-                run: a.run.clone(),
-            };
-            if let Err(why) = attr.validate() {
-                bail!("--agent: {why}");
-            }
-            Some(attr)
-        }
-        None => None,
-    };
+    let attribution = a.agent.clone().or_else(|| check.map(str::to_string)).map(|agent| attribution(agent, a)).transpose()?;
     let only: Vec<String> = only.iter().map(|p| p.trim_start_matches("./").to_string()).collect();
     let (client, _) = client_for(ctx, "origin")?;
     let session = client.ci_session(&veil_core::hub::ci::CiSessionRequest {

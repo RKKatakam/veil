@@ -148,10 +148,6 @@ pub struct Redaction {
     pub message: String,
 }
 
-fn description(_repo: &Repo, s: &Snapshot) -> Option<String> {
-    Some(s.description.as_str().to_string())
-}
-
 /// A snapshot in one line, as `vl status`, `tag list` and `workspace list` show it (`render::one_line`).
 #[derive(Serialize, Debug, Clone)]
 pub struct SnapshotRef {
@@ -167,21 +163,21 @@ pub struct SnapshotRef {
     pub description: Option<String>,
 }
 
-pub fn snapshot_ref(repo: &Repo, id: &ObjectId) -> SnapshotRef {
-    match repo.snapshot(id) {
-        Ok(s) => {
-            let description = description(repo, &s);
-            SnapshotRef {
-                snapshot_id: id.hex(),
-                snapshot_short: id.short(),
-                change_id: Some(s.change_id.display()),
-                change_short: Some(s.change_id.short()),
-                available: true,
-                empty: repo.is_empty_change(id).unwrap_or(false) && !s.parents.is_empty(),
-                description,
-            }
+impl SnapshotRef {
+    fn held(repo: &Repo, id: &ObjectId, s: &Snapshot, empty: bool) -> Self {
+        Self {
+            snapshot_id: id.hex(),
+            snapshot_short: id.short(),
+            change_id: Some(s.change_id.display()),
+            change_short: Some(s.change_id.short()),
+            available: true,
+            empty: !s.parents.is_empty() && empty,
+            description: Some(repo.description(s)),
         }
-        Err(_) => SnapshotRef {
+    }
+
+    fn missing(id: &ObjectId) -> Self {
+        Self {
             snapshot_id: id.hex(),
             snapshot_short: id.short(),
             change_id: None,
@@ -189,7 +185,14 @@ pub fn snapshot_ref(repo: &Repo, id: &ObjectId) -> SnapshotRef {
             available: false,
             empty: false,
             description: None,
-        },
+        }
+    }
+}
+
+pub fn snapshot_ref(repo: &Repo, id: &ObjectId) -> SnapshotRef {
+    match repo.snapshot(id) {
+        Ok(s) => SnapshotRef::held(repo, id, &s, repo.is_empty_change(id).unwrap_or(false)),
+        Err(_) => SnapshotRef::missing(id),
     }
 }
 
@@ -203,12 +206,8 @@ fn held_merge_empty(repo: &Repo, id: &ObjectId, s: &veil_core::object::Snapshot)
     let mut queue: std::collections::VecDeque<ObjectId> = std::collections::VecDeque::new();
     let mut common: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
     for (i, &p) in s.parents.iter().enumerate() {
-        let bit = 1u64 << i;
-        let entry = masks.entry(p).or_insert(0);
-        if (*entry & bit) == 0 {
-            *entry |= bit;
-            queue.push_back(p);
-        }
+        *masks.entry(p).or_insert(0) |= 1u64 << i;
+        queue.push_back(p);
     }
     let mut walked = 0usize;
     while let Some(cur) = queue.pop_front() {
@@ -242,56 +241,40 @@ fn held_merge_empty(repo: &Repo, id: &ObjectId, s: &veil_core::object::Snapshot)
     repo.store().without_fetching(|| repo.is_empty_change(id)).ok()
 }
 
-fn snapshot_ref_thin(
-    repo: &Repo,
-    promisor: &dyn veil_core::promisor::Promisor,
-    id: &ObjectId,
-) -> SnapshotRef {
-    snapshot_ref_and_conflicts_thin(repo, promisor, id).0
+/// Compute from local objects only, falling back to the server's metadata when history is missing.
+fn held_empty(repo: &Repo, id: &ObjectId, s: &Snapshot) -> Option<bool> {
+    match s.parents.as_slice() {
+        [] => Some(false),
+        [p] => Some(repo.held().snapshot(p).ok().flatten()?.tree == s.tree),
+        _ => held_merge_empty(repo, id, s),
+    }
+}
+
+/// Most server results need no client reads. Only a merge the server could
+/// not resolve from projected tree ids needs the full merge calculation.
+fn server_empty(repo: &Repo, id: &ObjectId, v: &serde_json::Value, allow_merge_fetch: bool) -> bool {
+    if v["empty_unknown"] == true && allow_merge_fetch && repo.store().may_fetch() {
+        let config = repo.config();
+        let sparse = config.partial.as_ref().and_then(|p| config.remotes.get(&p.remote)).is_some_and(|r| r.only.is_some());
+        if !sparse && v["parents"].as_array().is_some_and(|p| p.len() > 1) {
+            return repo.is_empty_change(id).unwrap_or(false);
+        }
+    }
+    v["empty"].as_bool().unwrap_or(false)
 }
 
 fn snapshot_ref_and_conflicts_thin(
     repo: &Repo,
     promisor: &dyn veil_core::promisor::Promisor,
     id: &ObjectId,
+    allow_merge_fetch: bool,
 ) -> (SnapshotRef, Option<bool>) {
+    let show = || promisor.query("show", &[("rev", id.hex()), ("stat", "true".into())]).ok()?.ok();
     if let Ok(Some(s)) = repo.held().snapshot(id) {
-        let description = description(repo, &s);
-        let empty = if s.parents.is_empty() {
-            false
-        } else if s.parents.len() == 1 {
-            if let Ok(Some(ps)) = repo.held().snapshot(&s.parents[0]) {
-                s.tree == ps.tree
-            } else if let Ok(Ok(v)) = promisor.query("show", &[("rev", id.hex()), ("stat", "true".into())]) {
-                v["empty"].as_bool().unwrap_or(false)
-            } else {
-                false
-            }
-        } else {
-            held_merge_empty(repo, id, &s).unwrap_or_else(|| {
-                promisor
-                    .query("show", &[("rev", id.hex()), ("stat", "true".into())])
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .and_then(|v| v["empty"].as_bool())
-                    .unwrap_or(false)
-            })
-        };
-        let has_conflicts = !s.conflicts.is_empty();
-        return (
-            SnapshotRef {
-                snapshot_id: id.hex(),
-                snapshot_short: id.short(),
-                change_id: Some(s.change_id.display()),
-                change_short: Some(s.change_id.short()),
-                available: true,
-                empty,
-                description,
-            },
-            Some(has_conflicts),
-        );
+        let empty = held_empty(repo, id, &s).unwrap_or_else(|| show().is_some_and(|v| server_empty(repo, id, &v, allow_merge_fetch)));
+        return (SnapshotRef::held(repo, id, &s, empty), Some(!s.conflicts.is_empty()));
     }
-    if let Ok(Ok(v)) = promisor.query("show", &[("rev", id.hex()), ("stat", "true".into())]) {
+    if let Some(v) = show() {
         let has_conflicts = v["conflicts"].as_array().is_some_and(|a| !a.is_empty());
         return (
             SnapshotRef {
@@ -300,30 +283,19 @@ fn snapshot_ref_and_conflicts_thin(
                 change_id: v["change_id"].as_str().map(str::to_string),
                 change_short: v["change_short"].as_str().map(str::to_string),
                 available: true,
-                empty: !v["root"].as_bool().unwrap_or(false) && v["empty"].as_bool().unwrap_or(false),
+                empty: !v["root"].as_bool().unwrap_or(false) && server_empty(repo, id, &v, allow_merge_fetch),
                 description: v["description"].as_str().map(str::to_string),
             },
             Some(has_conflicts),
         );
     }
-    (
-        SnapshotRef {
-            snapshot_id: id.hex(),
-            snapshot_short: id.short(),
-            change_id: None,
-            change_short: None,
-            available: false,
-            empty: false,
-            description: None,
-        },
-        None,
-    )
+    (SnapshotRef::missing(id), None)
 }
 
 /// A snapshot signature.
 #[derive(Serialize, Debug, Clone)]
 pub struct Sig {
-    /// `good`, `server` (valid, by the signing key of this clone's server, pinned when this device signed in: a snapshot the server made, such as a landed change), `unknown` (valid, by a key no key ring knows), `bad` or `unsigned`.
+    /// `good`, `server` (valid, by the signing key of this clone's server, pinned when this device signed in: a snapshot the server made, such as a landed change), `unknown` (valid, by a key no key ring knows), `bad`, `unverified` (only server metadata is available) or `unsigned`.
     pub status: &'static str,
     /// The member who signed (`good` only).
     pub signer: Option<String>,
@@ -435,7 +407,7 @@ fn look(repo: &Repo, e: &TreeEntry) -> Option<Looked> {
             role: if i % 2 == 0 { "side" } else { "base" },
             number: i / 2 + 1,
             visibility: t.as_ref().map(|t| Vis::from(&t.visibility)),
-            readable: t.as_ref().is_none_or(|t| id_readable(repo, &t.id)),
+            readable: t.as_ref().is_none_or(|t| repo.store().entry_readable(&t.entry(""))),
         })
         .collect();
     let info = ConflictInfo { sides: c.adds.len(), bases: c.removes.len(), versions, redacted: m.redacted, unreadable_side: m.unreadable_side };
@@ -479,11 +451,6 @@ pub struct Change {
     pub old_kind: Option<&'static str>,
 }
 
-/// What entry `e` is, as JSON spells it: `file`, `symlink`, `conflict` (or `dir`).
-pub fn entry_kind(e: &TreeEntry) -> &'static str {
-    e.kind.name()
-}
-
 /// The target of symlink entry `e` as this reader reads it; `None` for anything else, and for a link this reader cannot read (its target is content, sealed as a file's would be: never shown to a non-member).
 pub fn link_target(repo: &Repo, e: &TreeEntry) -> Option<String> {
     if e.kind != EntryKind::Symlink {
@@ -514,12 +481,12 @@ pub fn change(repo: &Repo, c: &TreeChange) -> Change {
         from: None,
         score: None,
         visibility: Vis::from(&visibility),
-        redacted: c.new.as_ref().is_some_and(|e| !repo.store().entry_readable(e)),
+        redacted: c.new.is_some() && looked.as_ref().map_or_else(|| !repo.store().entry_readable(e), |l| l.view.unreadable_side),
         tier,
         conflict: if c.new.is_some() { looked.map(|l| l.info) } else { None },
-        kind: entry_kind(e),
+        kind: e.kind.name(),
         old_kind: match (&c.old, &c.new) {
-            (Some(o), Some(n)) if o.kind != n.kind && o.kind.holds_blob() && n.kind.holds_blob() => Some(entry_kind(o)),
+            (Some(o), Some(n)) if o.kind != n.kind && o.kind.holds_blob() && n.kind.holds_blob() => Some(o.kind.name()),
             _ => None,
         },
     }
@@ -581,18 +548,8 @@ fn entry_tier_with(repo: &Repo, e: &TreeEntry, looked: Option<&Looked>) -> &'sta
     }
     match &verified_visibility(repo, e) {
         Visibility::Public => "public",
-        _ if !id_readable(repo, &e.id) => "redacted",
+        _ if !repo.store().entry_readable(e) => "redacted",
         Visibility::Cloaked { .. } => "cloaked",
-    }
-}
-
-fn id_readable(repo: &Repo, id: &ObjectId) -> bool {
-    match repo.store().get_raw(id) {
-        Ok(raw) => match veil_core::object::Object::sealed_scope(&raw) {
-            Some(scope) => repo.keys().has(&scope),
-            None => true,
-        },
-        Err(_) => false,
     }
 }
 
@@ -993,22 +950,23 @@ fn thin_log_route(q: &LogQuery) -> Option<Option<(VPath, bool)>> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn remote_log_entry(
-    repo: &Repo,
-    v: &serde_json::Value,
-    signers: &std::collections::BTreeMap<String, (String, String)>,
-    tags: &mut HashMap<ObjectId, Vec<TagLabel>>,
-    remote_tags: &mut HashMap<ObjectId, Vec<String>>,
-    workspaces: &mut HashMap<ObjectId, Vec<String>>,
-    current: Option<ObjectId>,
-    root: ObjectId,
-) -> Result<LogEntry> {
+/// A history page can also include attempts or a newer projection of a tip.
+fn history_snapshot(id: ObjectId, raw: &[u8]) -> Option<Snapshot> {
+    if ObjectId::hash(raw) != id {
+        return None;
+    }
+    match veil_core::object::Object::decode(raw).ok()? {
+        veil_core::object::Object::Snapshot(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn remote_log_entry(log: &mut LogEntries<'_>, v: &serde_json::Value) -> Result<LogEntry> {
+    let repo = log.repo;
     let snap_hex = v["snapshot_id"].as_str().unwrap_or_default();
     let id = ObjectId::from_hex(snap_hex)?;
     let held = repo.held().snapshot(&id).ok().flatten();
     if let Some(snap) = held {
-        let is_root = id == root;
         let server_parent_shorts: HashMap<ObjectId, String> = v["parents"]
             .as_array()
             .into_iter()
@@ -1039,54 +997,19 @@ fn remote_log_entry(
                 }
             })
             .collect();
-        let empty = if is_root || snap.parents.is_empty() {
-            false
-        } else if snap.parents.len() == 1 {
-            repo.held()
-                .snapshot(&snap.parents[0])
-                .ok()
-                .flatten()
-                .map_or_else(|| v["empty"].as_bool().unwrap_or(false), |ps| ps.tree == snap.tree)
-        } else {
-            held_merge_empty(repo, &id, &snap).unwrap_or_else(|| v["empty"].as_bool().unwrap_or(false))
-        };
-        return Ok(LogEntry {
-            snapshot_id: id.hex(),
-            snapshot_short: id.short(),
-            change_id: snap.change_id.display(),
-            change_short: snap.change_id.short(),
-            root: is_root,
-            current: Some(id) == current,
-            author: (!is_root).then(|| snap.author.clone()),
-            agent: snap.agent.clone(),
-            timestamp: if is_root { None } else { rfc3339(snap.timestamp) },
-            signature: (!is_root).then(|| sig(repo, &repo.keys().snapshot_status_with(&snap, signers), &snap)),
-            workspaces: workspaces.remove(&id).unwrap_or_default(),
-            tags: tags.remove(&id).unwrap_or_default(),
-            remote_tags: remote_tags.remove(&id).unwrap_or_default(),
-            empty,
-            conflicts: snap.conflicts.clone(),
-            embargo: snap.embargo.as_ref().map(|e| LogEmbargo { id: e.clone(), released: repo.keys().embargo_released(e) }),
-            description: description(repo, &snap),
-            parents,
-            files: None,
-            not_searched: None,
-            id,
-            timestamp_ms: snap.timestamp,
-        });
+        let empty = held_empty(repo, &id, &snap).unwrap_or_else(|| server_empty(repo, &id, v, log.within.is_none()));
+        return Ok(log.held_entry(id, &snap, parents, empty));
     }
-    let is_root = id == root || v["root"].as_bool().unwrap_or(false);
+    let is_root = id == log.root || v["root"].as_bool().unwrap_or(false);
     let ts = v["timestamp"].as_i64().unwrap_or(0);
     let sig_val = if is_root {
         None
     } else {
         Some(match v.get("signature").filter(|s| !s.is_null()) {
             Some(s) => {
-                let signer_hex = s["signer"].as_str().unwrap_or_default();
                 let key_hex = s["key"].as_str().unwrap_or_default().to_string();
                 let key_short = key_hex.chars().take(16).collect();
-                let signer = signers.get(&key_hex).filter(|(member, _)| member == signer_hex).map(|(_, name)| name.clone());
-                Sig { status: "unverified", signer, key: Some(key_hex), key_short: Some(key_short) }
+                Sig { status: "unverified", signer: None, key: Some(key_hex), key_short: Some(key_short) }
             }
             None => Sig { status: "unsigned", signer: None, key: None, key_short: None },
         })
@@ -1121,15 +1044,15 @@ fn remote_log_entry(
         change_id: v["change_id"].as_str().unwrap_or_default().to_string(),
         change_short: v["change_short"].as_str().unwrap_or_default().to_string(),
         root: is_root,
-        current: Some(id) == current,
+        current: Some(id) == log.current,
         author: (!is_root).then(|| v["author"].as_str().unwrap_or_default().to_string()),
         agent,
         timestamp: if is_root { None } else { rfc3339(ts) },
         signature: sig_val,
-        workspaces: workspaces.remove(&id).unwrap_or_default(),
-        tags: tags.remove(&id).unwrap_or_default(),
-        remote_tags: remote_tags.remove(&id).unwrap_or_default(),
-        empty: !is_root && v["empty"].as_bool().unwrap_or(false),
+        workspaces: log.workspaces.remove(&id).unwrap_or_default(),
+        tags: log.tags.remove(&id).unwrap_or_default(),
+        remote_tags: log.remote_tags.remove(&id).unwrap_or_default(),
+        empty: !is_root && server_empty(repo, &id, v, log.within.is_none()),
         conflicts,
         embargo: None,
         description: Some(v["description"].as_str().unwrap_or_default().to_string()),
@@ -1150,9 +1073,9 @@ fn thin_query_log<'a>(
     limit: Option<usize>,
     show_skipped: bool,
     signers: std::collections::BTreeMap<String, (String, String)>,
-    mut tags: HashMap<ObjectId, Vec<TagLabel>>,
-    mut remote_tags: HashMap<ObjectId, Vec<String>>,
-    mut workspaces: HashMap<ObjectId, Vec<String>>,
+    tags: HashMap<ObjectId, Vec<TagLabel>>,
+    remote_tags: HashMap<ObjectId, Vec<String>>,
+    workspaces: HashMap<ObjectId, Vec<String>>,
     current: Option<ObjectId>,
     root: ObjectId,
 ) -> Result<Option<LogEntries<'a>>> {
@@ -1179,16 +1102,13 @@ fn thin_query_log<'a>(
             continue;
         }
         if on_server.contains(&x) {
-            if !server_roots.contains(&x) {
-                server_roots.push(x);
-            }
+            server_roots.push(x);
         } else if let Some(s) = repo.held().snapshot(&x)? {
             local_ids.push(x);
             stack.extend(s.parents.iter().copied());
         }
     }
     server_roots.sort();
-    server_roots.dedup();
     if server_roots.len() > 1 {
         server_roots.retain(|id| *id != root);
     }
@@ -1199,9 +1119,9 @@ fn thin_query_log<'a>(
         precomputed: None,
         ids: empty_ids.peekable(),
         signers,
-        tags: HashMap::new(),
-        remote_tags: HashMap::new(),
-        workspaces: HashMap::new(),
+        tags,
+        remote_tags,
+        workspaces,
         current,
         root,
         truncated: false,
@@ -1215,6 +1135,11 @@ fn thin_query_log<'a>(
         stopped: false,
         within: None,
     };
+    if path_filter.is_some() && limit == Some(0) {
+        helper.truncated = !local_ids.is_empty() || !server_roots.is_empty();
+        helper.precomputed_search = Some(LogSearch { searched: 0, skipped: 0, stopped: false });
+        return Ok(Some(helper));
+    }
     let mut local_searcher = path_filter.as_ref().map(|(p, follow)| {
         Searcher::new(
             repo,
@@ -1228,7 +1153,6 @@ fn thin_query_log<'a>(
 
     local_ids.sort_by_key(|id| std::cmp::Reverse((repo.held().generation(id).ok().flatten().unwrap_or(0), *id)));
     let mut local_entries: HashMap<ObjectId, (veil_core::graph_index::Gen, Vec<ObjectId>, Option<LogEntry>)> = HashMap::new();
-    let mut searched = 0usize;
     for id in &local_ids {
         let g = repo.held().generation(id)?.unwrap_or(0);
         let Some(s) = repo.held().snapshot(id)? else { continue };
@@ -1240,26 +1164,16 @@ fn thin_query_log<'a>(
             local_entries.insert(*id, (g, s.parents.clone(), None));
             continue;
         }
-        let is_root = *id == root;
-        let description = description(repo, &s);
-        let empty = if is_root || s.parents.is_empty() {
+        let empty = if *id == root || s.parents.is_empty() {
             false
         } else if s.parents.len() == 1 {
             let p = &s.parents[0];
             let parent_tree = match repo.held().snapshot(p)? {
                 Some(ps) => Some(ps.tree),
-                None => {
-                    let w = veil_core::promisor::Located { snapshot: *p, path: String::new(), id: *p, chain: None };
-                    promisor
-                        .fetch_objects(&[w])?
-                        .into_iter()
-                        .next()
-                        .flatten()
-                        .and_then(|raw| match veil_core::object::Object::decode(&raw).ok()? {
-                            veil_core::object::Object::Snapshot(ps) => Some(ps.tree),
-                            _ => None,
-                        })
-                }
+                None => promisor.history(&[*p], 1)?.into_iter()
+                    .find(|(asked, _)| asked == p)
+                    .and_then(|(pid, raw)| history_snapshot(pid, &raw))
+                    .map(|parent| parent.tree),
             };
             parent_tree == Some(s.tree)
         } else {
@@ -1273,43 +1187,19 @@ fn thin_query_log<'a>(
                 ParentRef { snapshot_id: p.hex(), snapshot_short: p.short(), withheld: change_short.is_none(), change_short, id: *p }
             })
             .collect();
-        let e = LogEntry {
-            snapshot_id: id.hex(),
-            snapshot_short: id.short(),
-            change_id: s.change_id.display(),
-            change_short: s.change_id.short(),
-            root: is_root,
-            current: Some(*id) == current,
-            author: (!is_root).then(|| s.author.clone()),
-            agent: s.agent.clone(),
-            timestamp: if is_root { None } else { rfc3339(s.timestamp) },
-            signature: (!is_root).then(|| sig(repo, &repo.keys().snapshot_status_with(&s, &helper.signers), &s)),
-            workspaces: workspaces.remove(id).unwrap_or_default(),
-            tags: tags.remove(id).unwrap_or_default(),
-            remote_tags: remote_tags.remove(id).unwrap_or_default(),
-            empty,
-            conflicts: s.conflicts.clone(),
-            embargo: s.embargo.as_ref().map(|e| LogEmbargo { id: e.clone(), released: repo.keys().embargo_released(e) }),
-            description,
-            parents,
-            files: None,
-            not_searched: None,
-            id: *id,
-            timestamp_ms: s.timestamp,
-        };
-        if path_filter.is_some() {
-            searched += 1;
-        }
+        let e = helper.held_entry(*id, &s, parents, empty);
         local_entries.insert(*id, (g, s.parents.clone(), Some(e)));
     }
 
     let mut server_entries: Vec<LogEntry> = Vec::new();
     let mut server_has_more = false;
-    let mut server_searched = 0usize;
-    let mut saw_server_searched = false;
+    let mut searched = local_searcher.as_ref().map_or(0, |s| s.searched);
     let mut multi_follow = false;
     if !server_roots.is_empty() {
-        let want = limit.map(|l| l.saturating_add(1));
+        // For a filtered walk, the cursor already tells us if there are
+        // snapshots left. Asking for a lookahead hit would count all the
+        // non-matches before it as part of this page.
+        let want = if path_filter.is_some() { limit } else { limit.map(|l| l.saturating_add(1)) };
         match &path_filter {
             Some((p, true)) => {
                 multi_follow = server_roots.len() > 1;
@@ -1334,16 +1224,7 @@ fn thin_query_log<'a>(
                         };
                         if let Some(arr) = v["entries"].as_array() {
                             for item in arr {
-                                let e = remote_log_entry(
-                                    repo,
-                                    item,
-                                    &helper.signers,
-                                    &mut tags,
-                                    &mut remote_tags,
-                                    &mut workspaces,
-                                    current,
-                                    root,
-                                )?;
+                                let e = remote_log_entry(&mut helper, item)?;
                                 root_count += 1;
                                 if !local_entries.contains_key(&e.id) && seen_srv.insert(e.id) {
                                     server_entries.push(e);
@@ -1387,27 +1268,13 @@ fn thin_query_log<'a>(
                         Err((code, _)) if code == "no_path" || code == "not_found" => break,
                         Err((code, msg)) => anyhow::bail!("{msg} (server: {code})"),
                     };
-                    if let Some(w) = v["searched"].as_u64() {
-                        saw_server_searched = true;
-                        server_searched = server_searched.saturating_add(w as usize);
-                    }
+                    let visits = v["searched"].as_u64().map_or_else(|| v["entries"].as_array().map_or(0, Vec::len), |n| n as usize);
+                    searched = searched.saturating_add(visits);
                     if let Some(arr) = v["entries"].as_array() {
                         for item in arr {
-                            let e = remote_log_entry(
-                                repo,
-                                item,
-                                &helper.signers,
-                                &mut tags,
-                                &mut remote_tags,
-                                &mut workspaces,
-                                current,
-                                root,
-                            )?;
+                            let e = remote_log_entry(&mut helper, item)?;
                             if !local_entries.contains_key(&e.id) && seen_srv.insert(e.id) {
                                 server_entries.push(e);
-                                if path_opt.is_some() {
-                                    searched += 1;
-                                }
                                 if want.is_some_and(|w| server_entries.len() >= w) {
                                     break;
                                 }
@@ -1477,14 +1344,8 @@ fn thin_query_log<'a>(
     if let Some(l) = limit {
         if entries.len() > l {
             truncated = true;
-            if path_filter.is_some() {
-                searched = searched.saturating_sub(entries.len() - l);
-            }
             entries.truncate(l);
         }
-    }
-    if path_filter.is_some() && !truncated && saw_server_searched && server_searched > 0 {
-        searched = local_searcher.as_ref().map_or(0, |s| s.searched) + server_searched;
     }
     let mut known_changes: HashMap<ObjectId, String> = entries.iter().map(|e| (e.id, e.change_short.clone())).collect();
     for e in &mut entries {
@@ -1555,7 +1416,7 @@ pub fn log_entries_with<'a>(repo: &'a Repo, ws: &str, mut q: LogQuery) -> Result
     }
 
     if repo.is_partial() && q.ids.is_none() {
-        let most = if q.filter.as_ref().is_some_and(|f| !f.is_empty()) { None } else { q.limit.map(|l| l + 1) };
+        let most = if q.filter.as_ref().is_some_and(|f| !f.is_empty()) { None } else { q.limit.map(|l| l.saturating_add(1)) };
         let roots = q.roots.clone();
         q.ids = Some(repo.exact().run(|r| {
             let mut ids = Vec::new();
@@ -1688,7 +1549,6 @@ impl LogEntries<'_> {
         let repo = self.repo;
         let s = repo.snapshot(&id)?;
         let root = id == self.root;
-        let description = description(repo, &s);
         let parents = s
             .parents
             .iter()
@@ -1708,11 +1568,17 @@ impl LogEntries<'_> {
                     .unwrap_or(false),
                 _ => repo.is_empty_change(&id).unwrap_or(false),
             };
+        Ok(self.held_entry(id, &s, parents, empty))
+    }
+
+    fn held_entry(&mut self, id: ObjectId, s: &Snapshot, parents: Vec<ParentRef>, empty: bool) -> LogEntry {
+        let root = id == self.root;
+        let repo = self.repo;
         let conflicts = match &self.within {
             Some(set) => s.conflicts.iter().filter(|c| VPath::new(c).is_ok_and(|p| set.contains(&p))).cloned().collect(),
             None => s.conflicts.clone(),
         };
-        Ok(LogEntry {
+        LogEntry {
             snapshot_id: id.hex(),
             snapshot_short: id.short(),
             change_id: s.change_id.display(),
@@ -1722,25 +1588,21 @@ impl LogEntries<'_> {
             author: (!root).then(|| s.author.clone()),
             agent: s.agent.clone(),
             timestamp: if root { None } else { rfc3339(s.timestamp) },
-            signature: (!root).then(|| sig(repo, &repo.keys().snapshot_status_with(&s, &self.signers), &s)),
+            signature: (!root).then(|| sig(repo, &repo.keys().snapshot_status_with(s, &self.signers), s)),
             workspaces: self.workspaces.remove(&id).unwrap_or_default(),
             tags: self.tags.remove(&id).unwrap_or_default(),
             remote_tags: self.remote_tags.remove(&id).unwrap_or_default(),
             empty,
             conflicts,
             embargo: s.embargo.as_ref().map(|e| LogEmbargo { id: e.clone(), released: repo.keys().embargo_released(e) }),
-            description,
+            description: Some(repo.description(s)),
             parents,
             files: None,
             not_searched: None,
             id,
             timestamp_ms: s.timestamp,
-        })
+        }
     }
-}
-
-pub fn log(repo: &Repo, ws: &str, limit: Option<usize>) -> Result<Log> {
-    log_with(repo, ws, LogQuery { limit, ..LogQuery::default() })
 }
 
 pub fn log_with(repo: &Repo, ws: &str, q: LogQuery) -> Result<Log> {
@@ -1842,7 +1704,7 @@ fn entry_info(repo: &Repo, e: &TreeEntry, check_readable: bool) -> EntryInfo {
             mode: if view.executable { "100755" } else { "100644" },
             readable: !view.unreadable_side,
             conflict: Some(info),
-            kind: entry_kind(e),
+            kind: e.kind.name(),
             target: None,
         };
     }
@@ -1852,7 +1714,7 @@ fn entry_info(repo: &Repo, e: &TreeEntry, check_readable: bool) -> EntryInfo {
         mode: git_mode(e, e.executable),
         readable: !check_readable || repo.store().entry_readable(e),
         conflict: None,
-        kind: entry_kind(e),
+        kind: e.kind.name(),
         target: link_target(repo, e),
     }
 }
@@ -2003,7 +1865,7 @@ pub fn diff_body_with(repo: &Repo, t: &DiffTrees, stat: bool, r: &Renames) -> Re
             Item::Change(c) => ((&c.path, c.old.as_ref()), (&c.path, c.new.as_ref())),
             Item::Pair(p) => ((&p.from, Some(&p.old)), (&p.to, Some(&p.new))),
         };
-        let withheld = |tiers: &EmbargoTiers, (p, e): (&VPath, Option<&TreeEntry>)| e.is_some() && tiers.tier(repo, p, e, "public") == "embargoed";
+        let withheld = |tiers: &EmbargoTiers, (p, e): (&VPath, Option<&TreeEntry>)| tiers.tier(repo, p, e, "public") == "embargoed";
         let public = |e: Option<&TreeEntry>| e.is_some_and(|e| entry_tier(repo, e) == "public");
         if (public(to.1) && withheld(new, to)) || (public(from.1) && withheld(&old, from)) {
             f.tier = "embargoed";
@@ -2011,11 +1873,6 @@ pub fn diff_body_with(repo: &Repo, t: &DiffTrees, stat: bool, r: &Renames) -> Re
         files.push(f);
     }
     Ok(DiffBody { stat, files, renames_skipped, hidden: hidden.iter().map(hidden_dir).collect() })
-}
-
-/// `vl diff --json` with rename detection on (the default).
-pub fn diff(repo: &Repo, t: &DiffTrees, stat: bool) -> Result<Diff> {
-    diff_with(repo, t, stat, &Renames::default())
 }
 
 pub fn diff_with(repo: &Repo, t: &DiffTrees, stat: bool, r: &Renames) -> Result<Diff> {
@@ -2088,7 +1945,7 @@ pub struct Show {
     #[serde(skip)]
     pub(crate) signature_status: Option<SignatureStatus>,
     #[serde(skip)]
-    pub(crate) snapshot: Option<std::sync::Arc<Snapshot>>,
+    pub(crate) snapshot: std::sync::Arc<Snapshot>,
 }
 
 /// One recorded dead end of a change (`vl attempt drop`).
@@ -2153,22 +2010,20 @@ pub struct EmbargoInfo {
     pub(crate) until_ms: Option<i64>,
 }
 
-/// `vl show --json` with rename detection on (the default).
-pub fn show(ctx: &Ctx, rev: &str, stat: bool) -> Result<Show> {
-    show_with(ctx, rev, stat, &Renames::default())
-}
-
 pub fn show_with(ctx: &Ctx, rev: &str, stat: bool, r: &Renames) -> Result<Show> {
-    let mut s = show_header(ctx, rev, stat)?;
     let id = ctx.rev(rev)?;
+    let mut s = show_header_for(ctx, id, stat)?;
     s.diff = diff_body_with(&ctx.repo, &DiffTrees { from: s.base_tree, to: s.tree, from_rev: id, to_rev: id }, stat, r)?;
     Ok(s)
 }
 
-/// [`show`] without the diff (`diff.files` is empty): the text output renders the diff itself, one file at a time, from `base_tree` to `tree`.
+/// [`show_with`] without the diff (`diff.files` is empty): the text output renders the diff itself, one file at a time, from `base_tree` to `tree`.
 pub fn show_header(ctx: &Ctx, rev: &str, stat: bool) -> Result<Show> {
+    show_header_for(ctx, ctx.rev(rev)?, stat)
+}
+
+fn show_header_for(ctx: &Ctx, id: ObjectId, stat: bool) -> Result<Show> {
     let repo = &ctx.repo;
-    let id = ctx.rev(rev)?;
     let s = repo.snapshot(&id)?;
     let root = id == repo.root_id();
     let embargo = match &s.embargo {
@@ -2185,7 +2040,7 @@ pub fn show_header(ctx: &Ctx, rev: &str, stat: bool) -> Result<Show> {
         None => None,
     };
     let status = (!root).then(|| repo.keys().snapshot_status(&s));
-    let description = description(repo, &s);
+    let description = Some(repo.description(&s));
     let base = ctx.parents_tree(&s.parents)?;
     let tree = ctx.restrict_tree(s.tree)?;
     let conflicts = s.conflicts.iter().filter(|c| ctx.in_only_str(c)).cloned().collect();
@@ -2212,7 +2067,7 @@ pub fn show_header(ctx: &Ctx, rev: &str, stat: bool) -> Result<Show> {
         tree,
         timestamp_ms: s.timestamp,
         signature_status: status,
-        snapshot: Some(s),
+        snapshot: s,
     })
 }
 
@@ -2273,7 +2128,7 @@ pub struct AnnotationItem {
     pub kind: &'static str,
     pub tagger: String,
     pub timestamp: Option<String>,
-    /// The message; `null` when sealed for a scope you are not in.
+    /// The plain message of a loaded annotation. The wire field remains nullable.
     pub message: Option<String>,
     /// The signer's name, when signed by a key a ring knows.
     pub signer: Option<String>,
@@ -2686,16 +2541,8 @@ pub struct LsQuarantine {
     pub state: &'static str,
 }
 
-fn vis_scope(v: &Visibility) -> Option<String> {
-    match v {
-        Visibility::Public => None,
-        Visibility::Cloaked { scope } => Some(scope.clone()),
-    }
-}
-
 fn under(filters: &[VPath], p: &VPath, dir: bool) -> bool {
-    let inside = |a: &VPath, b: &VPath| b.is_root() || a == b || a.as_str().starts_with(&b.child_prefix());
-    filters.is_empty() || filters.iter().any(|f| inside(p, f) || (dir && inside(f, p)))
+    filters.is_empty() || filters.iter().any(|f| p.starts_with(f) || (dir && f.starts_with(p)))
 }
 
 /// `vl ls [-r REV] [PATHS…]`: the files of a snapshot with their tiers. For the working copy (and `local_files`, i.e. it was just snapshotted), the local-only files the snapshot reported are listed too.
@@ -2746,7 +2593,7 @@ pub fn ls(ctx: &Ctx, rev: &str, paths: &[String], all: bool, local_files: bool) 
         let mut tier = entry_tier_with(repo, &e, looked.as_ref());
         let readable = match &looked {
             Some(l) => !l.view.unreadable_side,
-            None => id_readable(repo, &e.id),
+            None => repo.store().entry_readable(&e),
         };
         let redaction = match tier {
             "redacted" => redaction_for_listing(repo, &e),
@@ -2761,7 +2608,7 @@ pub fn ls(ctx: &Ctx, rev: &str, paths: &[String], all: bool, local_files: bool) 
             Some(l) => (l.view.visibility.clone(), None, l.view.executable),
             None => (verified_visibility(repo, &e), Some(e.size), e.executable),
         };
-        let scope = vis_scope(&vis);
+        let scope = vis.key_scope();
         entries.push((
             p.clone(),
             LsEntry {
@@ -2777,7 +2624,7 @@ pub fn ls(ctx: &Ctx, rev: &str, paths: &[String], all: bool, local_files: bool) 
                 redaction,
                 quarantine: q,
                 conflict: looked.map(|l| l.info),
-                kind: entry_kind(&e),
+                kind: e.kind.name(),
                 target: link_target(repo, &e),
             },
         ));
@@ -3024,6 +2871,35 @@ mod tests {
     }
 
     #[test]
+    fn changed_conflicts_distinguish_unreadable_sides_from_bases_and_deletions() {
+        let repo = Repo::init_bare(std::sync::Arc::new(veil_core::MemoryBackend::new())).unwrap();
+        let readable = veil_core::ConflictTerm {
+            kind: Default::default(),
+            id: repo.store().store_file(b"visible", &Visibility::Public).unwrap(),
+            size: 7,
+            executable: false,
+            visibility: Visibility::Public,
+        };
+        let missing = veil_core::ConflictTerm {
+            id: ObjectId::hash(b"unavailable"),
+            visibility: Visibility::Cloaked { scope: "team".into() },
+            ..readable.clone()
+        };
+        let entry = |side, base| {
+            let c = veil_core::Conflict { adds: vec![Some(readable.clone()), side], removes: vec![base] };
+            TreeEntry::conflict("file", repo.store().put_conflict(&c).unwrap())
+        };
+        let report = |old, new| change(&repo, &TreeChange { path: VPath::new("file").unwrap(), old, new });
+        let side = entry(Some(missing.clone()), None);
+        let added = report(None, Some(side.clone()));
+        assert!(added.redacted && added.conflict.unwrap().unreadable_side);
+        assert_eq!(added.tier, "redacted");
+        assert!(!report(Some(side), None).redacted);
+        let base = report(None, Some(entry(None, Some(missing))));
+        assert!(!base.redacted && !base.conflict.unwrap().unreadable_side);
+    }
+
+    #[test]
     fn times_are_rfc3339_utc() {
         assert_eq!(rfc3339(0).unwrap(), "1970-01-01T00:00:00.000Z");
         assert_eq!(rfc3339(1_762_257_600_123).unwrap(), "2025-11-04T12:00:00.123Z");
@@ -3031,46 +2907,220 @@ mod tests {
 }
 
 #[cfg(test)]
+mod thin_tests {
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    use serde_json::{json, Value};
+    use veil_core::{promisor::{Located, Promisor}, MemoryBackend, Tree};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Queries {
+        batches: AtomicUsize,
+        unavailable: bool,
+    }
+
+    fn blame_frame() -> (ObjectId, Vec<u8>) {
+        let mut s = Snapshot::root(ObjectId::hash(b"test tree"));
+        s.description = veil_core::object::Text::Plain("first\nsecond".into());
+        let raw = veil_core::object::Object::Snapshot(s).encode();
+        (ObjectId::hash(&raw), raw)
+    }
+
+    impl Promisor for Queries {
+        fn server_tips(&self) -> Vec<ObjectId> {
+            vec![ObjectId::hash(b"tip")]
+        }
+
+        fn history(&self, tips: &[ObjectId], limit: usize) -> veil_core::Result<Vec<(ObjectId, Vec<u8>)>> {
+            assert_eq!(limit, 2);
+            assert_eq!(tips.len(), limit);
+            assert!(tips.contains(&blame_frame().0) && tips.contains(&self.server_tips()[0]));
+            self.batches.fetch_add(1, Ordering::Relaxed);
+            if self.unavailable {
+                return Err(veil_core::VeilError::Unavailable("offline".into()));
+            }
+            Ok(vec![blame_frame()])
+        }
+
+        fn fetch(&self, _: &[Located]) -> veil_core::Result<Vec<Option<Vec<u8>>>> {
+            panic!("a metadata query must not fetch objects");
+        }
+
+        fn query(&self, route: &str, params: &[(&str, String)]) -> veil_core::Result<Result<Value, (String, String)>> {
+            let arg = |key| params.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+            let id = self.server_tips()[0].hex();
+            Ok(Ok(match route {
+                "log" => {
+                    assert_eq!(arg("n"), Some("1"), "the cursor supplies lookahead");
+                    json!({
+                        "entries": [{"snapshot_id": id, "signature": {"key": "known", "signer": "member"}}],
+                        "next": "more", "searched": 3
+                    })
+                }
+                "blame" => {
+                    let first = arg("after") == Some("0");
+                    let (origin, _) = blame_frame();
+                    json!({
+                        "changes": [
+                            {"snapshot_id": origin, "change_id": "one", "summary": "first", "timestamp": 2},
+                            {"snapshot_id": id, "change_id": "two", "change_short": "short", "timestamp": 1}
+                        ],
+                        "lines": [{"line": if first { 1 } else { 2 }, "snapshot": id, "text": "x"}],
+                        "next": first.then_some(1), "line_count": 2
+                    })
+                }
+                "grep" => json!({"files": [], "complete": false}),
+                _ => panic!("unexpected query {route}"),
+            }))
+        }
+    }
+
+    #[test]
+    fn limited_path_log_counts_visits_and_leaves_unverified_signer_unknown() {
+        let repo = Repo::init_bare(Arc::new(MemoryBackend::new())).unwrap();
+        let server = Arc::new(Queries::default());
+        repo.store().set_partial(VPath::new(".veil/cache").unwrap(), 1 << 20);
+        repo.store().set_promisor(server.clone());
+        let mut log = thin_query_log(
+            &repo, &*server, Some(server.server_tips()), Some((VPath::new("a").unwrap(), false)), Some(1), false,
+            [("known".to_string(), ("member".to_string(), "alice".to_string()))].into(),
+            HashMap::new(), HashMap::new(), HashMap::new(), None, repo.root_id(),
+        ).unwrap().unwrap();
+        assert!(log.truncated);
+        assert_eq!(log.search().unwrap().searched, 3);
+        let sig = log.next().unwrap().unwrap().signature.unwrap();
+        assert_eq!(sig.status, "unverified");
+        assert_eq!(sig.key.as_deref(), Some("known"));
+        assert_eq!(sig.signer, None);
+    }
+
+    #[test]
+    fn unresolved_merge_metadata_uses_the_parent_merge_only_when_allowed() {
+        let mut repo = Repo::init(Arc::new(MemoryBackend::new()), None, "test").unwrap();
+        let root = repo.root_id();
+        let mut side = |name: &str| {
+            let ws = repo.ephemeral_workspace(root).unwrap();
+            ws.write(name, "a line").unwrap();
+            repo.commit_ephemeral(&ws, name).unwrap().0
+        };
+        let (left, right) = (side("left"), side("right"));
+        let merged = repo.merge("default", left, vec![right], "merge", None).unwrap().snapshot;
+        assert_ne!(repo.snapshot(&left).unwrap().tree, repo.snapshot(&merged).unwrap().tree);
+        repo.store().set_partial(VPath::new(".veil/cache").unwrap(), 1 << 20);
+        let metadata = json!({"parents": [{}, {}], "empty": false, "empty_unknown": true});
+        assert!(server_empty(&repo, &merged, &metadata, true));
+        assert!(!server_empty(&repo, &merged, &metadata, false));
+        assert!(!repo.store().without_fetching(|| server_empty(&repo, &merged, &metadata, true)));
+    }
+
+    #[test]
+    fn text_blame_uses_pages_and_json_batches_distinct_origins_with_id_fallback() {
+        let repo = Repo::init_bare(Arc::new(MemoryBackend::new())).unwrap();
+        let server = Queries::default();
+        let blame = |server: &Queries, full_descriptions| {
+            let request = BlameRequest {
+                path: "file", rev: "main", lines: None, follow: false, max_changes: 100_000, public: false, full_descriptions,
+            };
+            thin_query_blame(&repo, server, &blame_frame().0, &VPath::new("file").unwrap(), &request, true).unwrap().unwrap()
+        };
+        let text = blame(&server, false);
+        assert_eq!(text.lines.len(), 2);
+        assert_eq!(text.lines[0].change_short.as_deref(), Some("short"));
+        assert_eq!(server.batches.load(Ordering::Relaxed), 0);
+        let doc = blame(&server, true);
+        assert_eq!(doc.changes.len(), 2);
+        assert_eq!(doc.changes[0].description.as_deref(), Some("first\nsecond"));
+        assert_eq!(doc.rev.description, doc.changes[0].description);
+        assert_eq!(doc.changes[1].change_id.as_deref(), Some("two"));
+        assert_eq!(server.batches.load(Ordering::Relaxed), 1);
+        let offline = blame(&Queries { unavailable: true, ..Default::default() }, true);
+        assert_eq!(offline.rev.change_id.as_deref(), Some("one"));
+        assert_eq!(offline.rev.description, None);
+        assert_eq!(offline.lines[0].change.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn incomplete_grep_needs_local_scan_and_scoped_sealed_files_keep_the_whole_path() {
+        let repo = Repo::init_bare(Arc::new(MemoryBackend::new())).unwrap();
+        let server = Queries::default();
+        assert!(thin_query_grep(&repo, &server, &repo.root_id(), "word", &Default::default()).unwrap().is_none());
+        let tree = |entries| repo.store().put_tree(&Tree { entries }).unwrap();
+        let secret = TreeEntry {
+            kind: EntryKind::File, name: ".env".into(), id: ObjectId::hash(b"secret"), size: 1,
+            visibility: Visibility::Cloaked { scope: "team".into() }, executable: false,
+        };
+        let sub = tree(vec![secret.clone()]);
+        let src = tree(vec![TreeEntry::dir("sub", sub)]);
+        let root = tree(vec![TreeEntry::dir("src", src)]);
+        let (files, hidden) = sealed_grep_entries(&repo, &root, Some(&VPath::new("src").unwrap())).unwrap();
+        assert_eq!(hidden, 0);
+        assert_eq!(files, [(VPath::new("src/sub/.env").unwrap(), secret)]);
+    }
+}
+
+#[cfg(test)]
 mod cli_tests {
-    use clap::Parser;
+    use clap::{Command, CommandFactory, Parser};
 
     use crate::cli::Cli;
 
-    #[test]
-    fn every_read_command_takes_json() {
-        let read: &[&[&str]] = &[
-            &["status"],
-            &["st"],
-            &["log"],
-            &["diff"],
-            &["show"],
-            &["workspace", "list"],
-            &["ws", "list"],
-            &["tag", "list"],
-            &["op", "log"],
-            &["scan"],
-            &["scan", "--policy-from", "f"],
-            &["secret", "list"],
-            &["ls"],
-            &["ls", "-r", "@-", "src"],
-        ];
-        for args in read {
-            let with = |json: bool| {
-                let mut a = vec!["vl"];
-                a.extend_from_slice(args);
-                if json {
-                    a.push("--json");
-                }
-                Cli::try_parse_from(&a).unwrap_or_else(|e| panic!("{a:?}: {e}")).cmd.wants_json()
-            };
-            assert!(with(true), "{args:?} --json");
-            assert!(!with(false), "{args:?}");
+    fn check_json_flag(args: &[&str]) {
+        for json in [true, false] {
+            let mut argv = vec!["vl"];
+            argv.extend_from_slice(args);
+            if json {
+                argv.push("--json");
+            }
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(cli.cmd.wants_json(), json, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn every_standard_json_command_routes_errors() {
+        fn visit<'a>(cmd: &'a Command, path: &mut Vec<&'a str>) {
+            if cmd.get_arguments().any(|a| a.get_long() == Some("json")) {
+                let required: &[&str] = match path.as_slice() {
+                    // Browser enrollment has its own output contract.
+                    ["web"] => return,
+                    ["attr", "check"] | ["blame" | "grep" | "search" | "cherry-pick" | "duplicate"] => &["sample"],
+                    ["secret", "share"] => &["sample", "--with", "someone"],
+                    ["secret", "unshare"] => &["sample", "--from", "someone"],
+                    ["pr", "create"] => &["@", "--title", "sample"],
+                    ["pr", "comment"] => &["1", "-m", "sample"],
+                    ["pr", "update"] => &["1", "@"],
+                    ["pr", "diff" | "show" | "land" | "review"] => &["1"],
+                    _ => &[],
+                };
+                check_json_flag(&[path.as_slice(), required].concat());
+            }
+            for child in cmd.get_subcommands() {
+                path.push(child.get_name());
+                visit(child, path);
+                path.pop();
+            }
+        }
+        visit(&Cli::command(), &mut Vec::new());
+        for args in [&["st"][..], &["ws", "list"], &["annotate", "sample"], &["scan", "--policy-from", "f"], &["ls", "-r", "@-", "src"]] {
+            check_json_flag(args);
+        }
+        assert!(!Cli::try_parse_from(["vl", "web", "--json"]).unwrap().cmd.wants_json());
         for args in [&["vl", "commit", "-m", "x"][..], &["vl", "files"], &["vl", "scope", "list"]] {
             assert!(!Cli::try_parse_from(args).unwrap().cmd.wants_json());
         }
-        assert!(Cli::try_parse_from(["vl", "commit", "-m", "x", "--json"]).is_err(), "write commands do not take --json");
+        assert!(Cli::try_parse_from(["vl", "commit", "-m", "x", "--json"]).is_err(), "commit takes no --json");
         assert!(Cli::try_parse_from(["vl", "push", "--json"]).is_err(), "a push takes no --json");
+    }
+
+    #[test]
+    fn automatic_gc_refuses_explicit_tuning() {
+        Cli::try_parse_from(["vl", "gc", "--auto"]).unwrap();
+        for option in ["--grace-minutes=60", "--level=3", "--no-deltas", "--keep-ops-days=7", "--prune-now"] {
+            Cli::try_parse_from(["vl", "gc", option]).unwrap();
+            assert!(Cli::try_parse_from(["vl", "gc", "--auto", option]).is_err(), "{option}");
+        }
     }
 }
 
@@ -3132,6 +3182,38 @@ pub struct BlameRequest<'a> {
     pub follow: bool,
     pub max_changes: usize,
     pub public: bool,
+    /// Text blame needs only the attribution supplied by the page.
+    pub full_descriptions: bool,
+}
+
+/// Blame may name the same change on many pages. Fill missing descriptions
+/// once per distinct origin, keeping the page's ids if history is unavailable.
+fn complete_blame_origins(
+    repo: &Repo,
+    promisor: &dyn veil_core::promisor::Promisor,
+    origins: &mut HashMap<String, (i64, ObjectId, SnapshotRef)>,
+) {
+    let mut missing = Vec::new();
+    for (_, id, reference) in origins.values_mut() {
+        if let Ok(Some(s)) = repo.held().snapshot(id) {
+            *reference = SnapshotRef::held(repo, id, &s, held_empty(repo, id, &s).unwrap_or(false));
+        } else if reference.description.is_none() {
+            missing.push(*id);
+        }
+    }
+    if !repo.store().fetching_enabled() {
+        return;
+    }
+    // Request just the tips, in bounded batches. No files or trees are needed.
+    for batch in missing.chunks(128) {
+        let Ok(frames) = promisor.history(batch, batch.len()) else { continue };
+        for (id, raw) in frames {
+            let Some((_, _, reference)) = origins.get_mut(&id.hex()) else { continue };
+            if let Some(s) = history_snapshot(id, &raw) {
+                reference.description = Some(repo.description(&s));
+            }
+        }
+    }
 }
 
 fn thin_query_blame(
@@ -3140,6 +3222,7 @@ fn thin_query_blame(
     id: &ObjectId,
     p: &VPath,
     req: &BlameRequest<'_>,
+    allow_merge_fetch: bool,
 ) -> Result<Option<BlameDoc>> {
     let mut after = req.lines.map(|(a, _)| a.saturating_sub(1)).unwrap_or(0);
     let to_line = req.lines.map(|(_, b)| b);
@@ -3187,28 +3270,18 @@ fn thin_query_blame(
                 if let Some(a) = c["author"].as_str() {
                     authors_by_id.insert(sid.to_string(), a.to_string());
                 }
-                let sshort = c["snapshot_short"].as_str().unwrap_or_default().to_string();
-                let cid = c["change_id"].as_str().map(str::to_string);
-                let cshort = c["change_short"].as_str().map(str::to_string);
-                let ts = c["timestamp"].as_i64().unwrap_or(0);
-                let desc = c["description"]
-                    .as_str()
-                    .or_else(|| c["summary"].as_str())
-                    .map(str::to_string);
                 changes_by_id.entry(sid.to_string()).or_insert_with(|| {
-                    (
-                        ts,
-                        oid,
-                        SnapshotRef {
-                            snapshot_id: sid.to_string(),
-                            snapshot_short: sshort,
-                            change_id: cid,
-                            change_short: cshort,
-                            available: true,
-                            empty: false,
-                            description: desc,
-                        },
-                    )
+                    let reference = SnapshotRef {
+                        snapshot_id: sid.to_string(),
+                        snapshot_short: oid.short(),
+                        change_id: c["change_id"].as_str().map(str::to_string),
+                        change_short: c["change_short"].as_str().map(str::to_string),
+                        available: true,
+                        empty: c["empty"].as_bool().unwrap_or(false),
+                        // A bounded summary is not a full description.
+                        description: c["description"].as_str().map(str::to_string),
+                    };
+                    (c["timestamp"].as_i64().unwrap_or(0), oid, reference)
                 });
             }
         }
@@ -3221,9 +3294,9 @@ fn thin_query_blame(
                     .or_else(|| r["snapshot_id"].as_str())
                     .unwrap_or_default()
                     .to_string();
-                let cshort = r["change_short"].as_str().map(str::to_string);
                 let orig_path = r["path"].as_str().unwrap_or(p.as_str()).to_string();
                 let ch_entry = changes_by_id.get(&snap);
+                let cshort = r["change_short"].as_str().map(str::to_string).or_else(|| ch_entry.and_then(|(_, _, sr)| sr.change_short.clone()));
                 let cid = r["change"]
                     .as_str()
                     .map(str::to_string)
@@ -3249,7 +3322,14 @@ fn thin_query_blame(
             None => break,
         }
     }
-    let rev_ref = snapshot_ref_thin(repo, promisor, id);
+    if req.full_descriptions {
+        complete_blame_origins(repo, promisor, &mut changes_by_id);
+    }
+    let rev_ref = match changes_by_id.get(&id.hex()) {
+        Some((_, _, reference)) => reference.clone(),
+        None if req.full_descriptions => snapshot_ref_and_conflicts_thin(repo, promisor, id, allow_merge_fetch).0,
+        None => SnapshotRef::missing(id),
+    };
     let mut stamped: Vec<(i64, ObjectId, SnapshotRef)> = changes_by_id.into_values().collect();
     stamped.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
     Ok(Some(BlameDoc {
@@ -3271,17 +3351,12 @@ pub fn blame(ctx: &Ctx, req: &BlameRequest<'_>) -> Result<BlameDoc> {
     let repo = &ctx.repo;
     let id = ctx.rev(req.rev)?;
     let p = ctx.repo_path(req.path)?;
-    if let Some((a, b)) = req.lines {
-        if a == 0 || b < a {
-            anyhow::bail!("-L {a},{b}: give START,END with 1 <= START <= END");
-        }
-    }
     if repo.is_partial() && ctx.in_only(&p) && (!req.follow || ctx.only.is_none()) && !req.public && req.max_changes >= 100_000 && repo.store().is_servers(&id)? {
         let promisor = repo
             .store()
             .promisor()
             .ok_or_else(|| veil_core::VeilError::Unavailable("this thin clone has no connection to its server".into()))?;
-        if let Some(doc) = thin_query_blame(repo, &*promisor, &id, &p, req)? {
+        if let Some(doc) = thin_query_blame(repo, &*promisor, &id, &p, req, ctx.only.is_none())? {
             return Ok(doc);
         }
     }
@@ -3289,6 +3364,7 @@ pub fn blame(ctx: &Ctx, req: &BlameRequest<'_>) -> Result<BlameDoc> {
     let reader = if req.public { Reader::Public } else { Reader::Me };
     let e = match crate::render::lookup_shown(repo, &tree, &p)? {
         Some(e) if e.kind.is_file_like() => e,
+        Some(e) if e.kind == EntryKind::Symlink => anyhow::bail!("{} is a symlink in {}, not a file", crate::render::safe(p.as_str()), id.short()),
         Some(_) => anyhow::bail!("{} is a directory in {}, not a file", crate::render::safe(p.as_str()), id.short()),
         None => anyhow::bail!("{} does not exist in {}", crate::render::safe(p.as_str()), id.short()),
     };
@@ -3319,7 +3395,8 @@ pub fn blame(ctx: &Ctx, req: &BlameRequest<'_>) -> Result<BlameDoc> {
     let mut changes: Vec<ObjectId> = Vec::new();
     let mut lines = Vec::with_capacity(b.lines.len());
     for l in &b.lines {
-        let text = String::from_utf8_lossy(l.text.strip_suffix(b"\n").unwrap_or(&l.text)).into_owned();
+        let bytes = l.text.strip_suffix(b"\r\n").or_else(|| l.text.strip_suffix(b"\n")).unwrap_or(&l.text);
+        let text = String::from_utf8_lossy(bytes).into_owned();
         let mut doc = BlameLineDoc {
             line: l.number,
             text,
@@ -3432,6 +3509,12 @@ pub struct GrepSkipped {
     pub hidden_folders: usize,
 }
 
+impl From<veil_core::grep::Skipped> for GrepSkipped {
+    fn from(s: veil_core::grep::Skipped) -> Self {
+        Self { sealed: s.sealed, binary: s.binary, too_large: s.too_large, hidden_folders: s.hidden_folders }
+    }
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -3444,34 +3527,21 @@ pub struct GrepRequest<'a> {
     pub opts: veil_core::grep::GrepOptions,
 }
 
-fn regex_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 fn thin_query_grep(
     repo: &Repo,
     promisor: &dyn veil_core::promisor::Promisor,
     id: &ObjectId,
-    pattern: &str,
+    body: &str,
     opts: &veil_core::grep::GrepOptions,
 ) -> Result<Option<GrepDoc>> {
     if opts.text || opts.paths.len() > 1 || veil_core::remote::embargo_base(repo, id)?.is_some() {
         return Ok(None);
     }
-    let body = if opts.fixed { regex_escape(pattern) } else { pattern.to_string() };
-    let body = if opts.word { format!("(?-u:(?:^|[^A-Za-z0-9_]))(?:{body})(?-u:(?:[^A-Za-z0-9_]|$))") } else { body };
     if body.is_empty() || body.len() > 4_096 {
         return Ok(None);
     }
-    let (rev_ref, has_conflicts) = snapshot_ref_and_conflicts_thin(repo, promisor, id);
-    if has_conflicts == Some(true) {
+    let (rev_ref, has_conflicts) = snapshot_ref_and_conflicts_thin(repo, promisor, id, true);
+    if has_conflicts != Some(false) {
         return Ok(None);
     }
     let rev_arg = id.hex();
@@ -3483,7 +3553,7 @@ fn thin_query_grep(
     let mut server_sealed = 0usize;
     let mut after: Option<String> = None;
     loop {
-        let mut params = vec![("pattern", body.clone()), ("rev", rev_arg.clone()), ("n", "1000".into())];
+        let mut params = vec![("pattern", body.to_string()), ("rev", rev_arg.clone()), ("n", "1000".into())];
         if opts.ignore_case {
             params.push(("i", "true".into()));
         }
@@ -3499,6 +3569,11 @@ fn thin_query_grep(
             Err((code, _)) if code == "no_path" || code == "not_found" => break,
             Err((code, msg)) => anyhow::bail!("{msg} (server: {code})"),
         };
+        // Older servers cannot attest to complete coverage. A clipped line,
+        // binary blob or oversized file needs the local grep engine as well.
+        if v["complete"].as_bool() != Some(true) {
+            return Ok(None);
+        }
         searched += v["searched"].as_u64().unwrap_or(0) as usize;
         server_sealed += v["sealed"].as_u64().unwrap_or(0) as usize;
         if let Some(f_arr) = v["files"].as_array() {
@@ -3518,7 +3593,7 @@ fn thin_query_grep(
                 let count = file_matches.min(max);
                 let l_arr = f["lines"].as_array();
                 let returned = l_arr.map_or(0, Vec::len);
-                if f["lines_truncated"].as_bool().unwrap_or(false) && count > returned {
+                if count > returned {
                     return Ok(None);
                 }
                 files.push(GrepFileDoc {
@@ -3549,54 +3624,39 @@ fn thin_query_grep(
             break;
         }
     }
-    let mut skipped_sealed = 0usize;
-    let mut skipped_binary = 0usize;
-    let mut skipped_too_large = 0usize;
-    let mut hidden_folders = 0usize;
-    if server_sealed > 0 {
-        let re = veil_core::grep::compile(pattern, opts)?;
-        let tree_id = repo.exact().snapshot(id)?.map(|s| s.tree);
-        if let Some(tree_id) = tree_id {
-            let (scoped_files, hidden) = match opts.paths.first().filter(|p| !p.is_root()) {
-                Some(scope) => match lookup(repo.store(), &tree_id, scope)? {
-                    Some(e) if e.kind == EntryKind::Dir => {
-                        let (fs, hs) = veil_core::tree::walk_files_hiding(repo.store(), &e.id)?;
-                        (
-                            fs.into_iter().map(|(rel, fe)| (scope.join(rel.as_str()), fe)).collect(),
-                            hs.into_iter().map(|rel| scope.join(rel.as_str())).collect(),
-                        )
-                    }
-                    Some(e) if e.kind.is_file_like() => (vec![(scope.clone(), e)], Vec::new()),
-                    _ => (Vec::new(), Vec::new()),
-                },
-                None => veil_core::tree::walk_files_hiding(repo.store(), &tree_id)?,
-            };
-            hidden_folders = hidden.len();
-            let sealed_entries: Vec<(VPath, TreeEntry)> = scoped_files
-                .into_iter()
-                .filter(|(_, e)| e.kind.is_file_like() && !e.visibility.is_public())
-                .collect();
-            if !sealed_entries.is_empty() {
-                let g = veil_core::grep::grep_entries(repo.store(), &tree_id, sealed_entries, hidden_folders, &re, opts)?;
-                skipped_sealed += g.skipped.sealed;
-                skipped_binary += g.skipped.binary;
-                skipped_too_large += g.skipped.too_large;
-                for f in &g.files {
-                    push_grep_file(f, f.tier.as_str(), &mut files, &mut matches);
-                }
-                files.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
-                matches.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')).then_with(|| a.line.cmp(&b.line)));
-            }
-        }
-    }
     Ok(Some(GrepDoc {
         schema: GREP_SCHEMA,
         rev: rev_ref,
         matches,
         files,
-        skipped: GrepSkipped { sealed: skipped_sealed, binary: skipped_binary, too_large: skipped_too_large, hidden_folders },
+        skipped: GrepSkipped { sealed: server_sealed, binary: 0, too_large: 0, hidden_folders: 0 },
         searched,
     }))
+}
+
+/// The server counts sealed files but only the client can search them.
+fn sealed_grep_entries(repo: &Repo, tree: &ObjectId, scope: Option<&VPath>) -> Result<(Vec<(VPath, TreeEntry)>, usize)> {
+    let subtree = match scope {
+        Some(p) if !p.is_root() => match lookup(repo.store(), tree, p)? {
+            Some(e) if e.kind == EntryKind::Dir => e.id,
+            Some(e) if e.kind.is_file_like() && !e.visibility.is_public() => return Ok((vec![(p.clone(), e)], 0)),
+            _ => return Ok((Vec::new(), 0)),
+        },
+        _ => *tree,
+    };
+    let (files, hidden) = veil_core::tree::walk_files_hiding(repo.store(), &subtree)?;
+    let sealed = files.into_iter()
+        .filter(|(_, e)| e.kind.is_file_like() && !e.visibility.is_public())
+        .map(|(rel, e)| {
+            let path = match scope {
+                Some(p) if !p.is_root() => rel.components().fold(p.clone(), |base, name| base.join(name)),
+                _ => rel,
+            };
+            (path, e)
+        })
+        .collect();
+    // Hidden paths are only counted, including a refusal of the scoped root itself.
+    Ok((sealed, hidden.len()))
 }
 
 pub fn grep(ctx: &Ctx, req: GrepRequest<'_>) -> Result<GrepDoc> {
@@ -3610,7 +3670,18 @@ pub fn grep(ctx: &Ctx, req: GrepRequest<'_>) -> Result<GrepDoc> {
             .store()
             .promisor()
             .ok_or_else(|| veil_core::VeilError::Unavailable("this thin clone has no connection to its server".into()))?;
-        if let Some(doc) = thin_query_grep(repo, &*promisor, &id, req.pattern, &o)? {
+        if let Some(mut doc) = thin_query_grep(repo, &*promisor, &id, re.as_str(), &o)? {
+            if doc.skipped.sealed > 0 {
+                let tree = repo.snapshot(&id)?.tree;
+                let (sealed, hidden) = sealed_grep_entries(repo, &tree, o.paths.first())?;
+                let g = veil_core::grep::grep_entries(repo.store(), &tree, sealed, hidden, &re, &o)?;
+                doc.skipped = g.skipped.into();
+                for f in &g.files {
+                    push_grep_file(f, f.tier.as_str(), &mut doc.files, &mut doc.matches);
+                }
+                doc.files.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+                doc.matches.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')).then_with(|| a.line.cmp(&b.line)));
+            }
             return Ok(doc);
         }
     }
@@ -3629,7 +3700,7 @@ pub fn grep(ctx: &Ctx, req: GrepRequest<'_>) -> Result<GrepDoc> {
         rev: snapshot_ref(repo, &id),
         matches,
         files,
-        skipped: GrepSkipped { sealed: g.skipped.sealed, binary: g.skipped.binary, too_large: g.skipped.too_large, hidden_folders: g.skipped.hidden_folders },
+        skipped: g.skipped.into(),
         searched: g.searched,
     })
 }

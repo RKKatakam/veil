@@ -1,22 +1,72 @@
 
-use crate::adversarial_support;
+use crate::adversarial_support::*;
 
-use adversarial_support::*;
+#[cfg(debug_assertions)]
+#[test]
+fn a_failed_path_clone_cleans_up_only_its_own_destination() {
+    let env = Env::new();
+    write(&env.dir("not-a-repo"), "file.txt", "x\n");
+    let src = env.project("alice", "source", &[("a.txt", "a\n")]);
+    // A valid repository config lets clone create its metadata before pull fails.
+    write(&src, ".veil/op_head", "garbage");
+    let existing = env.dir("existing");
+    for (source, reason) in [("not-a-repo", "not found: Veil repository"), ("source", "does not contain an operation id")] {
+        for dest in ["new", "existing"] {
+            let out = env.vl("bob", &env.root, &["clone", source, dest]);
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+            assert!(text(&out).contains(reason), "{}", text(&out));
+        }
+        assert!(!env.root.join("new").try_exists().unwrap());
+        assert!(std::fs::read_dir(&existing).unwrap().next().is_none());
+    }
+}
 
 #[test]
-fn a_failed_clone_removes_the_directory_it_created() {
-    let env = Env::new();
-    let not_a_repo = env.dir("not-a-repo");
-    write(&not_a_repo, "file.txt", "x\n");
-    let out = env.vl("bob", &env.root, &["clone", "not-a-repo", "dest"]);
-    assert!(!out.status.success(), "{}", text(&out));
-    assert!(!env.root.join("dest").exists(), "a half-created clone was left behind");
+fn a_failed_fetch_preserves_unrelated_files_created_during_clone() {
+    use std::{net::TcpListener, process::Stdio, time::Duration};
 
-    let existing = env.dir("existing");
-    let out = env.vl("bob", &env.root, &["clone", "not-a-repo", "existing"]);
-    assert!(!out.status.success());
-    assert!(existing.is_dir());
-    assert_eq!(std::fs::read_dir(&existing).unwrap().count(), 0, "debris left in {}", existing.display());
+    for existing in [false, true] {
+        let env = Env::new();
+        let dest = env.root.join("dest");
+        if existing {
+            std::fs::create_dir(&dest).unwrap();
+        }
+        // Hold the TLS connection open until after another writer has saved a file.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("veil://{address}/project");
+        let mut cmd = env.cmd("bob", &env.root, &["clone", &url, "dest"]);
+        if existing {
+            cmd.arg("--full");
+        }
+        let mut child = cmd
+            .env_remove("VEIL_HUB_CA")
+            .env("NO_PROXY", "*")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut connection = None;
+        let ready = wait_for(Duration::from_secs(20), || {
+            connection = listener.accept().ok();
+            connection.is_some() || child.try_wait().unwrap().is_some()
+        });
+        if !ready {
+            let _ = child.kill();
+        }
+        if connection.is_some() {
+            assert!(dest.join(".veil/local/clone-incomplete").is_file());
+            write(&dest, "notes/keep.txt", "saved during fetch\n");
+        }
+        drop(listener);
+        drop(connection);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains(&format!("connecting to the Veil server at {address}")), "{}", text(&out));
+        assert_eq!(read(&dest, "notes/keep.txt"), "saved during fetch\n");
+        assert!(!dest.join(".veil").try_exists().unwrap());
+    }
 }
 
 #[test]

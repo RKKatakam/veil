@@ -2,35 +2,12 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::Stdio,
 };
 
-struct Env {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-}
+use crate::adversarial_support::Env;
 
 impl Env {
-    fn new() -> Env {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        Env { _tmp: tmp, root }
-    }
-
-    fn cmd(&self, user: &str, cwd: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_vl"));
-        c.env("VEIL_TEST_PATH_REMOTES", "1").args(args)
-            .current_dir(cwd)
-            .env("VEIL_HOME", self.root.join(format!("home-{user}")))
-            .env("VEIL_USER", user)
-            .env("NO_COLOR", "1");
-        c
-    }
-
-    fn vl(&self, user: &str, cwd: &Path, args: &[&str]) -> Output {
-        self.cmd(user, cwd, args).output().unwrap()
-    }
-
     fn ok2(&self, user: &str, cwd: &Path, args: &[&str]) -> (String, String) {
         let out = self.vl(user, cwd, args);
         let (o, e) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
@@ -38,26 +15,10 @@ impl Env {
         (o, e)
     }
 
-    fn ok(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
-        let (o, e) = self.ok2(user, cwd, args);
-        format!("{o}{e}")
-    }
-
     fn fails(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
         let out = self.vl(user, cwd, args);
         assert!(!out.status.success(), "vl {args:?} succeeded");
         String::from_utf8_lossy(&out.stderr).into_owned()
-    }
-
-    fn public_key(&self, user: &str) -> String {
-        let out = self.ok(user, &self.root, &["identity", "show"]);
-        out.lines()
-            .find(|l| l.starts_with("public key"))
-            .unwrap()
-            .split_whitespace()
-            .last()
-            .unwrap()
-            .to_string()
     }
 }
 
@@ -89,10 +50,11 @@ fn team_secrets_round_trip_and_reach_teammates() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"sk_live_cli_canary\n").unwrap();
     assert!(child.wait_with_output().unwrap().status.success());
-    let (list, _) = env.ok2("alice", &proj, &["secret", "list", "--scope", "team"]);
+    let (list, err) = env.ok2("alice", &proj, &["secret", "list", "--scope", "team"]);
     assert!(list.starts_with("STRIPE_LIVE_KEY"), "{list}");
-    assert!(!list.contains("sk_live"), "list printed a value: {list}");
-    assert!(!env.ok("alice", &proj, &["secret", "list"]).contains("STRIPE"));
+    assert!(!list.contains("sk_live") && !err.contains("sk_live"), "list printed a value");
+    let local = env.ok("alice", &proj, &["secret", "list"]);
+    assert!(!local.contains("STRIPE") && !local.contains("sk_live"));
     assert_eq!(
         env.ok2("alice", &proj, &["secret", "get", "--scope", "team", "STRIPE_LIVE_KEY"]).0,
         "sk_live_cli_canary\n"
@@ -119,8 +81,8 @@ fn team_secret_list_has_a_json_form() {
     let env = Env::new();
     let (proj, _, bob) = setup(&env);
     env.ok("alice", &proj, &["secret", "set", "--scope", "team", "STRIPE_KEY", "sk_json_canary"]);
-    let (out, _) = env.ok2("alice", &proj, &["secret", "list", "--scope", "team", "--json"]);
-    assert!(!out.contains("sk_json_canary"), "{out}");
+    let (out, err) = env.ok2("alice", &proj, &["secret", "list", "--scope", "team", "--json"]);
+    assert!(!out.contains("sk_json_canary") && !err.contains("sk_json_canary"), "list printed a value");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["schema"], "veil.secret.list/1");
     assert_eq!(v["scope"], "team");
@@ -131,10 +93,12 @@ fn team_secret_list_has_a_json_form() {
     assert_eq!(item["stale_generation"], false);
     assert!(item["timestamp"].as_str().unwrap().ends_with('Z') && item["timestamp_ms"].is_i64(), "{item}");
     assert!(item["set_by_id"].as_str().unwrap().starts_with("veil1"), "{item}");
-    let (out, _) = env.ok2("alice", &proj, &["secret", "list", "--scope", "team", "--exposed-to", &bob, "--json"]);
+    let (out, err) = env.ok2("alice", &proj, &["secret", "list", "--scope", "team", "--exposed-to", &bob, "--json"]);
+    assert!(!out.contains("sk_json_canary") && !err.contains("sk_json_canary"), "list printed a value");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!((v["exposed_to"]["name"].as_str(), v["exposed_to"]["current"].as_bool()), (Some("bob"), Some(true)));
     assert_eq!(v["secrets"].as_array().unwrap().len(), 1);
-    let (out, _) = env.ok2("alice", &proj, &["secret", "list", "--json"]);
+    let (out, err) = env.ok2("alice", &proj, &["secret", "list", "--json"]);
+    assert!(!out.contains("sk_json_canary") && !err.contains("sk_json_canary"), "list printed a value");
     assert_eq!(out.trim(), r#"{"schema":"veil.secret.list/1","secrets":[]}"#);
 }

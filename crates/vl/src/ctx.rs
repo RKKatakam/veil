@@ -66,10 +66,7 @@ pub fn create_identity(id: &Identity) -> Result<bool> {
     store_identity(id, false)
 }
 
-fn store_identity(id: &Identity, replace: bool) -> Result<bool> {
-    use std::io::Write;
-    let path = identity_path();
-    let dir = path.parent().unwrap();
+pub fn private_file_options(dir: &Path) -> Result<std::fs::OpenOptions> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -78,11 +75,6 @@ fn store_identity(id: &Identity, replace: bool) -> Result<bool> {
         builder.mode(0o700);
     }
     builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".identity.json.{}.{nanos:08x}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -90,6 +82,19 @@ fn store_identity(id: &Identity, replace: bool) -> Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    Ok(opts)
+}
+
+fn store_identity(id: &Identity, replace: bool) -> Result<bool> {
+    use std::io::Write;
+    let path = identity_path();
+    let dir = path.parent().unwrap();
+    let opts = private_file_options(dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".identity.json.{}.{nanos:08x}.tmp", std::process::id()));
     let written = (|| -> std::io::Result<bool> {
         let mut f = opts.open(&tmp)?;
         f.write_all(id.to_json().as_bytes())?;
@@ -161,10 +166,6 @@ pub fn user_for(id: &Identity) -> String {
 
 pub use veil_core::working_copy::CheckoutState;
 
-pub fn checkout_path() -> VPath {
-    CheckoutState::path()
-}
-
 pub struct Ctx {
     pub root: PathBuf,
     pub fs: Arc<DiskBackend>,
@@ -199,18 +200,31 @@ pub fn mark_clone_complete(fs: &DiskBackend) -> Result<()> {
     Ok(())
 }
 
-fn check_clone_finished(root: &Path) -> Result<()> {
+fn check_clone_finished(root: &Path, clean_up: bool) -> Result<()> {
     if !root.join(CLONE_INCOMPLETE).exists() {
         return Ok(());
     }
     if root.join(veil_core::working_copy::CHECKOUT_STATE_PATH).exists() {
-        let _ = std::fs::remove_file(root.join(CLONE_INCOMPLETE));
+        if clean_up {
+            let _ = std::fs::remove_file(root.join(CLONE_INCOMPLETE));
+        }
         return Ok(());
     }
     bail!(
         "{} is a clone that was interrupted before it fetched the project: remove it and clone again",
         root.display()
     )
+}
+
+/// Anchor relative -R paths before walking parents or stripping a repository prefix.
+pub fn repo_start(repo_arg: Option<&Path>) -> std::io::Result<PathBuf> {
+    let Some(path) = repo_arg else { return std::env::current_dir() };
+    let start = std::path::absolute(path)?;
+    // Resolve ".." through any symlinks, keeping ordinary symlink aliases intact.
+    if start.components().any(|c| c == std::path::Component::ParentDir) {
+        return start.canonicalize();
+    }
+    Ok(start)
 }
 
 pub fn find_root(start: &Path) -> Option<PathBuf> {
@@ -227,9 +241,9 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn save_checkout(fs: &DiskBackend, st: &CheckoutState) -> Result<()> {
-    st.save(fs)?;
-    Ok(())
+pub fn repo_root(repo_arg: Option<&Path>) -> Result<PathBuf> {
+    let start = repo_start(repo_arg)?;
+    find_root(&start).ok_or_else(|| anyhow!("no Veil repository found in {} or its parents (run `vl init`)", start.display()))
 }
 
 /// How long `vl watch` leaves a working copy that another command moved alone before recovering it itself (that command may still be checking it out; see [`Ctx::behind`]).
@@ -268,13 +282,35 @@ fn record_backoff(attempt: u32) -> std::time::Duration {
 }
 
 impl Ctx {
+    /// Even opening a project may settle heads and sweep staging files. Keep
+    /// these writes in memory and leave the working copy and device state alone.
+    pub fn open_policy_preview(repo_arg: Option<&Path>, needs_identity: bool) -> Result<Ctx> {
+        let root = repo_root(repo_arg)?;
+        check_clone_finished(&root, false)?;
+        let fs = Arc::new(DiskBackend::new(&root));
+        let identity = needs_identity.then(|| read_identity(&identity_path())).transpose()?;
+        let backend = Arc::new(veil_core::OverlayBackend::new(fs.clone()));
+        let repo = Repo::open(backend, identity, "preview")?;
+        let checkout = load_state(&fs, &repo)?;
+        let ws = attached_workspace(&repo, &checkout)?;
+        Ok(Ctx {
+            root,
+            fs,
+            repo,
+            ws,
+            checkout,
+            report: BuildReport::default(),
+            cache: StatCache::default(),
+            bare: false,
+            committed_from: None,
+            detached: false,
+            only: None,
+        })
+    }
+
     pub fn open(repo_arg: Option<&Path>, snapshot: bool) -> Result<Ctx> {
-        let start = match repo_arg {
-            Some(p) => p.to_path_buf(),
-            None => std::env::current_dir()?,
-        };
-        let root = find_root(&start).ok_or_else(|| anyhow!("no Veil repository found in {} or its parents (run `vl init`)", start.display()))?;
-        check_clone_finished(&root)?;
+        let root = repo_root(repo_arg)?;
+        check_clone_finished(&root, true)?;
         let early_cache = {
             let root = root.clone();
             std::thread::Builder::new()
@@ -405,7 +441,8 @@ impl Ctx {
         }
         self.checkout.materialised.mark_lost(paths.iter().cloned());
         self.checkout.watch = None;
-        save_checkout(&self.fs, &self.checkout)
+        self.checkout.save(&*self.fs)?;
+        Ok(())
     }
 
     pub fn wc(&self) -> Result<ObjectId> {
@@ -500,17 +537,16 @@ impl Ctx {
             return Ok(());
         }
         let _wc = self.lock_dir(None)?;
-        crate::share_cmd::hold_back_received(self);
-        self.resume()?;
         for attempt in 0..RECORD_ATTEMPTS {
             if attempt > 0 {
                 std::thread::sleep(record_backoff(attempt));
+                self.refresh()?;
             }
+            crate::share_cmd::hold_back_received(self)?;
+            self.resume()?;
             if self.record_once(description.clone(), policy_incoming, carried, commit, committed)? {
                 return Ok(());
             }
-            self.refresh()?;
-            self.resume()?;
         }
         bail!("the working copy keeps moving under this command (another `vl` is running here?); try again")
     }
@@ -532,7 +568,7 @@ impl Ctx {
         if stale && self.directory_holds(view_wc)? {
             self.checkout.snapshot = view_wc;
             self.checkout.watch = None;
-            save_checkout(&self.fs, &self.checkout)?;
+            self.checkout.save(&*self.fs)?;
             stale = false;
         }
         if stale {
@@ -585,18 +621,13 @@ impl Ctx {
             let co = self
                 .repo
                 .move_working_copy(fs, &mut self.checkout, &ws, view_wc, Some(&mut self.cache))?;
-            print_kept_local(&co.kept_local);
-            print_blocked(&co.blocked);
-            print_obstructed(&co.obstructed);
-            print_nested(&co.nested);
-            print_failed(&co.failed);
-            print_checkout_warnings(&co.warnings);
+            print_checkout_problems(&co);
             self.save_cache();
             return Ok(true);
         }
         #[cfg(unix)]
-        let (watch_plan, next_token) = if description.is_none() && !policy_incoming && carried.is_empty() {
-            let prev = (self.checkout.snapshot == view_wc)
+        let (watch_plan, next_token) = {
+            let prev = (description.is_none() && !policy_incoming && carried.is_empty() && self.checkout.snapshot == view_wc)
                 .then_some(self.checkout.watch.as_ref())
                 .flatten();
             match crate::daemon::watch(&self.root, prev.map(|w| w.token.as_str())) {
@@ -616,12 +647,6 @@ impl Ctx {
                 }
                 None => (None, None),
             }
-        } else {
-            let reply = crate::daemon::watch(&self.root, None);
-            if let Some(msg) = reply.as_ref().and_then(|r| r.notice.as_deref()) {
-                warn(msg);
-            }
-            (None, reply.and_then(|r| r.token))
         };
         #[cfg(not(unix))]
         let (watch_plan, next_token): (Option<veil_core::builder::WatchPlan>, Option<String>) = (None, None);
@@ -656,7 +681,7 @@ impl Ctx {
         if self.checkout.snapshot != out.snapshot || self.checkout.watch != new_watch {
             self.checkout.snapshot = out.snapshot;
             self.checkout.watch = new_watch;
-            save_checkout(&self.fs, &self.checkout)?;
+            self.checkout.save(&*self.fs)?;
         }
         Ok(true)
     }
@@ -664,6 +689,7 @@ impl Ctx {
     /// Record the project directory as operation `description`, with line endings as `line_endings` says (`vl renormalize`). Under the lock, as every recording (BUG-1125); a directory another command moved since this one started is not renormalized.
     pub fn snapshot_with_line_endings(&mut self, description: String, line_endings: veil_core::builder::LineEndings<'_>) -> Result<BuildReport> {
         let _wc = self.lock_dir(None)?;
+        crate::share_cmd::hold_back_received(self)?;
         self.resume()?;
         if self.behind()? {
             bail!("the working copy moved while this command ran (another `vl` is running here?); try again");
@@ -691,7 +717,7 @@ impl Ctx {
         if self.checkout.snapshot != out.snapshot || self.checkout.watch.is_some() {
             self.checkout.snapshot = out.snapshot;
             self.checkout.watch = None;
-            save_checkout(&self.fs, &self.checkout)?;
+            self.checkout.save(&*self.fs)?;
         }
         Ok(out.report)
     }
@@ -757,12 +783,7 @@ impl Ctx {
             if r.written + r.removed > 0 {
                 eprintln!("Updated {} files, removed {}", r.written, r.removed);
             }
-            print_kept_local(&r.kept_local);
-            print_blocked(&r.blocked);
-            print_obstructed(&r.obstructed);
-            print_nested(&r.nested);
-            print_failed(&r.failed);
-            print_checkout_warnings(&r.warnings);
+            print_checkout_problems(&r);
         }
         self.save_cache();
         Ok(())
@@ -803,7 +824,7 @@ impl Ctx {
             if co.written + co.removed > 0 {
                 self.checkout.watch = None;
             }
-            save_checkout(&self.fs, &self.checkout)?;
+            self.checkout.save(&*self.fs)?;
             self.save_cache();
         }
         print_filled_in(&co);
@@ -858,17 +879,12 @@ impl Ctx {
         if let Some(ws) = to {
             self.attach(&ws)?;
         }
-        if self.checkout.pending.is_some() {
-            self.resume()?;
-        }
+        self.resume()?;
         let target = self.wc()?;
         if self.committed_from.take().is_some_and(|f| f != target) {
             eprintln!("Working copy now at: {}", render::one_line(&self.repo, &target));
         }
         let moved = target != self.checkout.snapshot || self.checkout.workspace != self.ws;
-        if !moved && self.checkout.materialised.is_empty() {
-            return Ok(());
-        }
         if !moved {
             return self.fill_in();
         }
@@ -882,49 +898,34 @@ impl Ctx {
             return Ok(());
         }
         let previous = self.checkout.snapshot;
-        let needs_checkout = from != to_snap.tree || !self.checkout.materialised.is_empty();
         let ws = self.ws.clone();
         let r = self
             .repo
             .move_working_copy(&*self.fs, &mut self.checkout, &ws, target, Some(&mut self.cache))?;
-        let report = needs_checkout.then_some(r);
         self.save_cache();
-        if let Some(r) = report {
-            if r.written + r.removed > 0 {
-                eprintln!("Updated {} files, removed {}", r.written, r.removed);
-            }
-            for p in &r.redacted {
-                let e = lookup(self.repo.store(), &to_snap.tree, p)?;
-                if e.as_ref().is_some_and(|e| e.kind == veil_core::EntryKind::Dir) {
-                    eprintln!(
-                        "  {} {} (you no longer have access to this folder; left out of the working copy, kept in history)",
-                        render::yellow("redacted"),
-                        safe(&crate::api::hidden_dir(p))
-                    );
-                    continue;
-                }
-                let why = e.and_then(|e| render::hidden_reason(&self.repo, &e));
-                eprintln!(
-                    "  {} {} ({}; left out of the working copy)",
-                    render::yellow("redacted"),
-                    safe(p.as_str()),
-                    why.unwrap_or_else(|| "no key".into())
-                );
-            }
-            for p in &r.protected {
-                eprintln!(
-                    "  {} {} (local-only file kept as is)",
-                    render::yellow("protected"),
-                    safe(p.as_str())
-                );
-            }
-            print_kept_local(&r.kept_local);
-            print_blocked(&r.blocked);
-            print_obstructed(&r.obstructed);
-            print_nested(&r.nested);
-            print_failed(&r.failed);
-            print_checkout_warnings(&r.warnings);
+        if r.written + r.removed > 0 {
+            eprintln!("Updated {} files, removed {}", r.written, r.removed);
         }
+        for p in &r.redacted {
+            let e = lookup(self.repo.store(), &to_snap.tree, p)?;
+            if e.as_ref().is_some_and(|e| e.kind == veil_core::EntryKind::Dir) {
+                eprintln!(
+                    "  {} {} (you no longer have access to this folder; left out of the working copy, kept in history)",
+                    render::yellow("redacted"),
+                    safe(&crate::api::hidden_dir(p))
+                );
+                continue;
+            }
+            let why = e.and_then(|e| render::hidden_reason(&self.repo, &e));
+            eprintln!(
+                "  {} {} ({}; left out of the working copy)",
+                render::yellow("redacted"),
+                safe(p.as_str()),
+                why.unwrap_or_else(|| "no key".into())
+            );
+        }
+        print_protected(&r.protected);
+        print_checkout_problems(&r);
         let policy_of = |t: &ObjectId| lookup(self.repo.store(), t, &VPath::new(POLICY_FILE).expect("valid"));
         if policy_of(&from)? != policy_of(&to_snap.tree)? {
             render::print_policy_held_back(&self.repo.policy_held_back(&*self.fs)?, false);
@@ -944,18 +945,14 @@ impl Ctx {
             if r.written + r.removed > 0 {
                 self.checkout.watch = None;
             }
-            save_checkout(&self.fs, &self.checkout)?;
+            self.checkout.save(&*self.fs)?;
         }
         self.save_cache();
         for p in &r.redacted {
             eprintln!("  {} {} (unreadable here; not restored)", render::yellow("redacted"), safe(p.as_str()));
         }
-        print_kept_local(&r.kept_local);
-        print_blocked(&r.blocked);
-        print_obstructed(&r.obstructed);
-        print_nested(&r.nested);
-        print_failed(&r.failed);
-        print_checkout_warnings(&r.warnings);
+        print_protected(&r.protected);
+        print_checkout_problems(&r);
         Ok(r)
     }
 
@@ -974,15 +971,20 @@ impl Ctx {
         Ok(())
     }
 
-    /// Convert a user path to a repository path: relative to the current directory when that is inside the repository, otherwise (`-R` from elsewhere) relative to the repository's root. An absolute path, or a relative one that climbs out with `..`, must lie inside the repository: anything else is refused, never taken as a path of the repository's own (BUG-204). `\` is an ordinary character in a name on Linux and macOS.
-    pub fn repo_path(&self, user: &str) -> Result<VPath> {
-        let cwd = std::env::current_dir()?;
+    fn root_aliases(&self) -> Vec<PathBuf> {
         let mut roots = vec![normalize(&self.root)];
         if let Ok(c) = std::fs::canonicalize(&self.root) {
             if c != roots[0] {
                 roots.push(c);
             }
         }
+        roots
+    }
+
+    /// Convert a user path to a repository path: relative to the current directory when that is inside the repository, otherwise (`-R` from elsewhere) relative to the repository's root. An absolute path, or a relative one that climbs out with `..`, must lie inside the repository: anything else is refused, never taken as a path of the repository's own (BUG-204). `\` is an ordinary character in a name on Linux and macOS.
+    pub fn repo_path(&self, user: &str) -> Result<VPath> {
+        let cwd = std::env::current_dir()?;
+        let roots = self.root_aliases();
         let inside = |p: &Path| roots.iter().find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf));
         let resolved = |p: &Path| -> Option<PathBuf> {
             let mut tail = Vec::new();
@@ -1014,12 +1016,7 @@ impl Ctx {
 
     /// Repository path to pass via `-R` when a command run in the current directory without `-R` would not open `self.root` (`None` when it would).
     pub fn needs_repo_flag(&self) -> Option<PathBuf> {
-        let mut roots = vec![normalize(&self.root)];
-        if let Ok(c) = std::fs::canonicalize(&self.root) {
-            if c != roots[0] {
-                roots.push(c);
-            }
-        }
+        let roots = self.root_aliases();
         let same = std::env::current_dir()
             .ok()
             .and_then(|cwd| find_root(&cwd))
@@ -1035,12 +1032,7 @@ impl Ctx {
 
     /// Format repository path `path` as an `--only` argument that [`Ctx::repo_path`] resolves back to `path` from the current directory, prefixed with `./` if it would start with `-`.
     pub fn only_arg(&self, path: &VPath) -> String {
-        let mut roots = vec![normalize(&self.root)];
-        if let Ok(c) = std::fs::canonicalize(&self.root) {
-            if c != roots[0] {
-                roots.push(c);
-            }
-        }
+        let roots = self.root_aliases();
         let inside = |p: &Path| roots.iter().find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf));
         let rel = match std::env::current_dir().ok().and_then(|cwd| inside(&normalize(&cwd))) {
             Some(cwd_rel) => {
@@ -1091,8 +1083,7 @@ pub fn print_working_copy_warnings(r: &BuildReport) {
     }
     for p in r.shadowed.iter().filter(|p| p.as_str() != POLICY_FILE) {
         warn_untrusted(&format!(
-            "{p} is tracked but is now a symlink or special file; Veil never follows it and keeps the recorded version \
-             (repositories in format 5 record symlinks: `vl upgrade`)"
+            "{p} is tracked but is now a symlink or special file; Veil never follows it and keeps the recorded version"
         ));
     }
     for (p, why) in &r.link_warnings {
@@ -1118,12 +1109,7 @@ fn print_filled_in(r: &CheckoutReport) {
             r.removed
         );
     }
-    print_kept_local(&r.kept_local);
-    print_blocked(&r.blocked);
-    print_obstructed(&r.obstructed);
-    print_nested(&r.nested);
-    print_failed(&r.failed);
-    print_checkout_warnings(&r.warnings);
+    print_checkout_problems(r);
 }
 
 /// Everything a checkout left alone or could not do (`vl ws exec`'s sync of its sandbox reports through this).
@@ -1198,6 +1184,16 @@ fn print_obstructed(paths: &[(VPath, VPath)]) {
             render::yellow("kept"),
             safe(obstacle.as_str()),
             safe(obstacle.as_str())
+        );
+    }
+}
+
+fn print_protected(paths: &[VPath]) {
+    for p in paths {
+        eprintln!(
+            "  {} {} (local-only file kept as is)",
+            render::yellow("protected"),
+            safe(p.as_str())
         );
     }
 }

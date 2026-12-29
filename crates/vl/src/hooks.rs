@@ -3,8 +3,7 @@
 //! repository's `.veilhooks` file and its per-device trust record, and
 //! `vl hooks show|trust`.
 //!
-//! Feature 5a of the Git-parity round
-//! (`docs/design/git-parity/5-hooks-signed-tags.md`). The rules:
+//! The rules:
 //!
 //! * **Device-local hooks** (`$VEIL_HOME/hooks/<name>`, then
 //!   `.veil/hooks/<name>`) run without asking, as `.git/hooks` do: the user
@@ -28,7 +27,8 @@
 //!   that copy. Swapping the script after the check changes nothing.
 //! * **No shell, a scrubbed environment.** Commands are argv arrays. The
 //!   environment is an allowlist ([`ALLOWED_ENV`]): no vault secrets, no
-//!   inherited `VEIL_*` or `GIT_*` variables. `PATH` loses its relative
+//!   inherited `GIT_*` variables, and only `VEIL_HOME` from `VEIL_*`.
+//!   `PATH` loses its relative
 //!   entries and those inside the project, so no repository file ever
 //!   becomes a command by name.
 //! * **Bounded.** `VEIL_HOOK_TIMEOUT` seconds (default 600); a hook that
@@ -42,8 +42,8 @@
 //!   `push` likewise refuses if the hook moved a tag.
 //! * **Output.** A hook's stdout and stderr both go to `vl`'s stderr, never
 //!   to its stdout (where `--json` documents and `vl serve` replies go).
-//! * **Input.** `pre-push` gets, on stdin, one line per tag the push sends
-//!   to the Veil server. No hook input carries file content.
+//! * **Input.** `pre-push` gets one line per candidate tag update before
+//!   embargo filtering and server refusals. No hook input carries file content.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -69,10 +69,11 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
-use veil_core::{repo::VEIL_DIR, tree::lookup, ObjectId, Repo, VPath};
+use veil_core::{hub::wire::BranchUpdate, repo::VEIL_DIR, tree::lookup, ObjectId, Repo, VPath};
 
 use crate::{
     cli::{Cmd, WsCmd},
+    confine::is_executable,
     ctx::Ctx,
     render::{bold, dim, green, red, safe, warn, yellow},
 };
@@ -182,19 +183,12 @@ fn digest(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
-fn repo_path(s: &str) -> Option<VPath> {
-    if s.is_empty() || s.starts_with('/') || s.contains(['\0', '\\']) {
-        return None;
-    }
-    let parts: Vec<&str> = s.split('/').collect();
-    if parts.iter().any(|c| c.is_empty() || *c == "." || *c == "..") {
-        return None;
-    }
-    let first = parts[0].to_ascii_lowercase();
-    if first == VEIL_DIR || first == ".git" {
-        return None;
-    }
-    VPath::new(s).ok()
+fn valid_repo_path(s: &str) -> bool {
+    !s.contains(['\0', '\\'])
+        && s.split('/').enumerate().all(|(i, part)| {
+            !matches!(part, "" | "." | "..")
+                && (i != 0 || (!part.eq_ignore_ascii_case(VEIL_DIR) && !part.eq_ignore_ascii_case(".git")))
+        })
 }
 
 /// Parse `.veilhooks`. Strict: unknown hooks or keys, wrong types and
@@ -235,17 +229,20 @@ pub fn parse(text: &str) -> Result<Vec<Suggested>> {
         if run[0].is_empty() {
             bail!("{what}: the program name is empty");
         }
-        if run[0].contains('/') && !run[0].starts_with('/') && repo_path(&run[0]).is_none() {
+        if run[0].contains('/') && !run[0].starts_with('/') && !valid_repo_path(&run[0]) {
             bail!("{what}: a script must be named by its path in the repository, not `{}`", safe(&run[0]));
         }
         for f in &files {
-            if repo_path(f).is_none() {
+            if !valid_repo_path(f) {
                 bail!("{what}: `files` must name repository files by relative path, not `{}`", safe(f));
             }
         }
         Ok(Suggested { hook, run, files })
     };
     let from_table = |hook: Hook, t: &Table| -> Result<Suggested> {
+        if t.get("files").is_some_and(|item| item.as_value().is_none()) {
+            bail!("[{}] files must be an array of strings", hook.name());
+        }
         let get = |k: &str| t.get(k).and_then(Item::as_value).cloned();
         command(hook, &get, t.iter().map(|(k, _)| k.to_string()).collect())
     };
@@ -831,9 +828,7 @@ fn code_string(run: &[String], j: usize) -> Option<String> {
                 if a == "--" || !a.starts_with('-') {
                     break;
                 }
-                if a == "-e"
-                    || a == "-W"
-                    || long_prefix(a, &["source", "eval"])
+                if long_prefix(a, &["source", "eval"])
                     || cluster(a).is_some_and(|c| {
                         c.char_indices()
                             .find(|&(_, ch)| "eEWfFvilo".contains(ch))
@@ -884,8 +879,7 @@ fn code_string(run: &[String], j: usize) -> Option<String> {
                     i += 1;
                     continue;
                 }
-                if a == "-e"
-                    || long_prefix_min(a, &["expression"], 1)
+                if long_prefix_min(a, &["expression"], 1)
                     || cluster(a).is_some_and(|c| {
                         c.char_indices()
                             .find(|&(_, ch)| "efil".contains(ch))
@@ -932,7 +926,7 @@ fn indirect(run: &[String]) -> Option<Vec<&'static str>> {
     for j in programs(run) {
         let b = base_name(&run[j]);
         if (b.starts_with("python") || b.starts_with("pypy"))
-            && run[j + 1..].iter().any(|a| a == "-m" || cluster(a).is_some_and(|c| letters(c, "WX").contains('m')))
+            && run[j + 1..].iter().any(|a| cluster(a).is_some_and(|c| letters(c, "WX").contains('m')))
         {
             any = true;
             out.extend(["pyproject.toml", "setup.cfg"]);
@@ -981,24 +975,35 @@ fn under_proc(abs: &Path) -> bool {
     ["/proc", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"].iter().any(|p| abs.starts_with(p))
 }
 
+fn check_absolute(root: &Path, s: &str, program: bool) -> Result<()> {
+    let p = Path::new(s);
+    let norm = lexically(Path::new("/"), s);
+    if under_proc(p) || under_proc(&norm) {
+        bail!("`{}` goes through /proc or /dev/fd, which can name the project", safe(s));
+    }
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if inside(root, p) || norm.starts_with(&canon_root) {
+        if program {
+            bail!("`{}` resolves inside the project ({}): name repository scripts by relative path", safe(s), safe(s));
+        }
+        bail!("`{}` is inside the project: name repository files by relative path", safe(s));
+    }
+    Ok(())
+}
+
 fn spelled(root: &Path, s: &str) -> Spelled {
     if s.is_empty() {
         return Spelled::Outside;
     }
-    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     if s.starts_with('/') {
-        let p = Path::new(s);
-        let norm = lexically(Path::new("/"), s);
-        if under_proc(p) || under_proc(&norm) {
-            return Spelled::Refused(format!("`{}` goes through /proc or /dev/fd, which can name the project", safe(s)));
-        }
-        if inside(root, p) || norm.starts_with(&canon_root) {
-            return Spelled::Refused(format!("`{}` is inside the project: name repository files by relative path", safe(s)));
-        }
-        return Spelled::Outside;
+        return match check_absolute(root, s, false) {
+            Ok(()) => Spelled::Outside,
+            Err(e) => Spelled::Refused(e.to_string()),
+        };
     }
     let parts: Vec<&str> = s.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
     if parts.contains(&"..") {
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let full = lexically(&canon_root, s);
         let real = canon_root.join(s).canonicalize().ok();
         if under_proc(&full) || real.as_ref().is_some_and(|r| under_proc(r)) {
@@ -1043,10 +1048,21 @@ fn assignment(a: &str) -> Option<(&str, &str)> {
 }
 
 fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
-    let as_path = |prefix: &str, value: &str, whole: Option<String>, original: &str| match spelled(root, value) {
-        Spelled::Repo(path) => Arg::Repo { prefix: prefix.to_string(), path, whole, spelled: value.to_string() },
-        Spelled::Outside => Arg::Literal { value: original.to_string(), whole },
-        Spelled::Refused(why) => Arg::Refused(why),
+    let as_path = |prefix: &str, value: &str, check_whole: bool, original: &str| {
+        let whole = if check_whole {
+            match spelled(root, original) {
+                Spelled::Repo(p) => Some(p),
+                Spelled::Refused(why) => return Arg::Refused(why),
+                Spelled::Outside => None,
+            }
+        } else {
+            None
+        };
+        match spelled(root, value) {
+            Spelled::Repo(path) => Arg::Repo { prefix: prefix.to_string(), path, whole, spelled: value.to_string() },
+            Spelled::Outside => Arg::Literal { value: original.to_string(), whole },
+            Spelled::Refused(why) => Arg::Refused(why),
+        }
     };
     let progs = programs(run);
     let interp_attached_short = |b: &str| -> &'static str {
@@ -1109,7 +1125,6 @@ fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
                 | "AWKLIBPATH"
                 | "PAGER"
                 | "MANPAGER"
-                | "SYSTEMD_PAGER"
                 | "EDITOR"
                 | "VISUAL"
                 | "SHELL"
@@ -1136,22 +1151,19 @@ fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
                     return Arg::Program(a.clone());
                 }
                 return if a.contains('/') {
-                    as_path("", a, None, a)
+                    as_path("", a, false, a)
                 } else {
                     Arg::Program(a.clone())
                 };
             }
-            let prev_is_path_flag = i
-                .checked_sub(1)
-                .and_then(|k| run.get(k))
-                .is_some_and(|p| is_file_opt_flag(p) || is_dir_opt_flag(p, has_php));
+            let prev_is_path_flag = is_file_opt_flag(&run[i - 1]) || is_dir_opt_flag(&run[i - 1], has_php);
             if a == "--" && !after_double_dash && !prev_is_path_flag {
                 after_double_dash = true;
                 return Arg::Literal { value: a.clone(), whole: None };
             }
             if let Some(body) = a.strip_prefix('-') {
                 if (after_double_dash || prev_is_path_flag) && root.join(a).symlink_metadata().is_ok() {
-                    return as_path("", a, None, a);
+                    return as_path("", a, false, a);
                 }
                 if let Some((opt, value)) = a.split_once('=') {
                     if !value.starts_with("http://")
@@ -1173,16 +1185,7 @@ fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
                             ));
                         }
                     }
-                    let whole = if after_double_dash || prev_is_path_flag {
-                        match spelled(root, a) {
-                            Spelled::Repo(p) => Some(p),
-                            Spelled::Refused(why) => return Arg::Refused(why),
-                            Spelled::Outside => None,
-                        }
-                    } else {
-                        None
-                    };
-                    return as_path(&format!("{opt}="), value, whole, a);
+                    return as_path(&format!("{opt}="), value, after_double_dash || prev_is_path_flag, a);
                 }
                 if a.contains('/') {
                     return Arg::Refused(format!(
@@ -1205,16 +1208,7 @@ fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
                                         safe(a)
                                     ));
                                 }
-                                let whole = if after_double_dash || prev_is_path_flag {
-                                    match spelled(root, a) {
-                                        Spelled::Repo(p) => Some(p),
-                                        Spelled::Refused(why) => return Arg::Refused(why),
-                                        Spelled::Outside => None,
-                                    }
-                                } else {
-                                    None
-                                };
-                                return as_path(&a[..split_at], rest, whole, a);
+                                return as_path(&a[..split_at], rest, after_double_dash || prev_is_path_flag, a);
                             }
                             return Arg::Refused(format!(
                                 "`{}` attaches a path or module to an option: write it as two arguments, or as `--opt=path`",
@@ -1233,7 +1227,7 @@ fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
                     }
                 }
                 if after_double_dash || prev_is_path_flag {
-                    return as_path("", a, None, a);
+                    return as_path("", a, false, a);
                 }
                 return Arg::Literal { value: a.clone(), whole: None };
             }
@@ -1250,17 +1244,12 @@ fn classify(root: &Path, run: &[String]) -> Vec<Arg> {
                 if value.contains(list_sep) && value.split(list_sep).any(|v| v.is_empty() || !matches!(spelled(root, v), Spelled::Outside)) {
                     return Arg::Refused(format!("`{}` names repository paths in a list: trust cannot pin them", safe(a)));
                 }
-                let whole = match spelled(root, a) {
-                    Spelled::Repo(p) => Some(p),
-                    Spelled::Refused(why) => return Arg::Refused(why),
-                    Spelled::Outside => None,
-                };
-                return as_path(&format!("{name}="), value, whole, a);
+                return as_path(&format!("{name}="), value, true, a);
             }
             if has_env && a.contains('=') {
                 return Arg::Refused(format!("`{}` sets a non-identifier environment entry, which trust cannot pin", safe(a)));
             }
-            as_path("", a, None, a)
+            as_path("", a, false, a)
         })
         .collect()
 }
@@ -1426,7 +1415,7 @@ struct TrustRecord {
 struct TrustedCommand {
     hook: String,
     command: Vec<String>,
-    /// Repository path → BLAKE3 (hex), `absent`, or `directory`.
+    /// Repository path → BLAKE3 (hex), `tree:<digest>`, `absent`, or `directory`.
     digests: BTreeMap<String, String>,
     #[serde(default)]
     indirect: bool,
@@ -1501,6 +1490,9 @@ fn save_trust(root: &Path, r: &TrustRecord) -> Result<()> {
     private_dir(&local_dir(root))?;
     let mut json = serde_json::to_vec_pretty(r)?;
     json.push(b'\n');
+    if json.len() as u64 > MAX_TRUST_FILE {
+        bail!("the hook trust record exceeds {MAX_TRUST_FILE} bytes; reduce the number of commands or pinned paths");
+    }
     write_atomic(&trust_path(root), &json, 0o600)
 }
 
@@ -1515,32 +1507,38 @@ enum Trust {
     Changed(Vec<String>),
 }
 
+// Match each saved command at most once, including repeated argv with different
+// `files`. Display and verification must use the same pin for a given occurrence.
+fn take_command<'a>(
+    remaining: &mut Vec<&'a TrustedCommand>,
+    c: &Suggested,
+    want: &BTreeMap<String, Pin>,
+) -> Option<&'a TrustedCommand> {
+    let matches = |t: &&TrustedCommand| t.hook == c.hook.name() && t.command == c.run;
+    let index = remaining.iter()
+        .position(|t| matches(t) && want.keys().all(|p| t.digests.contains_key(p)))
+        .or_else(|| remaining.iter().position(matches))?;
+    Some(remaining.remove(index))
+}
+
 fn check_trust(root: &Path, hooks: &Veilhooks) -> Result<Trust> {
-    let Some(rec) = load_trust(root)? else { return Ok(Trust::NotTrusted) };
+    Ok(trust_state(root, hooks, load_trust(root)?.as_ref()))
+}
+
+fn trust_state(root: &Path, hooks: &Veilhooks, rec: Option<&TrustRecord>) -> Trust {
+    let Some(rec) = rec else { return Trust::NotTrusted };
     if rec.veilhooks != hooks.digest {
-        return Ok(Trust::Changed(vec![VEILHOOKS.into()]));
+        return Trust::Changed(vec![VEILHOOKS.into()]);
     }
     let mut out = Vec::new();
     let mut changed = BTreeSet::new();
-    let mut used = vec![false; rec.trusted.len()];
+    let mut remaining = rec.trusted.iter().collect();
     for c in &hooks.commands {
         let want = pinned_paths(root, c);
-        let found = rec
-            .trusted
-            .iter()
-            .enumerate()
-            .find(|(idx, t)| !used[*idx] && t.hook == c.hook.name() && t.command == c.run && want.keys().all(|p| t.digests.contains_key(p)))
-            .or_else(|| {
-                rec.trusted
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, t)| !used[*idx] && t.hook == c.hook.name() && t.command == c.run)
-            });
-        let Some((idx, t)) = found else {
+        let Some(t) = take_command(&mut remaining, c, &want) else {
             changed.insert(VEILHOOKS.to_string());
             continue;
         };
-        used[idx] = true;
         if refusal(root, c).is_some() || want.keys().any(|p| !t.digests.contains_key(p)) {
             changed.insert(VEILHOOKS.to_string());
             continue;
@@ -1551,14 +1549,14 @@ fn check_trust(root: &Path, hooks: &Veilhooks) -> Result<Trust> {
             if now != PathState::from_word(d) || matches!(now, PathState::Other) {
                 changed.insert(p.clone());
             }
-            states.insert(p.clone(), PathState::from_word(d));
+            states.insert(p.clone(), now);
         }
         out.push((c.clone(), states));
     }
     if !changed.is_empty() {
-        return Ok(Trust::Changed(changed.into_iter().collect()));
+        return Trust::Changed(changed.into_iter().collect());
     }
-    Ok(Trust::Trusted(out))
+    Trust::Trusted(out)
 }
 
 fn changed_by(repo: &Repo, wc: ObjectId, paths: &[String]) -> Option<String> {
@@ -1603,10 +1601,6 @@ fn local_hooks(root: &Path, hook: Hook) -> Vec<PathBuf> {
         .filter(|p| p.is_file())
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect()
-}
-
-fn is_executable(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
 fn inside_hook() -> bool {
@@ -1687,13 +1681,13 @@ fn timeout() -> Result<Duration> {
     }
 }
 
-fn inside(root: &Path, p: &Path) -> bool {
+pub(crate) fn inside(root: &Path, p: &Path) -> bool {
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     canon.starts_with(&canon_root) || p.starts_with(root)
 }
 
-fn clean_path(root: &Path) -> OsString {
+pub(crate) fn clean_path(root: &Path) -> OsString {
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
     let kept: Vec<PathBuf> = std::env::split_paths(&path)
         .filter(|p| p.is_absolute() && !inside(root, p))
@@ -1702,21 +1696,11 @@ fn clean_path(root: &Path) -> OsString {
 }
 
 fn resolve_program(root: &Path, name: &str, path: &OsString) -> Result<PathBuf> {
-    if name.starts_with('/') {
-        let p = Path::new(name);
-        let norm = lexically(Path::new("/"), name);
-        if under_proc(p) || under_proc(&norm) {
-            bail!("`{}` goes through /proc or /dev/fd, which can name the project", safe(name));
-        }
-        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        if inside(root, p) || norm.starts_with(&canon_root) {
-            bail!("`{}` resolves inside the project ({}): name repository scripts by relative path", safe(name), p.display());
-        }
-    }
     let found = if name.starts_with('/') {
+        check_absolute(root, name, true)?;
         Some(PathBuf::from(name)).filter(|p| p.is_file())
     } else {
-        std::env::split_paths(path).map(|d| d.join(name)).find(|p| p.is_file() && is_executable(p))
+        std::env::split_paths(path).map(|d| d.join(name)).find(|p| is_executable(p))
     };
     let p = found.ok_or_else(|| anyhow!("`{}` was not found on PATH", safe(name)))?;
     if inside(root, &p) {
@@ -1819,7 +1803,8 @@ impl Forwarding {
         HOOK_SIGNAL.store(0, Ordering::SeqCst);
         let mut old = Vec::new();
         for sig in FORWARDED {
-            // SAFETY: a plain sigaction(2) with a handler that only touches
+            // SAFETY: the handler only accesses atomics and calls kill(2).
+            // Save the initialized previous action on successful installation.
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
                 sa.sa_sigaction = forward as extern "C" fn(libc::c_int) as libc::sighandler_t;
@@ -1845,7 +1830,8 @@ impl Drop for Forwarding {
         }
         let sig = HOOK_SIGNAL.swap(0, Ordering::SeqCst);
         if sig != 0 {
-            // SAFETY: re-raise what `vl` received, now under its own
+            // SAFETY: the handler stored a valid signal number. Re-raise it
+            // after restoring the dispositions saved by sigaction above.
             unsafe {
                 libc::raise(sig);
             }
@@ -1981,15 +1967,7 @@ fn suggested_argv(
                     bail!("`{}` matches a repository path starting with `-`: write it as `./{}`", safe(&s), safe(&s));
                 }
                 if s.starts_with('/') {
-                    let p = Path::new(&s);
-                    let norm = lexically(Path::new("/"), &s);
-                    if under_proc(p) || under_proc(&norm) {
-                        bail!("`{}` goes through /proc or /dev/fd, which can name the project", safe(&s));
-                    }
-                    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                    if inside(root, p) || norm.starts_with(&canon_root) {
-                        bail!("`{}` is inside the project: name repository files by relative path", safe(&s));
-                    }
+                    check_absolute(root, &s, false)?;
                 } else if s.split('/').any(|c| c == "..") {
                     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
                     let full = lexically(&canon_root, &s);
@@ -2069,10 +2047,7 @@ fn run_all(root: &Path, hook: Hook, rs: &[Runnable], inv: &Invocation) -> Result
 /// if that, or anything the hooks ran, moved the operation log, the
 /// command is refused, with every edit kept in `@`.
 pub fn before_commit(ctx: &mut Ctx, verify: &NoVerifyArgs, message: &str, snapshot: bool, what: &str) -> Result<String> {
-    if verify.no_verify || ctx.bare {
-        return Ok(message.to_string());
-    }
-    if inside_hook() {
+    if verify.no_verify || ctx.bare || inside_hook() {
         return Ok(message.to_string());
     }
     let wc = ctx.wc()?;
@@ -2106,7 +2081,6 @@ pub fn before_commit(ctx: &mut Ctx, verify: &NoVerifyArgs, message: &str, snapsh
             if msg.is_empty() { "pre-commit" } else { "pre-commit and commit-msg" }
         );
     }
-    crate::api::check_message(&message)?;
     Ok(message)
 }
 
@@ -2134,24 +2108,35 @@ fn commit_msg(root: &Path, rs: &[Runnable], message: &str, env: Vec<(&'static st
     r
 }
 
-/// `pre-push`, for `vl push` to the Veil server `url` (remote `remote`).
-/// Its stdin is one line per tag the push sends ([`push_lines`]). If the
-/// hook moved a tag, the push is refused (it would send something else
-/// than the hook was shown).
-pub fn before_push(ctx: &mut Ctx, verify: &NoVerifyArgs, remote: &str, url: &str, only_tags: &[String]) -> Result<()> {
+/// The hook sees the candidates before any server contact. Filtering and
+/// retrying may omit candidates, but must never add or change an update.
+pub fn before_push(
+    ctx: &mut Ctx,
+    verify: &NoVerifyArgs,
+    remote: &str,
+    url: &str,
+    only_tags: &[String],
+) -> Result<Option<Vec<BranchUpdate>>> {
     if verify.no_verify || ctx.bare || inside_hook() {
-        return Ok(());
+        return Ok(None);
     }
     let wc = ctx.wc().ok();
     let rs = runnables(&ctx.root, &ctx.repo, wc, &[Hook::PrePush]).pop().unwrap_or_default();
     if rs.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+    let candidates = |repo: &Repo| -> Result<Vec<BranchUpdate>> {
+        // The debug-only path remote does not send deletions.
+        let deleted = if crate::hub::is_hub_url(url) {
+            veil_core::remote::deleted_tags(&**repo.backend())?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(crate::hub::push_candidates(repo.view(), &deleted, remote, only_tags))
+    };
     let tags = ctx.repo.view().tags.clone();
-    let mut stdin = push_lines(&tags, &ctx.repo.view().remote_tags, remote, only_tags).join("\n");
-    if !stdin.is_empty() {
-        stdin.push('\n');
-    }
+    let reviewed = candidates(&ctx.repo)?;
+    let stdin = push_lines(&reviewed);
     let inv = Invocation {
         args: vec![remote.into(), url.into()],
         stdin: Some(stdin.into_bytes()),
@@ -2160,40 +2145,31 @@ pub fn before_push(ctx: &mut Ctx, verify: &NoVerifyArgs, remote: &str, url: &str
     run_all(&ctx.root, Hook::PrePush, &rs, &inv)
         .map_err(|e| anyhow!("{e:#}; nothing was pushed (skip hooks with `--no-verify`)"))?;
     ctx.refresh()?;
-    if ctx.repo.view().tags != tags {
+    if ctx.repo.view().tags != tags || !crate::hub::same_candidates(&reviewed, &candidates(&ctx.repo)?) {
         bail!("tags changed while the pre-push hook ran (a hook ran `vl`); nothing was pushed: review them and push again");
     }
-    Ok(())
+    Ok(Some(reviewed))
 }
 
-fn push_lines(
-    tags: &BTreeMap<String, veil_core::oplog::Tag>,
-    remote_tags: &BTreeMap<String, ObjectId>,
-    remote: &str,
-    only_tags: &[String],
-) -> Vec<String> {
-    tags.iter()
-        .filter(|(name, _)| only_tags.is_empty() || only_tags.contains(*name))
-        .filter_map(|(name, t)| {
-            let there = remote_tags.get(&format!("{remote}/{name}"));
-            (there != Some(&t.target)).then(|| format!("{name} {} {}", t.target.hex(), there.map(|r| r.hex()).unwrap_or_else(|| "0".into())))
-        })
-        .collect()
+/// `name new expected`, with `0` in place of an absent tip (deletion or creation).
+fn push_lines(updates: &[BranchUpdate]) -> String {
+    let tip = |id: Option<ObjectId>| id.map(|id| id.hex()).unwrap_or_else(|| "0".into());
+    updates.iter().map(|u| format!("{} {} {}\n", u.branch, tip(u.new), tip(u.expected))).collect()
 }
 
 /// Where the working copy is before a command, for `post-checkout`.
-pub fn checkout_point(ctx: &Ctx) -> Option<(String, ObjectId)> {
-    (!ctx.bare).then(|| ctx.wc().ok().map(|w| (ctx.ws.clone(), w))).flatten()
+pub fn checkout_point(ctx: &Ctx) -> Option<ObjectId> {
+    (!ctx.bare).then(|| ctx.wc().ok()).flatten()
 }
 
 /// `post-checkout`, after `vl new`, `vl edit` and `vl ws switch` moved the
 /// working copy (and the directory followed): old and new snapshot ids.
 /// Only reported, never fatal.
-pub fn post_checkout(ctx: &Ctx, cmd: &Cmd, before: Option<(String, ObjectId)>) {
+pub fn post_checkout(ctx: &Ctx, cmd: &Cmd, before: Option<ObjectId>) {
     if !matches!(cmd, Cmd::New { .. } | Cmd::Edit { .. } | Cmd::Workspace(WsCmd::Switch { .. })) || inside_hook() {
         return;
     }
-    let (Some((_, old)), Some((ws, new))) = (before, checkout_point(ctx)) else { return };
+    let (Some(old), Some(new)) = (before, checkout_point(ctx)) else { return };
     if old == new {
         return;
     }
@@ -2201,7 +2177,7 @@ pub fn post_checkout(ctx: &Ctx, cmd: &Cmd, before: Option<(String, ObjectId)>) {
     let inv = Invocation {
         args: vec![old.hex().into(), new.hex().into()],
         stdin: None,
-        env: vec![("VEIL_SNAPSHOT", new.hex()), ("VEIL_WORKSPACE", ws)],
+        env: vec![("VEIL_SNAPSHOT", new.hex()), ("VEIL_WORKSPACE", ctx.ws.clone())],
     };
     if let Err(e) = run_all(&ctx.root, Hook::PostCheckout, &rs, &inv) {
         warn(&safe(&format!("{e:#}")));
@@ -2231,17 +2207,20 @@ fn print_local(root: &Path) {
     }
 }
 
-fn print_commands(root: &Path, hooks: &Veilhooks, trusted: &BTreeMap<String, String>) {
+fn print_commands(root: &Path, hooks: &Veilhooks, trusted: &[TrustedCommand]) {
+    let mut remaining = trusted.iter().collect();
     for c in &hooks.commands {
         let ind = if indirect(&c.run).is_some() { format!("  {}", yellow("(runs a build tool: reads files it is not given)")) } else { String::new() };
         println!("  {:<14} {}{ind}", c.hook.name(), safe(&c.run.join(" ")));
         if let Some(why) = refusal(root, c) {
             println!("      {}", red(&format!("cannot be trusted: {}", safe(&why))));
         }
-        for (p, pin) in pinned_paths(root, c) {
+        let pins = pinned_paths(root, c);
+        let saved = take_command(&mut remaining, c, &pins);
+        for (p, pin) in pins {
             let now = path_state(root, &p, pin);
-            let mark = match trusted.get(&p) {
-                Some(w) if PathState::from_word(w) == now => green("trusted"),
+            let mark = match saved.and_then(|t| t.digests.get(&p)) {
+                Some(w) if now != PathState::Other && PathState::from_word(w) == now => green("trusted"),
                 Some(_) => red("changed since trusted"),
                 None => dim("not trusted"),
             };
@@ -2266,18 +2245,15 @@ fn show(ctx: &mut Ctx) -> Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
-    let status = match check_trust(&root, &hooks) {
+    let record = load_trust(&root);
+    let status = match record.as_ref().map(|r| trust_state(&root, &hooks, r.as_ref())) {
         Ok(Trust::Trusted(_)) => green("trusted on this device"),
         Ok(Trust::NotTrusted) => yellow("not trusted on this device: they do not run"),
         Ok(Trust::Changed(_)) => red("changed since you trusted them: they do not run"),
         Err(e) => red(&safe(&format!("{e:#}"))),
     };
     println!("{} {VEILHOOKS} (blake3 {}) — {status}", bold("Repository hooks:"), hooks.digest);
-    let trusted: BTreeMap<String, String> = load_trust(&root)
-        .ok()
-        .flatten()
-        .map(|r| r.trusted.into_iter().flat_map(|t| t.digests).collect())
-        .unwrap_or_default();
+    let trusted = record.ok().flatten().map(|r| r.trusted).unwrap_or_default();
     print_commands(&root, &hooks, &trusted);
     println!();
     println!("{}", dim(&format!("--- {VEILHOOKS} ---")));
@@ -2408,7 +2384,8 @@ mod tests {
             commit-msg = { run = ["scripts/msg.sh"] }
             "#,
         );
-        assert!(c.is_err(), "{c:?}");
+        let why = c.unwrap_err().to_string();
+        assert!(why.contains("[pre-push]: unknown key `commit-msg`"), "{why}");
         let c = parse(
             "commit-msg = { run = [\"scripts/msg.sh\"] }\n[pre-commit]\nrun = [\"sh\", \"scripts/lint.sh\"]\nfiles = [\"a/b\"]\n[[pre-push]]\nrun = [\"x/y\"]\n[[pre-push]]\nrun = [\"true\"]\n",
         )
@@ -2445,6 +2422,11 @@ mod tests {
         assert!(parse(&many).is_err());
         let long = format!("[pre-commit]\nrun = [\"{}\"]\n", "a".repeat(MAX_ARG + 1));
         assert!(parse(&long).is_err());
+        for table in ["[pre-commit.files]", "[[pre-commit.files]]"] {
+            let why = parse(&format!("[pre-commit]\nrun = [\"true\"]\n{table}\n")).unwrap_err().to_string();
+            assert!(why.contains("[pre-commit] files must be an array of strings"), "{why}");
+        }
+        // No-crash regression: deeply nested input must fail without exhausting the stack.
         let deep = format!("[pre-commit]\nrun = {}{}\n", "[".repeat(5000), "]".repeat(5000));
         assert!(parse(&deep).is_err());
     }
@@ -2452,10 +2434,10 @@ mod tests {
     #[test]
     fn repository_paths_are_canonical_and_outside_metadata() {
         for ok in ["a", "scripts/lint.sh", "a.b/c"] {
-            assert!(repo_path(ok).is_some(), "{ok}");
+            assert!(valid_repo_path(ok), "{ok}");
         }
         for bad in ["", "/a", "a//b", "./a", "a/./b", "a/../b", "..", ".veil/x", ".VEIL/x", ".git/hooks/x", ".Git", "a\\b"] {
-            assert!(repo_path(bad).is_none(), "{bad}");
+            assert!(!valid_repo_path(bad), "{bad}");
         }
     }
 
@@ -2587,20 +2569,49 @@ mod tests {
                 .collect();
             let there: BTreeMap<String, ObjectId> = remote.iter().map(|(n, t)| (format!("origin/tag-{n}"), id(*t))).collect();
             let only: Vec<String> = only.iter().map(|n| format!("tag-{n}")).collect();
-            let lines = push_lines(&local, &there, "origin", &only);
-            for (name, t) in &local {
-                let sent = (only.is_empty() || only.contains(name)) && there.get(&format!("origin/{name}")) != Some(&t.target);
-                let named: Vec<&String> = lines.iter().filter(|l| l.split(' ').next() == Some(name.as_str())).collect();
-                proptest::prop_assert_eq!(named.len(), usize::from(sent), "{:?}", lines);
-                if let Some(l) = named.first() {
-                    let f: Vec<&str> = l.split(' ').collect();
-                    let r = there.get(&format!("origin/{name}")).map(|r| r.hex()).unwrap_or_else(|| "0".into());
-                    let hex = t.target.hex();
-                    proptest::prop_assert_eq!(f, vec![name.as_str(), hex.as_str(), r.as_str()]);
-                }
+            let view = veil_core::oplog::View { tags: local, remote_tags: there, ..Default::default() };
+            let deleted = remote.iter().map(|(n, t)| (format!("tag-{n}"), id(*t))).collect();
+            let updates = crate::hub::push_candidates(&view, &deleted, "origin", &only);
+            let stdin = push_lines(&updates);
+            proptest::prop_assert_eq!(stdin.lines().count(), updates.len());
+            for u in &updates {
+                let named: Vec<_> = stdin.lines().filter(|l| l.split(' ').next() == Some(u.branch.as_str())).collect();
+                proptest::prop_assert_eq!(named.len(), 1, "{:?}", stdin);
+                let new = u.new.map(|id| id.hex()).unwrap_or_else(|| "0".into());
+                let old = u.expected.map(|id| id.hex()).unwrap_or_else(|| "0".into());
+                let fields: Vec<_> = named[0].split(' ').collect();
+                proptest::prop_assert_eq!(fields, vec![u.branch.as_str(), new.as_str(), old.as_str()]);
             }
-            proptest::prop_assert!(lines.iter().all(|l| local.contains_key(l.split(' ').next().unwrap())));
         }
+    }
+
+    #[test]
+    fn push_stdin_includes_only_matching_deletions_and_detects_changed_expectations() {
+        use veil_core::oplog::{Tag, View};
+        let old = ObjectId::hash(b"old");
+        let new = ObjectId::hash(b"new");
+        let mut view = View::default();
+        for name in ["add", "move", "same"] {
+            view.tags.insert(name.into(), Tag::new(new));
+        }
+        for name in ["move", "drop", "diverged"] {
+            view.remote_tags.insert(format!("origin/{name}"), old);
+        }
+        view.remote_tags.insert("origin/same".into(), new);
+        view.remote_tags.insert("other/add".into(), new);
+        let mut deleted = BTreeMap::from([("drop".into(), old), ("diverged".into(), new), ("same".into(), new)]);
+        let seen = crate::hub::push_candidates(&view, &deleted, "origin", &[]);
+        let expected = format!("add {n} 0\nmove {n} {o}\ndrop 0 {o}\n", n = new.hex(), o = old.hex());
+        assert_eq!(push_lines(&seen), expected);
+        let only = |names: &[&str]| push_lines(&crate::hub::push_candidates(&view, &deleted, "origin", &v(names)));
+        assert_eq!(only(&["drop", "drop"]), format!("drop 0 {}\n", old.hex()));
+        assert_eq!(only(&["add"]), format!("add {} 0\n", new.hex()));
+        assert!(only(&["same", "diverged"]).is_empty());
+        view.remote_tags.remove("origin/move");
+        assert!(!crate::hub::same_candidates(&seen, &crate::hub::push_candidates(&view, &deleted, "origin", &[])));
+        view.remote_tags.insert("origin/move".into(), old);
+        deleted.remove("drop");
+        assert!(!crate::hub::same_candidates(&seen, &crate::hub::push_candidates(&view, &deleted, "origin", &[])));
     }
 
     fn argv_project() -> (tempfile::TempDir, PathBuf) {
@@ -2618,8 +2629,36 @@ mod tests {
             std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
             std::fs::write(root.join(p), c).unwrap();
         }
+        std::fs::set_permissions(root.join("tools/__main__.py"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir(root.join(VEIL_DIR)).unwrap();
         (tmp, root)
+    }
+
+    #[test]
+    fn trust_matches_the_command_and_rejects_oversized_replacements() {
+        let (_temp, root) = argv_project();
+        let commands = [
+            Suggested { hook: Hook::PreCommit, run: v(&["ruff", "tools"]), files: vec![] },
+            Suggested { hook: Hook::PreCommit, run: v(&["python3", "tools"]), files: vec![] },
+            Suggested { hook: Hook::PreCommit, run: v(&["ruff", "tools"]), files: v(&["tools"]) },
+        ];
+        let trusted = commands.iter().map(|c| trust_command(&root, c).unwrap()).collect();
+        let mut record = TrustRecord { version: 1, veilhooks: "test".into(), trusted };
+        save_trust(&root, &record).unwrap();
+        let mut remaining = record.trusted.iter().collect();
+        for (i, command) in commands.iter().enumerate() {
+            let saved = take_command(&mut remaining, command, &pinned_paths(&root, command)).unwrap();
+            let state = PathState::from_word(&saved.digests["tools"]);
+            if i == 0 {
+                assert_eq!(state, PathState::Dir);
+            } else {
+                assert!(matches!(state, PathState::Tree(_)));
+            }
+        }
+        assert!(remaining.is_empty());
+        record.veilhooks = "x".repeat(MAX_TRUST_FILE as usize);
+        assert!(save_trust(&root, &record).unwrap_err().to_string().contains("exceeds"));
+        assert_eq!(load_trust(&root).unwrap().unwrap().veilhooks, "test");
     }
 
     const SPELLINGS: &[(&str, Option<&str>)] = &[
@@ -2671,17 +2710,69 @@ mod tests {
     const PROGRAMS: &[&str] = &["sh", "bash", "python3", "node", "perl", "make", "cargo", "npm", "ruff", "true", "s/lint.sh", "/usr/bin/env"];
     const FLAGS: &[&str] = &["-c", "-e", "-x", "-m", "-Ic", "-ec", "-s"];
 
-    fn is_interpreter(a: &str) -> bool {
-        runs_directories(base_name(a))
+    // Expectations for the finite corpus above, independent of the production
+    // launcher, interpreter, flag and path classifiers.
+    fn refusal_class(prefix: &[&str], prog: &str, flag: Option<&str>, args: &[usize]) -> Option<&'static str> {
+        if prefix.contains(&"xargs") {
+            return Some("executes from its input");
+        }
+        if flag.is_some_and(|f| {
+            (matches!(prog, "sh" | "bash" | "python3") || prefix.contains(&"flock")) && matches!(f, "-c" | "-Ic" | "-ec")
+                || prog == "node" && matches!(f, "-e" | "-ec")
+                || prog == "perl" && matches!(f, "-e" | "-ec" | "-x" | "-m")
+        }) {
+            return Some("runs code given as text");
+        }
+        // Some spellings in the argument corpus are also options. These
+        // programs stop looking for options at the first ordinary operand.
+        if matches!(prog, "perl" | "/usr/bin/env") {
+            let mut words = args.iter().map(|&a| SPELLINGS[a].0).peekable();
+            while let Some(arg) = words.next() {
+                match (prog, arg) {
+                    ("perl", "-x") => return Some("runs code given as text"),
+                    ("/usr/bin/env", "--file=Makefile") => return Some("loads env files"),
+                    (_, "--check") if words.peek().is_some_and(|a| !a.starts_with('-')) => {
+                        words.next();
+                    }
+                    ("/usr/bin/env", _) if arg.contains('=') => {}
+                    _ if !arg.starts_with('-') => break,
+                    _ => {}
+                }
+            }
+        }
+        let mut prev = "";
+        for &a in args {
+            let arg = SPELLINGS[a].0;
+            match arg {
+                "x/../s/lint.sh" | "../proj/s/lint.sh" => return Some("through `..`"),
+                "-Is/lint.sh" => return Some("attaches a path"),
+                "PYTHONPATH=x:./s" => return Some("paths in a list"),
+                "/proc/self/cwd/s/lint.sh" => return Some("goes through /proc"),
+                "ABS/s/lint.sh" => return Some("inside the project"),
+                "." | "./" if matches!(prog, "python3" | "node") || prev == "--file=Makefile" => return Some("project directory"),
+                _ => {}
+            }
+            prev = arg;
+        }
+        None
     }
 
-    fn code_flag(program: &str, flag: &str) -> bool {
-        let b = base_name(program);
-        match b {
-            "sh" | "bash" => flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c'),
-            "python3" => matches!(flag, "-c" | "-Ic"),
-            "node" | "perl" => matches!(flag, "-e" | "-ec"),
-            _ => false,
+    fn assert_copy(root: &Path, original: &str, actual: &std::ffi::OsStr, tree: bool) {
+        let source = root.join(original);
+        let value = actual.to_str().unwrap();
+        let path = Path::new(if value.starts_with('/') { value } else { value.split_once('=').unwrap().1 });
+        let copy = path.canonicalize().unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert!(copy.starts_with(root.canonicalize().unwrap().join(VEIL_DIR).join("local").join(RUN_DIR)), "{copy:?}");
+        assert!(!std::fs::symlink_metadata(path).unwrap().is_symlink());
+        assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        if tree {
+            for (name, mode) in [("__main__.py", 0o700), ("lib/helper.py", 0o600)] {
+                let dest = copy.join(name);
+                assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(source.join(name)).unwrap());
+                assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, mode);
+            }
+        } else {
+            assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(source).unwrap());
         }
     }
 
@@ -2708,12 +2799,14 @@ mod tests {
                 run.push(SPELLINGS[a].0.replace("ABS", &root.display().to_string()));
             }
             let c = Suggested { hook: Hook::PreCommit, run: run.clone(), files: Vec::new() };
-            let interp = run.iter().any(|a| is_interpreter(a));
-            let must_refuse = flag.is_some_and(|f| code_flag(prog, FLAGS[f]))
-                || PREFIXES[prefix].contains(&"xargs")
-                || (interp && args.iter().any(|&a| SPELLINGS[a].1.is_none() && SPELLINGS[a].0.starts_with('.')));
-            let Ok(t) = trust_command(&root, &c) else { return Ok(()) };
-            proptest::prop_assert!(!must_refuse, "trusted {run:?}");
+            let interp = matches!(prog, "python3" | "node");
+            let result = trust_command(&root, &c);
+            if let Some(reason) = refusal_class(PREFIXES[prefix], prog, flag.map(|f| FLAGS[f]), &args) {
+                let why = result.unwrap_err().to_string();
+                proptest::prop_assert!(why.contains(reason), "{run:?}: expected {reason:?}, got {why}");
+                return Ok(());
+            }
+            let t = result.map_err(|e| proptest::test_runner::TestCaseError::fail(format!("{run:?}: {e:#}")))?;
             let mut want: Vec<(&str, bool)> = args.iter().filter_map(|&a| SPELLINGS[a].1).map(|p| (p, interp)).collect();
             if prog.contains('/') && !prog.starts_with('/') && !launched {
                 want.push((prog, false));
@@ -2738,8 +2831,20 @@ mod tests {
             let mut copies = Vec::new();
             let built = suggested_argv(&root, &c, &states, &mut copies, &|n| Ok(PathBuf::from("/usr/bin").join(base_name(n))));
             let (program_path, argv) = built.map_err(|e| proptest::test_runner::TestCaseError::fail(format!("{run:?}: {e:#}")))?;
-            let run_dir = canon_root.join(VEIL_DIR);
-            for o in std::iter::once(program_path.into_os_string()).chain(argv) {
+            let run_dir = canon_root.join(VEIL_DIR).join("local").join(RUN_DIR);
+            let built: Vec<_> = std::iter::once(program_path.into_os_string()).chain(argv).collect();
+            proptest::prop_assert_eq!(built.len(), run.len(), "{:?}", run);
+            if prog == "s/lint.sh" {
+                assert_copy(&root, prog, &built[PREFIXES[prefix].len()], false);
+            }
+            for (i, &a) in args.iter().enumerate() {
+                let Some(path) = SPELLINGS[a].1 else { continue };
+                let actual = &built[run.len() - args.len() + i];
+                if root.join(path).is_file() || interp {
+                    assert_copy(&root, path, actual, path == "tools");
+                }
+            }
+            for o in built {
                 let o = o.into_string().unwrap();
                 let mut cands = vec![o.clone()];
                 if let Some((_, v)) = o.split_once('=') {

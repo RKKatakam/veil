@@ -1,9 +1,6 @@
 //! History rewrites that copy changes: `vl duplicate` and its Git-style
 //! alias `vl cherry-pick` (engine: `veil_core::duplicate`), and the report
 //! of renames a merge, rebase or copy followed.
-//!
-//! Stream R of the Git-parity round (features 1 and 2:
-//! `docs/design/git-parity/1-blame-bisect-duplicate.md`, `2-renames.md`).
 
 use std::{collections::HashSet, process::ExitCode};
 

@@ -1,38 +1,8 @@
 
-use crate::adversarial_support;
+use std::path::PathBuf;
 
-use std::{
-    io::Write as _,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
-
-use adversarial_support::*;
+use crate::adversarial_support::*;
 use serde_json::{json, Value};
-
-fn json_doc(env: &Env, user: &str, dir: &Path, args: &[&str]) -> (Value, Option<i32>) {
-    let out = env.vl(user, dir, args);
-    let stdout = String::from_utf8(out.stdout.clone()).expect("JSON output is UTF-8");
-    assert!(stdout.ends_with('\n'), "vl {args:?}: the document ends with a newline: {stdout:?}\n{}", text(&out));
-    assert_eq!(stdout.lines().count(), 1, "vl {args:?}: exactly one line on stdout:\n{stdout}\n{}", text(&out));
-    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("vl {args:?}: not JSON ({e}):\n{stdout}"));
-    (v, out.status.code())
-}
-
-fn json_ok(env: &Env, user: &str, dir: &Path, args: &[&str]) -> Value {
-    let (v, code) = json_doc(env, user, dir, args);
-    assert_eq!(code, Some(0), "vl {args:?} failed: {v}");
-    v
-}
-
-fn write_stdin(env: &Env, user: &str, dir: &Path, args: &[&str], input: &[u8]) {
-    let mut c = env.cmd(user, dir, args);
-    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "vl {args:?}: {}", text(&out));
-}
 
 fn check(at: &str, v: &Value, spec: &Value) {
     match spec {
@@ -52,16 +22,24 @@ fn check(at: &str, v: &Value, spec: &Value) {
                 return;
             }
             let obj = v.as_object().unwrap_or_else(|| panic!("{at}: expected an object, found {v}"));
-            let want: Vec<&String> = fields.keys().filter(|k| *k != "?").collect();
-            let have: Vec<&String> = obj.keys().collect();
-            let mut want_sorted = want.clone();
-            want_sorted.sort();
-            let mut have_sorted = have.clone();
-            have_sorted.sort();
-            assert_eq!(have_sorted, want_sorted, "{at}: keys differ in {v}");
-            for k in want {
-                check(&format!("{at}.{k}"), &obj[k], &fields[k]);
+            // "?" allows a null object. A trailing '?' on a field makes
+            // that field optional, but still type-checked when present.
+            let mut want = Vec::new();
+            for (key, spec) in fields {
+                if key == "?" {
+                    continue;
+                }
+                let name = key.strip_suffix('?').unwrap_or(key);
+                if key.ends_with('?') && !obj.contains_key(name) {
+                    continue;
+                }
+                want.push(name);
+                check(&format!("{at}.{name}"), &obj[name], spec);
             }
+            let mut have: Vec<_> = obj.keys().map(String::as_str).collect();
+            want.sort_unstable();
+            have.sort_unstable();
+            assert_eq!(have, want, "{at}: keys differ in {v}");
         }
         Value::Array(elem) => {
             let arr = v.as_array().unwrap_or_else(|| panic!("{at}: expected an array, found {v}"));
@@ -119,6 +97,7 @@ fn diff_files() -> Value {
 }
 
 fn specs() -> Vec<(&'static str, Value)> {
+    let taken = json!([{"path": "string", "whole": "bool", "hunks": ["string"]}]);
     let tag_label = json!({"name": "string"});
     let parent = json!({"snapshot_id": "string", "snapshot_short": "string", "change_short": "string|null", "withheld": "bool"});
     let log_entry = json!({
@@ -177,7 +156,8 @@ fn specs() -> Vec<(&'static str, Value)> {
         }),
         ("veil.op.log/1", json!({
             "schema": "string",
-            "operations": [{"op_id": "string", "op_short": "string", "timestamp": "string|null", "user": "string", "description": "string"}],
+            "operations": [{"op_id": "string", "op_short": "string", "timestamp": "string|null", "user": "string",
+                "description": "string", "workspace?": "string", "merges?": ["string"]}],
         })),
         ("veil.scan/1", json!({
             "schema": "string", "mode": "string", "policy_from": "string|null", "nested": ["string"],
@@ -211,17 +191,14 @@ fn specs() -> Vec<(&'static str, Value)> {
             "conflicts": [{"path": "string", "conflict": conflict_info()}],
         })),
         ("veil.error/1", json!({"schema": "string", "error": {"message": "string", "hint": "string|null"}})),
-        ("veil.split/2", {
-            let taken = json!([{"path": "string", "whole": "bool", "hunks": ["string"]}]);
-            json!({"schema": "string", "first": snapshot_ref(), "second": snapshot_ref(), "chosen": taken, "operation": {"op_id": "string", "op_short": "string"}})
-        }),
-        ("veil.squash/2", {
-            let taken = json!([{"path": "string", "whole": "bool", "hunks": ["string"]}]);
-            json!({
-                "schema": "string", "destination": snapshot_ref(), "source": nullable(snapshot_ref()),
-                "source_abandoned": "bool", "moved": taken, "operation": {"op_id": "string", "op_short": "string"},
-            })
-        }),
+        ("veil.split/2", json!({
+            "schema": "string", "first": snapshot_ref(), "second": snapshot_ref(), "chosen": taken,
+            "operation": {"op_id": "string", "op_short": "string"},
+        })),
+        ("veil.squash/2", json!({
+            "schema": "string", "destination": snapshot_ref(), "source": nullable(snapshot_ref()),
+            "source_abandoned": "bool", "moved": taken, "operation": {"op_id": "string", "op_short": "string"},
+        })),
     ]
 }
 
@@ -248,12 +225,14 @@ fn conventions(at: &str, v: &Value) {
                         "change_id" => assert!(s.len() == 32 && s.bytes().all(|b| (b'k'..=b'z').contains(&b)), "{here}: {s}"),
                         "snapshot_short" | "op_short" | "change_short" => assert_eq!(s.len(), 8, "{here}: {s}"),
                         "timestamp" | "until" => {
-                            assert!(s.ends_with('Z') && s.len() == 24 && &s[10..11] == "T", "{here}: not RFC 3339 UTC: {s}")
+                            let time = chrono::DateTime::parse_from_rfc3339(s).unwrap_or_else(|e| panic!("{here}: {s}: {e}"));
+                            assert_eq!(time.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true), s, "{here}");
                         }
                         "path" => assert!(!s.starts_with('/') && !s.contains('\\'), "{here}: {s}"),
-                        "mode" if s.bytes().all(|b| b.is_ascii_digit()) => {}
-                        "kind" | "status" | "reason" | "state" | "tier" | "mode" => {
-                            assert!(s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{here}: enum not lower-case: {s}")
+                        "mode" if at == "veil.scan/1" => assert!(matches!(s, "gate" | "working_copy"), "{here}: {s}"),
+                        "mode" => assert!(matches!(s, "100644" | "100755" | "120000"), "{here}: {s}"),
+                        "kind" | "status" | "reason" | "state" | "tier" => {
+                            assert!(!s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{here}: enum not lower-case: {s}")
                         }
                         _ => {}
                     }
@@ -289,7 +268,6 @@ struct World {
     env: Env,
     alice: PathBuf,
     bob: PathBuf,
-    _carol: PathBuf,
 }
 
 fn world() -> World {
@@ -331,8 +309,7 @@ fn world() -> World {
     env.ok("bob", &env.root, &["clone", "team", "bob"]);
     env.ok("carol", &env.root, &["clone", "mirror", "carol"]);
     let bob = env.root.join("bob");
-    let carol = env.root.join("carol");
-    World { env, alice, bob, _carol: carol }
+    World { env, alice, bob }
 }
 
 fn read_commands() -> Vec<(Vec<&'static str>, &'static str)> {
@@ -370,9 +347,7 @@ fn assert_absent(haystack: &str, needles: &[&str], who: &str) {
 fn every_read_command_accepts_json_and_prints_one_document() {
     let w = world();
     for (args, schema) in read_commands() {
-        let (v, code) = json_doc(&w.env, "alice", &w.alice, &args);
-        assert_eq!(v["schema"], schema, "vl {args:?}: {v}");
-        assert_eq!(code, Some(0), "vl {args:?}: {v}");
+        check_doc(&json_ok(&w.env, "alice", &w.alice, &args), schema);
     }
     let policy = w.env.root.join("base.veilpolicy");
     std::fs::write(&policy, "").unwrap();
@@ -381,12 +356,31 @@ fn every_read_command_accepts_json_and_prints_one_document() {
     let v = json_ok(&w.env, "alice", &ci, &["scan", "--policy-from", policy.to_str().unwrap(), "--json"]);
     check_doc(&v, "veil.scan/1");
     assert_eq!(v["mode"], "gate");
+    assert_eq!(v["clean"], true);
+    write(&ci, "cfg.py", &format!("heading\ntoken = '{TOKEN}'\n"));
+    let (v, code) = json_doc(&w.env, "alice", &ci, &["scan", "--policy-from", policy.to_str().unwrap(), "--json"]);
+    assert_eq!(code, Some(1), "{v}");
+    check_doc(&v, "veil.scan/1");
+    assert_eq!(v["mode"], "gate");
+    assert_eq!(v["clean"], false);
+    assert_eq!(v["exposed"], 1);
+    let file = &nonempty(&v, "files")[0];
+    assert_eq!(file["path"], "cfg.py");
+    let hit = nonempty(file, "findings").iter().find(|hit| hit["rule"] == "github-token").unwrap();
+    assert_eq!(hit["line"], 2);
+    assert_eq!(hit["excerpt"], format!("ghp_…({} chars)", TOKEN.len()));
+    assert_absent(&v.to_string(), &[TOKEN], "scan gate");
+
     let team = w.env.root.join("team");
-    for args in [&["log", "--json"][..], &["show", "base", "--json"], &["tag", "list", "--json"], &["op", "log", "--json"]] {
+    for (args, schema) in [
+        (&["log", "--json"][..], "veil.log/2"),
+        (&["show", "base", "--json"], "veil.show/2"),
+        (&["tag", "list", "--json"], "veil.tag.list/2"),
+        (&["op", "log", "--json"], "veil.op.log/1"),
+    ] {
         let mut a = vec!["-R", team.to_str().unwrap()];
         a.extend_from_slice(args);
-        let (v, code) = json_doc(&w.env, "alice", &w.env.root, &a);
-        assert_eq!(code, Some(0), "vl {a:?}: {v}");
+        check_doc(&json_ok(&w.env, "alice", &w.env.root, &a), schema);
     }
 }
 
@@ -416,4 +410,102 @@ fn status_shape() {
     let r = nonempty(&v, "redacted");
     assert_eq!(r[0]["path"], PLAN);
     assert_eq!(r[0]["redaction"]["reason"], "no_key");
+}
+
+#[test]
+fn runtime_failures_outside_a_repository_print_one_json_error() {
+    let env = Env::new();
+    // TMPDIR can itself be inside a Veil project.
+    let outside = env.root.ancestors().last().unwrap();
+    for args in [
+        &["op", "heads", "--json"][..],
+        &["pr", "land", "1", "--json"],
+        &["secret", "share", "sample", "--with", "someone", "--json"],
+        &["secret", "unshare", "sample", "--from", "someone", "--json"],
+        &["secret", "shares", "--json"],
+    ] {
+        let (doc, code) = json_doc(&env, "alice", outside, args);
+        assert_eq!(code, Some(1), "vl {args:?}: {doc}");
+        check_doc(&doc, "veil.error/1");
+        assert!(doc["error"]["message"].as_str().unwrap().contains("no Veil repository found"), "vl {args:?}: {doc}");
+    }
+}
+
+#[test]
+fn split_and_squash_report_the_paths_moved() {
+    let env = Env::new();
+    let proj = env.project("alice", "proj", &[("README", "hi\n")]);
+    for path in ["a", "b", "c"] {
+        write(&proj, path, "new\n");
+    }
+    for (cmd, path, key, schema) in [
+        ("split", "a", "chosen", "veil.split/2"),
+        ("squash", "b", "moved", "veil.squash/2"),
+    ] {
+        let doc = json_ok(&env, "alice", &proj, &[cmd, path, "--json"]);
+        check_doc(&doc, schema);
+        assert_eq!(doc[key], json!([{"path": path, "whole": true, "hunks": []}]));
+    }
+}
+
+#[test]
+fn json_reference_lists_the_top_level_fields_of_each_tested_schema() {
+    let reference = include_str!("../../../../docs/reference/json.md");
+    for (schema, spec) in specs() {
+        let heading = format!("## `{schema}`\n");
+        let section = reference.split_once(&heading).unwrap_or_else(|| panic!("missing {schema}")).1;
+        let section = section.split("\n## ").next().unwrap();
+        for field in spec.as_object().unwrap().keys() {
+            let name = format!("`{field}`");
+            assert!(
+                section.lines().filter_map(|l| l.strip_prefix("| ")).any(|row| row.split('|').next().unwrap().contains(&name)),
+                "{schema}: missing field {field} in the reference"
+            );
+        }
+    }
+}
+
+// Run only against a disposable Hub. The client tests have no database or
+// server dependency, so the caller supplies the loopback port and test CA.
+#[test]
+#[ignore = "requires a disposable Hub on VEIL_TEST_HUB_PORT and its VEIL_HUB_CA"]
+fn signed_in_secret_share_documents() {
+    let port: u16 = std::env::var("VEIL_TEST_HUB_PORT").unwrap().parse().unwrap();
+    let server = format!("veil://127.0.0.1:{port}");
+    let ca = std::env::var("VEIL_HUB_CA").unwrap();
+    let suffix = u64::from_le_bytes(veil_core::crypto::random_bytes());
+    let env = Env::new();
+    let owner = format!("owner{suffix:x}");
+    let reader = format!("reader{suffix:x}");
+    for user in [&owner, &reader] {
+        env.ok(user, &env.root, &["login", &server, "--name", user, "--ca", &ca]);
+    }
+    let id = env.stdout(&reader, &env.root, &["identity", "show"]);
+    let fingerprint = id.lines().find(|l| l.starts_with("device ")).unwrap().split_whitespace().nth(1).unwrap();
+    let proj = env.project(&owner, "project", &[("README", "public\n"), (".env", VAULT_VALUE)]);
+    env.ok(&owner, &proj, &["remote", "add", "origin", &format!("{server}/shares{suffix:x}")]);
+    env.ok(&owner, &proj, &["push"]);
+    env.ok(&owner, &proj, &["group", "create", "readers"]);
+    env.ok(&owner, &proj, &["group", "add", "readers", &reader, "--confirm", fingerprint]);
+
+    for (args, action) in [
+        (&["secret", "share", ".env", "--with", &reader, "--confirm", fingerprint, "--json"][..], "shared"),
+        (&["secret", "unshare", ".env", "--from", &reader, "--json"], "unshared"),
+    ] {
+        let change = json_ok(&env, &owner, &proj, args);
+        check_doc(&change, "veil.secret.share/1");
+        assert_eq!(change["action"], action);
+        assert_eq!(change["recipient"], reader);
+        assert_eq!(change["path"], ".env");
+        let list = json_ok(&env, &owner, &proj, &["secret", "shares", "--json"]);
+        check_doc(&list, "veil.secret.shares/1");
+        let item = &nonempty(&list, "shares")[0];
+        assert_eq!(item["sharer"], owner);
+        assert_eq!(item["recipient"], reader);
+        assert_eq!(item["active"], action == "shared");
+        assert_eq!(item["version"], change["version"]);
+        for doc in [change, list] {
+            assert_absent(&doc.to_string(), &[VAULT_VALUE], "secret shares");
+        }
+    }
 }

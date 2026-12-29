@@ -144,7 +144,12 @@ fn update_entry(authority: &str, f: impl FnOnce(&mut ServerEntry)) -> Result<()>
     {
         use std::os::unix::io::AsRawFd;
         // SAFETY: a valid descriptor; released when `lock` is closed.
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e).context("locking Hub settings");
+            }
+        }
     }
     let mut file = load_file()?;
     f(file.servers.entry(authority.to_string()).or_default());
@@ -196,7 +201,7 @@ pub fn set_anchor_for(authority: &str, project: &str, fingerprint: &str) -> Resu
     })
 }
 
-/// The servers this device has signed in to (`host:port`), with who it signed in as. The signing key of the server at `authority` that this device pinned when it signed in (`hub_key` in `$VEIL_HOME/hub.json`).
+/// The signing key of the server at `authority` that this device pinned when it signed in (`hub_key` in `$VEIL_HOME/hub.json`).
 pub fn pinned_server_key(authority: &str) -> Result<Option<String>> {
     Ok(load_file()?.servers.get(authority).and_then(|e| e.hub_key.clone()))
 }
@@ -238,6 +243,7 @@ pub fn server_keys(repo: &Repo) -> Arc<Vec<String>> {
     keys
 }
 
+/// The servers this device has signed in to (`host:port`), with who it signed in as.
 pub fn signed_in_servers() -> Result<Vec<(String, String)>> {
     Ok(load_file()?.servers.into_iter().filter_map(|(a, e)| Some((a, e.person?))).collect())
 }
@@ -424,6 +430,11 @@ impl Client {
         })
     }
 
+    /// Dry runs may use a live session but must not renew or save one.
+    pub(crate) fn disable_session_renewal(&mut self) {
+        self.known = false;
+    }
+
     /// Remember the server's certificate (a self-signed one, for development).
     pub fn trust_ca(authority: &str, pem: &str) -> Result<()> {
         update_entry(authority, |e| e.ca = Some(pem.to_string()))
@@ -461,12 +472,8 @@ impl Client {
                 }
                 r.call()
             }
-            (m, body) => {
-                let mut r = if m == "DELETE" {
-                    self.agent.delete(&url).force_send_body()
-                } else {
-                    self.agent.post(&url)
-                };
+            ("POST", body) => {
+                let mut r = self.agent.post(&url);
                 if let Some(t) = &token {
                     r = r.header("authorization", &format!("Bearer {t}"));
                 }
@@ -476,6 +483,7 @@ impl Client {
                     None => r.send_empty(),
                 }
             }
+            _ => bail!("unsupported Hub method {method}"),
         }
         .with_context(|| format!("connecting to the Veil server at {}", self.url.authority))?;
         let status = resp.status().as_u16();
@@ -581,15 +589,15 @@ impl Client {
 
     /// The branch tips this caller may see; `None` if there is no project they can see.
     pub fn tips(&self) -> Result<Option<Tips>> {
-        self.tips_at("/tips")
+        self.optional_get("/tips")
     }
 
     /// [`Client::tips`] of `branches` and the default branch only (`tips?branches=`, `docs/HUB.md` §13.41): what a command that needs no other branch asks for, at a cost that does not grow with the project's branches. A server before revision 8 answers in full.
     pub fn tips_of(&self, branches: &[String]) -> Result<Option<Tips>> {
-        self.tips_at(&veil_core::hub::wire::tips_query(branches))
+        self.optional_get(&veil_core::hub::wire::tips_query(branches))
     }
 
-    fn tips_at(&self, path: &str) -> Result<Option<Tips>> {
+    fn optional_get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
         let (status, out) = self.call("GET", &self.url.project_path(path), None)?;
         match status {
             200 => Ok(Some(serde_json::from_slice(&out)?)),
@@ -623,8 +631,9 @@ impl Client {
         self.json("POST", &self.url.project_path(""), None::<&()>)
     }
 
-    /// The caller's projected history from `tips` down to `stop`: all of it, or one page of at most `limit` snapshots (and every tip; a server of revision 3).
+    /// The caller's projected history from `tips` down to `stop`: all of it, or one page of at most `limit` snapshots (and every tip on servers of revision 4 or newer).
     pub fn history(&self, tips: Vec<ObjectId>, stop: Vec<ObjectId>, limit: Option<usize>) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+        let limit = limit.map(|n| n.max(tips.len()));
         let body = serde_json::to_vec(&HistoryRequest { tips, stop, limit })?;
         let out = self.ok(
             "POST",
@@ -781,24 +790,18 @@ impl Client {
         self.json("GET", &self.url.project_path(&format!("/land/{ticket}?wait={wait}")), None::<&()>)
     }
 
-    /// A commit through the API (`POST …/changes`). `POST /v1/sessions/agent` (`docs/HUB.md` §13.27).
+    /// `POST /v1/sessions/agent` (`docs/HUB.md` §13.27).
     pub fn agent_session(&self, req: &veil_core::hub::agent::AgentSessionRequest) -> Result<veil_core::hub::agent::AgentSession> {
         self.json("POST", "/v1/sessions/agent", Some(req))
     }
 
+    /// A commit through the API (`POST …/changes`).
     pub fn change(&self, req: &veil_core::hub::changes::ChangeRequest) -> Result<veil_core::hub::changes::ChangeResult> {
         self.json("POST", &self.url.project_path("/changes"), Some(req))
     }
 
     pub fn access(&self, path: &str) -> Result<AccessInfo> {
-        let mut q = String::new();
-        for b in path.bytes() {
-            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-                q.push(b as char);
-            } else {
-                q.push_str(&format!("%{b:02X}"));
-            }
-        }
+        let q = percent(path);
         self.json("GET", &self.url.project_path(&format!("/access?path={q}")), None::<&()>)
     }
 
@@ -806,9 +809,9 @@ impl Client {
         self.json("GET", &self.url.project_path("/groups"), None::<&()>)
     }
 
-    pub fn group(&self, method: &str, group: &str, what: &str, people: &[String]) -> Result<GroupInfo> {
+    pub fn group(&self, group: &str, what: &str, people: &[String]) -> Result<GroupInfo> {
         self.json(
-            method,
+            "POST",
             &self.url.project_path(&format!("/groups/{}{what}", percent_segment(group))),
             Some(&GroupChange { people: people.to_vec() }),
         )
@@ -890,19 +893,9 @@ impl Client {
         }
     }
 
-    /// Send a ring; `Err(Some(why))` if the server refused it as not following its ring (it moved on meanwhile, or diverged): fetch it and decide again.
+    /// Send a ring; `Ok(Err(why))` if the server refused it as not following its ring (it moved on meanwhile, or diverged): fetch it and decide again.
     pub fn try_post_ring(&self, ring: &KeyRing) -> Result<std::result::Result<(), String>> {
-        let body = serde_json::to_vec(ring)?;
-        let (status, out) = self.call(
-            "POST",
-            &self.url.project_path(&format!("/rings/{}", percent_segment(&ring.scope))),
-            Some(("application/json", &body)),
-        )?;
-        match status {
-            200 => Ok(Ok(())),
-            409 => Ok(Err(Self::error(status, &out).to_string())),
-            s => Err(Self::error(s, &out)),
-        }
+        self.post_with_conflict(&format!("/rings/{}", percent_segment(&ring.scope)), ring)
     }
 
     /// One of this person's pending devices, by fingerprint.
@@ -948,8 +941,12 @@ impl Client {
 
     /// Store a new version of a share; `Err(why)` if the server's share moved on meanwhile (409): read it and decide again.
     pub fn put_share(&self, req: &veil_core::secret_share::SharePut) -> Result<std::result::Result<(), String>> {
+        self.post_with_conflict("/shares", req)
+    }
+
+    fn post_with_conflict(&self, path: &str, req: &impl Serialize) -> Result<std::result::Result<(), String>> {
         let body = serde_json::to_vec(req)?;
-        let (status, out) = self.call("POST", &self.url.project_path("/shares"), Some(("application/json", &body)))?;
+        let (status, out) = self.call("POST", &self.url.project_path(path), Some(("application/json", &body)))?;
         match status {
             200 => Ok(Ok(())),
             409 => Ok(Err(Self::error(status, &out).to_string())),
@@ -1009,19 +1006,18 @@ impl Client {
 
     /// The newest tested snapshot on `branch` (`GET /v1/projects/{p}/tested/{branch}`, S19).
     pub fn tested(&self, branch: &str) -> Result<Option<veil_core::hub::ci::TestedTip>> {
-        let (status, out) = self.call("GET", &self.url.project_path(&format!("/tested/{}", percent_segment(branch))), None)?;
-        match status {
-            200 => Ok(Some(serde_json::from_slice(&out)?)),
-            404 => Ok(None),
-            s => Err(Self::error(s, &out)),
-        }
+        self.optional_get(&format!("/tested/{}", percent_segment(branch)))
     }
 }
 
 fn percent(s: &str) -> String {
+    percent_encode(s, true)
+}
+
+pub(crate) fn percent_encode(s: &str, keep_slash: bool) -> String {
     let mut q = String::new();
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (keep_slash && b == b'/') {
             q.push(b as char);
         } else {
             q.push_str(&format!("%{b:02X}"));
@@ -1037,28 +1033,19 @@ fn percent_segment(s: &str) -> String {
     if s == ".." {
         return "%2E%2E".to_string();
     }
-    let mut q = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            q.push(b as char);
-        } else {
-            q.push_str(&format!("%{b:02X}"));
-        }
-    }
-    q
+    percent_encode(s, false)
 }
 
 /// The server revision from which `history` answers pages (`HistoryRequest::limit`), which thin clones need (BUG-1140: revision 3 is S5's read grants).
 pub const HISTORY_PAGES: u32 = 4;
 
-/// The branch a clone checks out (`hub_cmd::clone`): `main`, `trunk` or `master`, else the first by name.
-pub fn checkout_branch(tips: &Tips) -> Option<String> {
+/// Prefer a conventional main branch, then an ordinary branch before any embargo.
+pub fn checkout_branch<T>(branches: &BTreeMap<String, T>) -> Option<&T> {
     ["main", "trunk", "master"]
         .into_iter()
-        .find(|b| tips.branches.contains_key(*b))
-        .map(str::to_string)
-        .or_else(|| tips.branches.keys().find(|b| veil_core::embargo::embargo_id_of_branch(b).is_none()).cloned())
-        .or_else(|| tips.branches.keys().next().cloned())
+        .find_map(|name| branches.get(name))
+        .or_else(|| branches.iter().find(|(b, _)| veil_core::embargo::embargo_id_of_branch(b).is_none()).map(|(_, t)| t))
+        .or_else(|| branches.values().next())
 }
 
 fn in_scope(only: Option<&str>, path: &str) -> bool {
@@ -1150,7 +1137,7 @@ pub fn pull_moving(
         false => store.clone(),
     };
     let mut content = thin.then(|| Incoming::new(&content_store));
-    let checked_out = checkout_branch(&tips).and_then(|b| tips.branches.get(&b).copied());
+    let checked_out = checkout_branch(&tips.branches).copied();
     let limit = store.cache_limit().filter(|_| thin).unwrap_or(u64::MAX);
     let mut content_bytes = 0u64;
     let mut new_snaps = Vec::new();
@@ -1223,10 +1210,6 @@ pub fn pull_moving(
                     for e in &t.entries {
                         let p = if w.path.is_empty() { e.name.clone() } else { format!("{}/{}", w.path, e.name) };
                         if !in_scope(only, &p) {
-                            continue;
-                        }
-                        if e.kind == EntryKind::Dir && only.is_some_and(|o| o.len() > p.len()) {
-                            children.push((e.id, p, 0));
                             continue;
                         }
                         let size = if e.kind == EntryKind::Dir { 0 } else { e.size };
@@ -1331,7 +1314,7 @@ pub fn pull_moving(
         }
     }
     for rec in &tips.embargoes {
-        tx.repo().keys().merge_embargo(rec)?;
+        report.warnings.extend(tx.repo().keys().merge_embargo(rec)?);
     }
     let tags: Vec<(String, Tag)> = tips
         .branches
@@ -1412,7 +1395,12 @@ pub fn pull_moving(
 }
 
 fn in_parallel<T: Sync, W: Sync, R: Send>(items: &[T], with: &[W], f: impl Fn(&T, &W) -> R + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(items.len() / 256);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    in_chunks(items, with, workers, f)
+}
+
+fn in_chunks<T: Sync, W: Sync, R: Send>(items: &[T], with: &[W], workers: usize, f: impl Fn(&T, &W) -> R + Sync) -> Vec<R> {
+    let threads = workers.min(items.len() / 256);
     if threads < 2 {
         return items.iter().zip(with).map(|(i, w)| f(i, w)).collect();
     }
@@ -1488,51 +1476,28 @@ impl veil_core::transaction::ViewSource for FullView<'_> {
     }
 }
 
-/// For a clone of one directory: `tree` with only the path to `only` and `only` itself, and the paths left out (never materialised, so every snapshot keeps them as they are; `Materialised::hiding`).
-pub fn restrict_to(store: &ObjectStore, tree: ObjectId, only: &str) -> Result<(ObjectId, Vec<veil_core::VPath>)> {
-    let parts: Vec<&str> = only.split('/').collect();
-    let mut hidden = Vec::new();
-    fn go(
-        store: &ObjectStore,
-        tree: ObjectId,
-        parts: &[&str],
-        dir: &str,
-        hidden: &mut Vec<veil_core::VPath>,
-    ) -> Result<ObjectId> {
-        let t = store.tree(&tree)?;
-        let mut out = veil_core::Tree::default();
-        for e in &t.entries {
+/// The tree without the selected directory and the siblings left hidden on
+/// each level of its path. Both form the initial partial checkout journal.
+pub fn without(store: &ObjectStore, tree: ObjectId, only: &str) -> Result<(ObjectId, Vec<veil_core::VPath>)> {
+    fn go(store: &ObjectStore, tree: ObjectId, path: &str, dir: &str, hidden: &mut Vec<veil_core::VPath>) -> Result<ObjectId> {
+        let (name, rest) = path.split_once('/').map_or((path, None), |(a, b)| (a, Some(b)));
+        let mut t = (*store.tree(&tree)?).clone();
+        for e in &mut t.entries {
             let p = if dir.is_empty() { e.name.clone() } else { format!("{dir}/{}", e.name) };
-            if e.name != parts[0] {
+            if e.name != name {
                 hidden.push(veil_core::VPath::new(&p)?);
-                continue;
-            }
-            if parts.len() == 1 || e.kind != EntryKind::Dir {
-                out.insert(e.clone());
-            } else {
-                let id = go(store, e.id, &parts[1..], &p, hidden)?;
-                out.insert(veil_core::TreeEntry { id, ..e.clone() });
+            } else if let Some(rest) = rest.filter(|_| e.kind == EntryKind::Dir) {
+                e.id = go(store, e.id, rest, &p, hidden)?;
             }
         }
-        Ok(store.put_tree(&out)?)
+        if rest.is_none() {
+            t.entries.retain(|e| e.name != name);
+        }
+        Ok(store.put_tree(&t)?)
     }
-    let id = go(store, tree, &parts, "", &mut hidden)?;
+    let mut hidden = Vec::new();
+    let id = go(store, tree, only, "", &mut hidden)?;
     Ok((id, hidden))
-}
-
-/// `tree` without the entry at `only` (a directory path): what stands for everything a `--only` clone never writes. Only the trees on the way to `only` are read.
-pub fn without(store: &ObjectStore, tree: ObjectId, only: &str) -> Result<ObjectId> {
-    let (name, rest) = only.split_once('/').map_or((only, None), |(a, b)| (a, Some(b)));
-    let mut t = (*store.tree(&tree)?).clone();
-    match rest {
-        None => t.entries.retain(|e| e.name != name),
-        Some(rest) => {
-            for e in t.entries.iter_mut().filter(|e| e.name == name && e.kind == EntryKind::Dir) {
-                e.id = without(store, e.id, rest)?;
-            }
-        }
-    }
-    Ok(store.put_tree(&t)?)
 }
 
 fn named_ids(store: &ObjectStore, e: &veil_core::TreeEntry) -> Result<Vec<ObjectId>> {
@@ -1719,61 +1684,140 @@ pub struct PushOutcome {
     pub rejected: Vec<(String, String)>,
     pub uploaded: usize,
     pub created: bool,
+    pub rings_sent: usize,
+}
+
+/// The updates a push can send, before embargo filtering or server refusals.
+/// Keep the hook's input and each attempt's selection in the same order.
+pub(crate) fn push_candidates(
+    view: &veil_core::oplog::View,
+    deleted: &BTreeMap<String, ObjectId>,
+    remote: &str,
+    only_tags: &[String],
+) -> Vec<BranchUpdate> {
+    let mut updates = Vec::new();
+    let selected = |name: &String| only_tags.is_empty() || only_tags.contains(name);
+    let expected = |name: &str| view.remote_tags.get(&format!("{remote}/{name}")).copied();
+    for (name, tag) in &view.tags {
+        if selected(name) {
+            let expected = expected(name);
+            if expected != Some(tag.target) {
+                updates.push(BranchUpdate { branch: name.clone(), expected, new: Some(tag.target) });
+            }
+        }
+    }
+    for (name, at) in deleted {
+        if selected(name) && !view.tags.contains_key(name) && expected(name) == Some(*at) {
+            updates.push(BranchUpdate { branch: name.clone(), expected: Some(*at), new: None });
+        }
+    }
+    updates
+}
+
+pub(crate) fn same_candidates(a: &[BranchUpdate], b: &[BranchUpdate]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.branch == b.branch && a.expected == b.expected && a.new == b.new)
 }
 
 /// Push local tags (all, or `only_tags`) to the server.
 pub fn push(repo: &mut Repo, remote: &str, client: &Client, only_tags: &[String], force: bool) -> Result<PushOutcome> {
+    push_checked(repo, remote, client, only_tags, force, None)
+}
+
+fn check_release_tags(view: &veil_core::oplog::View, only_tags: &[String]) -> Result<()> {
+    for name in only_tags {
+        if view.tags.get(name).is_some_and(|tag| tag.annotation.is_some()) {
+            bail!(
+                "the Hub does not carry release tag annotations or signatures. Tag '{}' remains local. Select a plain tag with --tag to push its branch",
+                crate::render::safe(name)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Filter the concrete updates after hook review. Passing an empty list of
+/// selected names back to push_candidates would select every tag again.
+fn skip_release_tags(view: &veil_core::oplog::View, updates: &mut Vec<BranchUpdate>) -> Vec<String> {
+    updates.retain(|u| view.tags.get(&u.branch).is_none_or(|tag| tag.annotation.is_none()));
+    view.tags.iter()
+        .filter(|(_, tag)| tag.annotation.is_some())
+        .map(|(name, _)| format!("skipped release tag '{name}'. The Hub does not carry annotations or signatures"))
+        .collect()
+}
+
+/// Compare complete entries, including their signatures. A server ring that
+/// already contains our verified history needs no POST. Divergence and
+/// permissions are decided by the server, just as on a snapshot push.
+fn ring_pending(local: &KeyRing, remote: Option<&KeyRing>, admin: bool) -> bool {
+    // The Hub omits scopes the viewer can no longer read. Only project
+    // admins can create rings, so absence is actionable only for them.
+    let Some(remote) = remote else { return admin };
+    local != remote && (local.is_legacy() || !remote.log.starts_with(&local.log))
+}
+
+fn push_rings(repo: &Repo, client: &Client, created: bool, admin: bool) -> Result<usize> {
+    let rings = repo.keys().rings()?;
+    if rings.is_empty() {
+        return Ok(0);
+    }
+    let mut remote = HashMap::new();
+    if !created {
+        for ring in client.rings().context("checking the server's key rings")? {
+            remote.insert(ring.scope.clone(), ring);
+        }
+    }
+    let mut sent = 0;
+    // Keychain::rings returns team first. Its genesis binds all other scopes.
+    for ring in rings {
+        if ring_pending(&ring, remote.get(&ring.scope), admin) {
+            client.post_ring(&ring).with_context(|| format!("key ring '{}' not sent", crate::render::safe(&ring.scope)))?;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+pub(crate) fn push_checked(
+    repo: &mut Repo,
+    remote: &str,
+    client: &Client,
+    only_tags: &[String],
+    force: bool,
+    reviewed: Option<&[BranchUpdate]>,
+) -> Result<PushOutcome> {
+    check_release_tags(repo.view(), only_tags)?;
     let mut created = false;
-    let revision = match client.tips_of(&[])? {
-        Some(tips) => tips.revision,
+    let (revision, admin) = match client.tips_of(&[])? {
+        Some(tips) => (tips.revision, tips.admin),
         None => {
             let tips = client.create_project()?;
             created = true;
             crate::hub_keys::anchor_created(repo.keys(), &client.url)?;
-            tips.revision
+            (tips.revision, true)
         }
     };
     let release_warnings = repo.take_back_releases_out_of_force()?;
     let newly_released = repo.keys().publish_staged_releases()?;
     let mut attempt = 0;
     let mut refused_deletions: Option<String> = None;
+    let mut rings_sent = 0;
     loop {
         attempt += 1;
         let deleted = veil_core::remote::deleted_tags(&**repo.backend())?;
         let view = repo.view().clone();
         let prefix = format!("{remote}/");
-        let mut updates = Vec::new();
-        for (name, tag) in &view.tags {
-            if !only_tags.is_empty() && !only_tags.contains(name) {
-                continue;
-            }
-            let expected = view.remote_tags.get(&format!("{prefix}{name}")).copied();
-            if expected == Some(tag.target) {
-                continue;
-            }
-            updates.push(BranchUpdate {
-                branch: name.clone(),
-                expected,
-                new: Some(tag.target),
-            });
+        check_release_tags(&view, only_tags)?;
+        let mut updates = push_candidates(&view, &deleted, remote, only_tags);
+        if reviewed.is_some_and(|seen| !same_candidates(seen, &updates)) {
+            bail!("the updates changed after the pre-push hook ran; review them and push again");
         }
-        let deletions: Vec<String> = deleted
-            .iter()
-            .filter(|(name, at)| {
-                !view.tags.contains_key(*name)
-                    && (only_tags.is_empty() || only_tags.contains(*name))
-                    && view.remote_tags.get(&format!("{prefix}{name}")) == Some(*at)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        if refused_deletions.is_none() {
-            for name in &deletions {
-                updates.push(BranchUpdate {
-                    branch: name.clone(),
-                    expected: Some(deleted[name]),
-                    new: None,
-                });
-            }
+        let mut warnings = release_warnings.clone();
+        if only_tags.is_empty() {
+            warnings.extend(skip_release_tags(&view, &mut updates));
+        }
+        let deletions: Vec<String> = updates.iter().filter(|u| u.new.is_none()).map(|u| u.branch.clone()).collect();
+        if refused_deletions.is_some() {
+            updates.retain(|u| u.new.is_some());
         }
         let not_deleted = |rejected: &mut Vec<(String, String)>| {
             if let Some(why) = &refused_deletions {
@@ -1788,7 +1832,10 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, only_tags: &[String]
         }
         let targets: Vec<ObjectId> = updates.iter().filter_map(|u| u.new).collect();
         let mut blocks = veil_core::remote::embargo_blocks(repo, &targets)?.into_iter();
-        let mut server_groups: Option<HashSet<String>> = None;
+        let mut has_team = None;
+        let mut send_scope = |scope: &str| {
+            scope != "team" || *has_team.get_or_insert_with(|| client.groups().is_ok_and(|gs| gs.iter().any(|g| g.name == "team")))
+        };
         let mut withheld = Vec::new();
         let mut kept = Vec::new();
         let mut embargoes: BTreeMap<String, veil_core::keychain::EmbargoRecord> = BTreeMap::new();
@@ -1800,23 +1847,7 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, only_tags: &[String]
                     let carried = u.new.and_then(|t| repo.carried_embargo(&t).ok().flatten());
                     let rec = carried.and_then(|id| repo.keys().load_embargo(&id).ok().flatten());
                     if let (Some(target), Some(rec)) = (u.new, rec) {
-                        let send_to_server = if rec.scope == "team" {
-                            let gs = match &server_groups {
-                                Some(gs) => gs,
-                                None => server_groups.insert(
-                                    client
-                                        .groups()
-                                        .unwrap_or_default()
-                                        .into_iter()
-                                        .map(|g| g.name)
-                                        .collect(),
-                                ),
-                            };
-                            gs.contains("team")
-                        } else {
-                            true
-                        };
-                        if send_to_server {
+                        if send_scope(&rec.scope) {
                             embargo_targets.insert(u.branch.clone(), (rec.id.clone(), target));
                             embargoes.insert(rec.id.clone(), rec);
                             kept.push(u);
@@ -1851,11 +1882,15 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, only_tags: &[String]
             }
         }
         let sent: Vec<ObjectId> = updates.iter().filter_map(|u| u.new).collect();
-        let withdrawn: Vec<String> = release_warnings
-            .iter()
-            .cloned()
-            .chain(veil_core::remote::withdrawn_warnings(repo, &sent)?)
-            .collect();
+        warnings.extend(veil_core::remote::withdrawn_warnings(repo, &sent)?);
+        let proof = if sent.is_empty() {
+            UploadedProof::default()
+        } else {
+            upload_new(repo, remote, client, &sent, revision)?
+        };
+        if attempt == 1 {
+            rings_sent = push_rings(repo, client, created, admin)?;
+        }
         if updates.is_empty() && embargoes.is_empty() {
             not_deleted(&mut withheld);
             if refused_deletions.is_some() {
@@ -1866,43 +1901,22 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, only_tags: &[String]
                 tx.commit()?;
             }
             return Ok(PushOutcome {
-                warnings: release_warnings,
+                warnings,
                 moved: vec![],
                 deleted: vec![],
                 landed: vec![],
                 rejected: withheld,
                 uploaded: 0,
+                rings_sent,
                 created,
             });
         }
-        let targets: Vec<ObjectId> = updates.iter().filter_map(|u| u.new).collect();
-        let proof = if targets.is_empty() {
-            UploadedProof::default()
-        } else {
-            upload_new(repo, remote, client, &targets, revision)?
-        };
         for eid in &proof.uploaded_embargoes {
             if embargoes.contains_key(eid) {
                 continue;
             }
             if let Ok(Some(rec)) = repo.keys().load_embargo(eid) {
-                let send_to_server = if rec.scope == "team" {
-                    let gs = match &server_groups {
-                        Some(gs) => gs,
-                        None => server_groups.insert(
-                            client
-                                .groups()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|g| g.name)
-                                .collect(),
-                        ),
-                    };
-                    gs.contains("team")
-                } else {
-                    true
-                };
-                if send_to_server {
+                if send_scope(&rec.scope) {
                     embargoes.insert(rec.id.clone(), rec);
                 }
             }
@@ -1936,12 +1950,13 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, only_tags: &[String]
             bail!("a branch kept moving during the push; pull, then push again");
         };
         let mut out = PushOutcome {
-            warnings: withdrawn.iter().cloned().chain(result.warnings.iter().cloned()).collect(),
+            warnings: warnings.into_iter().chain(result.warnings.iter().cloned()).collect(),
             moved: vec![],
             deleted: vec![],
             landed: vec![],
             rejected: withheld,
             uploaded,
+            rings_sent,
             created,
         };
         not_deleted(&mut out.rejected);
@@ -2097,11 +2112,6 @@ fn upload_new(repo: &Repo, remote: &str, client: &Client, targets: &[ObjectId], 
     }
     drop(walk);
     up.flush()?;
-    for ring in repo.keys().rings()? {
-        if let Err(e) = client.post_ring(&ring) {
-            crate::render::warn(&format!("key ring '{}' not sent: {e:#}", ring.scope));
-        }
-    }
     Ok(UploadedProof {
         count: up.count,
         receipts: up.receipts,
@@ -2154,6 +2164,11 @@ pub fn land(repo: &mut Repo, remote: &str, client: &Client, rev: ObjectId, onto:
         }
     }
     let proof = upload_new(repo, remote, client, &[rev], revision)?;
+    for ring in repo.keys().rings()? {
+        if let Err(e) = client.post_ring(&ring) {
+            crate::render::warn(&format!("key ring '{}' not sent: {e:#}", ring.scope));
+        }
+    }
     let uploaded = proof.count;
     let result = client.land(&veil_core::hub::land::LandRequest {
         onto: onto.to_string(),
@@ -2187,17 +2202,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_tags_must_not_be_silently_sent_as_branches() {
+        let mut view = veil_core::oplog::View::default();
+        let target = ObjectId::hash(b"target");
+        view.tags.insert("release".into(), Tag { target, annotation: Some(ObjectId::hash(b"annotation")) });
+        view.tags.insert("main".into(), Tag::new(target));
+        assert!(check_release_tags(&view, &[]).is_ok());
+        let mut updates = push_candidates(&view, &BTreeMap::new(), "origin", &[]);
+        let warnings = skip_release_tags(&view, &mut updates);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].branch, "main");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("release"));
+        view.tags.remove("main");
+        let mut updates = push_candidates(&view, &BTreeMap::new(), "origin", &[]);
+        assert_eq!(skip_release_tags(&view, &mut updates).len(), 1);
+        assert!(updates.is_empty());
+        view.tags.insert("main".into(), Tag::new(target));
+        assert!(check_release_tags(&view, &["release".into()]).is_err());
+        assert!(check_release_tags(&view, &["main".into()]).is_ok());
+    }
+
+    #[test]
+    fn rotation_is_pending_without_a_branch_change() {
+        let repo = Repo::init(Arc::new(veil_core::MemoryBackend::new()), Some(Identity::generate("alice")), "alice").unwrap();
+        let before = repo.keys().load_ring("team").unwrap().unwrap();
+        repo.keys().rotate("team").unwrap();
+        let after = repo.keys().load_ring("team").unwrap().unwrap();
+        assert!(push_candidates(repo.view(), &BTreeMap::new(), "origin", &[]).is_empty());
+        for admin in [false, true] {
+            assert!(ring_pending(&after, Some(&before), admin));
+            assert!(!ring_pending(&before, Some(&after), admin));
+            assert!(!ring_pending(&after, Some(&after), admin));
+        }
+        assert!(ring_pending(&after, None, true));
+        assert!(!ring_pending(&after, None, false));
+    }
+
+    #[test]
     fn history_read_in_parallel_keeps_its_order() {
         for n in [0usize, 1, 255, 511, 512, 5_000, 16 * 256 + 1] {
             let items: Vec<usize> = (0..n).collect();
             let with: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
-            let out = in_parallel(&items, &with, |i, w| -> std::result::Result<(usize, bool), String> {
+            let workers = std::sync::Mutex::new(HashSet::new());
+            let out = in_chunks(&items, &with, 3, |i, w| -> std::result::Result<(usize, bool), String> {
+                workers.lock().unwrap().insert(std::thread::current().id());
                 match *i == 4_000 {
                     true => Err(format!("item {i}")),
                     false => Ok((*i * 2, *w)),
                 }
             });
             assert_eq!(out.len(), n);
+            if n >= 512 {
+                assert!(workers.into_inner().unwrap().len() > 1, "expected multiple chunks for {n}");
+            }
             for (i, r) in out.into_iter().enumerate() {
                 match i == 4_000 {
                     true => assert_eq!(r, Err("item 4000".to_string())),
@@ -2212,10 +2270,10 @@ mod tests {
         let before = br#"{"servers":{"hub.example:443":{"token":"t","expires_at":5,"anchors":{"p":"fp"},"later_trust":{"p":"MARKER-LATER-FIELD-1a"}}},"later_top":"MARKER-LATER-TOP-2b"}"#;
         let mut f: HubFile = serde_json::from_slice(before).expect("an older vl reads a newer hub.json");
         f.servers.get_mut("hub.example:443").unwrap().token = Some("renewed".into());
-        let after = String::from_utf8(serde_json::to_vec_pretty(&f).unwrap()).unwrap();
-        assert!(after.contains("renewed"), "the change is written: {after}");
-        assert!(after.contains("MARKER-LATER-FIELD-1a"), "a server entry's unknown field was dropped: {after}");
-        assert!(after.contains("MARKER-LATER-TOP-2b"), "an unknown top-level field was dropped: {after}");
+        let mut expected: serde_json::Value = serde_json::from_slice(before).unwrap();
+        expected["servers"]["hub.example:443"]["token"] = serde_json::json!("renewed");
+        let after: serde_json::Value = serde_json::from_slice(&serde_json::to_vec_pretty(&f).unwrap()).unwrap();
+        assert_eq!(after, expected);
     }
 
     #[test]
@@ -2285,7 +2343,7 @@ mod tests {
         assert_eq!(retry_after(429, br#"{"code":"rate_limited","message":"m","retry_after_ms":18446744073709551615}"#, 0), Some(u64::MAX));
         for (status, body) in [(503, &br#"{"code":"deadline","message":"m"}"#[..]), (503, b"<html>"), (200, warming), (404, warming), (500, warming)] {
             assert_eq!(retry_after(status, body, 0), None, "{status} {}", String::from_utf8_lossy(body));
-            assert!(!is_warming(status, body) || status == 503);
+            assert!(!is_warming(status, body), "{status} {}", String::from_utf8_lossy(body));
         }
         assert!(!is_warming(503, br#"{"code":"deadline","message":"m"}"#) && !is_warming(200, warming));
     }
@@ -2345,6 +2403,15 @@ mod tests {
     }
 
     fn required(store: &ObjectStore, new: &[(ObjectId, ObjectId, Vec<ObjectId>)]) -> HashSet<ObjectId> {
+        fn references(store: &ObjectStore, e: &veil_core::TreeEntry) -> Vec<ObjectId> {
+            let mut ids = vec![e.id];
+            if e.kind == EntryKind::Conflict {
+                let c = store.conflict(&e.id).unwrap();
+                ids.extend(c.adds.iter().chain(&c.removes).flatten().map(|term| term.id));
+            }
+            ids
+        }
+
         fn flatten(store: &ObjectStore, tree: ObjectId, dir: &str, out: &mut BTreeMap<String, veil_core::TreeEntry>) {
             for e in &store.tree_object(&tree).unwrap().entries {
                 let p = if dir.is_empty() { e.name.clone() } else { format!("{dir}/{}", e.name) };
@@ -2386,8 +2453,8 @@ mod tests {
                     continue;
                 }
                 let before: HashSet<ObjectId> =
-                    theirs.iter().filter_map(|m| m.get(p)).flat_map(|pe| named_ids(store, pe).unwrap()).collect();
-                out.extend(named_ids(store, e).unwrap().into_iter().filter(|id| !before.contains(id)));
+                    theirs.iter().filter_map(|m| m.get(p)).flat_map(|pe| references(store, pe)).collect();
+                out.extend(references(store, e).into_iter().filter(|id| !before.contains(id)));
             }
         }
         out
@@ -2489,7 +2556,7 @@ mod tests {
                 info.insert(id, (tree, ps));
             }
             let mut known = HashSet::from([root]);
-            let mut stack: Vec<ObjectId> = known_tips.iter().filter(|_| !ids.is_empty()).map(|k| ids[k % ids.len()]).collect();
+            let mut stack: Vec<ObjectId> = known_tips.iter().map(|k| ids[k % ids.len()]).collect();
             while let Some(id) = stack.pop() {
                 if known.insert(id) {
                     stack.extend(info[&id].1.iter().copied());

@@ -1,9 +1,7 @@
 
-use crate::adversarial_support;
-
 use std::{path::Path, process::Stdio};
 
-use adversarial_support::*;
+use crate::adversarial_support::*;
 use serde_json::Value;
 
 fn json(env: &Env, cwd: &Path, args: &[&str]) -> Value {
@@ -63,21 +61,20 @@ fn hostile_attribution_in_the_environment_is_refused_without_echoing_it() {
     write(&proj, "x.txt", "x\n");
     let long = "t".repeat(5 * 1024);
     let wide = "a".repeat(129);
-    let cases: Vec<Vec<(&str, &str)>> = vec![
-        vec![("VEIL_AGENT", "evil\u{1b}[2J\u{1b}]8;;https://x\u{7}")],
-        vec![("VEIL_AGENT", "ok"), ("VEIL_AGENT_TASK", "task \u{1b}[31m red")],
-        vec![("VEIL_AGENT", "ok"), ("VEIL_AGENT_TASK", &long)],
-        vec![("VEIL_AGENT", "ok"), ("VEIL_AGENT_RUN", "run with spaces")],
-        vec![("VEIL_AGENT", &wide)],
-        vec![("VEIL_AGENT_TASK", "a task without an agent")],
+    let cases = [
+        (vec![("VEIL_AGENT", "evil\u{1b}[2J\u{1b}]8;;https://x\u{7}")], "agent name holds a control character", "evil"),
+        (vec![("VEIL_AGENT", "ok"), ("VEIL_AGENT_TASK", "task-canary \u{1b}[31m red")], "task holds a control character", "task-canary"),
+        (vec![("VEIL_AGENT", "ok"), ("VEIL_AGENT_TASK", long.as_str())], "task is longer than", &long[..32]),
+        (vec![("VEIL_AGENT", "ok"), ("VEIL_AGENT_RUN", "run with spaces")], "run id is 1 to", "run with spaces"),
+        (vec![("VEIL_AGENT", wide.as_str())], "agent name is 1 to", &wide[..32]),
+        (vec![("VEIL_AGENT_TASK", "a task without an agent")], "VEIL_AGENT_TASK is set without $VEIL_AGENT", "a task without an agent"),
     ];
-    for vars in cases {
+    for (vars, reason, canary) in cases {
         let out = with_env(&env, &proj, &vars, &["commit", "-m", "hostile"]);
         let t = text(&out);
-        assert!(!out.status.success(), "{vars:?}: accepted:\n{t}");
-        assert!(t.contains("VEIL_AGENT"), "{vars:?}: the refusal names no variable: {t}");
-        assert!(!t.contains('\u{1b}'), "{vars:?}: the refusal echoes an escape");
-        assert!(!t.contains(&"t".repeat(100)), "{vars:?}: the refusal echoes the value");
+        assert_eq!(out.status.code(), Some(1), "{t}");
+        assert!(t.contains("VEIL_AGENT") && t.contains(reason), "expected {reason}: {t}");
+        assert!(!t.contains(['\u{1b}', '\u{7}']) && !t.contains(canary), "the refusal echoed the invalid value");
     }
     let log = env.stdout("alice", &proj, &["log"]);
     assert!(!log.contains("hostile"), "a refused commit was recorded:\n{log}");

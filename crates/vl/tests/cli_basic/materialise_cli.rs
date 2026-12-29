@@ -1,20 +1,7 @@
 
-use crate::adversarial_support;
-
 use std::path::Path;
 
-use adversarial_support::*;
-
-fn public_key(env: &Env, user: &str) -> String {
-    env.ok(user, &env.root, &["identity", "show"])
-        .lines()
-        .find(|l| l.starts_with("public key"))
-        .unwrap()
-        .split_whitespace()
-        .last()
-        .unwrap()
-        .to_string()
-}
+use crate::adversarial_support::*;
 
 fn files(env: &Env, user: &str, dir: &Path, rev: &str) -> Vec<String> {
     env.stdout(user, dir, &["files", "-r", rev])
@@ -57,7 +44,7 @@ fn cloaked_files_appear_after_a_grant_and_are_never_recorded_as_deleted() {
     let bob_files = files(&env, "bob", &bob, "@-");
     assert!(bob_files.iter().any(|p| p == "internal/.env.plan"), "{bob_files:?}");
 
-    let key = public_key(&env, "bob");
+    let key = env.public_key("bob");
     env.ok("alice", &proj, &["scope", "grant", "team", &key, "--name", "bob"]);
     env.ok("alice", &proj, &["push", "-t", "main"]);
     let out = env.ok("bob", &bob, &["pull"]);
@@ -90,13 +77,14 @@ fn a_local_file_at_a_hidden_path_is_not_overwritten_when_access_arrives() {
     env.ok("alice", &proj, &["push", "-t", "main"]);
     env.ok("bob", &env.root, &["clone", "team", "bob"]);
     let bob = env.root.join("bob");
-    let key = public_key(&env, "bob");
+    let key = env.public_key("bob");
     env.ok("alice", &proj, &["scope", "grant", "team", &key, "--name", "bob"]);
     env.ok("alice", &proj, &["push", "-t", "main"]);
 
     write(&bob, "internal/.env.plan", "bob's own plan\n");
     let out = env.ok("bob", &bob, &["pull"]);
     assert_eq!(read(&bob, "internal/.env.plan"), "bob's own plan\n", "{out}");
+    assert_eq!(env.stdout("bob", &bob, &["cat", "internal/.env.plan", "-r", "origin/main"]), "the plan\n");
 }
 
 #[test]
@@ -132,8 +120,7 @@ fn an_embargoed_merge_is_filled_in_after_its_release() {
     assert!(!carol.join("src/verify.rs").exists());
     write(&carol, "README", "hi from carol\n");
     env.ok("carol", &carol, &["status"]);
-    let found = std::process::Command::new("grep").args(["-r", "verify()"]).arg(&mirror).output().unwrap();
-    assert!(found.stdout.is_empty(), "the unreleased fix reached the public mirror");
+    assert!(files_containing(&mirror, b"verify()").is_empty(), "the unreleased fix reached the public mirror");
 
     let id = embargo_id(&env, "alice", &proj);
     env.ok("alice", &proj, &["embargo", "release", &id, "--yes"]);

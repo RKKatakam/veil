@@ -1,8 +1,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
+
+use crate::adversarial_support::{read, text, write};
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -23,24 +25,12 @@ impl Env {
     }
 
     fn vl(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vl"))
-            .env("VEIL_TEST_PATH_REMOTES", "1")
-            .args(args)
-            .current_dir(cwd)
-            .env("VEIL_HOME", self.root.join("home"))
-            .env("VEIL_USER", "alice")
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap()
+        crate::vl(&self.root.join("home"), cwd, args)
     }
 
     fn ok(&self, cwd: &Path, args: &[&str]) -> String {
         let out = self.vl(cwd, args);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let text = text(&out);
         assert!(out.status.success(), "vl {args:?} failed:\n{text}");
         text
     }
@@ -54,16 +44,6 @@ impl Env {
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
-}
-
-fn write(dir: &Path, rel: &str, content: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
-
-fn read(dir: &Path, rel: &str) -> String {
-    std::fs::read_to_string(dir.join(rel)).unwrap()
 }
 
 fn files(env: &Env, proj: &Path, rev: &str) -> Vec<String> {
@@ -97,16 +77,12 @@ fn quarantined_edits_keep_history_and_survive_checkouts() {
         "{st}"
     );
     assert!(st.contains("Q leak.js [quarantined]  (aws-access-key-id; never recorded)"), "{st}");
-    assert!(
-        st.contains("history keeps the previous version"),
-        "warning explains it:\n{st}"
-    );
     assert_eq!(files(&env, &proj, "@"), vec![".veilpolicy", "cfg.js", "main.rs"]);
     assert_eq!(env.stdout(&proj, &["cat", "cfg.js", "-r", "@"]), CLEAN);
 
     let out = env.vl(&proj, &["new", "root"]);
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
-    let out = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = text(&out);
     assert!(out.contains("kept cfg.js"), "{out}");
     assert_eq!(read(&proj, "cfg.js"), LEAKY);
     assert!(!proj.join("main.rs").exists(), "everything else is checked out");
@@ -173,19 +149,43 @@ fn restoring_a_cloaked_file_into_a_deleted_directory_works() {
 }
 
 #[cfg(unix)]
+impl Drop for Env {
+    fn drop(&mut self) {
+        if self.root.join("home/daemon").exists() {
+            let _ = self.vl(&self.root, &["daemon", "stop"]);
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn unsupported_watcher_falls_back_to_scanning() {
+    let env = Env::new();
+    let proj = env.dir("proj");
+    write(&proj, "a.txt", "original\n");
+    env.ok(&proj, &["init"]);
+    env.ok(&proj, &["commit", "-m", "base"]);
+    write(&proj, "a.txt", "changed\n");
+    assert!(env.ok(&proj, &["status"]).contains("M a.txt"));
+    assert!(checkout_token(&proj).is_none());
+    assert_eq!(env.stdout(&proj, &["cat", "a.txt", "-r", "@"]), "changed\n");
+}
+
+#[cfg(unix)]
+fn checkout_token(proj: &Path) -> Option<String> {
+    let raw = std::fs::read(proj.join(".veil/local/checkout.json")).unwrap();
+    let state: veil_core::working_copy::CheckoutState = serde_json::from_slice(&raw).unwrap();
+    state.watch.map(|watch| watch.token)
+}
+
+#[cfg(target_os = "linux")]
 mod s7_watcher {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
     impl Env {
         fn vl_env(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_vl"));
-            cmd.env("VEIL_TEST_PATH_REMOTES", "1")
-                .args(args)
-                .current_dir(cwd)
-                .env("VEIL_HOME", self.root.join("home"))
-                .env("VEIL_USER", "alice")
-                .env("NO_COLOR", "1");
+            let mut cmd = crate::alice_command(&self.root.join("home"), cwd, args);
             for &(k, v) in extra_env {
                 cmd.env(k, v);
             }
@@ -194,28 +194,57 @@ mod s7_watcher {
 
         fn ok_env(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
             let out = self.vl_env(cwd, args, extra_env);
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let text = text(&out);
             assert!(out.status.success(), "vl {args:?} failed:\n{text}");
             text
         }
     }
 
-    impl Drop for Env {
-        fn drop(&mut self) {
-            if self.root.join("home/daemon").exists() {
-                let _ = self.vl(&self.root, &["daemon", "stop"]);
+    fn daemon_request(env: &Env, req: serde_json::Value) -> serde_json::Value {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock = env.root.join("home/daemon/sock");
+        let mut s = UnixStream::connect(&sock).expect("connect to daemon sock");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut body = vec![1u8]; // PROTOCOL = 1
+        body.extend_from_slice(&serde_json::to_vec(&req).unwrap());
+        let mut msg = vec![b'Q'];
+        msg.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        msg.extend_from_slice(&body);
+        s.write_all(&msg).unwrap();
+        loop {
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).unwrap();
+            let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).unwrap();
+            if head[0] == b'E' {
+                let end: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                return end["body"].clone();
             }
         }
     }
 
-    fn checkout_token(proj: &Path) -> Option<String> {
-        let raw = std::fs::read(proj.join(".veil/local/checkout.json")).ok()?;
-        let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-        v.get("watch")?.get("token")?.as_str().map(String::from)
+    // A full scan has to enumerate docs. An incremental snapshot of an edit in
+    // src can reuse the unchanged docs tree without reading that directory.
+    fn directory_access(dir: &Path) -> impl FnMut() -> bool {
+        use std::{ffi::CString, io::Read, os::fd::{AsRawFd, FromRawFd}};
+
+        let path = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: inotify_init1 returns a new descriptor on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: fd is valid and its ownership moves to this File exactly once.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: file and the NUL-terminated path are live throughout the call.
+        let watch = unsafe { libc::inotify_add_watch(file.as_raw_fd(), path.as_ptr(), libc::IN_ACCESS | libc::IN_ONLYDIR) };
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+        move || match file.read(&mut [0; 4096]) {
+            Ok(n) => n > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("reading directory watch: {e}"),
+        }
     }
 
     fn assert_same_as_scan(env: &Env, watched: &Path, scanned: &Path) {
@@ -223,24 +252,30 @@ mod s7_watcher {
         let st_s = env.stdout(scanned, &["status", "--json"]);
         let vw: serde_json::Value = serde_json::from_str(&st_w).unwrap();
         let vs: serde_json::Value = serde_json::from_str(&st_s).unwrap();
-        assert_eq!(vw["changes"], vs["changes"], "watched vs scanned changes differ:\nwatched: {st_w}\nscanned: {st_s}");
-        assert_eq!(vw["quarantined"], vs["quarantined"], "quarantined differ");
-        assert_eq!(vw["isolated"], vs["isolated"], "isolated differ");
-        assert_eq!(vw["unreadable"], vs["unreadable"], "unreadable differ");
+        for key in ["changes", "quarantined", "isolated", "redacted", "nested", "conflicts", "policy_held_back"] {
+            assert_eq!(vw[key].as_array().unwrap(), vs[key].as_array().unwrap(), "{key} differs:\n{st_w}\n{st_s}");
+        }
         let ls_w: serde_json::Value = serde_json::from_str(&env.stdout(watched, &["ls", "--json", "-r", "@"])).unwrap();
         let ls_s: serde_json::Value = serde_json::from_str(&env.stdout(scanned, &["ls", "--json", "-r", "@"])).unwrap();
         assert_eq!(ls_w["entries"], ls_s["entries"], "tracked tree entries differ:\nwatched: {ls_w}\nscanned: {ls_s}");
-        if let Some(arr) = ls_w["entries"].as_array() {
-            for item in arr {
-                if item["kind"].as_str() == Some("file") && item["recorded"].as_bool() == Some(true) {
-                    if let Some(path) = item["path"].as_str() {
-                        assert_eq!(
-                            env.stdout(watched, &["cat", path, "-r", "@"]),
-                            env.stdout(scanned, &["cat", path, "-r", "@"]),
-                            "content of {path} differs between watched and scanned"
-                        );
-                    }
-                }
+        let entries = ls_w["entries"].as_array().unwrap();
+        let mut compared = Vec::new();
+        for item in entries {
+            let path = item["path"].as_str().unwrap();
+            assert_eq!(item["recorded"], true, "{item}");
+            if item["kind"].as_str().unwrap() == "file" {
+                compared.push(path);
+                assert_eq!(
+                    env.stdout(watched, &["cat", path, "-r", "@"]),
+                    env.stdout(scanned, &["cat", path, "-r", "@"]),
+                    "content of {path} differs between watched and scanned"
+                );
+            }
+        }
+        assert!(compared.contains(&".veilpolicy"), "{compared:?}");
+        for control in ["src/lib.rs", "a.txt", "d2/f.txt", "src/app.rs"] {
+            if scanned.join(control).try_exists().unwrap() {
+                assert!(compared.contains(&control), "{control} not compared: {compared:?}");
             }
         }
     }
@@ -271,7 +306,7 @@ mod s7_watcher {
         env.ok(&s, &["commit", "-m", "initial"]);
 
         assert_same_as_scan(&env, &w, &s);
-        let tok1 = checkout_token(&w).expect("watcher recorded a token in watched repo");
+        checkout_token(&w).expect("watcher recorded a token in watched repo");
         assert!(checkout_token(&s).is_none(), "watch = false must not record a watch token");
 
         assert_same_as_scan(&env, &w, &s);
@@ -280,7 +315,17 @@ mod s7_watcher {
         let dst = env.ok(&w, &["daemon", "status"]);
         assert!(dst.contains("watching  1 working cop(ies)"), "daemon status shows watched wc:\n{dst}");
 
+        let token = checkout_token(&w).unwrap();
         both(&|p| write(p, "src/lib.rs", "pub fn a() -> u32 { 2 }\n"));
+        let reply = daemon_request(&env, serde_json::json!({"op": "watch", "root": w, "token": token}));
+        assert_eq!(reply["known"], true, "{reply}");
+        assert!(reply["dirty_dirs"].as_array().unwrap().iter().any(|p| p == "src"), "{reply}");
+        let mut watched_docs = directory_access(&w.join("docs"));
+        let mut scanned_docs = directory_access(&s.join("docs"));
+        assert!(env.ok(&w, &["status"]).contains("M src/lib.rs"));
+        assert!(env.ok(&s, &["status"]).contains("M src/lib.rs"));
+        assert!(scanned_docs(), "the full scan must enumerate docs");
+        assert!(!watched_docs(), "the CLI ignored the incremental watch plan");
         assert_same_as_scan(&env, &w, &s);
 
         both(&|p| {
@@ -351,7 +396,27 @@ mod s7_watcher {
         let ls_w = env.stdout(&w, &["ls", "--all"]);
         let ls_s = env.stdout(&s, &["ls", "--all"]);
         assert_eq!(ls_w, ls_s, "`vl ls --all` with watcher matches full scan");
-        let _ = tok1;
+    }
+
+    fn assert_outside_links(env: &Env, repo: &Path, outside: &Path, swapped: bool) {
+        let doc: serde_json::Value = serde_json::from_str(&env.stdout(repo, &["ls", "--json", "-r", "@"])).unwrap();
+        let entries = doc["entries"].as_array().unwrap();
+        let mut links = vec![("escape_dir", outside.to_owned()), ("escape_file", outside.join("secret.txt"))];
+        if swapped {
+            links.push(("real_sub", outside.to_owned()));
+        }
+        for (name, target) in links {
+            let entry = entries.iter().find(|e| e["path"] == name).unwrap();
+            assert_eq!(entry["kind"], "symlink");
+            assert_eq!(entry["target"], target.to_str().unwrap());
+            assert!(!entries.iter().any(|e| e["path"].as_str().unwrap().starts_with(&format!("{name}/"))));
+        }
+        for e in entries {
+            let data = env.stdout(repo, &["cat", "-r", "@", e["path"].as_str().unwrap()]);
+            for outside in ["TOP_SECRET_OUTSIDE_REPO", "MODIFIED_OUTSIDE", "INNER_OUTSIDE", "NEW_OUTSIDE", "SWAP\n"] {
+                assert!(!data.contains(outside), "recorded outside data at {e}");
+            }
+        }
     }
 
     #[test]
@@ -383,8 +448,7 @@ mod s7_watcher {
         write(&outside, "new_outside.txt", "NEW_OUTSIDE\n");
         assert_same_as_scan(&env, &w, &s);
 
-        let st = env.ok(&w, &["status"]);
-        assert!(!st.contains("TOP_SECRET_OUTSIDE_REPO") && !st.contains("new_outside.txt"), "{st}");
+        assert_outside_links(&env, &w, &outside, false);
 
         for p in [&w, &s] {
             write(p, "real_sub/f.txt", "inside\n");
@@ -397,6 +461,8 @@ mod s7_watcher {
         write(&outside, "after_swap.txt", "SWAP\n");
         assert_same_as_scan(&env, &w, &s);
 
+        assert_outside_links(&env, &w, &outside, true);
+
         let nested_w = w.join("nested_repo");
         let nested_s = s.join("nested_repo");
         std::fs::create_dir_all(&nested_w).unwrap();
@@ -406,6 +472,8 @@ mod s7_watcher {
         env.ok(&nested_w, &["init"]);
         env.ok(&nested_s, &["init"]);
         assert_same_as_scan(&env, &w, &s);
+        let status: serde_json::Value = serde_json::from_str(&env.stdout(&w, &["status", "--json"])).unwrap();
+        assert_eq!(status["nested"], serde_json::json!(["nested_repo"]));
     }
 
     #[test]
@@ -528,25 +596,16 @@ mod s7_watcher {
         assert_eq!(env.stdout(&w, &["cat", "config/.env.prod", "-r", "@-"]), "DB_PASS=rotated_secret_value_2\n");
         assert_eq!(env.stdout(&w, &["cat", "src/app.rs", "-r", "@-"]), "pub fn app() {}\n");
 
-        for entry in std::fs::read_dir(w.join(".veil/objects")).unwrap().flatten() {
-            if entry.path().is_dir() {
-                for sub in std::fs::read_dir(entry.path()).unwrap().flatten() {
-                    if let Ok(bytes) = std::fs::read(sub.path()) {
-                        let text = String::from_utf8_lossy(&bytes);
-                        assert!(!text.contains("rotated_secret_value_2"), "plaintext secret in object {:?}", sub.path());
-                        assert!(!text.contains("stage_secret_3"), "plaintext secret in object {:?}", sub.path());
-                        assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"), "quarantined leak in object {:?}", sub.path());
-                    }
-                }
-            }
+        use crate::adversarial_support::files_containing;
+        let objects = w.join(".veil/objects");
+        assert!(!files_containing(&objects, b"pub fn app()").is_empty());
+        for needle in ["rotated_secret_value_2", "stage_secret_3", "AKIAIOSFODNN7EXAMPLE"] {
+            assert!(files_containing(&objects, needle.as_bytes()).is_empty(), "plaintext in objects");
         }
     }
 
     #[test]
     fn s7_hostile_watch_inputs_never_escape_or_crash_daemon() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
-
         let env = Env::new();
         let proj = env.dir("proj");
         write(&proj, "a.txt", "ok\n");
@@ -555,29 +614,7 @@ mod s7_watcher {
         env.ok(&proj, &["status"]);
         assert!(checkout_token(&proj).is_some());
 
-        let sock = env.root.join("home/daemon/sock");
-        let ask_watch = |req: serde_json::Value| -> serde_json::Value {
-            let mut s = UnixStream::connect(&sock).expect("connect to daemon sock");
-            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-            let mut body = vec![1u8]; // PROTOCOL = 1
-            body.extend_from_slice(&serde_json::to_vec(&req).unwrap());
-            let mut msg = vec![b'Q'];
-            msg.extend_from_slice(&(body.len() as u32).to_be_bytes());
-            msg.extend_from_slice(&body);
-            s.write_all(&msg).unwrap();
-            loop {
-                let mut head = [0u8; 5];
-                s.read_exact(&mut head).unwrap();
-                let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
-                let mut payload = vec![0u8; len];
-                s.read_exact(&mut payload).unwrap();
-                if head[0] == b'E' {
-                    let end: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                    return end["body"].clone();
-                }
-            }
-        };
-
+        let ask_watch = |req| daemon_request(&env, req);
         let r = ask_watch(serde_json::json!({ "op": "watch", "root": "relative/path" }));
         assert_eq!(r["known"], false);
         assert!(r["token"].is_null());
@@ -597,16 +634,24 @@ mod s7_watcher {
         assert_eq!(r["known"], false);
         assert!(r["token"].is_null(), "symlinked .veil must be refused by O_NOFOLLOW");
 
+        let token = checkout_token(&proj).unwrap();
+        let pid = || ask_watch(serde_json::json!({"op": "status"}))["pid"].as_u64().unwrap();
+        let before = pid();
+        let valid = || {
+            let reply = ask_watch(serde_json::json!({"op": "watch", "root": proj, "token": token}));
+            assert_eq!(reply["known"], true, "{reply}");
+        };
+        valid();
         for bad_tok in ["", ":", "nothex:123", "123:notnum", "123:-1", &"a".repeat(8192)] {
             let r = ask_watch(serde_json::json!({
                 "op": "watch",
                 "root": proj,
                 "token": bad_tok,
-                "max_dirs": 0,
-                "max_dirty_paths": 0,
             }));
             assert_eq!(r["known"], false, "bad token {bad_tok:?} must not be trusted");
+            valid();
         }
+        assert_eq!(pid(), before, "a malformed token restarted the daemon");
 
         write(&proj, "a.txt", "still works\n");
         let st = env.ok(&proj, &["status"]);

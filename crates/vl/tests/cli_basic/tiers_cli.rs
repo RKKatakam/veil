@@ -1,22 +1,13 @@
 
-use crate::adversarial_support;
-
 use std::{
     collections::BTreeMap,
     path::Path,
 };
 
-use adversarial_support::*;
-use serde_json::Value;
+use crate::adversarial_support::*;
 
 const CLOAKED: &str = "CLOAKED-DB-PASSWORD-PLAN-5521";
 const ISOLATED: &str = "ISOLATED-ENV-VALUE-7731";
-
-fn json(env: &Env, user: &str, dir: &Path, args: &[&str]) -> (Value, i32) {
-    let out = env.vl(user, dir, args);
-    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("vl {args:?}: {e}\n{}", text(&out)));
-    (v, out.status.code().unwrap())
-}
 
 fn ls(env: &Env, user: &str, dir: &Path, args: &[&str]) -> BTreeMap<String, String> {
     let mut a = vec!["ls"];
@@ -76,7 +67,7 @@ fn ls_shows_every_tier_and_status_marks_every_file() {
     assert!(st.contains("M secrets/.env.db [cloaked:team]"), "{st}");
     assert!(st.contains("L .netrc [isolated]"), "{st}");
     assert!(st.contains("Q cfg.js [quarantined]  (aws-access-key-id; never recorded)"), "{st}");
-    let (v, _) = json(&env, "alice", &dir, &["status", "--json"]);
+    let v = json_ok(&env, "alice", &dir, &["status", "--json"]);
     let change = v["changes"].as_array().unwrap().iter().find(|c| c["path"] == "secrets/.env.db").unwrap();
     assert_eq!(change["tier"], "cloaked");
     assert_eq!(v["quarantined"][0]["tier"], "quarantined");

@@ -1,12 +1,8 @@
 
-use crate::adversarial_support;
+use std::path::{Path, PathBuf};
 
-use std::{
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
-
-use adversarial_support::*;
+use super::{exec, ino, paths};
+use crate::adversarial_support::*;
 
 fn files_dir(proj: &Path) -> PathBuf {
     proj.join(".veil/local/sandboxes/agent/files")
@@ -33,12 +29,6 @@ fn project(env: &Env) -> PathBuf {
     proj
 }
 
-fn exec(env: &Env, proj: &Path, args: &[&str]) -> String {
-    let mut all = vec!["ws", "exec", "agent"];
-    all.extend_from_slice(args);
-    env.ok("alice", proj, &all)
-}
-
 fn files(env: &Env, proj: &Path, rev: &str) -> Vec<(String, String)> {
     env.stdout("alice", proj, &["files", "-r", rev])
         .lines()
@@ -49,10 +39,6 @@ fn files(env: &Env, proj: &Path, rev: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn paths(env: &Env, proj: &Path, rev: &str) -> Vec<String> {
-    files(env, proj, rev).into_iter().map(|(_, p)| p).collect()
-}
-
 fn on_disk(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = walk(dir).iter().map(|p| p.strip_prefix(dir).unwrap().to_str().unwrap().to_string()).collect();
     out.sort();
@@ -61,7 +47,8 @@ fn on_disk(dir: &Path) -> Vec<String> {
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
         let p = e.path();
         if e.file_type().unwrap().is_dir() {
             out.extend(walk(&p));
@@ -70,10 +57,6 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-fn ino(p: &Path) -> u64 {
-    std::fs::metadata(p).unwrap().ino()
 }
 
 #[test]
@@ -170,9 +153,10 @@ fn only_paths_follow_the_cli_path_rules() {
     let out = env.ok(
         "alice",
         &sub,
-        &["ws", "exec", "agent", "--only", "util", ".", abs.to_str().unwrap(), "lib.rs", "--", "sh", "-c", "find . -type f | LC_ALL=C sort"],
+        &["ws", "exec", "agent", "--only", "util", ".", abs.to_str().unwrap(), "lib.rs", "--", "true"],
     );
     assert!(out.contains("sparse: sandbox holds src, tests"), "{out}");
+    assert_eq!(on_disk(&files_dir(&proj)), [".veilpolicy", "src/lib.rs", "src/util/mod.rs", "tests/t.rs"]);
     let out = env.ok("alice", &sub, &["ws", "exec", "agent", "--only", "..", "--", "true"]);
     assert!(out.contains("sandbox holds the whole tree"), "{out}");
 }

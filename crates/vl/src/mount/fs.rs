@@ -37,9 +37,7 @@ pub struct Attr {
 pub trait Journal: Send {
     fn whiteout(&mut self, path: &VPath) -> std::io::Result<()>;
     fn rewrite(&mut self, all: &[VPath]) -> std::io::Result<()>;
-    fn unseen(&mut self, _all: &[VPath]) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn unseen(&mut self, all: &[VPath]) -> std::io::Result<()>;
 }
 
 /// A file of the upper layer, open for reading and writing in place: what an open file of the mount is backed by once the upper layer has it (BUG-561).
@@ -49,7 +47,10 @@ pub trait UpperFile: Send {
     fn set_len(&mut self, len: u64) -> std::io::Result<()>;
     fn len(&self) -> std::io::Result<u64>;
     fn sync(&mut self) -> std::io::Result<()>;
-    fn unlinked(&mut self) {}
+    /// In-memory handles need an independent copy before their path disappears.
+    fn detached(&self) -> std::io::Result<Option<Box<dyn UpperFile>>> {
+        Ok(None)
+    }
     fn moved(&mut self, _to: &VPath) {}
 }
 
@@ -159,30 +160,10 @@ pub struct BackendFiles(pub Arc<dyn StorageBackend>);
 struct BackendFile {
     fs: Arc<dyn StorageBackend>,
     path: VPath,
-    /// The content, once the path was unlinked.
-    own: Option<Vec<u8>>,
 }
 
 fn veil_io(e: VeilError) -> std::io::Error {
     std::io::Error::from_raw_os_error(errno(&e))
-}
-
-impl BackendFile {
-    fn data(&self) -> std::io::Result<Vec<u8>> {
-        match &self.own {
-            Some(d) => Ok(d.clone()),
-            None => self.fs.read(&self.path).map_err(veil_io),
-        }
-    }
-    fn store(&mut self, data: Vec<u8>) -> std::io::Result<()> {
-        match &mut self.own {
-            Some(d) => {
-                *d = data;
-                Ok(())
-            }
-            None => self.fs.write(&self.path, &data).map_err(veil_io),
-        }
-    }
 }
 
 fn grow(data: &mut Vec<u8>, len: u64) -> std::io::Result<()> {
@@ -196,36 +177,26 @@ fn grow(data: &mut Vec<u8>, len: u64) -> std::io::Result<()> {
 
 impl UpperFile for BackendFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        let data = self.data()?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-        let n = buf.len().min(data.len() - start);
-        buf[..n].copy_from_slice(&data[start..start + n]);
-        Ok(n)
+        VecFile(self.fs.read(&self.path).map_err(veil_io)?).read_at(buf, offset)
     }
     fn write_at(&mut self, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-        let mut data = self.data()?;
-        let end = offset + bytes.len() as u64;
-        if (data.len() as u64) < end {
-            grow(&mut data, end)?;
-        }
-        data[offset as usize..end as usize].copy_from_slice(bytes);
-        self.store(data)
+        let mut data = VecFile(self.fs.read(&self.path).map_err(veil_io)?);
+        data.write_at(bytes, offset)?;
+        self.fs.write(&self.path, &data.0).map_err(veil_io)
     }
     fn set_len(&mut self, len: u64) -> std::io::Result<()> {
-        let mut data = self.data()?;
-        grow(&mut data, len)?;
-        self.store(data)
+        let mut data = VecFile(self.fs.read(&self.path).map_err(veil_io)?);
+        data.set_len(len)?;
+        self.fs.write(&self.path, &data.0).map_err(veil_io)
     }
     fn len(&self) -> std::io::Result<u64> {
-        Ok(self.data()?.len() as u64)
+        Ok(self.fs.read(&self.path).map_err(veil_io)?.len() as u64)
     }
     fn sync(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-    fn unlinked(&mut self) {
-        if self.own.is_none() {
-            self.own = Some(self.data().unwrap_or_default());
-        }
+    fn detached(&self) -> std::io::Result<Option<Box<dyn UpperFile>>> {
+        Ok(Some(Box::new(VecFile(self.fs.read(&self.path).map_err(veil_io)?))))
     }
     fn moved(&mut self, to: &VPath) {
         self.path = to.clone();
@@ -237,15 +208,29 @@ impl UpperFiles for BackendFiles {
         Ok(Box::new(BackendFile {
             fs: self.0.clone(),
             path: path.clone(),
-            own: None,
         }))
     }
 
     fn rename(&self, from: &VPath, to: &VPath) -> std::io::Result<()> {
         let m = self.0.metadata(from).map_err(veil_io)?.ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT))?;
-        let data = self.0.read(from).map_err(veil_io)?;
-        self.0.write(to, &data).map_err(veil_io)?;
-        self.0.set_executable(to, m.executable).map_err(veil_io)?;
+        match m.kind {
+            NodeKind::Dir => {
+                self.0.create_dir_all(to).map_err(veil_io)?;
+                for entry in self.0.list_dir(from).map_err(veil_io)? {
+                    self.rename(&from.join(&entry.name), &to.join(&entry.name))?;
+                }
+                return self.0.remove_dir_all(from).map_err(veil_io);
+            }
+            NodeKind::Symlink => {
+                let target = self.0.read_link(from).map_err(veil_io)?;
+                self.0.write_link(to, &target).map_err(veil_io)?;
+            }
+            NodeKind::File => {
+                let data = self.0.read(from).map_err(veil_io)?;
+                self.0.write(to, &data).map_err(veil_io)?;
+                self.0.set_executable(to, m.executable).map_err(veil_io)?;
+            }
+        }
         self.0.remove_file(from).map_err(veil_io)
     }
 }
@@ -279,9 +264,7 @@ impl UpperFile for VecFile {
 }
 
 /// The largest file the mount holds: the largest object Veil records (`VEIL_MAX_OBJECT`, 4 GiB by default).
-pub fn max_file_size() -> u64 {
-    veil_core::pack::max_object_size()
-}
+use veil_core::pack::max_object_size as max_file_size;
 
 /// A mount's lower layer.
 pub trait Lower: StorageBackend {
@@ -340,9 +323,7 @@ impl ReaderView {
     }
 
     fn entry(&self, path: &VPath) -> VResult<Option<TreeEntry>> {
-        if self.store.is_partial() {
-            self.store.place_along(&self.view.root(), path);
-        }
+        self.store.place_along(&self.view.root(), path);
         match lookup(&self.store, &self.view.root(), path) {
             Ok(Some(e)) if path.is_root() => Ok(Some(e)),
             Ok(Some(e)) if e.kind == EntryKind::Dir => Ok(self.dir_visible(&e, path)?.then_some(e)),
@@ -614,6 +595,25 @@ enum Lowered {
     Spilled { file: std::fs::File, len: u64 },
 }
 
+fn read_chunk(
+    len: u64,
+    offset: u64,
+    size: u32,
+    read_at: impl Fn(&mut [u8], u64) -> std::io::Result<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let n = (size as u64).min(len.saturating_sub(offset)) as usize;
+    let mut out = vec![0; n];
+    let mut done = 0;
+    while done < n {
+        match read_at(&mut out[done..], offset + done as u64)? {
+            0 => break,
+            k => done += k,
+        }
+    }
+    out.truncate(done);
+    Ok(out)
+}
+
 impl Lowered {
     fn len(&self) -> u64 {
         match self {
@@ -637,17 +637,7 @@ impl Lowered {
                 Ok(buf[start..end].to_vec())
             }
             Lowered::Spilled { file, len } => {
-                let n = (size as u64).min(len.saturating_sub(offset)) as usize;
-                let mut out = vec![0; n];
-                let mut done = 0;
-                while done < n {
-                    match std::os::unix::fs::FileExt::read_at(file, &mut out[done..], offset + done as u64)? {
-                        0 => break,
-                        k => done += k,
-                    }
-                }
-                out.truncate(done);
-                Ok(out)
+                read_chunk(*len, offset, size, |buf, at| std::os::unix::fs::FileExt::read_at(file, buf, at))
             }
         }
     }
@@ -702,13 +692,18 @@ struct Handle {
     write: bool,
 }
 
+struct Detach {
+    ino: u64,
+    file: Option<Box<dyn UpperFile>>,
+}
+
 struct Inner {
     /// Where large open files' content goes ([`MountFs::with_spill`]).
     spill: Option<std::path::PathBuf>,
     overlay: OverlayBackend,
     /// The overlay's lower layer, as a [`Lower`].
     lower: Arc<dyn Lower>,
-    /// Files of the lower layer that whiteouts hide and that the mount never showed (see the module documentation).
+    /// Files of the lower layer that whiteouts hide and that the mount never showed (see [`MountFs::unseen`]).
     unseen: BTreeSet<VPath>,
     /// Open directories: the listing each `opendir` handed out, so offsets stay put while entries are deleted (BUG-537).
     dirs: HashMap<u64, Vec<(u64, String, NodeKind)>>,
@@ -726,11 +721,9 @@ struct Inner {
     epoch: SystemTime,
     /// Bumped by every change of what the mount shows.
     generation: u64,
-    /// `symlink()` creates links (repository format 5); below that it is refused, as Veil could not record them.
-    links: bool,
 }
 
-/// The mounted file system (see the module documentation).
+/// The mounted file system.
 pub struct MountFs {
     inner: Mutex<Inner>,
 }
@@ -905,17 +898,13 @@ impl Inner {
         Ok(self.nodes.get(&ino).and_then(|n| n.cache.as_ref()).expect("loaded"))
     }
 
-    fn upper_has_file(&self, path: &VPath) -> bool {
-        upper_kind(&**self.overlay.upper(), path) == Some(NodeKind::File)
-    }
-
     fn open_upper(&mut self, ino: u64) -> FsResult<bool> {
         let node = self.nodes.get(&ino).ok_or(libc::EBADF)?;
         if node.file.is_some() {
             return Ok(true);
         }
         let Some(path) = node.path.clone() else { return Ok(false) };
-        if !self.upper_has_file(&path) {
+        if !self.overlay.upper().metadata(&path).map_err(|e| errno(&e))?.is_some_and(|m| m.kind == NodeKind::File) {
             return Ok(false);
         }
         let f = self.files.open(&path).map_err(|e| io_errno(&e))?;
@@ -934,24 +923,20 @@ impl Inner {
             let spill = self.spill.clone();
             let node = self.nodes.get_mut(&ino).ok_or(libc::EBADF)?;
             match node.path.clone() {
-                None => match (spill, node.cache.take()) {
-                    (_, Some(Lowered::Spilled { file, .. })) => node.file = Some(Box::new(DiskFile(file))),
-                    (Some(dir), cache) => {
+                None => {
+                    if let (Some(dir), Some(Lowered::Bytes(data))) = (spill, &node.cache) {
                         use std::io::Write;
                         let mut file = anonymous_file(&dir).map_err(|e| io_errno(&e))?;
-                        if let Some(c) = cache {
-                            file.write_all(&c.bytes().map_err(|e| io_errno(&e))?).map_err(|e| io_errno(&e))?;
-                        }
+                        file.write_all(data).map_err(|e| io_errno(&e))?;
                         node.file = Some(Box::new(DiskFile(file)));
+                        node.cache = None;
+                    } else {
+                        node.file = Some(match node.cache.take().ok_or(libc::EIO)? {
+                            Lowered::Spilled { file, .. } => Box::new(DiskFile(file)),
+                            Lowered::Bytes(data) => Box::new(VecFile(data)),
+                        });
                     }
-                    (None, cache) => {
-                        let data = match cache {
-                            Some(c) => c.bytes().map_err(|e| io_errno(&e))?,
-                            None => Vec::new(),
-                        };
-                        node.file = Some(Box::new(VecFile(data)));
-                    }
-                },
+                }
                 Some(path) => {
                     let cache = node.cache.take();
                     let exec = self.meta(&path)?.is_some_and(|m| m.executable);
@@ -1006,96 +991,148 @@ impl Inner {
         Ok(())
     }
 
-    fn lower_has(&self, path: &VPath) -> bool {
-        !self.overlay.is_whited_out(path) && self.overlay.lower().metadata(path).ok().flatten().is_some()
-    }
-
-    fn journal_whiteout(&mut self, path: &VPath) -> FsResult<()> {
+    fn prepare_whiteout(&mut self, path: &VPath) -> FsResult<bool> {
+        if self.overlay.is_whited_out(path) || self.lower.metadata(path).map_err(|e| errno(&e))?.is_none() {
+            return Ok(false);
+        }
+        let unseen = self.lower.unseen_under(path);
+        if unseen.iter().any(|u| !self.unseen.contains(u)) {
+            self.unseen.extend(unseen);
+            self.journal_unseen()?;
+        }
         if let Some(j) = self.journal.as_mut() {
             j.whiteout(path).map_err(|e| io_errno(&e))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn remove(&mut self, path: &VPath, dir: bool) -> FsResult<()> {
-        let hides = self.lower_has(path);
-        if hides {
-            let unseen = self.lower.unseen_under(path);
-            if unseen.iter().any(|u| !self.unseen.contains(u)) {
-                self.unseen.extend(unseen);
-                self.journal_unseen()?;
-            }
-            self.journal_whiteout(path)?;
+        let detach = self.prepare_detach(path)?;
+        let result = self.prepare_whiteout(path).and_then(|_| {
+            let r = if dir { self.overlay.remove_dir_all(path) } else { self.overlay.remove_file(path) };
+            r.map_err(|e| errno(&e))
+        });
+        if let Err(e) = result {
+            self.rewrite_journal()?;
+            return Err(e);
         }
-        let r = if dir {
-            self.overlay.remove_dir_all(path)
-        } else {
-            self.overlay.remove_file(path)
-        };
-        r.map_err(|e| errno(&e))?;
+        self.detach(detach);
         self.touch(path);
         Ok(())
     }
 
-    fn detach(&mut self, path: &VPath) -> FsResult<()> {
+    // Keep the original names and handles until every open file can survive
+    // losing its path. In particular, a deferred lower read can fail here.
+    fn prepare_detach(&mut self, path: &VPath) -> FsResult<Vec<Detach>> {
         let inos: Vec<u64> = self.by_path.iter().filter(|(p, _)| p.starts_with(path)).map(|(_, i)| *i).collect();
+        let mut prepared = Vec::new();
         for ino in inos {
-            let open = self.nodes.get(&ino).is_some_and(|n| n.open > 0);
-            if open {
-                if self.open_upper(ino).unwrap_or(false) {
-                    if let Some(f) = self.nodes.get_mut(&ino).and_then(|n| n.file.as_mut()) {
-                        f.unlinked();
-                    }
-                } else if self.nodes.get(&ino).is_some_and(|n| n.cache.is_none()) && self.load(ino).is_err() {
-                    if let Some(n) = self.nodes.get_mut(&ino) {
-                        n.cache = Some(Lowered::Bytes(Vec::new()));
-                    }
+            let mut file = None;
+            if self.nodes.get(&ino).is_some_and(|n| n.open > 0) {
+                if self.open_upper(ino)? {
+                    file = self.nodes[&ino].file.as_ref().expect("opened").detached().map_err(|e| io_errno(&e))?;
+                } else {
+                    self.load(ino)?;
                 }
             }
+            prepared.push(Detach { ino, file });
+        }
+        Ok(prepared)
+    }
+
+    fn detach(&mut self, prepared: Vec<Detach>) {
+        for Detach { ino, file } in prepared {
             if let Some(n) = self.nodes.get_mut(&ino) {
                 if let Some(p) = n.path.take() {
                     self.by_path.remove(&p);
                 }
-            }
-            if !open {
-                self.nodes.remove(&ino);
+                if n.open == 0 {
+                    self.nodes.remove(&ino);
+                } else if file.is_some() {
+                    n.file = file;
+                }
             }
         }
-        Ok(())
     }
 
-    fn copy_file(&mut self, from: &VPath, to: &VPath) -> FsResult<()> {
-        let m = self.meta(from)?.ok_or(libc::ENOENT)?;
-        if self.upper_has_file(from) {
-            if let Some(dir) = to.parent() {
-                self.overlay.create_dir_all(&dir).map_err(|e| errno(&e))?;
-            }
-            return self.files.rename(from, to).map_err(|e| io_errno(&e));
+    fn copy_up(&self, path: &VPath, kind: NodeKind) -> FsResult<()> {
+        if kind == NodeKind::Symlink {
+            let target = self.overlay.read_link(path).map_err(|e| errno(&e))?;
+            return self.overlay.write_link(path, &target).map_err(|e| errno(&e));
         }
-        if let Some(dir) = self.spill.clone().filter(|_| m.len > SPILL_AT) {
-            let mut file = anonymous_file(&dir).map_err(|e| io_errno(&e))?;
-            if self.lower.copy_to(from, &mut file).map_err(|e| errno(&e))?.is_some() {
-                if let Some(parent) = to.parent().filter(|d| !d.is_root()) {
-                    self.overlay.create_dir_all(&parent).map_err(|e| errno(&e))?;
-                }
-                if self.files.put_from(to, &file).map_err(|e| io_errno(&e))? {
-                    self.overlay.set_executable(to, m.executable).map_err(|e| errno(&e))?;
-                    return Ok(());
-                }
+        let m = self.meta(path)?.ok_or(libc::ENOENT)?;
+        if let Some(dir) = self.spill.as_ref().filter(|_| m.len > SPILL_AT) {
+            let mut file = anonymous_file(dir).map_err(|e| io_errno(&e))?;
+            if self.lower.copy_to(path, &mut file).map_err(|e| errno(&e))?.is_some()
+                && self.files.put_from(path, &file).map_err(|e| io_errno(&e))?
+            {
+                return self.overlay.set_executable(path, m.executable).map_err(|e| errno(&e));
             }
         }
-        let data = match self.by_path.get(from).and_then(|i| self.nodes.get(i)).and_then(|n| n.cache.as_ref()) {
+        let data = match self.by_path.get(path).and_then(|i| self.nodes.get(i)).and_then(|n| n.cache.as_ref()) {
             Some(b) => b.bytes().map_err(|e| io_errno(&e))?,
-            None => self.overlay.read(from).map_err(|e| errno(&e))?,
+            None => self.overlay.read(path).map_err(|e| errno(&e))?,
         };
-        self.overlay.write(to, &data).map_err(|e| errno(&e))?;
-        self.overlay.set_executable(to, m.executable).map_err(|e| errno(&e))?;
-        Ok(())
+        self.overlay.write(path, &data).map_err(|e| errno(&e))?;
+        self.overlay.set_executable(path, m.executable).map_err(|e| errno(&e))
     }
 
-    fn copy_link(&mut self, from: &VPath, to: &VPath) -> FsResult<()> {
-        let target = self.overlay.read_link(from).map_err(|e| errno(&e))?;
-        self.overlay.write_link(to, &target).map_err(|e| errno(&e))
+    // Complete the source in place. Existing upper files (and their open
+    // descriptors) stay put until a single rename publishes the entire tree.
+    fn rename_upper(&mut self, from: &VPath, to: &VPath, kind: NodeKind) -> FsResult<()> {
+        let upper = self.overlay.upper().clone();
+        let mut dirs = from.ancestors();
+        dirs.extend(to.ancestors());
+        let leaves = if kind == NodeKind::Dir {
+            dirs.push(from.clone());
+            dirs.extend(walk_dirs(&self.overlay, from).map_err(|e| errno(&e))?);
+            walk_leaves(&self.overlay, from, &|_| false).map_err(|e| errno(&e))?
+        } else {
+            vec![(from.clone(), kind)]
+        };
+        let mut created_dirs = Vec::new();
+        let mut copied = Vec::new();
+        let mut whiteouts = self.overlay.whiteouts();
+        let mut journalling = false;
+        let result = (|| {
+            for dir in dirs {
+                if upper.metadata(&dir).map_err(|e| errno(&e))?.is_none() {
+                    self.overlay.create_dir_all(&dir).map_err(|e| errno(&e))?;
+                    created_dirs.push(dir);
+                }
+            }
+            for (path, kind) in leaves {
+                if upper.metadata(&path).map_err(|e| errno(&e))?.is_none() {
+                    copied.push(path.clone());
+                    self.copy_up(&path, kind)?;
+                }
+            }
+            journalling = true;
+            for path in [from, to] {
+                if self.prepare_whiteout(path)? {
+                    whiteouts.push(path.clone());
+                }
+            }
+            self.files.rename(from, to).map_err(|e| io_errno(&e))
+        })();
+        if let Err(e) = result {
+            // On a failed journal rollback the complete source must remain in
+            // the upper layer in case a source whiteout reached disk.
+            if journalling {
+                self.rewrite_journal()?;
+            }
+            for path in copied {
+                let _ = upper.remove_file(&path);
+            }
+            for dir in created_dirs.into_iter().rev() {
+                if upper.list_dir(&dir).is_ok_and(|entries| entries.is_empty()) {
+                    let _ = upper.remove_dir_all(&dir);
+                }
+            }
+            return Err(e);
+        }
+        self.overlay = OverlayBackend::with_upper(self.lower.clone(), upper, whiteouts);
+        Ok(())
     }
 
     fn journal_unseen(&mut self) -> FsResult<()> {
@@ -1127,9 +1164,6 @@ impl Inner {
     }
 
     fn resize(&mut self, ino: u64, len: u64) -> FsResult<()> {
-        if len > max_file_size() {
-            return Err(libc::EFBIG);
-        }
         let f = self.writable(ino)?;
         if f.len().map_err(|e| io_errno(&e))? != len {
             f.set_len(len).map_err(|e| io_errno(&e))?;
@@ -1138,6 +1172,12 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    fn invalidate_closed(&mut self) {
+        for node in self.nodes.values_mut().filter(|n| n.open == 0) {
+            node.cache = None;
+        }
     }
 
     fn changed(&mut self, paths: &[VPath]) {
@@ -1154,6 +1194,10 @@ impl Inner {
 
 fn upper_kind(upper: &dyn StorageBackend, path: &VPath) -> Option<NodeKind> {
     upper.metadata(path).ok().flatten().map(|m| m.kind)
+}
+
+pub(super) fn upper_files(upper: &dyn StorageBackend) -> VResult<Vec<VPath>> {
+    Ok(walk_leaves(upper, &VPath::root(), &|_| false)?.into_iter().map(|(path, _)| path).collect())
 }
 
 fn walk_dirs(fs: &dyn StorageBackend, dir: &VPath) -> VResult<Vec<VPath>> {
@@ -1197,15 +1241,8 @@ impl MountFs {
                 times: HashMap::new(),
                 epoch: SystemTime::now(),
                 generation: 0,
-                links: false,
             }),
         }
-    }
-
-    /// Let `symlink()` create links (the repository records them: format 5 or later).
-    pub fn with_links(self, links: bool) -> MountFs {
-        self.lock().links = links;
-        self
     }
 
     /// Open the upper layer's files with `files` (a real mount's: [`DiskFiles`], in place on disk) instead of through the upper backend.
@@ -1369,17 +1406,7 @@ impl MountFs {
         if g.open_upper(ino)? {
             let f = g.nodes.get(&ino).and_then(|n| n.file.as_ref()).ok_or(libc::EBADF)?;
             let len = f.len().map_err(|e| io_errno(&e))?;
-            let n = (size as u64).min(len.saturating_sub(offset)) as usize;
-            let mut out = vec![0; n];
-            let mut done = 0;
-            while done < n {
-                match f.read_at(&mut out[done..], offset + done as u64).map_err(|e| io_errno(&e))? {
-                    0 => break,
-                    k => done += k,
-                }
-            }
-            out.truncate(done);
-            return Ok(out);
+            return read_chunk(len, offset, size, |buf, at| f.read_at(buf, at)).map_err(|e| io_errno(&e));
         }
         g.load(ino)?.read(offset, size).map_err(|e| io_errno(&e))
     }
@@ -1517,12 +1544,9 @@ impl MountFs {
         }
     }
 
-    /// Create symlink `name` in `parent` pointing at `target` (written as it is, never resolved). Refused (`EPERM`) unless the repository records links (format 5).
+    /// Create symlink `name` in `parent` pointing at `target` (written as it is, never resolved).
     pub fn symlink(&self, parent: u64, name: &std::ffi::OsStr, target: &[u8]) -> FsResult<Attr> {
         let mut g = self.lock();
-        if !g.links {
-            return Err(libc::EPERM);
-        }
         let path = g.child(parent, name)?;
         creatable(path.file_name())?;
         if target.len() > veil_core::vfs::MAX_LINK_TARGET {
@@ -1551,7 +1575,6 @@ impl MountFs {
             Some(_) => {}
             None => return Err(libc::ENOENT),
         }
-        g.detach(&path)?;
         g.remove(&path, false)
     }
 
@@ -1567,7 +1590,6 @@ impl MountFs {
         if entries.iter().any(|e| !is_temp_name(&e.name)) {
             return Err(libc::ENOTEMPTY);
         }
-        g.detach(&path)?;
         g.remove(&path, true)
     }
 
@@ -1606,38 +1628,24 @@ impl MountFs {
                 }
                 (NodeKind::File | NodeKind::Symlink, NodeKind::File | NodeKind::Symlink) => {}
             }
-            g.detach(&to)?;
-            g.remove(&to, dst.kind == NodeKind::Dir)?;
         }
         g.persist_under(&from)?;
-        match src.kind {
-            NodeKind::File => g.copy_file(&from, &to)?,
-            NodeKind::Symlink => g.copy_link(&from, &to)?,
-            NodeKind::Dir => {
-                g.overlay.create_dir_all(&to).map_err(|e| errno(&e))?;
-                let rel = |p: &VPath| VPath::new(&p.as_str()[from.as_str().len()..]).expect("below");
-                for d in walk_dirs(&g.overlay, &from).map_err(|e| errno(&e))? {
-                    let target = VPath::new(&format!("{}/{}", to.as_str(), rel(&d).as_str())).map_err(|e| errno(&e))?;
-                    g.overlay.create_dir_all(&target).map_err(|e| errno(&e))?;
-                }
-                for (f, kind) in walk_leaves(&g.overlay, &from, &|_| false).map_err(|e| errno(&e))? {
-                    let target = VPath::new(&format!("{}/{}", to.as_str(), rel(&f).as_str())).map_err(|e| errno(&e))?;
-                    match kind {
-                        NodeKind::Symlink => g.copy_link(&f, &target)?,
-                        _ => g.copy_file(&f, &target)?,
-                    }
-                    let t = g.mtime(&f);
-                    g.times.insert(target, t);
-                }
-            }
-        }
+        let detach = g.prepare_detach(&to)?;
+        let renamed = |p: &VPath| {
+            let rest = &p.as_str()[from.as_str().len()..];
+            VPath::new(&format!("{}{rest}", to.as_str())).expect("valid renamed path")
+        };
+        g.rename_upper(&from, &to, src.kind)?;
+        g.detach(detach);
         let t = g.mtime(&from);
-        g.remove(&from, src.kind == NodeKind::Dir)?;
+        let times: Vec<_> = g.times.iter().filter(|(p, _)| p.starts_with(&from)).map(|(p, t)| (renamed(p), *t)).collect();
+        g.times.retain(|p, _| !p.starts_with(&from) && !p.starts_with(&to));
+        g.times.extend(times);
         g.times.insert(to.clone(), t);
+        g.touch(&from);
         let moved: Vec<(VPath, u64)> = g.by_path.iter().filter(|(p, _)| p.starts_with(&from)).map(|(p, i)| (p.clone(), *i)).collect();
         for (p, ino) in moved {
-            let rest = &p.as_str()[from.as_str().len()..];
-            let np = VPath::new(&format!("{}{rest}", to.as_str())).map_err(|e| errno(&e))?;
+            let np = renamed(&p);
             g.by_path.remove(&p);
             g.by_path.insert(np.clone(), ino);
             if let Some(n) = g.nodes.get_mut(&ino) {
@@ -1672,31 +1680,16 @@ impl MountFs {
         g.overlay.whiteouts().is_empty() && g.overlay.upper().list_dir(&VPath::root()).is_ok_and(|l| l.is_empty())
     }
 
-    /// The overlay's footprint: every path the upper layer holds (files and directories) and every whiteout.
-    pub fn region(&self) -> (Vec<VPath>, Vec<VPath>) {
-        let g = self.lock();
-        let upper = g.overlay.upper().clone();
-        let mut paths: Vec<VPath> = walk_leaves(&*upper, &VPath::root(), &|_| false).unwrap_or_default().into_iter().map(|(p, _)| p).collect();
-        paths.extend(walk_dirs(&*upper, &VPath::root()).unwrap_or_default());
-        paths.sort();
-        (paths, g.overlay.whiteouts())
-    }
-
-    /// The files of the upper layer (what the mount holds that the lower layer does not).
-    pub fn upper_files(&self) -> Vec<VPath> {
-        let g = self.lock();
-        walk_leaves(&**g.overlay.upper(), &VPath::root(), &|_| false).unwrap_or_default().into_iter().map(|(p, _)| p).collect()
+    /// The files and symbolic links in the upper layer.
+    pub fn upper_files(&self) -> VResult<Vec<VPath>> {
+        upper_files(&**self.lock().overlay.upper())
     }
 
     /// The same tree as the lower layer, read with keys that may have changed since (a grant, an embargo release): what became readable shows from now on, except where a whiteout hides it (it stays [unseen](MountFs::unseen)). The overlay is unchanged.
     pub fn refresh_lower(&self, lower: Arc<dyn Lower>) {
         let mut g = self.lock();
         g.set_lower(lower);
-        for n in g.nodes.values_mut() {
-            if n.open == 0 {
-                n.cache = None;
-            }
-        }
+        g.invalidate_closed();
     }
 
     /// Files of the lower layer that whiteouts hide and that the mount never showed: a directory deleted in the mount held them, unreadable to this reader then. A recording carries them (it never records them as deleted), whatever this reader can read now.
@@ -1704,18 +1697,84 @@ impl MountFs {
         self.lock().unseen.iter().cloned().collect()
     }
 
-    /// Put the overlay over `lower` (the workspace moved under the mount): `changed` are the paths that differ between the old and the new lower layer, `drop` the parts of the overlay to give up first (they conflict with the move; the caller saved them). Everything else the overlay holds stays as it is.
-    pub fn switch_lower(&self, lower: Arc<dyn Lower>, changed: &[VPath], drop: &[VPath]) -> FsResult<()> {
+    /// Keep FUSE writers out between taking a conflict snapshot and dropping
+    /// exactly the edits that were saved in that snapshot.
+    pub fn follow_with(
+        &self,
+        lower: Arc<dyn Lower>,
+        changed: &[VPath],
+        save: impl FnOnce(&OverlayBackend, Vec<VPath>) -> anyhow::Result<Vec<VPath>>,
+    ) -> anyhow::Result<()> {
+        let mut g = self.lock();
+        g.persist_under(&VPath::root()).map_err(super::fs_err)?;
+        let drop = save(&g.overlay, g.unseen.iter().cloned().collect())?;
+        g.switch_lower(lower, changed, &drop).map_err(super::fs_err)
+    }
+
+    #[cfg(test)]
+    fn switch_lower(&self, lower: Arc<dyn Lower>, changed: &[VPath], drop: &[VPath]) -> FsResult<()> {
         let mut g = self.lock();
         g.persist_under(&VPath::root())?;
+        g.switch_lower(lower, changed, drop)
+    }
+
+    /// Drop `drop` from the upper layer over `lower` (restoring tracked paths to `lower`'s version and removing untracked ones, along with any directories they left empty).
+    pub fn drop_upper(&self, lower: Arc<dyn Lower>, drop: &[VPath]) -> FsResult<()> {
+        let mut g = self.lock();
+        g.persist_under(&VPath::root())?;
+        g.switch_lower(lower, &[], drop)?;
+        let upper = g.overlay.upper().clone();
+        let whiteouts = g.overlay.whiteouts();
+        let mut pruned = Vec::new();
+        for p in drop {
+            let mut dir = p.parent();
+            while let Some(d) = dir.filter(|d| !d.is_root()) {
+                let has_whiteout = whiteouts.iter().any(|w| w.starts_with(&d));
+                let empty = upper.list_dir(&d).is_ok_and(|l| l.is_empty());
+                if !has_whiteout && empty {
+                    let _ = upper.remove_dir_all(&d);
+                    pruned.push(d.clone());
+                    dir = d.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        g.changed(&pruned);
+        Ok(())
+    }
+
+    /// After the overlay was recorded as `lower`'s tree: put it over `lower`, keeping only what still differs from it (files the recording left out: isolated, ignored, quarantined or held-back ones; deletions it did not record). What the mount shows does not change.
+    #[cfg(test)]
+    pub fn reconcile(&self, lower: Arc<dyn Lower>) -> FsResult<()> {
+        self.lock().reconcile(lower)
+    }
+
+    /// Record: run `f` on the merged view, and put the overlay over the lower layer it returns (reconciling it: only what still differs from the new tree stays), with every request waiting meanwhile: a file deleted (or written) between the two would otherwise come back (or be dropped) as if recorded.
+    pub fn record_with<R>(
+        &self,
+        f: impl FnOnce(&OverlayBackend, Vec<VPath>) -> anyhow::Result<(R, Option<Arc<dyn Lower>>)>,
+    ) -> anyhow::Result<R> {
+        let mut g = self.lock();
+        let (r, lower) = f(&g.overlay, g.unseen.iter().cloned().collect())?;
+        if let Some(lower) = lower {
+            g.reconcile(lower).map_err(|e| anyhow::anyhow!(std::io::Error::from_raw_os_error(e)))?;
+        }
+        Ok(r)
+    }
+}
+
+impl Inner {
+    /// Put the overlay over `lower` (the workspace moved under the mount): `changed` are the paths that differ between the old and the new lower layer, `drop` the parts of the overlay to give up first (they conflict with the move; the caller saved them). Everything else the overlay holds stays as it is.
+    fn switch_lower(&mut self, lower: Arc<dyn Lower>, changed: &[VPath], drop: &[VPath]) -> FsResult<()> {
+        let g = self;
         let upper = g.overlay.upper().clone();
         for p in drop {
-            match upper_kind(&*upper, p) {
+            match upper.metadata(p).map_err(|e| errno(&e))?.map(|m| m.kind) {
                 Some(NodeKind::Dir) => upper.remove_dir_all(p).map_err(|e| errno(&e))?,
                 Some(NodeKind::File | NodeKind::Symlink) => upper.remove_file(p).map_err(|e| errno(&e))?,
                 None => {}
             }
-            g.overlay.remove_whiteout(p);
             for w in g.overlay.whiteouts() {
                 if w.starts_with(p) {
                     g.overlay.remove_whiteout(&w);
@@ -1737,54 +1796,6 @@ impl MountFs {
         Ok(())
     }
 
-    /// Drop `drop` from the upper layer over `lower` (restoring tracked paths to `lower`'s version and removing untracked ones, along with any directories they left empty).
-    pub fn drop_upper(&self, lower: Arc<dyn Lower>, drop: &[VPath]) -> FsResult<()> {
-        self.switch_lower(lower, &[], drop)?;
-        let mut g = self.lock();
-        let upper = g.overlay.upper().clone();
-        let whiteouts = g.overlay.whiteouts();
-        let mut pruned = Vec::new();
-        for p in drop {
-            let mut dir = p.parent();
-            while let Some(d) = dir.filter(|d| !d.is_root()) {
-                let has_whiteout = whiteouts.iter().any(|w| w.starts_with(&d));
-                let empty = upper.list_dir(&d).is_ok_and(|l| l.is_empty());
-                if !has_whiteout && empty {
-                    let _ = upper.remove_dir_all(&d);
-                    pruned.push(d.clone());
-                    dir = d.parent();
-                } else {
-                    break;
-                }
-            }
-        }
-        if !pruned.is_empty() {
-            g.changed(&pruned);
-        }
-        Ok(())
-    }
-
-    /// After the overlay was recorded as `lower`'s tree: put it over `lower`, keeping only what still differs from it (files the recording left out: isolated, ignored, quarantined or held-back ones; deletions it did not record). What the mount shows does not change.
-    #[cfg(test)]
-    pub fn reconcile(&self, lower: Arc<dyn Lower>) -> FsResult<()> {
-        self.lock().reconcile(lower)
-    }
-
-    /// Record: run `f` on the merged view, and put the overlay over the lower layer it returns (reconciling it: only what still differs from the new tree stays), with every request waiting meanwhile: a file deleted (or written) between the two would otherwise come back (or be dropped) as if recorded.
-    pub fn record_with<R>(
-        &self,
-        f: impl FnOnce(&OverlayBackend) -> anyhow::Result<(R, Option<Arc<dyn Lower>>)>,
-    ) -> anyhow::Result<R> {
-        let mut g = self.lock();
-        let (r, lower) = f(&g.overlay)?;
-        if let Some(lower) = lower {
-            g.reconcile(lower).map_err(|e| anyhow::anyhow!(std::io::Error::from_raw_os_error(e)))?;
-        }
-        Ok(r)
-    }
-}
-
-impl Inner {
     fn reconcile(&mut self, lower: Arc<dyn Lower>) -> FsResult<()> {
         let g = self;
         g.persist_under(&VPath::root())?;
@@ -1796,7 +1807,7 @@ impl Inner {
                 None => false,
                 Some(m) if m.kind == NodeKind::File => upper_kind(&*upper, &w) != Some(NodeKind::File),
                 Some(m) if m.kind == NodeKind::Symlink => {
-                    upper_kind(&*upper, &w) != Some(NodeKind::Symlink) || upper.read_link(&w).ok() != lower.read_link(&w).ok()
+                    upper_kind(&*upper, &w) != Some(NodeKind::Symlink) || upper.read_link(&w).map_err(e)? != lower.read_link(&w).map_err(e)?
                 }
                 Some(_) => {
                     upper_kind(&*upper, &w) != Some(NodeKind::Dir)
@@ -1834,7 +1845,7 @@ impl Inner {
             if kind != NodeKind::Symlink || hidden(&l) {
                 continue;
             }
-            if lower.metadata(&l).map_err(e)?.is_some_and(|m| m.kind == NodeKind::Symlink) && upper.read_link(&l).ok() == lower.read_link(&l).ok() {
+            if lower.metadata(&l).map_err(e)?.is_some_and(|m| m.kind == NodeKind::Symlink) && upper.read_link(&l).map_err(e)? == lower.read_link(&l).map_err(e)? {
                 upper.remove_file(&l).map_err(e)?;
             }
         }
@@ -1851,12 +1862,33 @@ impl Inner {
         g.overlay = OverlayBackend::with_upper(lower.clone(), upper, kept);
         g.lower = lower;
         g.rewrite_journal()?;
-        for n in g.nodes.values_mut() {
-            if n.open == 0 {
-                n.cache = None;
-            }
-        }
+        g.invalidate_closed();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl MountFs {
+    pub(super) fn test_ino(&self, path: &str) -> FsResult<u64> {
+        let mut ino = ROOT;
+        for c in VPath::new(path).unwrap().components() {
+            ino = self.lookup(ino, std::ffi::OsStr::new(c))?.ino;
+        }
+        Ok(ino)
+    }
+
+    pub(super) fn test_cat(&self, path: &str, size: u32) -> FsResult<Vec<u8>> {
+        let fh = self.open(self.test_ino(path)?, false, false)?;
+        let mut out = Vec::new();
+        loop {
+            let chunk = self.read(fh, out.len() as u64, size)?;
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend(chunk);
+        }
+        self.release(fh)?;
+        Ok(out)
     }
 }
 
@@ -1971,25 +2003,10 @@ mod tests {
 
     impl Mem {
         fn ino(&self, path: &str) -> FsResult<u64> {
-            let mut ino = ROOT;
-            for c in p(path).components() {
-                ino = self.fs.lookup(ino, os(c))?.ino;
-            }
-            Ok(ino)
+            self.fs.test_ino(path)
         }
         fn cat(&self, path: &str) -> FsResult<Vec<u8>> {
-            let ino = self.ino(path)?;
-            let fh = self.fs.open(ino, false, false)?;
-            let mut out = Vec::new();
-            loop {
-                let chunk = self.fs.read(fh, out.len() as u64, 3)?;
-                if chunk.is_empty() {
-                    break;
-                }
-                out.extend(chunk);
-            }
-            self.fs.release(fh)?;
-            Ok(out)
+            self.fs.test_cat(path, 3)
         }
         fn put(&self, path: &str, data: &[u8]) -> FsResult<()> {
             let vp = p(path);
@@ -2027,8 +2044,13 @@ mod tests {
         let refs: Vec<(&str, &[u8])> = files.iter().map(|(a, b)| (a.as_str(), b.as_slice())).collect();
         let spill = tempfile::tempdir().unwrap();
         let mut m = mem(&refs);
-        m.fs = std::mem::replace(&mut m.fs, MountFs::new(m.lower.clone(), m.upper.clone(), Vec::new(), None)).with_spill(spill.path().to_path_buf());
-        let held = |m: &Mem| -> u64 { m.fs.lock().nodes.values().filter_map(|n| n.cache.as_ref()).map(Lowered::held).sum() };
+        m.fs = m.fs.with_spill(spill.path().to_path_buf());
+        let held = |m: &Mem| -> u64 {
+            m.fs.lock().nodes.values().filter_map(|n| match &n.cache {
+                Some(Lowered::Bytes(data)) => Some(data.len() as u64),
+                _ => None,
+            }).sum()
+        };
         let ino = m.ino("big.bin").unwrap();
         let fh = m.fs.open(ino, false, false).unwrap();
         assert_eq!(m.fs.read(fh, 5, 10).unwrap(), &big[5..15]);
@@ -2044,6 +2066,7 @@ mod tests {
             })
             .collect();
         assert!(held(&m) <= HELD, "{} bytes held", held(&m));
+        assert!(m.fs.lock().nodes.values().any(|n| matches!(&n.cache, Some(Lowered::Spilled { len, .. }) if *len == small.len() as u64)));
         let w = m.fs.open(ino, true, false).unwrap();
         m.fs.write(w, 0, b"XY").unwrap();
         m.fs.release(w).unwrap();
@@ -2116,7 +2139,9 @@ mod tests {
         assert_eq!(m.names(""), ["a", "src"]);
         assert_eq!(m.fs.mkdir(ROOT, os(".veil")).err(), Some(libc::EPERM));
         assert_eq!(m.fs.create(ROOT, os(".VEIL"), false, false).err(), Some(libc::EPERM));
+        m.upper.write(&p(".veil"), b"reserved").unwrap();
         assert_eq!(m.fs.lookup(ROOT, os(".veil")).err(), Some(libc::ENOENT));
+        assert_eq!(m.names(""), ["a", "src"]);
         assert_eq!(m.fs.mkdir(m.ino("a/x.txt").unwrap(), os("sub")).err(), Some(libc::ENOTDIR));
     }
 
@@ -2148,6 +2173,89 @@ mod tests {
         assert_eq!(m.fs.read(fh, 0, 100).unwrap(), b"content");
         m.fs.release(fh).unwrap();
         assert_eq!(m.fs.getattr(ino).err(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn failed_lower_read_preserves_source_destination_and_open_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![7; SPILL_AT as usize + 1];
+        let mut m = mem(&[("source", &big)]);
+        let spill = dir.path().join("unavailable");
+        m.fs = m.fs.with_spill(spill.clone());
+        m.put("dest", b"original").unwrap();
+        let (src, dst) = (m.ino("source").unwrap(), m.ino("dest").unwrap());
+        let source = m.fs.open(src, false, false).unwrap();
+        let dest = m.fs.open(dst, true, false).unwrap();
+        assert_eq!(m.fs.rename(ROOT, os("source"), ROOT, os("dest"), false), Err(libc::ENOENT));
+        assert_eq!(m.fs.unlink(ROOT, os("source")), Err(libc::ENOENT));
+        assert_eq!(m.ino("source"), Ok(src));
+        assert_eq!(m.ino("dest"), Ok(dst));
+        assert!(m.journal.lock().unwrap().is_empty());
+        assert_eq!(m.fs.read(dest, 0, 10).unwrap(), b"original");
+        m.fs.write(dest, 0, b"O").unwrap();
+        assert_eq!(m.cat("dest").unwrap(), b"Original");
+        std::fs::create_dir(&spill).unwrap();
+        assert_eq!(m.fs.read(source, 0, 4).unwrap(), [7; 4]);
+        m.fs.rename(ROOT, os("source"), ROOT, os("dest"), false).unwrap();
+        assert_eq!(m.ino("dest"), Ok(src));
+        assert_eq!(m.fs.read(dest, 0, 10).unwrap(), b"Original");
+        assert_eq!(m.fs.read(source, 0, 4).unwrap(), [7; 4]);
+        m.fs.release(dest).unwrap();
+        m.fs.release(source).unwrap();
+    }
+
+    #[test]
+    fn failed_directory_rename_leaves_all_children_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = vec![3; SPILL_AT as usize + 1];
+        let mut m = mem(&[("source/b", b"lower"), ("source/z", &big)]);
+        m.fs = m.fs.with_spill(dir.path().join("missing"));
+        m.put("source/a", b"upper").unwrap();
+        let a = m.ino("source/a").unwrap();
+        assert_eq!(m.fs.rename(ROOT, os("source"), ROOT, os("dest"), false), Err(libc::ENOENT));
+        assert_eq!(m.ino("source/a"), Ok(a));
+        assert_eq!(m.cat("source/a").unwrap(), b"upper");
+        assert_eq!(m.cat("source/b").unwrap(), b"lower");
+        assert_eq!(m.names("source"), ["a", "b", "z"]);
+        assert_eq!(m.ino("dest"), Err(libc::ENOENT));
+        assert!(m.upper.metadata(&p("source/b")).unwrap().is_none());
+        assert!(m.journal.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn disk_rename_publishes_a_complete_tree_and_preserves_open_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = Arc::new(MemoryBackend::from_files([("tree/sub/b", &b"lower"[..])]).unwrap());
+        let upper = Arc::new(veil_core::vfs::DiskBackend::new(dir.path()));
+        upper.write(&p("tree/a"), b"upper").unwrap();
+        upper.write(&p("old"), b"destination").unwrap();
+        let fs = MountFs::new(lower, upper.clone(), Vec::new(), None).with_files(Arc::new(DiskFiles::new(dir.path())));
+        let a = fs.open(fs.test_ino("tree/a").unwrap(), true, false).unwrap();
+        let old = fs.open(fs.test_ino("old").unwrap(), false, false).unwrap();
+        fs.write(a, 0, b"U").unwrap();
+        fs.rename(ROOT, os("tree"), ROOT, os("new"), false).unwrap();
+        assert_eq!(fs.test_ino("tree"), Err(libc::ENOENT));
+        assert_eq!(fs.test_cat("new/sub/b", 3).unwrap(), b"lower");
+        assert_eq!(fs.test_cat("new/a", 3).unwrap(), b"Upper");
+        fs.rename(fs.test_ino("new").unwrap(), os("a"), ROOT, os("old"), false).unwrap();
+        fs.write(a, 1, b"P").unwrap();
+        assert_eq!(fs.read(old, 0, 40).unwrap(), b"destination");
+        assert_eq!(upper.read(&p("old")).unwrap(), b"UPper");
+        fs.release(old).unwrap();
+        fs.release(a).unwrap();
+    }
+
+    #[test]
+    fn follow_holds_the_mount_lock_through_conflict_resolution() {
+        let m = mem(&[("f", b"base")]);
+        m.put("f", b"edit").unwrap();
+        let lower = Arc::new(MemoryBackend::from_files([("f", &b"new"[..])]).unwrap());
+        m.fs.follow_with(lower, &[p("f")], |ov, _| {
+            assert!(m.fs.inner.try_lock().is_err());
+            assert_eq!(ov.read(&p("f"))?, b"edit");
+            Ok(vec![p("f")])
+        }).unwrap();
+        assert_eq!(m.cat("f").unwrap(), b"new");
     }
 
     #[test]
@@ -2197,8 +2305,6 @@ mod tests {
         assert_eq!(m.fs.setattr(a.ino, Some(0), None, None).err(), Some(libc::EINVAL));
         assert!(m.names("").contains(&"vault".to_string()));
         assert_eq!(m.fs.readlink(m.ino("a.txt").unwrap()).err(), Some(libc::EINVAL));
-        assert_eq!(m.fs.symlink(ROOT, os("new"), b"a.txt").err(), Some(libc::EPERM));
-        let m = Mem { fs: m.fs.with_links(true), ..m };
         let new = m.fs.symlink(ROOT, os("new"), b"/etc/passwd").unwrap();
         assert_eq!(new.kind, NodeKind::Symlink);
         assert_eq!(m.upper.read_link(&p("new")).unwrap(), b"/etc/passwd");
@@ -2405,8 +2511,10 @@ mod tests {
         assert_eq!(m.fs.unseen(), [p("dir/secret")]);
         assert_eq!(*m.journal.lock().unwrap(), ["+dir/a", "unseen dir/secret", "+dir"], "remembered before the whiteout");
         let inner = MemoryBackend::from_files([("dir/a", &b"a"[..]), ("dir/secret", b"s"), ("b", b"b")]).unwrap();
-        m.fs.refresh_lower(Arc::new(Hiding { inner, hidden: Vec::new() }));
-        assert!(m.ino("dir").is_err());
+        let refreshed = Arc::new(Hiding { inner, hidden: Vec::new() });
+        assert_eq!(refreshed.metadata(&p("dir")).unwrap().unwrap().kind, NodeKind::Dir);
+        m.fs.refresh_lower(refreshed);
+        assert_eq!(m.ino("dir"), Err(libc::ENOENT));
         assert_eq!(m.fs.unseen(), [p("dir/secret")]);
         let inner = MemoryBackend::from_files([("dir/secret", &b"s"[..]), ("b", b"b")]).unwrap();
         m.fs.reconcile(Arc::new(Hiding { inner, hidden: vec![p("dir/secret")] })).unwrap();
@@ -2458,22 +2566,18 @@ mod tests {
                 unlinked += 1;
             }
             chunk += 1;
-            if chunk == 20 {
+            if matches!(chunk, 20 | 40) {
                 let remaining: Vec<(String, &'static [u8])> = (0..3000)
                     .map(|i| format!("file-{i:05}.txt"))
                     .filter(|n| !seen.contains(n))
                     .map(|n| (format!("many/{n}"), &b"x"[..]))
                     .collect();
                 let lower2 = Arc::new(MemoryBackend::from_files(remaining.iter().map(|(k, v)| (k.as_str(), *v))).unwrap());
-                m.fs.reconcile(lower2).unwrap();
-            } else if chunk == 40 {
-                let remaining: Vec<(String, &'static [u8])> = (0..3000)
-                    .map(|i| format!("file-{i:05}.txt"))
-                    .filter(|n| !seen.contains(n))
-                    .map(|n| (format!("many/{n}"), &b"x"[..]))
-                    .collect();
-                let refreshed = Arc::new(MemoryBackend::from_files(remaining.iter().map(|(k, v)| (k.as_str(), *v))).unwrap());
-                m.fs.refresh_lower(refreshed);
+                if chunk == 20 {
+                    m.fs.reconcile(lower2).unwrap();
+                } else {
+                    m.fs.refresh_lower(lower2);
+                }
             }
             for _ in 0..5 {
                 if let Some((ino, fh)) = pending_releases.pop() {
@@ -2490,6 +2594,6 @@ mod tests {
         assert_eq!(unlinked, 3000);
         assert_eq!(seen.len(), 3000);
         m.fs.rmdir(ROOT, os("many")).unwrap();
-        assert!(m.ino("many").is_err());
+        assert_eq!(m.ino("many"), Err(libc::ENOENT));
     }
 }

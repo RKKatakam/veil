@@ -1,9 +1,7 @@
 
-use crate::adversarial_support;
-
 use std::path::{Path, PathBuf};
 
-use adversarial_support::{text, write, Env};
+use crate::adversarial_support::{json_ok, op_ids, text, write, write_stdin, Env};
 
 const U: &str = "alice";
 
@@ -17,12 +15,7 @@ fn embargoed(env: &Env) -> (PathBuf, PathBuf, String) {
     env.ok(U, &proj, &["remote", "add", "mirror", mirror.to_str().unwrap(), "--public"]);
     env.ok(U, &proj, &["push", "mirror"]);
     env.ok(U, &proj, &["ws", "new", "fix", "-r", "main"]);
-    let mut c = env.cmd(U, &proj, &["ws", "write", "fix", "auth.rs"]);
-    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    use std::io::Write as _;
-    child.stdin.take().unwrap().write_all(b"fn check() { verify_signature_secretfix() }\n").unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
+    write_stdin(env, U, &proj, &["ws", "write", "fix", "auth.rs"], b"fn check() { verify_signature_secretfix() }\n");
     env.ok(U, &proj, &["merge", "fix@", "--into", "main", "--embargo", "-m", "Fix CVE"]);
     let id = env.stdout(U, &proj, &["embargo", "list"]).split_whitespace().next().unwrap().to_string();
     (proj, mirror, id)
@@ -59,7 +52,7 @@ fn undo_refuses_a_pushed_release_and_changes_nothing() {
     let out = env.ok(U, &proj, &["undo"]);
     assert!(out.contains("Undid: push to mirror") && out.contains("remote still has"), "{out}");
     assert!(!out.contains("unreleased"), "{out}");
-    let ops_before = env.stdout(U, &proj, &["op", "log"]);
+    let ops_before = op_ids(&env, U, &proj);
     let out = env.vl(U, &proj, &["undo"]);
     let t = text(&out);
     assert!(!out.status.success(), "undo claimed to undo a published release:\n{t}");
@@ -67,20 +60,10 @@ fn undo_refuses_a_pushed_release_and_changes_nothing() {
     assert!(!t.contains("Undid"), "{t}");
     let list = env.stdout(U, &proj, &["embargo", "list"]);
     assert!(list.contains("released") && !list.contains("not pushed yet"), "{list}");
-    let ops_after = env.stdout(U, &proj, &["op", "log"]);
-    assert_eq!(ops_after.matches("undo:").count(), 1, "{ops_after}\n(before:\n{ops_before})");
-}
-
-#[test]
-fn op_restore_before_a_staged_release_takes_it_back() {
-    let env = Env::new();
-    let (proj, _, id) = embargoed(&env);
-    let log = env.stdout(U, &proj, &["op", "log"]);
-    let before = log.lines().find(|l| l.contains("merge")).unwrap().split_whitespace().next().unwrap().to_string();
-    env.ok(U, &proj, &["embargo", "release", &id, "--yes"]);
-    let out = env.ok(U, &proj, &["op", "restore", &before]);
-    assert!(out.contains("release taken back"), "{out}");
-    assert!(!released(&env, &proj), "the release survived the restore");
+    assert_eq!(op_ids(&env, U, &proj), ops_before);
+    let show = json_ok(&env, U, &proj, &["show", "main", "--json"]);
+    assert_eq!(show["embargo"]["id"], id);
+    assert_eq!(show["embargo"]["state"], "released");
 }
 
 #[test]
@@ -93,6 +76,7 @@ fn a_release_the_op_log_took_back_is_never_shown_as_publishing_and_releases_agai
         env.ok(U, &proj, &["embargo", "release", &id, "--yes"]);
         let out = env.ok(U, &proj, &["op", "restore", &before]);
         assert!(out.contains("release taken back"), "{out}");
+        assert!(!released(&env, &proj), "the release survived the restore");
         std::fs::write(proj.join(".veil/local/releases").join(format!("{id}.json")), b"{\"released_at\": 1}").unwrap();
         let list = env.stdout(U, &proj, &["embargo", "list"]);
         assert!(list.contains("not released") && list.contains("does not publish") && !list.contains("not pushed yet"), "{list}");

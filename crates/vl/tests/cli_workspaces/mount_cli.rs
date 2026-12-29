@@ -1,26 +1,19 @@
 
-use crate::adversarial_support;
-
 use std::{
-    io::Write as _,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
 };
 
-use adversarial_support::*;
+use crate::adversarial_support::*;
 
-fn fuse_available() -> bool {
+pub(super) fn require_fuse() {
     let dev = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fuse").is_ok();
     let tool = ["fusermount3", "fusermount"]
         .iter()
-        .any(|b| Command::new(b).arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok());
-    if !(dev && tool && cfg!(target_os = "linux") && cfg!(feature = "fuse")) {
-        eprintln!("skipping: FUSE is not available here (/dev/fuse, fusermount3 and a vl built with the `fuse` feature are needed)");
-        return false;
-    }
-    true
+        .any(|b| Command::new(b).arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()));
+    assert!(cfg!(vl_fuse) && dev && tool, "requires a FUSE build, usable /dev/fuse and fusermount3 or fusermount");
 }
 
 struct Mounted(PathBuf);
@@ -28,39 +21,34 @@ struct Mounted(PathBuf);
 impl Drop for Mounted {
     fn drop(&mut self) {
         for b in ["fusermount3", "fusermount"] {
-            if Command::new(b).args(["-u", "-z", "-q"]).arg(&self.0).stderr(Stdio::null()).status().is_ok() {
+            if !matches!(is_mounted(&self.0), Ok(true)) {
                 break;
             }
+            if Command::new(b).args(["-u", "-z", "-q"]).arg(&self.0).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+                && matches!(is_mounted(&self.0), Ok(false))
+            {
+                return;
+            }
+        }
+        if !matches!(is_mounted(&self.0), Ok(false)) {
+            eprintln!("could not confirm unmount of {}", self.0.display());
         }
     }
 }
 
-fn is_mounted(dir: &Path) -> bool {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    info.lines().any(|l| l.split(' ').nth(4) == Some(dir.to_str().unwrap()))
+fn is_mounted(dir: &Path) -> std::io::Result<bool> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let path = dir.to_string_lossy().replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    Ok(info.lines().any(|l| l.split(' ').nth(4) == Some(path.as_str())))
 }
 
 fn mount(env: &Env, user: &str, proj: &Path, ws: &str) -> (PathBuf, Mounted) {
     let mnt = env.root.join(format!("mnt-{user}-{ws}"));
+    let guard = Mounted(mnt.clone());
     let out = env.ok(user, proj, &["ws", "mount", ws, mnt.to_str().unwrap()]);
     assert!(out.contains("Mounted workspace"), "{out}");
-    assert!(is_mounted(&mnt), "not mounted: {out}");
-    (mnt.clone(), Mounted(mnt))
-}
-
-fn ws_write(env: &Env, user: &str, proj: &Path, args: &[&str], data: &str) -> String {
-    let mut c = env.cmd(user, proj, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    c.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
-    let o = c.wait_with_output().unwrap();
-    assert!(o.status.success(), "{}", text(&o));
-    text(&o)
-}
-
-fn files(env: &Env, user: &str, proj: &Path, rev: &str) -> Vec<String> {
-    env.stdout(user, proj, &["files", "-r", rev])
-        .lines()
-        .filter_map(|l| l.split_whitespace().rfind(|t| *t != "*").map(str::to_string))
-        .collect()
+    assert!(is_mounted(&mnt).unwrap(), "not mounted: {out}");
+    (mnt, guard)
 }
 
 fn project(env: &Env) -> PathBuf {
@@ -70,10 +58,9 @@ fn project(env: &Env) -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires a Linux host with working FUSE"]
 fn reads_writes_and_unmount_records_through_the_policy() {
-    if !fuse_available() {
-        return;
-    }
+    require_fuse();
     let env = Env::new();
     let proj = project(&env);
     let (mnt, _guard) = mount(&env, "alice", &proj, "agent");
@@ -108,8 +95,8 @@ fn reads_writes_and_unmount_records_through_the_policy() {
 
     let out = env.ok("alice", &proj, &["ws", "unmount", "agent"]);
     assert!(out.contains("Unmounted workspace agent"), "{out}");
-    assert!(!is_mounted(&mnt));
-    let recorded = files(&env, "alice", &proj, "agent@");
+    assert!(!is_mounted(&mnt).unwrap());
+    let recorded = super::paths(&env, &proj, "agent@");
     for p in ["a.txt", "new.txt", "lib/lib.rs", "deep/er/x.txt", "run.sh"] {
         assert!(recorded.contains(&p.to_string()), "{p} missing from {recorded:?}");
     }
@@ -132,19 +119,18 @@ fn reads_writes_and_unmount_records_through_the_policy() {
 }
 
 #[test]
+#[ignore = "requires a Linux host with working FUSE"]
 fn the_mount_follows_the_workspace_and_keeps_conflicting_edits() {
-    if !fuse_available() {
-        return;
-    }
+    require_fuse();
     let env = Env::new();
     let proj = project(&env);
     let (mnt, _guard) = mount(&env, "alice", &proj, "agent");
-    ws_write(&env, "alice", &proj, &["ws", "write", "agent", "other.txt"], "from ws write\n");
+    write_stdin(&env, "alice", &proj, &["ws", "write", "agent", "other.txt"], b"from ws write\n");
     assert!(wait_for(Duration::from_secs(10), || std::fs::read_to_string(mnt.join("other.txt")).is_ok_and(|s| s == "from ws write\n")));
 
     std::fs::write(mnt.join("a.txt"), "mount side\n").unwrap();
     std::fs::write(mnt.join("untouched.txt"), "kept\n").unwrap();
-    ws_write(&env, "alice", &proj, &["--no-snapshot", "ws", "write", "agent", "a.txt"], "other side\n");
+    write_stdin(&env, "alice", &proj, &["--no-snapshot", "ws", "write", "agent", "a.txt"], b"other side\n");
     assert!(wait_for(Duration::from_secs(10), || read(&mnt, "a.txt") == "other side\n"), "{}", read(&mnt, "a.txt"));
     assert_eq!(read(&mnt, "untouched.txt"), "kept\n", "edits elsewhere stay");
     let log_path = proj.join(".veil/local/mounts/agent/log");
@@ -160,7 +146,7 @@ fn the_mount_follows_the_workspace_and_keeps_conflicting_edits() {
     env.ok("alice", &proj, &["describe", "-r", "agent@", "-m", "agent work"]);
     std::fs::write(mnt.join("later.txt"), "later\n").unwrap();
     env.ok("alice", &proj, &["ws", "unmount", "agent"]);
-    let recorded = files(&env, "alice", &proj, "agent@");
+    let recorded = super::paths(&env, &proj, "agent@");
     assert!(recorded.contains(&"later.txt".into()) && recorded.contains(&"untouched.txt".into()), "{recorded:?}");
     assert_eq!(env.stdout("alice", &proj, &["ws", "cat", "agent", "a.txt"]), "other side\n");
 }

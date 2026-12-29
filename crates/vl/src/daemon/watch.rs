@@ -1,4 +1,4 @@
-//! The daemon's working-copy file watcher (milestone S7, `docs/HUB.md` §13.33; design: `docs/design/server/phase-2-thin-clients.md` §4.7).
+//! Track working-copy changes with inotify, falling back to a full scan when coverage is incomplete.
 
 #![allow(clippy::unnecessary_cast)]
 
@@ -68,15 +68,6 @@ pub struct WatchLimits {
     pub max_dirty_paths: usize,
 }
 
-impl Default for WatchLimits {
-    fn default() -> Self {
-        Self {
-            max_dirs: DEFAULT_MAX_DIRS,
-            max_dirty_paths: DEFAULT_MAX_DIRTY_PATHS,
-        }
-    }
-}
-
 struct WatchedWc {
     root: PathBuf,
     root_dev: u64,
@@ -124,12 +115,6 @@ struct WatcherInner {
 
 impl Default for Watcher {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Watcher {
-    pub fn new() -> Self {
         Watcher {
             inner: Mutex::new(WatcherInner {
                 #[cfg(target_os = "linux")]
@@ -146,6 +131,9 @@ impl Watcher {
         }
     }
 
+}
+
+impl Watcher {
     /// Answer a `Request::Watch` for `root` with optional `token` and bounds.
     pub fn query(
         &self,
@@ -199,8 +187,7 @@ const WATCH_MASK: u32 = libc::IN_CREATE
     | libc::IN_MOVED_FROM
     | libc::IN_MOVED_TO
     | libc::IN_MOVE_SELF
-    | libc::IN_ONLYDIR
-    | libc::IN_DONT_FOLLOW;
+    | libc::IN_ONLYDIR;
 
 impl WatcherInner {
     fn query(&mut self, root: &Path, token: Option<&str>, limits: WatchLimits) -> WatchReply {
@@ -271,25 +258,14 @@ impl WatcherInner {
                 &mut replaced_wds,
                 false,
             ) {
-                for wd in new_wds {
-                    if !self.wd_to_roots.contains_key(&wd) {
-                        rm_watch(inotify_fd, wd);
-                    }
-                }
+                self.release_unowned(inotify_fd, new_wds);
                 wc.wds.clear();
                 wc.paths.clear();
                 wc.incomplete_dirs.clear();
                 wc.overflow = Some(notice.clone());
-                wc.overflow_transient = false;
                 wc.overflow_reported = true;
                 self.wcs.insert(root.to_path_buf(), wc);
-                return WatchReply {
-                    known: false,
-                    token: None,
-                    dirty_dirs: Vec::new(),
-                    dirty_subtrees: Vec::new(),
-                    notice: Some(notice),
-                };
+                return WatchReply { notice: Some(notice), ..Default::default() };
             }
             for wd in new_wds {
                 self.add_wd_owner(wd, root);
@@ -297,81 +273,32 @@ impl WatcherInner {
             let tok = format!("{:x}:{}", wc.id, wc.seq);
             self.wcs.insert(root.to_path_buf(), wc);
             self.drain_events();
-            return WatchReply {
-                known: false,
-                token: Some(tok),
-                dirty_dirs: Vec::new(),
-                dirty_subtrees: Vec::new(),
-                notice: None,
-            };
+            return WatchReply { token: Some(tok), ..Default::default() };
         }
 
-        let (overflow_reply, clear_transient) = {
-            let wc = self.wcs.get_mut(root).expect("checked");
-            wc.last_used = veil_core::now_millis();
-            if let Some(why) = wc.overflow.clone() {
-                let notice = (!wc.overflow_reported).then(|| {
-                    wc.overflow_reported = true;
-                    why
-                });
-                (
-                    Some(WatchReply {
-                        known: false,
-                        token: None,
-                        dirty_dirs: Vec::new(),
-                        dirty_subtrees: Vec::new(),
-                        notice,
-                    }),
-                    wc.overflow_transient,
-                )
-            } else {
-                (None, false)
-            }
-        };
-        if let Some(reply) = overflow_reply {
-            if clear_transient {
-                // Transient dirty-path overflow: after reporting fallback once, drop the overflowed entry so the next command re-arms watching.
+        let wc = self.wcs.get_mut(root).expect("checked");
+        wc.last_used = veil_core::now_millis();
+        if let Some(why) = wc.overflow.clone() {
+            let notice = (!wc.overflow_reported).then(|| {
+                wc.overflow_reported = true;
+                why
+            });
+            if wc.overflow_transient {
+                // After one fallback full scan the next command re-arms watching.
                 self.remove_wc(root);
             }
-            return reply;
+            return WatchReply { notice, ..Default::default() };
         }
-        let wc = self.wcs.get_mut(root).expect("checked");
 
         let new_tok = format!("{:x}:{}", wc.id, wc.seq);
-        let Some((tok_id, tok_seq)) = token.and_then(parse_token) else {
-            return WatchReply {
-                known: false,
-                token: Some(new_tok),
-                dirty_dirs: Vec::new(),
-                dirty_subtrees: Vec::new(),
-                notice: None,
-            };
+        let Some((_, tok_seq)) = token.and_then(parse_token).filter(|&(id, seq)| {
+            id == wc.id && seq >= wc.min_valid_seq && seq >= wc.rescan_seq && seq <= wc.seq
+        }) else {
+            return WatchReply { token: Some(new_tok), ..Default::default() };
         };
-
-        if tok_id != wc.id || tok_seq < wc.min_valid_seq || tok_seq < wc.rescan_seq || tok_seq > wc.seq {
-            return WatchReply {
-                known: false,
-                token: Some(new_tok),
-                dirty_dirs: Vec::new(),
-                dirty_subtrees: Vec::new(),
-                notice: None,
-            };
-        }
-
         wc.prune_up_to(tok_seq);
-
-        let mut dirty_dirs: Vec<VPath> = wc
-            .dirty_dirs
-            .iter()
-            .filter(|(_, &s)| s > tok_seq)
-            .map(|(p, _)| p.clone())
-            .collect();
-        let mut dirty_subtrees: Vec<VPath> = wc
-            .dirty_subtrees
-            .iter()
-            .filter(|(_, &s)| s > tok_seq)
-            .map(|(p, _)| p.clone())
-            .collect();
+        let mut dirty_dirs: Vec<VPath> = wc.dirty_dirs.keys().cloned().collect();
+        let mut dirty_subtrees: Vec<VPath> = wc.dirty_subtrees.keys().cloned().collect();
         dirty_dirs.sort();
         dirty_subtrees.sort();
 
@@ -443,7 +370,7 @@ impl WatcherInner {
                 if ev.mask & libc::IN_UNMOUNT != 0 {
                     if let Some(roots) = self.wd_to_roots.remove(&ev.wd) {
                         for root in roots {
-                            self.reset_wc(&root);
+                            self.remove_wc(&root);
                         }
                     }
                     if self.inotify.is_none() {
@@ -479,7 +406,7 @@ impl WatcherInner {
                 if name_str.is_some_and(is_temp_name) {
                     continue;
                 }
-                let reserved = name_bytes == b".veil" || name_str.is_some_and(is_reserved_name);
+                let reserved = name_str.is_some_and(is_reserved_name);
 
                 for root in roots {
                     let Some(wc) = self.wcs.get_mut(&root) else {
@@ -547,7 +474,6 @@ impl WatcherInner {
                                     new_subdirs.push((root.clone(), sub));
                                 }
                             } else if name_bytes.is_empty() && wc.incomplete_dirs.remove(&dir) {
-                                wc.mark_dirty_subtree(dir.clone(), seq);
                                 new_subdirs.push((root.clone(), dir));
                             }
                         }
@@ -567,7 +493,7 @@ impl WatcherInner {
         if overflowed_all {
             let roots: Vec<PathBuf> = self.wcs.keys().cloned().collect();
             for r in roots {
-                self.reset_wc(&r);
+                self.remove_wc(&r);
             }
             return;
         }
@@ -629,9 +555,6 @@ impl WatcherInner {
 
     #[cfg(target_os = "linux")]
     fn prune_missing_subtree(&mut self, root: &Path, dir: &VPath) {
-        if dir.is_root() {
-            return;
-        }
         let Ok((root_fd, root_st)) = open_verified_root(root) else {
             return;
         };
@@ -643,14 +566,14 @@ impl WatcherInner {
             let cands = wc
                 .paths
                 .iter()
-                .filter(|(p, _)| *p == dir || p.starts_with(dir))
+                .filter(|(p, _)| p.starts_with(dir))
                 .map(|(p, &wd)| (p.clone(), wd))
                 .collect();
             (wc.root_dev, cands)
         };
         let mut to_drop = Vec::new();
         for (p, wd) in candidates {
-            if open_subdir_nofollow(&root_fd, &p, root_dev).is_none() {
+            if open_subdir_nofollow(&root_fd, &p, root_dev).is_err() {
                 to_drop.push((p, wd));
             }
         }
@@ -672,9 +595,6 @@ impl WatcherInner {
 
     #[cfg(target_os = "linux")]
     fn prune_if_nested_repo(&mut self, root: &Path, dir: &VPath) {
-        if dir.is_root() {
-            return;
-        }
         let Ok((root_fd, root_st)) = open_verified_root(root) else {
             return;
         };
@@ -685,7 +605,7 @@ impl WatcherInner {
             if wc.overflow.is_some() || wc.root_dev != root_st.st_dev as u64 || wc.root_ino != root_st.st_ino {
                 return;
             }
-            let Some(dir_fd) = open_subdir_nofollow(&root_fd, dir, wc.root_dev) else {
+            let Ok(dir_fd) = open_subdir_nofollow(&root_fd, dir, wc.root_dev) else {
                 return;
             };
             let Ok((true, _)) = scan_dir_children(&dir_fd) else {
@@ -725,40 +645,28 @@ impl WatcherInner {
             if wc.overflow.is_some() || wc.root_dev != root_st.st_dev as u64 || wc.root_ino != root_st.st_ino {
                 return;
             }
-            let Some(sub_fd) = open_subdir_nofollow(&root_fd, sub, wc.root_dev) else {
-                return;
-            };
-            watch_subtree(inotify_fd, sub_fd, sub, wc, &mut new_wds, &mut replaced_wds, true)
+            match open_subdir_nofollow(&root_fd, sub, wc.root_dev) {
+                Ok(sub_fd) => watch_subtree(inotify_fd, sub_fd, sub, wc, &mut new_wds, &mut replaced_wds, true),
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Err(cross_device_notice(root)),
+                Err(_) => return,
+            }
         };
+        replaced_wds.sort_unstable();
+        replaced_wds.dedup();
+        for wd in replaced_wds {
+            // Only release watches not remapped elsewhere inside the same working copy.
+            if !self.wcs.get(root).is_some_and(|wc| wc.wds.contains_key(&wd)) {
+                self.release_wd_owner(wd, root);
+            }
+        }
         match res {
             Ok(()) => {
-                replaced_wds.sort_unstable();
-                replaced_wds.dedup();
-                for wd in replaced_wds {
-                    // Only release replaced watches that were not re-mapped elsewhere inside `wc` during the same walk.
-                    let still_active = self.wcs.get(root).is_some_and(|wc| wc.wds.contains_key(&wd));
-                    if !still_active {
-                        self.release_wd_owner(wd, root);
-                    }
-                }
                 for wd in new_wds {
                     self.add_wd_owner(wd, root);
                 }
             }
             Err(notice) => {
-                replaced_wds.sort_unstable();
-                replaced_wds.dedup();
-                for wd in replaced_wds {
-                    let still_active = self.wcs.get(root).is_some_and(|wc| wc.wds.contains_key(&wd));
-                    if !still_active {
-                        self.release_wd_owner(wd, root);
-                    }
-                }
-                for wd in new_wds {
-                    if !self.wd_to_roots.contains_key(&wd) {
-                        rm_watch(inotify_fd, wd);
-                    }
-                }
+                self.release_unowned(inotify_fd, new_wds);
                 if let Some(wc) = self.wcs.get_mut(root) {
                     if wc.overflow.is_none() {
                         wc.overflow = Some(notice);
@@ -770,8 +678,12 @@ impl WatcherInner {
         }
     }
 
-    fn reset_wc(&mut self, root: &Path) {
-        self.remove_wc(root);
+    fn release_unowned(&self, fd: RawFd, new_wds: Vec<i32>) {
+        for wd in new_wds {
+            if !self.wd_to_roots.contains_key(&wd) {
+                rm_watch(fd, wd);
+            }
+        }
     }
 
     fn drop_wc_watches(&mut self, root: &Path) {
@@ -931,14 +843,14 @@ fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-fn open_subdir_nofollow(root_fd: &OwnedFd, sub: &VPath, root_dev: u64) -> Option<OwnedFd> {
-    let mut cur = root_fd.try_clone().ok()?;
+fn open_subdir_nofollow(root_fd: &OwnedFd, sub: &VPath, root_dev: u64) -> io::Result<OwnedFd> {
+    let mut cur = root_fd.try_clone()?;
     let comps: Vec<&str> = sub.components().collect();
     for (idx, comp) in comps.iter().copied().enumerate() {
         if is_reserved_name(comp) {
-            return None;
+            return Err(io::ErrorKind::NotFound.into());
         }
-        let c = CString::new(comp).ok()?;
+        let c = CString::new(comp)?;
         // SAFETY: `c` is a valid C string.
         let next = unsafe {
             libc::openat(
@@ -948,18 +860,25 @@ fn open_subdir_nofollow(root_fd: &OwnedFd, sub: &VPath, root_dev: u64) -> Option
             )
         };
         if next < 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: `next` is a new descriptor we own.
         let next_owned = unsafe { OwnedFd::from_raw_fd(next) };
-        let st = fstat_fd(next_owned.as_raw_fd()).ok()?;
+        let st = fstat_fd(next_owned.as_raw_fd())?;
         let intermediate = idx + 1 < comps.len();
-        if st.st_dev as u64 != root_dev || (intermediate && scan_dir_children(&next_owned).map_or(true, |(h, _)| h)) {
-            return None;
+        if st.st_dev as u64 != root_dev {
+            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+        }
+        if intermediate && scan_dir_children(&next_owned)?.0 {
+            return Err(io::ErrorKind::NotFound.into());
         }
         cur = next_owned;
     }
-    Some(cur)
+    Ok(cur)
+}
+
+fn cross_device_notice(root: &Path) -> String {
+    format!("the file watcher cannot cover another filesystem in {}; falling back to a full scan", root.display())
 }
 
 fn watch_subtree(
@@ -1088,7 +1007,7 @@ fn watch_subtree(
             }
         };
         if st.st_dev as u64 != root_dev {
-            continue;
+            return Err(cross_device_notice(&wc.root));
         }
         let child_path = top.dir_path.join(&name);
         watch_one(wc, child_owned, child_path, &mut stack)?;
@@ -1099,9 +1018,9 @@ fn watch_subtree(
 #[cfg(target_os = "linux")]
 fn add_watch_fd(inotify_fd: RawFd, dir_fd: RawFd) -> io::Result<i32> {
     let proc_path = CString::new(format!("/proc/self/fd/{dir_fd}")).expect("valid");
-    // SAFETY: `proc_path` is a valid C string. Note that `/proc/self/fd/N` is a
-    let mask = WATCH_MASK & !libc::IN_DONT_FOLLOW;
-    let wd = unsafe { libc::inotify_add_watch(inotify_fd, proc_path.as_ptr(), mask) };
+    // SAFETY: `proc_path` is a valid C string. Follow the procfs link to the
+    // directory descriptor already opened with O_NOFOLLOW.
+    let wd = unsafe { libc::inotify_add_watch(inotify_fd, proc_path.as_ptr(), WATCH_MASK) };
     if wd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1164,7 +1083,7 @@ fn scan_dir_children(dir_fd: &OwnedFd) -> io::Result<(bool, Vec<String>)> {
         }
         let d_type = unsafe { (*ent).d_type };
         let s_opt = std::str::from_utf8(name).ok();
-        if name == b".veil" || s_opt.is_some_and(is_reserved_name) {
+        if s_opt.is_some_and(is_reserved_name) {
             let non_file = match d_type {
                 libc::DT_REG => false,
                 libc::DT_UNKNOWN => {
@@ -1198,4 +1117,27 @@ fn scan_dir_children(dir_fd: &OwnedFd) -> io::Result<(bool, Vec<String>)> {
     unsafe { libc::closedir(d) };
     out.sort();
     Ok((holds_repo, out))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn foreign_device_requires_a_full_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join(".veil")).unwrap();
+    std::fs::write(root.join(".veil/repo.json"), b"{}").unwrap();
+    std::fs::create_dir(root.join("data")).unwrap();
+    let watcher = Watcher::default();
+    let reply = watcher.query(root, None, None, None);
+    assert!(reply.token.is_some(), "{reply:?}");
+    let mut inner = watcher.inner.lock().unwrap();
+    let fd = inner.ensure_inotify().unwrap();
+    let wc = inner.wcs.get_mut(root).unwrap();
+    // Simulate a different device without requiring a real mount or privileges.
+    wc.root_dev ^= 1;
+    let (root_fd, _) = open_verified_root(root).unwrap();
+    let err = open_subdir_nofollow(&root_fd, &VPath::new("data").unwrap(), wc.root_dev).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EXDEV));
+    let err = watch_subtree(fd, root_fd, &VPath::root(), wc, &mut Vec::new(), &mut Vec::new(), false).unwrap_err();
+    assert!(err.contains("another filesystem"), "{err}");
 }

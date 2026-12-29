@@ -1,6 +1,4 @@
-//! The Veil daemon (milestone S6, `docs/HUB.md` §13.29; design:
-//! `docs/design/server/phase-2-thin-clients.md` §4.6): one shared object
-//! cache for every thin clone and workspace of a Veil home on a machine.
+//! One shared object cache for all thin clones and workspaces of a Veil home.
 //!
 //! * **One per Veil home**: by default one per OS user, its socket in
 //!   `$XDG_RUNTIME_DIR/veil/` and its store in `~/.cache/veil/daemon/`
@@ -177,27 +175,6 @@ pub fn my_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The uid of the process at the other end of `s`.
-#[cfg(unix)]
-pub fn peer_uid(s: &std::os::unix::net::UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "linux")]
-    {
-        let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: `c` and `len` are valid for writes of the sizes given.
-        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut c as *mut _ as *mut libc::c_void, &mut len) };
-        (r == 0).then_some(c.uid)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (mut uid, mut gid) = (0, 0);
-        // SAFETY: `uid` and `gid` are valid for writes.
-        let r = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
-        (r == 0).then_some(uid)
-    }
-}
-
 /// The store's bound: `vl daemon start --cache-size`, else 20 GiB or a
 /// tenth of the disk, whichever is less.
 pub fn configured_limit(p: &Paths) -> Option<u64> {
@@ -273,7 +250,7 @@ mod client {
 
     fn connect_at(p: &Paths) -> Option<UnixStream> {
         let s = UnixStream::connect(&p.socket).ok()?;
-        if super::peer_uid(&s) != Some(super::my_uid()) {
+        if crate::serve::peer_uid(&s).ok() != Some(super::my_uid()) {
             return None;
         }
         s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
@@ -294,6 +271,10 @@ mod client {
     const ACK_WAIT: Duration = Duration::from_millis(500);
     const BETWEEN_OBJECTS: Duration = Duration::from_secs(35);
 
+    pub(super) fn unusable() -> bool {
+        UNUSABLE.load(Ordering::SeqCst)
+    }
+
     fn give_up() {
         UNUSABLE.store(true, Ordering::SeqCst);
     }
@@ -303,7 +284,7 @@ mod client {
     pub fn connect_or_start() -> Option<UnixStream> {
         static TRIED: AtomicBool = AtomicBool::new(false);
         let p = paths();
-        if p.off.exists() || UNUSABLE.load(Ordering::SeqCst) {
+        if p.off.exists() || unusable() {
             return None;
         }
         if let Some(s) = connect_at(&p) {
@@ -344,7 +325,8 @@ mod client {
     ///
     /// A daemon that leaves a gap of more than [`ACK_WAIT`] before any
     /// message (its acknowledgement included), takes longer than
-    /// [`BETWEEN_OBJECTS`] between whole objects (or the end), sends
+    /// [`BETWEEN_OBJECTS`] between whole objects or the end of a batch
+    /// (two seconds to finish other requests), sends
     /// anything but what was asked, or speaks another version, is not asked
     /// again by this process; one older than this `vl` is stopped, so the
     /// next `vl` starts its own.
@@ -490,7 +472,7 @@ mod client {
     /// Ask the running daemon (never started for this) to pin `roots` for
     /// working copy `key`.
     pub fn pin(authority: &str, project: &str, key: &str, roots: Vec<ObjectId>) {
-        if UNUSABLE.load(Ordering::SeqCst) {
+        if unusable() {
             return;
         }
         let Some(s) = connect() else { return };
@@ -542,7 +524,7 @@ pub fn run(cmd: &DaemonCmd) -> Result<std::process::ExitCode> {
         let p = paths();
         match cmd {
             DaemonCmd::Run => run_daemon(&p)?,
-            DaemonCmd::Follow => follow::run(&p)?,
+            DaemonCmd::Follow => follow::run()?,
             DaemonCmd::Start { cache_size } => {
                 p.prepare()?;
                 if let Some(s) = cache_size {
@@ -664,9 +646,6 @@ pub(crate) fn fetch_under(
     wants: Vec<(Vec<ObjectId>, ObjectId)>,
 ) -> Vec<(ObjectId, Vec<u8>)> {
     use veil_core::hub::grant::{sign_request, BatchRequest, ChainWant};
-    if wants.is_empty() {
-        return Vec::new();
-    }
     let ids: Vec<ObjectId> = wants.iter().map(|w| w.1).collect();
     let ts = veil_core::now_millis();
     let signature = grant.body.device.as_ref().map(|_| sign_request(identity, grant, ts, &ids));

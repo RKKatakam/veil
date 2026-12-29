@@ -2,22 +2,34 @@
 #![allow(dead_code)]
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
-use veil_core::{
-    id::ChangeId,
-    object::{EntryKind, Object, Snapshot, Text, Tree, TreeEntry, Visibility},
-    oplog::Tag,
-    MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
-};
+use serde_json::Value;
 
 pub struct Env {
     pub tmp: tempfile::TempDir,
     pub root: PathBuf,
+}
+
+pub fn command(home: &Path, user: &str, cwd: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vl"));
+    cmd.env("VEIL_TEST_PATH_REMOTES", "1")
+        .env_remove("VEIL_AGENT")
+        .env_remove("VEIL_AGENT_TASK")
+        .env_remove("VEIL_AGENT_PROMPT_REF")
+        .env_remove("VEIL_AGENT_RUN")
+        .env_remove("VEIL_WATCH_MAX_DIRS")
+        .env_remove("VEIL_WATCH_MAX_DIRTY")
+        .args(args)
+        .current_dir(cwd)
+        .env("VEIL_HOME", home)
+        .env("VEIL_USER", user)
+        .env("NO_COLOR", "1");
+    cmd
 }
 
 impl Env {
@@ -34,14 +46,9 @@ impl Env {
     }
 
     pub fn cmd(&self, user: &str, cwd: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_vl"));
-        c.env("VEIL_TEST_PATH_REMOTES", "1").args(args)
-            .current_dir(cwd)
-            .env("VEIL_HOME", self.root.join(format!("home-{user}")))
-            .env("VEIL_USER", user)
-            .env("NO_COLOR", "1")
-            .env("TMPDIR", self.dir("tmp"));
-        c
+        let mut cmd = command(&self.root.join(format!("home-{user}")), user, cwd, args);
+        cmd.env("TMPDIR", self.dir("tmp"));
+        cmd
     }
 
     pub fn vl(&self, user: &str, cwd: &Path, args: &[&str]) -> Output {
@@ -77,6 +84,17 @@ impl Env {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    pub fn public_key(&self, user: &str) -> String {
+        let out = self.ok(user, &self.root, &["identity", "show"]);
+        out.lines()
+            .find(|l| l.starts_with("public key"))
+            .unwrap()
+            .split_whitespace()
+            .last()
+            .unwrap()
+            .to_string()
+    }
+
     pub fn project(&self, user: &str, name: &str, files: &[(&str, &str)]) -> PathBuf {
         let proj = self.dir(name);
         self.ok(user, &proj, &["init"]);
@@ -89,12 +107,80 @@ impl Env {
     }
 }
 
-pub fn text(out: &Output) -> String {
-    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+pub fn json_doc(env: &Env, user: &str, dir: &Path, args: &[&str]) -> (Value, Option<i32>) {
+    let out = env.vl(user, dir, args);
+    let stdout = std::str::from_utf8(&out.stdout).expect("JSON output is UTF-8");
+    assert!(stdout.ends_with('\n'), "vl {args:?}: the document ends with a newline: {stdout:?}\n{}", text(&out));
+    assert_eq!(stdout.lines().count(), 1, "vl {args:?}: exactly one line on stdout:\n{stdout}\n{}", text(&out));
+    let v: Value = serde_json::from_str(stdout).unwrap_or_else(|e| panic!("vl {args:?}: not JSON ({e}):\n{stdout}"));
+    (v, out.status.code())
 }
 
-pub fn exited_cleanly(out: &Output) -> bool {
-    out.status.code().is_some_and(|c| c != 101) && !text(out).contains("panicked")
+pub fn json_ok(env: &Env, user: &str, dir: &Path, args: &[&str]) -> Value {
+    let (v, code) = json_doc(env, user, dir, args);
+    assert_eq!(code, Some(0), "vl {args:?} failed: {v}");
+    v
+}
+
+pub fn op_ids(env: &Env, user: &str, dir: &Path) -> Vec<String> {
+    let doc = json_ok(env, user, dir, &["op", "log", "-n", "1000", "--json"]);
+    let ops = doc["operations"].as_array().unwrap();
+    assert!(!ops.is_empty(), "{doc}");
+    ops.iter().map(|op| op["op_id"].as_str().unwrap().to_owned()).collect()
+}
+
+pub fn piped(env: &Env, user: &str, dir: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut c = env.cmd(user, dir, args);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+pub fn write_stdin(env: &Env, user: &str, dir: &Path, args: &[&str], input: &[u8]) {
+    let out = piped(env, user, dir, args, input);
+    assert!(out.status.success(), "vl {args:?}: {}", text(&out));
+}
+
+#[cfg(unix)]
+pub struct Server {
+    child: Option<Child>,
+    pub sock: PathBuf,
+}
+
+#[cfg(unix)]
+impl Server {
+    pub fn start(env: &Env, user: &str, dir: &Path) -> Server {
+        use std::os::unix::net::UnixStream;
+
+        let mut server = Server {
+            child: Some(env.spawn(user, dir, &["serve", "--local"])),
+            sock: dir.join(".veil/local/sock"),
+        };
+        let up = wait_for(Duration::from_secs(20), || {
+            server.child.as_mut().unwrap().try_wait().unwrap().is_some() || UnixStream::connect(&server.sock).is_ok()
+        });
+        if server.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+            let out = server.child.take().unwrap().wait_with_output().unwrap();
+            panic!("vl serve exited early:\n{}", text(&out));
+        }
+        assert!(up, "vl serve did not start listening on {}", server.sock.display());
+        server
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub fn text(out: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
 pub fn write(dir: &Path, rel: &str, content: &str) {
@@ -118,71 +204,26 @@ pub fn wait_for(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     false
 }
 
-pub fn vp(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
-
-pub fn file(name: &str, id: ObjectId) -> TreeEntry {
-    TreeEntry {
-        name: name.into(),
-        kind: EntryKind::File,
-        id,
-        size: 0,
-        executable: false,
-        visibility: Visibility::Public,
+/// Read every regular file, including binary data. A missing root or
+/// unreadable entry must never turn a leak check into a passing test.
+pub fn files_containing(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    fn visit(dir: &Path, needle: &[u8], hits: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let kind = e.file_type().unwrap();
+            if kind.is_dir() {
+                visit(&e.path(), needle, hits);
+            } else {
+                assert!(kind.is_file(), "unexpected entry {}", e.path().display());
+                if std::fs::read(e.path()).unwrap().windows(needle.len()).any(|w| w == needle) {
+                    hits.push(e.path());
+                }
+            }
+        }
     }
-}
-
-pub fn dir(name: &str, id: ObjectId) -> TreeEntry {
-    TreeEntry::dir(name, id)
-}
-
-pub fn blob(r: &Repo, data: &[u8]) -> ObjectId {
-    r.store().put(&Object::Blob(data.to_vec())).unwrap()
-}
-
-pub fn raw_tree(r: &Repo, entries: Vec<TreeEntry>) -> ObjectId {
-    r.store().put(&Object::Tree(Tree { entries })).unwrap()
-}
-
-pub fn evil_remote_on_disk(dest: &Path, description: &str, tags: &[&str], build: impl FnOnce(&Repo) -> ObjectId) {
-    let mem = Arc::new(MemoryBackend::new());
-    let mut r = Repo::init_bare(mem.clone()).unwrap();
-    let tree = build(&r);
-    let root = r.root_id();
-    let s = r
-        .store()
-        .put_snapshot(&Snapshot {
-            parents: vec![root],
-            change_id: ChangeId::random(),
-            tree,
-            description: Text::Plain(description.into()),
-            author: "mallory".into(),
-            timestamp: 1,
-            predecessors: vec![],
-            conflicts: vec![],
-            signature: None,
-            embargo: None,
-            agent: None,
-            abandoned: None,
-            attempts: vec![],
-        })
-        .unwrap();
-    let mut tx = r.transaction("evil").unwrap();
-    for t in tags {
-        tx.view.tags.insert(t.to_string(), Tag::new(s));
-    }
-    tx.view.heads.insert(s);
-    tx.commit().unwrap();
-    dump(&mem, dest);
-}
-
-pub fn dump(mem: &MemoryBackend, dest: &Path) {
-    for f in mem.files() {
-        let p = dest.join(f.as_str());
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, mem.read(&f).unwrap()).unwrap();
-    }
+    let mut hits = Vec::new();
+    visit(root, needle, &mut hits);
+    hits
 }
 
 pub fn tree_listing(dir: &Path) -> Vec<String> {
@@ -197,7 +238,7 @@ pub fn tree_listing(dir: &Path) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    if dir.exists() {
+    if dir.try_exists().unwrap() {
         go(dir, dir, &mut out);
     }
     out.sort();

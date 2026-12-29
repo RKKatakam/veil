@@ -1,62 +1,13 @@
 
-use crate::adversarial_support;
-
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::Child,
     time::Duration,
 };
 
-use adversarial_support::*;
+use crate::adversarial_support::*;
 use serde_json::{json, Value};
-
-struct Server {
-    child: Option<Child>,
-    sock: PathBuf,
-}
-
-fn sock_of(dir: &Path) -> PathBuf {
-    dir.join(".veil/local/sock")
-}
-
-impl Server {
-    fn start(env: &Env, user: &str, dir: &Path) -> Server {
-        Server::start_with(env, user, dir, &["serve", "--local"])
-    }
-
-    fn start_with(env: &Env, user: &str, dir: &Path, args: &[&str]) -> Server {
-        let mut child = env.spawn(user, dir, args);
-        let sock = sock_of(dir);
-        let up = wait_for(Duration::from_secs(20), || {
-            if let Ok(Some(_)) = child.try_wait() {
-                return true;
-            }
-            UnixStream::connect(&sock).is_ok()
-        });
-        if let Ok(Some(_)) = child.try_wait() {
-            let out = child.wait_with_output().unwrap();
-            panic!("vl serve exited early:\n{}", text(&out));
-        }
-        assert!(up, "vl serve did not start listening on {}", sock.display());
-        Server { child: Some(child), sock }
-    }
-
-    fn conn(&self) -> Conn {
-        Conn::open(&self.sock)
-    }
-
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
 
 struct Conn {
     r: BufReader<UnixStream>,
@@ -108,23 +59,6 @@ impl Conn {
 
 }
 
-fn cli_json(env: &Env, user: &str, dir: &Path, args: &[&str]) -> Value {
-    let out = env.vl(user, dir, args);
-    assert!(out.status.success(), "vl {args:?}: {}", text(&out));
-    let s = String::from_utf8(out.stdout.clone()).unwrap();
-    assert_eq!(s.lines().count(), 1, "vl {args:?}: {}", text(&out));
-    serde_json::from_str(&s).unwrap()
-}
-
-fn write_stdin(env: &Env, user: &str, dir: &Path, args: &[&str], input: &[u8]) {
-    let mut c = env.cmd(user, dir, args);
-    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "vl {args:?}: {}", text(&out));
-}
-
 const CLOAKED_TEXT: &str = "CLOAKED-PLAN-4417";
 const PLAN: &str = "internal/.env.plan";
 const ISOLATED_TEXT: &str = "ISOLATED-VALUE-6623";
@@ -159,6 +93,8 @@ fn world() -> (Env, PathBuf, PathBuf) {
 fn read_pairs(env: &Env, user: &str, dir: &Path) -> Vec<(Vec<String>, &'static str, Value)> {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let mut pairs = vec![
+        (s(&["blame", "README.md"]), "blame", json!({"path": "README.md"})),
+        (s(&["grep", "hello"]), "grep", json!({"pattern": "hello"})),
         (s(&["status"]), "status", json!({})),
         (s(&["log"]), "log", json!({})),
         (s(&["log", "-n", "2"]), "log", json!({"limit": 2})),
@@ -184,7 +120,7 @@ fn read_pairs(env: &Env, user: &str, dir: &Path) -> Vec<(Vec<String>, &'static s
             json!({"scope": "team", "exposed_to": "alice"}),
         ));
     }
-    let log = cli_json(env, user, dir, &["--no-snapshot", "log", "--json"]);
+    let log = json_ok(env, user, dir, &["--no-snapshot", "log", "--json"]);
     for e in log["entries"].as_array().unwrap() {
         let id = e["snapshot_id"].as_str().unwrap().to_string();
         pairs.push((vec!["show".into(), id.clone()], "show", json!({"rev": id})));
@@ -196,20 +132,25 @@ fn read_pairs(env: &Env, user: &str, dir: &Path) -> Vec<(Vec<String>, &'static s
 fn compare_all(env: &Env, user: &str, dir: &Path) -> String {
     env.ok(user, dir, &["status"]);
     let server = Server::start(env, user, dir);
-    let mut c = server.conn();
+    let mut c = Conn::open(&server.sock);
     let mut all = String::new();
     for (args, method, params) in read_pairs(env, user, dir) {
         let mut cli: Vec<&str> = vec!["--no-snapshot"];
         cli.extend(args.iter().map(String::as_str));
         cli.push("--json");
-        let want = cli_json(env, user, dir, &cli);
+        let want = json_ok(env, user, dir, &cli);
+        let reference = include_str!("../../../../docs/reference/json-rpc.md");
+        let name = format!("`{method}`");
+        let schema = format!("`{}`", want["schema"].as_str().unwrap());
+        assert!(reference.lines().any(|l| l.split('|').nth(1).is_some_and(|cell| cell.contains(&name)) && l.contains(&schema)),
+            "{method} and {schema} are missing from the method table");
         let mut p = params.clone();
         p["snapshot"] = json!(false);
         let got = c.ok(method, p);
         assert_eq!(got, want, "{user}: {method}({params}) differs from vl {args:?} --json");
         let mut cli: Vec<&str> = args.iter().map(String::as_str).collect();
         cli.push("--json");
-        let want = cli_json(env, user, dir, &cli);
+        let want = json_ok(env, user, dir, &cli);
         let got = c.ok(method, params.clone());
         assert_eq!(got, want, "{user}: {method}({params}) with a snapshot differs from vl {args:?} --json");
         all.push_str(&got.to_string());
@@ -237,7 +178,7 @@ fn the_byte_for_byte_result_is_the_clis_line() {
     let (env, alice, _) = world();
     env.ok("alice", &alice, &["status"]);
     let server = Server::start(&env, "alice", &alice);
-    let mut c = server.conn();
+    let mut c = Conn::open(&server.sock);
     c.send(r#"{"jsonrpc":"2.0","id":"x","method":"log","params":{"snapshot":false}}"#);
     let line = c.recv_line().unwrap();
     let cli = env.stdout("alice", &alice, &["--no-snapshot", "log", "--json"]);

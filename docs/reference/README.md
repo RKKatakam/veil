@@ -95,7 +95,7 @@ Global options (accepted by every command):
 | [`vl tested`](tested.md) | Print the newest tested snapshot on a branch (`<branch>@tested`) |
 | [`vl partial`](partial.md) | A thin clone: what it holds, the bound of its object cache, and fetching everything (`vl partial full`) |
 | [`vl daemon`](daemon.md) | The Veil daemon: one object cache shared by every thin clone on this machine (it runs by default; `vl daemon stop` turns it off) |
-| [`vl hooks`](hooks.md) | Hooks run before commits and pushes; repository-suggested ones only once this device trusts them (not implemented yet) |
+| [`vl hooks`](hooks.md) | Hooks run before commits and pushes; repository-suggested ones only once this device trusts them |
 | [`vl gc`](gc.md) | Pack objects and delete those no retained operation can reach |
 | [`vl doctor`](doctor.md) | Check this machine's setup and explain every problem found: identity, VEIL_HOME, the repository and its lock, the stat cache, the filesystem (case sensitivity, fsync, network mounts), the clock, the vault and leftover sandboxes. Exits 1 if anything is broken |
 | [`vl completions`](completions.md) | Print a shell completion script, e.g. `vl completions zsh > ~/.zfunc/_vl` |

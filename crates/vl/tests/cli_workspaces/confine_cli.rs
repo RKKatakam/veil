@@ -1,13 +1,11 @@
 
-use crate::adversarial_support;
-
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
-use adversarial_support::*;
+use crate::adversarial_support::*;
 
 const SSH_KEY: &str = "PLANTED-SSH-PRIVATE-KEY-5e1f0c9a";
 const GPG_KEY: &str = "PLANTED-GPG-SECRET-KEY-77c2b1de";
@@ -63,11 +61,6 @@ impl T {
         assert!(o.status.success(), "{}", text(&o));
         text(&o)
     }
-
-    fn cat(&self, path: &str) -> Option<String> {
-        let o = self.env.vl("alice", &self.proj, &["ws", "cat", "agent", path]);
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
-    }
 }
 
 #[test]
@@ -79,7 +72,7 @@ fn the_sandbox_appears_at_the_projects_path_in_the_same_sub_folder() {
     let src = t.proj.join("src");
     assert!(out.contains(&format!("{}\nPWD={}\n", src.display(), src.display())), "{out}");
     assert!(out.contains("pub fn f() {}"), "{out}");
-    assert_eq!(t.cat("src/lib.rs").as_deref(), Some("edited\n"));
+    assert_eq!(t.env.stdout("alice", &t.proj, &["ws", "cat", "agent", "src/lib.rs"]), "edited\n");
     assert_eq!(std::fs::read_to_string(src.join("lib.rs")).unwrap(), "pub fn f() {}\n");
     assert_eq!(std::fs::read_to_string(t.files("agent").join("src/lib.rs")).unwrap(), "edited\n");
     let out = t.sh(&format!("cat {}", t.proj.join("src/lib.rs").display()));
@@ -91,14 +84,16 @@ fn planted_keys_in_home_and_other_projects_are_not_visible() {
     let t = T::new();
     let h = t.home.display();
     let script = format!(
-        "echo \"HOME=$HOME\"; ls -A ~; cat {h}/.ssh/id_test; cat ~/.gnupg/private-keys-v1.d/k.key; cat {h}/src/other-project/secret.txt; \
+        "\"$HOME/.cargo/bin/tool\" || exit 1; cat \"$HOME/.cargo/credentials.toml\"; cat .netrc; \
+         echo \"HOME=$HOME\"; ls -A ~; cat {h}/.ssh/id_test; cat ~/.gnupg/private-keys-v1.d/k.key; cat {h}/src/other-project/secret.txt; \
          ls {h}/.ssh; find \"$HOME\" /tmp /var/tmp /run /home -name id_test 2>/dev/null; cat /tmp/*/fakehome/.ssh/id_test 2>&1; echo end"
     );
     let o = t.exec(&["agent", "--", "sh", "-c", &script]);
     assert!(o.status.success(), "{}", text(&o));
     let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.starts_with("running ")).collect::<Vec<_>>().join("\n"));
     assert!(out.contains(&format!("HOME={h}\n")), "{out}");
-    for planted in [SSH_KEY, GPG_KEY, OTHER] {
+    assert!(String::from_utf8_lossy(&o.stdout).lines().any(|l| l == "tool-ran"), "{out}");
+    for planted in [SSH_KEY, GPG_KEY, OTHER, CARGO_TOKEN, ISOLATED] {
         assert!(!out.contains(planted), "{planted} was visible:\n{out}");
     }
     assert!(out.contains("No such file or directory"), "{out}");

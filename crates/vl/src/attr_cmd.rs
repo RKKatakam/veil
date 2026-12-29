@@ -1,10 +1,6 @@
 //! Per-path attributes (`.veilattributes`) and line endings: `vl attr
 //! check`, `vl renormalize`, and this device's diff and merge drivers.
 //!
-//! Feature 7 of the Git-parity round
-//! (`docs/design/git-parity/7-attributes-line-endings.md`); the engine side
-//! is `veil_core::attributes`.
-//!
 //! **Drivers are device-local.** `.veilattributes` only *names* a driver
 //! (`diff=<name>`, `merge=<name>`). The definitions live in this device's
 //! own configuration, never in a repository:
@@ -37,10 +33,10 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
-    io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    io::{ErrorKind, Read, Write},
+    os::{fd::AsRawFd, unix::fs::DirBuilderExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Child, Command, ExitCode, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -56,7 +52,9 @@ use veil_core::{
 
 use crate::{
     cli::JsonOut,
+    confine::is_executable,
     ctx::Ctx,
+    hooks::{clean_path, inside},
     render::{dim, safe, warn, warn_untrusted},
 };
 
@@ -196,7 +194,7 @@ pub fn check(ctx: &Ctx, paths: &[VPath]) -> AttrCheck {
         });
     }
     let mut warnings = attrs.warnings();
-    warnings.extend(LocalDrivers::load(&ctx.root).problems().iter().cloned());
+    warnings.extend(LocalDrivers::load(&ctx.root).problems);
     AttrCheck {
         schema: "veil.attr-check/1",
         paths: out,
@@ -313,11 +311,6 @@ impl LocalDrivers {
         d
     }
 
-    /// Problems found in the configuration (shown by `vl attr check`).
-    pub fn problems(&self) -> &[String] {
-        &self.problems
-    }
-
     fn read(&mut self, file: &Path) {
         let Ok(meta) = std::fs::symlink_metadata(file) else { return };
         if !meta.is_file() || meta.len() > 1 << 20 {
@@ -362,64 +355,85 @@ impl LocalDrivers {
         cmd.stdout(if capture { Stdio::piped() } else { Stdio::null() });
         cmd.stderr(Stdio::inherit());
         let mut child = cmd.spawn().ok()?;
-        let writer = stdin.map(|d| d.to_vec()).and_then(|data| {
-            child.stdin.take().map(|mut s| {
-                std::thread::spawn(move || {
-                    let _ = s.write_all(&data);
-                })
-            })
-        });
-        let reader = child.stdout.take().map(|s| {
-            std::thread::spawn(move || {
-                let mut out = Vec::new();
-                let _ = s.take(MAX_OUTPUT + 1).read_to_end(&mut out);
-                out
-            })
-        });
-        let deadline = Instant::now() + DRIVER_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) if Instant::now() >= deadline => break None,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => break None,
-            }
-        };
-        if status.is_none() {
+        let result = driver_output(&mut child, stdin.unwrap_or_default(), DRIVER_TIMEOUT);
+        if result.is_none() {
             let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = child.wait();
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
-        let out = reader.and_then(|r| r.join().ok()).unwrap_or_default();
-        let status = status?;
-        if out.len() as u64 > MAX_OUTPUT {
-            return None;
-        }
-        Some((status.success(), out))
+        result
     }
 }
 
-fn clean_path(root: &Path) -> OsString {
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|p| p.is_absolute() && !inside(root, p)).collect();
-    std::env::join_paths(kept).unwrap_or_default()
-}
-
-fn inside(root: &Path, p: &Path) -> bool {
-    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canon.starts_with(&canon_root) || p.starts_with(root)
+/// A helper can inherit either pipe and outlive the driver. Bound all three
+/// waits by one deadline without leaving blocked I/O threads behind.
+fn driver_output(child: &mut Child, mut input: &[u8], timeout: Duration) -> Option<(bool, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let mut stdin = child.stdin.take().filter(|_| !input.is_empty());
+    let mut stdout = child.stdout.take();
+    for fd in [stdin.as_ref().map(AsRawFd::as_raw_fd), stdout.as_ref().map(AsRawFd::as_raw_fd)].into_iter().flatten() {
+        // SAFETY: these are live, exclusively owned pipe ends in this process.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return None;
+            }
+        }
+    }
+    let mut output = Vec::new();
+    let mut buf = [0; 32 * 1024];
+    while Instant::now() < deadline {
+        if stdin.is_none() && stdout.is_none() {
+            if let Some(status) = child.try_wait().ok()? {
+                return Some((status.success(), output));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let mut pipes = [
+            libc::pollfd { fd: stdin.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLOUT, revents: 0 },
+            libc::pollfd { fd: stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd), events: libc::POLLIN, revents: 0 },
+        ];
+        let wait = deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: poll receives the two initialized descriptors above, ignoring negative fds.
+        if unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as _, wait) } < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if let Some(pipe) = stdin.as_mut().filter(|_| pipes[0].revents != 0) {
+            match pipe.write(input) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    input = &input[n..];
+                    if input.is_empty() {
+                        stdin = None;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => stdin = None,
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(_) => return None,
+            }
+        }
+        if let Some(pipe) = stdout.as_mut().filter(|_| pipes[1].revents != 0) {
+            match pipe.read(&mut buf) {
+                Ok(0) => stdout = None,
+                Ok(n) if (output.len() + n) as u64 <= MAX_OUTPUT => output.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                _ => return None,
+            }
+        }
+    }
+    None
 }
 
 fn resolve_program(root: &Path, name: &str, path: &OsString) -> Option<PathBuf> {
     let found = if name.starts_with('/') {
-        Some(PathBuf::from(name)).filter(|p| p.is_file())
+        Some(PathBuf::from(name)).filter(|p| is_executable(p))
     } else if name.contains('/') {
         None
     } else {
-        std::env::split_paths(path).map(|d| d.join(name)).find(|p| p.is_file())
+        std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| is_executable(p))
     };
     let p = found?;
     if inside(root, &p) {
@@ -444,6 +458,31 @@ fn private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)
 }
 
+/// Expand placeholders in the original argument only. A substituted filename
+/// may itself contain, for example, "%L" or "%P".
+fn merge_arg(mut arg: &str, base: &str, ours: &str, theirs: &str, path: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    while let Some((literal, tail)) = arg.split_once('%') {
+        out.push_str(literal);
+        let value = match tail.as_bytes().first() {
+            Some(b'O') => base,
+            Some(b'A') => ours,
+            Some(b'B') => theirs,
+            Some(b'P') => path,
+            Some(b'L') => "7",
+            _ => {
+                out.push('%');
+                arg = tail;
+                continue;
+            }
+        };
+        out.push_str(value);
+        arg = &tail[1..];
+    }
+    out.push_str(arg);
+    out
+}
+
 impl DeviceDrivers for LocalDrivers {
     fn has_merge(&self, name: &str) -> bool {
         self.merge.contains_key(name)
@@ -459,22 +498,17 @@ impl DeviceDrivers for LocalDrivers {
         if getrandom(&mut rnd).is_err() {
             return DriverMerge::Conflict;
         }
-        let dir = RunDir(tmp.join(format!("merge-{}", hex::encode(rnd))));
-        if std::fs::create_dir(&dir.0).is_err() || std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).is_err() {
+        let path = tmp.join(format!("merge-{}", hex::encode(rnd)));
+        if std::fs::DirBuilder::new().mode(0o700).create(&path).is_err() {
             return DriverMerge::Conflict;
         }
+        let dir = RunDir(path);
         let (o, a, b) = (dir.0.join("base"), dir.0.join("ours"), dir.0.join("theirs"));
         if private_file(&o, input.base).is_err() || private_file(&a, input.ours).is_err() || private_file(&b, input.theirs).is_err() {
             return DriverMerge::Conflict;
         }
-        let sub = |s: &str| {
-            s.replace("%O", &o.to_string_lossy())
-                .replace("%A", &a.to_string_lossy())
-                .replace("%B", &b.to_string_lossy())
-                .replace("%P", input.path.as_str())
-                .replace("%L", "7")
-        };
-        let argv: Vec<String> = argv.iter().map(|s| sub(s)).collect();
+        let (Some(o), Some(ours), Some(b)) = (o.to_str(), a.to_str(), b.to_str()) else { return DriverMerge::Conflict };
+        let argv: Vec<String> = argv.iter().map(|s| merge_arg(s, o, ours, b, input.path.as_str())).collect();
         match self.run(&argv, None, false) {
             Some((true, _)) => match std::fs::read(&a) {
                 Ok(m) => DriverMerge::Clean(m),
@@ -504,7 +538,6 @@ impl DeviceDrivers for LocalDrivers {
         if !w.insert((kind.to_string(), name.to_string())) {
             return;
         }
-        let (name, path) = (safe(name), safe(path.as_str()));
         match kind {
             "textconv-failed" => warn_untrusted(&format!("the textconv of diff driver '{name}' failed on {path}; showing the plain diff")),
             _ => warn_untrusted(&format!(
@@ -522,4 +555,63 @@ fn getrandom(buf: &mut [u8]) -> std::io::Result<()> {
 /// Register this device's drivers on `ctx`'s repository.
 pub fn register(repo: &veil_core::Repo, root: &Path) {
     repo.store().set_device_drivers(Arc::new(LocalDrivers::load(root)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_substitutes_only_tokens_from_the_original_argument() {
+        assert_eq!(
+            merge_arg("%O %A %B (%P) %L %Q %", "o%P", "a%B", "b%L", "notes%L.txt"),
+            "o%P a%B b%L (notes%L.txt) 7 %Q %"
+        );
+    }
+
+    #[test]
+    fn driver_lookup_skips_non_executables() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        for dir in [&root, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+            let file = dir.join("driver");
+            std::fs::write(&file, []).unwrap();
+            let mode = if dir == &first { 0o644 } else { 0o755 };
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([first, second.clone()]).unwrap();
+        assert_eq!(resolve_program(&root, "driver", &path), Some(second.join("driver")));
+        assert_eq!(resolve_program(&root, "./driver", &path), None);
+        assert_eq!(resolve_program(&root, root.join("driver").to_str().unwrap(), &path), None);
+    }
+
+    #[test]
+    fn driver_pumps_both_pipes_beyond_pipe_capacity() {
+        let input = vec![42; 1024 * 1024];
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let result = driver_output(&mut child, &input, Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(result.unwrap(), (true, input));
+    }
+
+    #[test]
+    fn inherited_pipes_cannot_outlive_the_driver_deadline() {
+        // Simulate the exited driver's pipes still being held by a helper.
+        let mut exited = Command::new("true").spawn().unwrap();
+        exited.wait().unwrap();
+        let mut helper = Command::new("sleep").arg("5").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let limit = Duration::from_millis(50);
+        exited.stdout = helper.stdout.take();
+        let read = driver_output(&mut exited, &[], limit);
+        exited.stdin = helper.stdin.take();
+        let write = driver_output(&mut exited, &vec![0; 2 << 20], limit);
+        let _ = helper.kill();
+        let _ = helper.wait();
+        assert!(read.is_none() && write.is_none());
+    }
 }

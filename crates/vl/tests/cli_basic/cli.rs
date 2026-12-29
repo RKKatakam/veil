@@ -1,62 +1,7 @@
 
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
+use std::path::Path;
 
-struct Env {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-}
-
-impl Env {
-    fn new() -> Env {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        Env { _tmp: tmp, root }
-    }
-
-    fn dir(&self, name: &str) -> PathBuf {
-        let d = self.root.join(name);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn vl(&self, user: &str, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vl"))
-            .env("VEIL_TEST_PATH_REMOTES", "1")
-            .args(args)
-            .current_dir(cwd)
-            .env("VEIL_HOME", self.root.join(format!("home-{user}")))
-            .env("VEIL_USER", user)
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap()
-    }
-
-    fn stdout(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
-        let out = self.vl(user, cwd, args);
-        assert!(out.status.success(), "vl {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    fn ok(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
-        let out = self.vl(user, cwd, args);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "vl {args:?} failed:\n{text}");
-        text
-    }
-}
-
-fn write(dir: &Path, rel: &str, content: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
+use crate::adversarial_support::*;
 
 #[test]
 fn init_isolates_secrets_and_commits_without_staging() {
@@ -132,12 +77,13 @@ fn cloaked_content_and_public_mirrors() {
     assert!(out.contains("1 cloaked file(s)"), "{out}");
     assert!(env.root.join("bob-public/README.md").exists());
     assert!(!env.root.join("bob-public/internal/.env.plan").exists());
-    let grep = Command::new("grep").args(["-r", "secret plan"]).arg(&mirror).output().unwrap();
-    assert!(grep.stdout.is_empty(), "plaintext leaked into the public mirror");
+    assert!(files_containing(&mirror, b"secret plan").is_empty(), "plaintext leaked into the public mirror");
+    let mut repo = veil_core::Repo::open_remote(std::sync::Arc::new(veil_core::DiskBackend::new(&mirror))).unwrap();
+    veil_core::gc::gc(&mut repo, &Default::default()).unwrap();
+    assert!(!packed_contains(&mirror, b"hello\n").is_empty(), "the public README must be in a pack");
     assert!(packed_contains(&mirror, b"secret plan").is_empty(), "plaintext leaked into a pack on the public mirror");
 
-    let bob_key = env.ok("bob", &env.root, &["identity", "show"]);
-    let bob_key = bob_key.lines().find(|l| l.starts_with("public key")).unwrap().split_whitespace().last().unwrap().to_string();
+    let bob_key = env.public_key("bob");
     env.ok("alice", &proj, &["scope", "grant", "team", &bob_key, "--name", "bob"]);
     env.ok("alice", &proj, &["push"]);
     env.ok("bob", &env.root, &["clone", "team", "bob-team"]);
@@ -154,9 +100,12 @@ fn scan_fails_on_public_secrets() {
     env.ok("alice", &proj, &["init"]);
     write(&proj, "cfg.py", "token = 'ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789'\n");
     let out = env.vl("alice", &proj, &["scan"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let scan = String::from_utf8(out.stdout).unwrap();
+    assert!(scan.lines().any(|l| l.starts_with("PUBLIC ") && l.contains("cfg.py:1  github-token")), "{scan}");
     env.ok("alice", &proj, &["isolate", "cfg.py"]);
-    assert!(env.vl("alice", &proj, &["scan"]).status.success());
+    let scan = env.stdout("alice", &proj, &["scan"]);
+    assert!(scan.lines().any(|l| l.starts_with("isolated ") && l.contains("cfg.py:1  github-token")), "{scan}");
 }
 
 #[test]
@@ -164,18 +113,17 @@ fn vault_secrets_are_injected_by_run() {
     let env = Env::new();
     let proj = env.dir("proj");
     env.ok("alice", &proj, &["init"]);
-    env.ok("alice", &proj, &["secret", "set", "API_TOKEN", "abc123"]);
+    env.ok("alice", &proj, &["secret", "set", "API_TOKEN", "vault-canary-abc123"]);
     let out = env.ok("alice", &proj, &["run", "--", "sh", "-c", "echo token=$API_TOKEN"]);
-    assert!(out.contains("token=abc123"));
-    let grep = Command::new("grep").args(["-r", "abc123"]).arg(proj.join(".veil")).output().unwrap();
-    assert!(grep.stdout.is_empty(), "vault must be encrypted at rest");
+    assert!(out.contains("token=vault-canary-abc123"));
+    assert!(files_containing(&proj.join(".veil"), b"vault-canary-abc123").is_empty(), "vault must be encrypted at rest");
 }
 
 fn packed_contains(repo: &Path, needle: &[u8]) -> Vec<String> {
     use veil_core::{cache::LruCache, pack, DiskBackend, StorageBackend, VPath};
     let fs = DiskBackend::new(repo);
     let dir = VPath::new(".veil/objects/pack").unwrap();
-    let Ok(entries) = fs.list_dir(&dir) else { return Vec::new() };
+    let entries = fs.list_dir(&dir).unwrap();
     let bases = LruCache::new(64 << 20);
     let mut hits = Vec::new();
     for e in entries {

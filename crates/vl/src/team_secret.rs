@@ -61,18 +61,17 @@ pub fn set(ctx: &mut Ctx, scope: &str, name: &str, value: &str) -> Result<()> {
     let how = match out.previous.as_ref().filter(|p| p.value.is_some()) {
         Some(p) => format!(
             "the team vault is not part of the operation log, and the previous value of {name} (set by {}) was \
-             replaced; set it again with `vl secret set --scope {scope} {name}`. Teammates who pulled it since \
-             have the new value",
+             replaced; set it again with `vl secret set --scope {scope} {name}`.",
             safe(&p.signer_name)
         ),
         None => format!(
             "the team vault is not part of the operation log; delete the secret with `vl secret rm --scope {scope} \
-             {name}`. Teammates who pulled it since have seen the value: rotate it if that matters"
+             {name}`. Rotate the secret if it was exposed."
         ),
     };
     ctx.repo
         .record_outside_view(format!("store secret {name} in the team vault of scope {scope}"), how)?;
-    println!("Stored secret {name} in the team vault of scope {scope}; push to share it with its members");
+    println!("Stored secret {name} in the team vault of scope {scope}. The Hub does not sync team vaults.");
     Ok(())
 }
 
@@ -150,7 +149,7 @@ pub fn rm(ctx: &mut Ctx, scope: &str, name: &str) -> Result<()> {
             "the team vault is not part of the operation log; set it again with `vl secret set --scope {scope} {name}`"
         ),
     )?;
-    println!("Removed secret {name} from the team vault of scope {scope}; push to share the deletion");
+    println!("Removed secret {name} from the team vault of scope {scope}. The Hub does not sync team vaults.");
     Ok(())
 }
 

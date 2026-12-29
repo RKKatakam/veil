@@ -1,5 +1,4 @@
-<!-- Written by hand (not generated). crates/vl/tests/cli_sync/serve_cli.rs checks that
-     every method and every field of every schema below is documented here. -->
+<!-- Handwritten reference. Related tests live in crates/vl/tests/cli_sync/serve_cli.rs. -->
 
 # `vl serve --local` protocol (JSON-RPC 2.0)
 
@@ -74,14 +73,14 @@ arguments after their placeholder (`vl show REV` is `rev`). Revisions are
 everything the command line accepts (`@`, `@-`, `main`, change and snapshot
 id prefixes, `root()`).
 
-**`snapshot`** (bool): every method except `snapshot`, `watch`, `unwatch`,
-`server.info` and a `policy_from` scan takes it. As every `vl` command does,
-a request first records the working copy as a snapshot of `@` (`true`, the
-default), then answers, then brings the working copy in line with the
-repository if the request moved it. `false` is `vl --no-snapshot`, with one
-difference: such a request also never writes to the working copy, so a read
-with `"snapshot": false` changes nothing at all. A server started as
-`vl --no-snapshot serve --local` defaults to `false`.
+**`snapshot`** is a boolean parameter on every method except `snapshot`,
+`watch`, `unwatch`, `server.info` and a `policy_from` scan. By default
+the server records edits in `@` and updates the checkout if a command
+moves `@`. With `"snapshot": false` it skips both steps. Write methods
+still record their repository operations. For example, `new` can move
+`@` to a different tree while leaving the files on disk as they were.
+Starting the server with `vl --no-snapshot serve --local` makes `false`
+the default.
 
 **`blame` and `grep`** read history as the server's identity may see it,
 exactly as the commands do: sealed content it holds no key for is never
@@ -142,8 +141,8 @@ The working copy was recorded (if nothing changed, no operation was).
 | `schema` | string | `veil.commit/2` |
 | `committed` | [snapshot reference](json.md#snapshot-reference) | the change just committed |
 | `working_copy` | [snapshot reference](json.md#snapshot-reference) | the new, empty change on top of it |
-| `advanced` | list of strings | tags that moved from the parent to the committed change |
-| `kept` | list of objects | tags at the parent that stayed: `name`; `reason`, `cloaked_line` (a commit on a line cloaked for `scope` never moves an uncloaked tag) or `no_advance`; `scope` (null for `no_advance`) |
+| `advanced` | list of strings | Plain tags that moved from the first parent to the committed change |
+| `kept` | list of objects | Tags that stayed on the first parent. Each has `name` and `reason`. Annotated tags use `release_tag`. Plain tags kept by `no_advance: true` use `no_advance` |
 | `quarantined` | list of objects | files left out of the commit because they look like secrets, as in [`veil.status/2`](json.md#veilstatus2)'s `quarantined`: `path`, `rule`, `line`, `state` (`never_recorded` or `held_back`), `tier`. Not empty, `vl commit` on the command line exits 3; here the call succeeds and this list tells |
 | `operation` | [operation](#operation) | |
 
@@ -249,14 +248,16 @@ interleave within a line.
   macOS) must name the user running the server; any other connection is
   closed unanswered. `vl serve --call` checks the server's credentials the
   same way before it sends anything.
-* **Nothing more than the CLI shows.** The server answers with the identity
-  of the user who started it (`VEIL_HOME`, `VEIL_USER` of its environment),
-  through the same code as the commands: content you hold no key for is
-  redacted, sealed descriptions are hidden, secret values never appear. See
-  [Confidentiality](json.md#confidentiality).
-* **Nothing outside the repository.** No parameter names a path except
-  `policy_from`, which must lie inside the repository. There is no method
-  that runs a program (`vl run`, `vl ws exec` are not served).
+* **The server uses the CLI's access rules.** It answers with the identity
+  of the user who started it (`VEIL_HOME` and `VEIL_USER`). It redacts
+  content that identity cannot decrypt. Treat results as private because
+  diffs and searches can include secret files the user can read.
+  `secret.list` returns names without vault values.
+  See [Confidentiality](json.md#confidentiality).
+* **Command execution.** The server does not expose `vl run` or
+  `vl ws exec`. Commit and describe requests can run configured
+  [hooks](#write-results). The `policy_from` file for a scan must be
+  inside the repository.
 * **Limits:** a request line is at most 1 MiB; at most 32 clients at once; a
   client that does not read its answers for 60 seconds is disconnected.
 * **Timeouts:** a connection that sends no request within 30 seconds is

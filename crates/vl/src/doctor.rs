@@ -10,7 +10,7 @@ use anyhow::Result;
 use veil_core::{
     lock::{assess, assess_raw, LockContext, RepoLock, Verdict, LOCK_PATH, STEAL_PATH},
     now_millis,
-    repo::{RepoConfig, REPO_FORMAT_VERSION},
+    repo::{RepoConfig, DEFAULT_WORKSPACE},
     statcache::{cache_path, StatCache},
     vfs::{NameFolding, FOLDING_ENV},
     DiskBackend, Identity, Repo, StorageBackend, VPath,
@@ -18,7 +18,7 @@ use veil_core::{
 
 use crate::{
     cli::VERSION,
-    ctx::{checkout_path, find_root, identity_path, veil_home, CheckoutState},
+    ctx::{find_root, identity_path, repo_start, veil_home, CheckoutState},
     render::{bold, dim, green, red, safe, yellow},
     sandbox,
 };
@@ -85,12 +85,10 @@ pub fn run(repo_arg: Option<&Path>) -> Result<ExitCode> {
     check_daemon(&mut r);
     check_sandboxes(&mut r);
 
-    let start = match repo_arg {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir()?,
-    };
-    check_confinement(&mut r, find_root(&start).and_then(|r| r.canonicalize().ok()).as_deref());
-    match find_root(&start) {
+    let start = repo_start(repo_arg)?;
+    let root = find_root(&start);
+    check_confinement(&mut r, root.as_ref().and_then(|r| r.canonicalize().ok()).as_deref());
+    match root {
         None => {
             r.section("Repository");
             r.note(
@@ -104,9 +102,12 @@ pub fn run(repo_arg: Option<&Path>) -> Result<ExitCode> {
         Some(root) => {
             r.section(&format!("Repository {}", root.display()));
             let fs = std::sync::Arc::new(DiskBackend::new(&root));
-            let repo = check_repo(&mut r, &fs, identity);
+            let ws = check_attachment(&mut r, &*fs);
+            let repo = check_repo(&mut r, &fs, identity, ws.as_deref());
             check_lock(&mut r, &*fs);
-            check_stat_cache(&mut r, &*fs, repo.as_ref());
+            if let Some(ws) = ws {
+                check_stat_cache(&mut r, &*fs, repo.as_ref(), &ws);
+            }
             check_ws_sandboxes(&mut r, &root, repo.as_ref());
             check_mounts(&mut r, &root, repo.as_ref());
             if let Some(repo) = &repo {
@@ -303,17 +304,12 @@ fn check_ws_sandboxes(r: &mut Report, root: &Path, repo: Option<&Repo>) {
         );
         r.warn(format!("{} director(ies) of quarantined files kept from `ws exec --ephemeral` runs", kept.len()), &detail);
     }
-    let status = sandbox::persistent_status(root, repo);
-    if status.is_empty() {
-        return;
-    }
-    let (problems, fine): (Vec<_>, Vec<_>) = status.into_iter().partition(|(p, _)| *p);
-    if !fine.is_empty() {
-        r.ok(format!("{} `ws exec` sandbox(es) in .veil/local/sandboxes", fine.len()));
+    let (fine, problems) = sandbox::persistent_status(root, repo);
+    if fine != 0 {
+        r.ok(format!("{fine} `ws exec` sandbox(es) in .veil/local/sandboxes"));
     }
     if !problems.is_empty() {
-        let detail: Vec<String> = problems.into_iter().map(|(_, l)| l).collect();
-        r.warn(format!("{} `ws exec` sandbox(es) need attention", detail.len()), &detail);
+        r.warn(format!("{} `ws exec` sandbox(es) need attention", problems.len()), &problems);
     }
 }
 
@@ -326,7 +322,24 @@ fn check_mounts(r: &mut Report, root: &Path, repo: Option<&Repo>) {
     }
 }
 
-fn check_repo(r: &mut Report, fs: &std::sync::Arc<DiskBackend>, identity: Option<Identity>) -> Option<Repo> {
+fn check_attachment(r: &mut Report, fs: &dyn StorageBackend) -> Option<String> {
+    let state = match CheckoutState::load(fs) {
+        Ok(None) => return Some(DEFAULT_WORKSPACE.to_string()),
+        Ok(Some(state)) => state,
+        Err(e) => {
+            r.fail(format!("cannot load {}: {e}", CheckoutState::path()), &[]);
+            return None;
+        }
+    };
+    let ws = state.attached();
+    if let Err(e) = veil_core::workspace::validate_workspace_name(ws) {
+        r.fail(format!("invalid workspace in {}: {e}", CheckoutState::path()), &[]);
+        return None;
+    }
+    Some(ws.to_string())
+}
+
+fn check_repo(r: &mut Report, fs: &std::sync::Arc<DiskBackend>, identity: Option<Identity>, ws: Option<&str>) -> Option<Repo> {
     let raw = match fs.read(&VPath::new(".veil/repo.json").expect("valid path")) {
         Ok(raw) => raw,
         Err(e) => {
@@ -341,16 +354,9 @@ fn check_repo(r: &mut Report, fs: &std::sync::Arc<DiskBackend>, identity: Option
             return None;
         }
     };
-    match config.format.cmp(&REPO_FORMAT_VERSION) {
-        std::cmp::Ordering::Greater => r.fail(
-            format!("repository format {} is newer than this vl supports ({REPO_FORMAT_VERSION})", config.format),
-            &["upgrade vl before using this repository".into()],
-        ),
-        std::cmp::Ordering::Less => r.fail(
-            format!("repository format {} is older than this vl reads ({REPO_FORMAT_VERSION})", config.format),
-            &["run `vl upgrade`".into()],
-        ),
-        std::cmp::Ordering::Equal => {}
+    if let Err(e) = config.check_supported() {
+        r.fail(format!("unsupported repository configuration: {e}"), &[]);
+        return None;
     }
     let user = identity.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| "doctor".into());
     let repo = match Repo::open(fs.clone(), identity, &user) {
@@ -363,32 +369,22 @@ fn check_repo(r: &mut Report, fs: &std::sync::Arc<DiskBackend>, identity: Option
             return None;
         }
     };
-    let ws = match fs.read_opt(&checkout_path()) {
-        Ok(Some(raw)) => match serde_json::from_slice::<CheckoutState>(&raw) {
-            Ok(st) if repo.view().workspaces.contains_key(&st.workspace) => Some(st.workspace),
-            Ok(st) => {
-                r.warn(
-                    format!("the project directory is attached to workspace '{}', which no longer exists", st.workspace),
-                    &["the next command attaches it to another workspace".into()],
-                );
-                None
-            }
-            Err(e) => {
-                r.fail(
-                    format!(".veil/local/checkout.json is not valid: {e}"),
-                    &["remove it; the next command treats the directory as the default workspace".into()],
-                );
-                None
-            }
-        },
-        _ => None,
+    let attachment = match ws {
+        Some(ws) if repo.view().workspaces.contains_key(ws) => format!(", workspace '{ws}'"),
+        Some(ws) if !repo.view().workspaces.is_empty() => {
+            r.warn(
+                format!("the project directory is attached to workspace '{ws}', which no longer exists"),
+                &["the next command attaches it to another workspace".into()],
+            );
+            String::new()
+        }
+        _ => String::new(),
     };
     r.ok(format!(
-        "opens: format {}, id {}, operation {}, workspace '{}'",
+        "opens: format {}, id {}, operation {}{attachment}",
         config.format,
         config.repo_id,
         repo.op_id().short(),
-        ws.as_deref().unwrap_or("default")
     ));
     Some(repo)
 }
@@ -456,29 +452,21 @@ fn check_takeover_guards(r: &mut Report, fs: &dyn StorageBackend) {
     }
 }
 
-fn check_stat_cache(r: &mut Report, fs: &dyn StorageBackend, repo: Option<&Repo>) {
-    let ws = fs
-        .read_opt(&checkout_path())
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_slice::<CheckoutState>(&raw).ok())
-        .map(|s| s.workspace)
-        .unwrap_or_else(|| "default".into());
-    let path = cache_path(&ws);
+fn check_stat_cache(r: &mut Report, fs: &dyn StorageBackend, repo: Option<&Repo>, ws: &str) {
+    let path = cache_path(ws);
     match fs.read_opt(&path) {
         Ok(None) => r.note(
             format!("no stat cache for workspace '{ws}' yet"),
             &["the next command reads every file once and creates it".into()],
         ),
         Ok(Some(raw)) => {
-            let cache = StatCache::load(fs, &path);
-            if cache.is_empty() && raw.len() > 64 {
-                r.warn(
+            let kib = raw.len().div_ceil(1024);
+            match StatCache::validated_len(raw) {
+                Some(count) => r.ok(format!("stat cache: {count} files, {kib} KiB")),
+                None => r.warn(
                     format!("stat cache {path} is unreadable (corrupt, or written by another version)"),
                     &["harmless: the next command re-reads every file once and rewrites it".into()],
-                );
-            } else {
-                r.ok(format!("stat cache: {} files, {} KiB", cache.len(), raw.len().div_ceil(1024)));
+                ),
             }
         }
         Err(e) => r.warn(format!("stat cache {path} cannot be read: {e}"), &[]),
@@ -540,7 +528,7 @@ fn check_filesystem(r: &mut Report, base: &Path, repo_fs: Option<&DiskBackend>) 
     }
 
     let dir = base.join(format!("doctor-{}-{}", std::process::id(), hex::encode(veil_core::crypto::random_bytes::<4>())));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = std::fs::create_dir_all(base).and_then(|()| std::fs::create_dir(&dir)) {
         r.fail(format!("cannot create a probe directory in {}: {e}", base.display()), &[]);
         return;
     }
@@ -564,8 +552,7 @@ fn check_filesystem(r: &mut Report, base: &Path, repo_fs: Option<&DiskBackend>) 
     }
 
     let measured = measure_folding(&probe.0);
-    let probed = DiskBackend::new(probe.0.clone()).name_folding();
-    let used = repo_fs.map(|f| f.name_folding()).unwrap_or(probed);
+    let used = repo_fs.unwrap_or(&disk).name_folding();
     match measured {
         Some(m) => {
             let mut detail = Vec::new();
@@ -673,9 +660,11 @@ fn check_clock(r: &mut Report, repo: Option<&Repo>) {
 }
 
 fn tempfile_stamp() -> std::io::Result<i64> {
-    let path = std::env::temp_dir().join(format!("vl-doctor-clock-{}", std::process::id()));
-    std::fs::write(&path, b"")?;
-    let m = std::fs::metadata(&path);
+    let suffix = hex::encode(veil_core::crypto::random_bytes::<16>());
+    let path = std::env::temp_dir().join(format!("vl-doctor-clock-{suffix}"));
+    let file = std::fs::File::create_new(&path)?;
+    let m = file.metadata();
+    drop(file);
     let _ = std::fs::remove_file(&path);
     let t = m?.modified()?;
     Ok(t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0))
@@ -757,4 +746,46 @@ fn filesystem_type(_path: &Path) -> Option<FsType> {
 #[cfg(unix)]
 fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|p| p.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_formats_and_partial_markers_follow_core() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fs = std::sync::Arc::new(DiskBackend::new(temp.path()));
+        let mut config = Repo::init(fs.clone(), None, "test")?.config().clone();
+        for (format, thin, supported) in [(8, false, true), (9, true, true), (10, false, true), (9, false, false), (8, true, false)] {
+            config.format = format;
+            config.partial = thin.then(|| veil_core::repo::PartialConfig { remote: "origin".into(), cache_limit: 1 << 20 });
+            fs.write(&VPath::new(".veil/repo.json")?, &serde_json::to_vec(&config)?)?;
+            let mut report = Report::default();
+            let repo = check_repo(&mut report, &fs, None, Some(DEFAULT_WORKSPACE));
+            assert_eq!(repo.is_some(), supported);
+            assert_eq!(report.failures == 0, supported);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_the_pending_attachment_before_checking_its_cache() -> Result<()> {
+        use veil_core::{working_copy::PendingCheckout, MemoryBackend, ObjectId};
+        let fs = MemoryBackend::new();
+        let mut report = Report::default();
+        assert_eq!(check_attachment(&mut report, &fs).as_deref(), Some(DEFAULT_WORKSPACE));
+        let snapshot = ObjectId([1; 32]);
+        let mut state = CheckoutState::new("old", snapshot, Default::default());
+        state.pending = Some(PendingCheckout { workspace: "next".into(), snapshot });
+        state.save(&fs)?;
+        assert_eq!(check_attachment(&mut report, &fs).as_deref(), Some("next"));
+        state.pending = Some(PendingCheckout { workspace: "../bad".into(), snapshot });
+        state.save(&fs)?;
+        assert!(check_attachment(&mut report, &fs).is_none());
+        fs.write(&CheckoutState::path(), b"{")?;
+        assert!(check_attachment(&mut report, &fs).is_none());
+        assert_eq!(report.failures, 2);
+        Ok(())
+    }
 }

@@ -5,7 +5,7 @@ use veil_core::{keychain::SignatureStatus, ObjectId};
 
 use super::*;
 use crate::render::{
-    blue, bold, cyan, dim, fmt_deadline, fmt_time, first_line, green, magenta, red, safe, safe_content_line, safe_lines,
+    blue, bold, cyan, dim, fmt_deadline, fmt_time, first_line, green, magenta, red, safe, safe_lines,
     signature_detail, signature_marker, stdout_closed, vis_label, yellow,
 };
 
@@ -14,25 +14,19 @@ pub fn one_line(r: &SnapshotRef) -> String {
     let (Some(change), true) = (&r.change_short, r.available) else {
         return r.snapshot_short.clone();
     };
-    let desc = description_shown(&r.description);
-    let desc = if desc.trim().is_empty() {
-        dim("(no description set)")
-    } else {
-        first_line(&desc).into_owned()
-    };
+    let desc = description_summary(r.description.as_deref());
     let empty = if r.empty { format!("{} ", green("(empty)")) } else { String::new() };
     format!("{} {} {empty}{desc}", bold(&magenta(change)), blue(&r.snapshot_short))
 }
 
-fn description_shown(d: &Option<String>) -> String {
-    d.clone().unwrap_or_default()
+fn description_summary(description: Option<&str>) -> String {
+    match description {
+        Some(d) if !d.trim().is_empty() => first_line(d).into_owned(),
+        _ => dim("(no description set)"),
+    }
 }
 
 /// One line per change: `A path`, and for a rename `R old -> new` (`R087 old -> new` with `scores`, as `vl diff --stat` shows it; copies are `C`).
-pub fn changes_summary(changes: &[Change]) {
-    changes_summary_with(changes, false)
-}
-
 pub fn changes_summary_with(changes: &[Change], scores: bool) {
     for c in changes {
         let status = match c.status {
@@ -100,7 +94,7 @@ pub fn status(s: &Status) {
         println!("The working copy has no changes that can be recorded.");
     } else {
         println!("Working copy changes:");
-        changes_summary(&s.changes);
+        changes_summary_with(&s.changes, false);
     }
     println!("Workspace    : {}", green(&safe(&s.workspace.name)));
     println!("Working copy : {} {}", bold(&green("@")), one_line(&s.working_copy));
@@ -327,12 +321,7 @@ fn log_entry(e: &LogEntry, lanes: &mut Vec<Option<ObjectId>>) {
     if e.root {
         println!("{line2_prefix} {}", dim("root()"));
     } else {
-        let desc = description_shown(&e.description);
-        let desc = if desc.trim().is_empty() {
-            dim("(no description set)")
-        } else {
-            first_line(&desc).into_owned()
-        };
+        let desc = description_summary(e.description.as_deref());
         let merge = if e.parents.len() > 1 {
             dim(&format!(
                 "  ⇠ merges {}",
@@ -455,18 +444,21 @@ pub fn file_diff_text(f: &FileDiff) {
         return;
     }
     for line in patch_lines(&content.hunks) {
-        let line = safe_content_line(&line);
-        let line = line.as_ref();
-        let colored = if line.starts_with('+') {
-            green(line)
-        } else if line.starts_with('-') {
-            red(line)
-        } else if line.starts_with("@@") {
-            cyan(line)
-        } else {
-            line.to_string()
-        };
-        println!("{colored}");
+        println!("{}", render_patch_line(&line));
+    }
+}
+
+fn render_patch_line(line: &str) -> String {
+    // patch_lines has already removed the CR of a CRLF ending.
+    let line = crate::render::escape(line, true);
+    if line.starts_with('+') {
+        green(&line)
+    } else if line.starts_with('-') {
+        red(&line)
+    } else if line.starts_with("@@") {
+        cyan(&line)
+    } else {
+        line.into_owned()
     }
 }
 
@@ -510,12 +502,12 @@ pub fn show(repo: &Repo, s: &Show, r: &Renames) -> Result<()> {
         }
     }
     if let Some(r) = &s.abandoned {
-        println!("Abandoned : {}", yellow(&safe(&first_line(r))));
+        println!("Abandoned : {}", yellow(&first_line(r)));
     }
-    if let (Some(st), Some(snap)) = (&s.signature_status, &s.snapshot) {
+    if let Some(st) = &s.signature_status {
         match s.signature.as_ref().map(|g| g.status) {
-            Some("server") => println!("Signature : {}", crate::render::server_detail(snap)),
-            _ => println!("Signature : {}", signature_detail(st, snap)),
+            Some("server") => println!("Signature : {}", crate::render::server_detail(&s.snapshot)),
+            _ => println!("Signature : {}", signature_detail(st, &s.snapshot)),
         }
     }
     if s.parents.len() > 1 {
@@ -541,11 +533,11 @@ pub fn show(repo: &Repo, s: &Show, r: &Renames) -> Result<()> {
         println!("Conflicts : {}", red(&paths.join(", ")));
     }
     println!();
-    let desc = description_shown(&s.description);
+    let desc = s.description.as_deref().unwrap_or_default();
     if desc.trim().is_empty() {
         println!("    {}", dim("(no description set)"));
     } else {
-        for l in safe_lines(&desc) {
+        for l in safe_lines(desc) {
             println!("    {l}");
         }
     }
@@ -610,7 +602,7 @@ pub fn op_log(o: &OpLog) {
 
 pub fn secret_list(s: &SecretList) {
     for k in &s.secrets {
-        println!("{}", k.name);
+        println!("{}", safe(&k.name));
     }
 }
 
@@ -619,7 +611,7 @@ pub fn scan(s: &Scan) {
         println!("{} {}/  (a repository of its own, never recorded here; run `vl scan` in it)", dim("nested   "), safe(p));
     }
     let gate = s.mode == "gate";
-    let policy_from = s.policy_from.clone().unwrap_or_default();
+    let policy_from = safe(s.policy_from.as_deref().unwrap_or_default());
     for f in &s.files {
         if let Some(e) = &f.error {
             println!("{} {}  cannot read it ({}); not scanned", red("UNREAD   "), safe(&f.path), safe(e));
@@ -778,6 +770,14 @@ mod tests {
         check("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", "1\n2\n3\nfour\n5\n6\n7\n8\n9\nten\n");
     }
 
+    #[test]
+    fn displayed_diff_keeps_tabs_and_escapes_content_cr() {
+        let hunks = super::super::hunks(&diffy::create_patch("x\t\r\r\n", "y\t\r\n"));
+        let lines = patch_lines(&hunks);
+        assert_eq!(render_patch_line(&lines[1]), red("-x\t\\r"));
+        assert_eq!(render_patch_line(&lines[2]), green("+y\t"));
+    }
+
     proptest! {
         #[test]
         fn hunks_render_exactly_as_diffy_does_for_any_text(
@@ -795,7 +795,7 @@ mod tests {
     }
 }
 
-/// `vl blame`: `change (author date line) text`, one line per line of the file; unattributed lines say why. Change ids, never descriptions (a sealed description cannot leak through blame).
+/// `vl blame`: `change (author date line) text`, one line per line of the file; unattributed lines say why. The text output shows change ids without descriptions.
 pub fn blame(b: &BlameDoc) {
     let width = b.lines.iter().filter_map(|l| l.author.as_deref()).map(|a| a.chars().count().min(20)).max().unwrap_or(0);
     let digits = b.lines.last().map_or(1, |l| l.line.to_string().len());
@@ -859,18 +859,16 @@ pub fn grep(g: &GrepDoc, style: GrepStyle) {
         let p = safe(&f.path);
         if style.files_with_matches {
             println!("{}", magenta(&p));
+            continue;
         } else if style.count {
             println!("{}:{}", magenta(&p), f.count);
-        }
-        let mine: Vec<&GrepMatchDoc> = std::iter::from_fn(|| lines.next_if(|m| m.path == f.path)).collect();
-        if style.files_with_matches || style.count {
             continue;
         }
-        if f.binary && mine.is_empty() {
+        if f.binary && lines.peek().is_none_or(|m| m.path != f.path) {
             println!("binary file {p} matches");
             continue;
         }
-        for m in mine {
+        while let Some(m) = lines.next_if(|m| m.path == f.path) {
             let text = safe(&m.text);
             let cut = if m.truncated { "…" } else { "" };
             match style.line_number {

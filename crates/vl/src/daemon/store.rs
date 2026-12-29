@@ -1,4 +1,4 @@
-//! The daemon's store (`docs/HUB.md` §13.29): objects fetched by anyone on the machine, as the server sent them (plain-text code; secret files as their ciphertext), one file each under `objects/`, named by a hash of the server, the project and the object's id, so projects never share an entry and no file name says which project it is of.
+//! The daemon caches objects fetched by clients of this Veil home, as the server sent them (plain-text code; secret files as their ciphertext), one file each under `objects/`, named by a hash of the server, the project and the object's id, so projects never share an entry and no file name says which project it is of.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -69,10 +69,10 @@ pub struct Counters {
 pub struct Store {
     dir: PathBuf,
     limit: AtomicU64,
-    max_entries: usize,
     index: Mutex<Index>,
     ready: AtomicBool,
-    evicting: Mutex<()>,
+    // Serialize admissions through publication, including any necessary eviction.
+    admission: Mutex<()>,
     pub counters: Counters,
 }
 
@@ -88,20 +88,15 @@ pub struct Usage {
 impl Store {
     /// The store in `dir` (made 0700), with a bound of `limit` bytes; its index is read in the background.
     pub fn open(dir: &Path, limit: u64) -> Result<Arc<Store>> {
-        Store::open_with(dir, limit, MAX_ENTRIES)
-    }
-
-    pub fn open_with(dir: &Path, limit: u64, max_entries: usize) -> Result<Arc<Store>> {
         super::private_subdir(dir)?;
         super::private_subdir(&dir.join("objects"))?;
         let pins: BTreeMap<String, Pin> = std::fs::read(dir.join("pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let s = Arc::new(Store {
             dir: dir.to_path_buf(),
             limit: AtomicU64::new(limit),
-            max_entries,
             index: Mutex::new(Index { pins, ..Default::default() }),
             ready: AtomicBool::new(false),
-            evicting: Mutex::new(()),
+            admission: Mutex::new(()),
             counters: Counters::default(),
         });
         let bg = s.clone();
@@ -137,10 +132,12 @@ impl Store {
             }
         }
         found.sort_by_key(|f| f.0);
-        let excess = found.len().saturating_sub(self.max_entries);
+        // Bound the index even if an older daemon left too many files.
+        let excess = found.len().saturating_sub(MAX_ENTRIES);
         for (_, k, _) in found.drain(..excess) {
             let _ = std::fs::remove_file(self.path(&k));
         }
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         let mut ix = self.lock();
         for (_, k, size) in found {
             ix.tick += 1;
@@ -151,6 +148,7 @@ impl Store {
             }
         }
         drop(ix);
+        self.trim();
         self.ready.store(true, Ordering::SeqCst);
     }
 
@@ -159,7 +157,20 @@ impl Store {
     }
 
     pub fn set_limit(&self, limit: u64) {
-        self.limit.store(limit, Ordering::Relaxed);
+        if self.limit() != limit {
+            let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+            if self.limit.swap(limit, Ordering::Relaxed) > limit && self.ready() {
+                self.trim();
+            }
+        }
+    }
+
+    fn trim(&self) {
+        let ix = self.lock();
+        if ix.bytes > self.limit() {
+            drop(ix);
+            self.evict(0);
+        }
     }
 
     pub fn limit(&self) -> u64 {
@@ -215,7 +226,11 @@ impl Store {
     /// Keep `raw` (already checked against `id`) under `key`, making room if needed; not kept when it is too large, the index is not ready, or what is pinned leaves no room.
     pub fn put(&self, key: &Key, id: &ObjectId, raw: &[u8]) {
         debug_assert_eq!(ObjectId::hash(raw), *id);
-        if raw.len() > MAX_OBJECT || !self.ready() || self.lock().map.contains_key(key) {
+        if raw.len() > MAX_OBJECT || !self.ready() {
+            return;
+        }
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if self.lock().map.contains_key(key) {
             return;
         }
         let need = raw.len() as u64;
@@ -245,7 +260,7 @@ impl Store {
     }
 
     fn room_for(&self, need: u64) -> bool {
-        let fits = |ix: &Index, limit: u64| ix.bytes + need <= limit && ix.map.len() < self.max_entries;
+        let fits = |ix: &Index, limit: u64| ix.bytes + need <= limit && ix.map.len() < MAX_ENTRIES;
         let limit = self.limit();
         if fits(&self.lock(), limit) {
             return true;
@@ -253,7 +268,6 @@ impl Store {
         if need > limit {
             return false;
         }
-        let Ok(_one) = self.evicting.try_lock() else { return false };
         self.evict(need);
         fits(&self.lock(), limit)
     }
@@ -261,10 +275,10 @@ impl Store {
     fn evict(&self, need: u64) {
         let pinned = self.pinned();
         let limit = self.limit();
-        let (target_bytes, target_entries) = ((limit / 10 * 8).saturating_sub(need), self.max_entries / 10 * 8);
-        let mut order: Vec<(u64, Key, u32)> = {
+        let (target_bytes, target_entries) = ((limit / 10 * 8).saturating_sub(need), MAX_ENTRIES / 10 * 8);
+        let mut order: Vec<(u64, Key)> = {
             let ix = self.lock();
-            ix.map.iter().filter(|(k, _)| !pinned.contains(*k)).map(|(k, e)| (e.tick, *k, e.size)).collect()
+            ix.map.iter().filter(|(k, _)| !pinned.contains(*k)).map(|(k, e)| (e.tick, *k)).collect()
         };
         order.sort_unstable_by_key(|o| o.0);
         let pinned_bytes: u64 = {
@@ -272,7 +286,7 @@ impl Store {
             pinned.iter().filter_map(|k| ix.map.get(k)).map(|e| u64::from(e.size)).sum()
         };
         self.counters.pinned_bytes.store(pinned_bytes, Ordering::Relaxed);
-        for (_, k, _) in order {
+        for (_, k) in order {
             {
                 let ix = self.lock();
                 if ix.bytes <= target_bytes && ix.map.len() <= target_entries {
@@ -288,14 +302,10 @@ impl Store {
         let pins: Vec<Pin> = self.lock().pins.values().cloned().collect();
         let mut out = HashSet::new();
         for pin in pins {
-            let mut stack: Vec<ObjectId> = pin.roots.clone();
-            let mut seen = HashSet::new();
+            let mut stack = pin.roots;
             while let Some(id) = stack.pop() {
                 if out.len() >= MAX_PINNED {
                     return out;
-                }
-                if !seen.insert(id) {
-                    continue;
                 }
                 let k = key(&pin.upstream, &pin.project, &id);
                 if !out.insert(k) {
@@ -328,28 +338,32 @@ impl Store {
 
     /// Set (or, with no roots, remove) the pins of working copy `pin_key`.
     pub fn set_pin(&self, pin_key: &str, upstream: &str, project: &str, roots: Vec<ObjectId>) -> Result<()> {
-        let mut ix = self.lock();
-        {
-            let same = match ix.pins.get(pin_key) {
-                Some(p) => p.upstream == upstream && p.project == project && p.roots == roots,
-                None => roots.is_empty(),
-            };
-            if same {
-                return Ok(());
+        let _admission = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        let ix = self.lock();
+        let same = match ix.pins.get(pin_key) {
+            Some(p) => p.upstream == upstream && p.project == project && p.roots == roots,
+            None => roots.is_empty(),
+        };
+        if same {
+            return Ok(());
+        }
+        let mut pins = ix.pins.clone();
+        drop(ix);
+        if roots.is_empty() {
+            pins.remove(pin_key);
+        } else {
+            if !pins.contains_key(pin_key) && pins.len() >= MAX_PINS {
+                anyhow::bail!("at most {MAX_PINS} working copies pin objects");
             }
-            if roots.is_empty() {
-                ix.pins.remove(pin_key);
-            } else {
-                if !ix.pins.contains_key(pin_key) && ix.pins.len() >= MAX_PINS {
-                    anyhow::bail!("at most {MAX_PINS} working copies pin objects");
-                }
-                ix.pins.insert(pin_key.to_string(), Pin { upstream: upstream.to_string(), project: project.to_string(), roots });
-            }
+            pins.insert(pin_key.to_string(), Pin { upstream: upstream.to_string(), project: project.to_string(), roots });
         }
         let tmp = self.dir.join(format!("pins.json.tmp{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(&ix.pins)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&pins)?)?;
         std::fs::rename(&tmp, self.dir.join("pins.json"))?;
-        drop(ix);
+        self.lock().pins = pins;
+        if self.ready() {
+            self.trim();
+        }
         Ok(())
     }
 
@@ -386,7 +400,7 @@ mod tests {
     #[test]
     fn the_store_keeps_to_its_bound_and_its_pins() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open_with(&dir.path().join("store"), 64 << 10, 1000).unwrap();
+        let s = Store::open(&dir.path().join("store"), 64 << 10).unwrap();
         wait_ready(&s);
         let (fa, ra) = blob(1_000_000, 4096);
         let (fb, rb) = blob(1_000_001, 4096);
@@ -401,6 +415,9 @@ mod tests {
         for n in 0..200 {
             let (id, raw) = blob(n, 4096);
             s.put(&key("h", "p", &id), &id, &raw);
+            if n == 0 {
+                assert_eq!(s.read(&key("h", "p", &id), &id), Some(raw));
+            }
             kept.push(id);
             let u = s.usage();
             assert!(u.bytes <= 64 << 10, "{} bytes over the bound", u.bytes);
@@ -412,16 +429,84 @@ mod tests {
         assert!(s.read(&key("h", "p", &kept[0]), &kept[0]).is_none(), "the oldest is evicted");
         assert!(s.counters.evicted.load(Ordering::Relaxed) > 0);
         assert!(s.read(&key("h", "q", &kept[199]), &kept[199]).is_none());
-        let small = Store::open_with(&dir.path().join("small"), 10_000, 1000).unwrap();
+        let small = Store::open(&dir.path().join("small"), 10_000).unwrap();
         wait_ready(&small);
         for (id, raw) in [(tid, &tree), (fa, &ra), (fb, &rb)] {
             small.put(&key("h", "p", &id), &id, raw);
+            assert_eq!(small.read(&key("h", "p", &id), &id).as_ref(), Some(raw));
         }
         small.set_pin("wc", "h", "p", vec![tid]).unwrap();
         let (x, rx) = blob(7, 4096);
+        let before = small.counters.not_kept.load(Ordering::Relaxed);
         small.put(&key("h", "p", &x), &x, &rx);
         assert!(small.read(&key("h", "p", &x), &x).is_none());
-        assert!(small.counters.not_kept.load(Ordering::Relaxed) > 0);
+        assert_eq!(small.counters.not_kept.load(Ordering::Relaxed), before + 1);
+        for id in [tid, fa, fb] {
+            assert!(small.read(&key("h", "p", &id), &id).is_some());
+        }
+    }
+
+    #[test]
+    fn parallel_writes_share_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("store"), 10_000).unwrap();
+        wait_ready(&s);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (id, raw) = blob(n, 6000);
+                let (s, barrier) = (&s, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    s.put(&key("h", "p", &id), &id, &raw);
+                });
+            }
+        });
+        assert_eq!(s.usage().bytes, 6000);
+        assert_eq!(s.usage().objects, 1);
+    }
+
+    #[test]
+    fn lower_limit_trims_on_reload_and_startup_while_preserving_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let s = Store::open(&path, 10_000).unwrap();
+        wait_ready(&s);
+        let (a, ra) = blob(1, 4096);
+        let (b, rb) = blob(2, 4096);
+        s.put(&key("h", "p", &a), &a, &ra);
+        s.set_pin("wc", "h", "p", vec![a]).unwrap();
+        s.put(&key("h", "p", &b), &b, &rb);
+        assert_eq!(s.usage().bytes, 8192);
+        s.set_limit(5000);
+        assert_eq!(s.usage().bytes, 4096);
+        assert!(s.read(&key("h", "p", &a), &a).is_some());
+        s.set_limit(10_000);
+        s.put(&key("h", "p", &b), &b, &rb);
+        assert_eq!(s.usage().bytes, 8192);
+        drop(s);
+        let s = Store::open(&path, 5000).unwrap();
+        wait_ready(&s);
+        assert_eq!(s.usage().bytes, 4096);
+        assert_eq!(s.read(&key("h", "p", &a), &a), Some(ra));
+    }
+
+    #[test]
+    fn failed_pin_update_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let s = Store::open(&path, 10_000).unwrap();
+        wait_ready(&s);
+        let (id, _) = blob(1, 100);
+        std::fs::create_dir(path.join("pins.json")).unwrap();
+        assert!(s.set_pin("wc", "h", "p", vec![id]).is_err());
+        assert_eq!(s.usage().pins, 0);
+        std::fs::remove_dir(path.join("pins.json")).unwrap();
+        s.set_pin("wc", "h", "p", vec![id]).unwrap();
+        drop(s);
+        let s = Store::open(&path, 10_000).unwrap();
+        wait_ready(&s);
+        assert_eq!(s.usage().pins, 1);
     }
 
     #[test]

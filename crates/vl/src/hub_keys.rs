@@ -60,10 +60,6 @@ impl SecretRing {
     }
 }
 
-fn raw_policy_text(ctx: &Ctx) -> String {
-    String::from_utf8_lossy(&ctx.fs.read(&VPath::new(POLICY_FILE).unwrap()).unwrap_or_default()).into_owned()
-}
-
 fn accepted_policy(ctx: &Ctx) -> Result<Policy> {
     let checked_out_from = ctx
         .wc()
@@ -75,10 +71,6 @@ fn accepted_policy(ctx: &Ctx) -> Result<Policy> {
 }
 
 /// Does the project seal shared secrets per access line (`cloak rule`)?
-pub fn per_rule(text: &str) -> bool {
-    per_rule_policy(&Policy::parse(text))
-}
-
 fn per_rule_policy(policy: &Policy) -> bool {
     policy.rules().iter().any(|r| r.tier == Tier::Cloaked(RULE_SCOPE.into()))
 }
@@ -158,15 +150,8 @@ fn confirmed_devices(
             if m.name == person {
                 active_members.insert(mid.as_str());
                 if let Some(sk) = &m.signing_key {
-                    match keys.entry(sk.clone()) {
-                        std::collections::btree_map::Entry::Occupied(mut e) => {
-                            if let How::Ring(scopes) = e.get_mut() {
-                                scopes.insert(st.scope.clone());
-                            }
-                        }
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            e.insert(How::Ring(BTreeSet::from([st.scope.clone()])));
-                        }
+                    if let How::Ring(scopes) = keys.entry(sk.clone()).or_insert_with(|| How::Ring(BTreeSet::new())) {
+                        scopes.insert(st.scope.clone());
                     }
                 }
             }
@@ -244,8 +229,7 @@ fn confirmed_devices(
         let before = keys.len();
         for v in &devices.vouches {
             let can_vouch = match keys.get(&v.by) {
-                Some(How::Fingerprint) => !removed_signers.contains(&v.by),
-                Some(How::Ring(_)) => !removed_signers.contains(&v.by),
+                Some(How::Fingerprint | How::Ring(_)) => !removed_signers.contains(&v.by),
                 Some(How::Known | How::Invite(..)) => {
                     !removed_signers.contains(&v.by) && !revoked_signers.contains(v.by.as_str()) && listed_keys.contains(v.by.as_str())
                 }
@@ -425,6 +409,9 @@ pub(crate) fn local_states(ctx: &Ctx) -> Vec<RingState> {
 pub(crate) struct PersonDevices {
     pub(crate) person: String,
     pub(crate) devices: Devices,
+    /// Revocation can still use ring membership when the server cannot list a
+    /// person, but a share must never drop devices on an inconclusive lookup.
+    pub(crate) lookup_error: Option<anyhow::Error>,
     pub(crate) confirmed: Vec<(String, How)>,
 }
 
@@ -444,17 +431,15 @@ pub(crate) fn person_devices(ctx: &Ctx, client: &Client, people: &[String], conf
         .collect::<Result<_>>()?;
     let mut out = Vec::new();
     for person in people {
-        let devices = match client.devices(person) {
-            Ok(d) => d,
-            Err(_) => Devices {
-                person: person.clone(),
-                ..Default::default()
-            },
+        let (devices, lookup_error) = match client.devices(person) {
+            Ok(d) => (d, None),
+            Err(e) => (Devices { person: person.clone(), ..Default::default() }, Some(e)),
         };
         let confirmed = confirmed_devices(&client.url.authority, person, &devices, &rings, &mut confirm)?;
         out.push(PersonDevices {
             person: person.clone(),
             devices,
+            lookup_error,
             confirmed,
         });
     }
@@ -621,8 +606,8 @@ enum UnconfirmedCmd<'a> {
     Access,
 }
 
-fn print_unconfirmed(cmd: UnconfirmedCmd<'_>, devices: &[PersonDevices], only: Option<&[String]>) {
-    for pd in devices.iter().filter(|d| only.is_none_or(|o| o.contains(&d.person))) {
+fn print_unconfirmed(cmd: UnconfirmedCmd<'_>, devices: &[PersonDevices]) {
+    for pd in devices {
         for id in &pd.devices.identities {
             if pd.confirmed.iter().any(|(i, _)| i == id) {
                 continue;
@@ -671,17 +656,17 @@ fn print_outcome(ring: &SecretRing, o: &Outcome) {
     }
 }
 
-/// After `vl group add GROUP PEOPLE`: an admin's device grants the keys of the rules naming the group to the people's confirmed devices.
-pub fn group_added(ctx: &mut Ctx, client: &Client, group: &str, people: &[String], confirm: &[String]) -> Result<()> {
-    members_added(ctx, client, Some(group), people, confirm)
+fn matching_rings(policy: &Policy, group: Option<&str>) -> Vec<SecretRing> {
+    let mut rings = rule_rings(policy.access_policy());
+    if let Some(group) = group {
+        rings.retain(|ring| ring.rule.as_ref().is_some_and(|r| r.names.iter().any(|n| n == group)));
+    }
+    rings
 }
 
-/// After `vl admin add PEOPLE`: a ring admin's device grants the keys of every scope in the project to the new admins' confirmed devices as ring admins (`Role::Admin`).
-pub fn admin_added(ctx: &mut Ctx, client: &Client, people: &[String], confirm: &[String]) -> Result<()> {
-    members_added(ctx, client, None, people, confirm)
-}
-
-fn members_added(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: &[String], confirm: &[String]) -> Result<()> {
+/// A group addition grants matching rules to confirmed devices. An admin
+/// addition grants every scope, including the admins' ring, as a ring admin.
+pub(crate) fn members_added(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: &[String], confirm: &[String]) -> Result<()> {
     let policy = accepted_policy(ctx)?;
     let devices = person_devices(ctx, client, people, confirm)?;
     let admin = group.is_none() || is_admin(client);
@@ -691,12 +676,7 @@ fn members_added(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: &[
     let mut missed_ring_admin = false;
     if per_rule_policy(&policy) && admin {
         let groups = client.groups()?;
-        for ring in rule_rings(policy.access_policy()) {
-            if let Some(g) = group {
-                if !ring.rule.as_ref().is_some_and(|r| r.names.iter().any(|n| n == g)) {
-                    continue;
-                }
-            }
+        for ring in matching_rings(&policy, group) {
             matched_ring = true;
             let (t, _) = targets(&ring, &groups, &admins);
             if let Some(o) = admin_sync(ctx, client, &ring, &t, &admins, &devices, Some(people), false)? {
@@ -727,24 +707,24 @@ fn members_added(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: &[
         }
     }
     match group {
-        Some(g) if any_admin && !missed_ring_admin => print_unconfirmed(UnconfirmedCmd::Group(g), &devices, None),
+        Some(g) if any_admin && !missed_ring_admin => print_unconfirmed(UnconfirmedCmd::Group(g), &devices),
         Some(g) if admin && !matched_ring => {
             println!("  {} no access line names {} yet: its people get the keys of its folders' secrets with `vl access`", dim("keys:"), safe(g));
-            print_unconfirmed(UnconfirmedCmd::Group(g), &devices, None);
+            print_unconfirmed(UnconfirmedCmd::Group(g), &devices);
         }
         Some(g) => {
             if any_admin {
-                print_unconfirmed(UnconfirmedCmd::Group(g), &devices, None);
+                print_unconfirmed(UnconfirmedCmd::Group(g), &devices);
             }
             warn(
                 "they get the keys of the folder's secrets (.env and the like) only when an admin's device grants them: \
                  ask a project admin to run this `vl group add` too",
             );
         }
-        None if any_admin && !missed_ring_admin => print_unconfirmed(UnconfirmedCmd::Admin, &devices, None),
+        None if any_admin && !missed_ring_admin => print_unconfirmed(UnconfirmedCmd::Admin, &devices),
         None if missed_ring_admin || (!any_admin && client.rings().is_ok_and(|r| !r.is_empty())) => {
             if any_admin {
-                print_unconfirmed(UnconfirmedCmd::Admin, &devices, None);
+                print_unconfirmed(UnconfirmedCmd::Admin, &devices);
             }
             warn(
                 "this device does not administer the project's secret keys yet: ask an admin device that holds them \
@@ -760,17 +740,9 @@ fn is_admin(client: &Client) -> bool {
     client.tips().ok().flatten().is_some_and(|t| t.admin)
 }
 
-/// After `vl group remove GROUP PEOPLE`: an admin's device rotates the keys of the rules naming the group away from the people it no longer gives them to (by ring member names: a device the server hides is revoked too), and says who keeps one and why.
-pub fn group_removed(ctx: &mut Ctx, client: &Client, group: &str, people: &[String]) -> Result<()> {
-    members_removed(ctx, client, Some(group), people)
-}
-
-/// After `vl admin remove PEOPLE`: a ring admin's device rotates away the keys the removed admins no longer keep through a group or access line, and demotes them to ordinary members on any ring they keep.
-pub fn admin_removed(ctx: &mut Ctx, client: &Client, people: &[String]) -> Result<()> {
-    members_removed(ctx, client, None, people)
-}
-
-fn members_removed(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: &[String]) -> Result<()> {
+/// Revoke by ring member name even for devices hidden by the server. An
+/// admin removal also demotes people on rings they retain through a group.
+pub(crate) fn members_removed(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: &[String]) -> Result<()> {
     let policy = accepted_policy(ctx)?;
     let admin = is_admin(client);
     let mut missed_ring_admin = !admin;
@@ -778,12 +750,7 @@ fn members_removed(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: 
         let groups = client.groups()?;
         let admins = admins(client)?;
         if per_rule_policy(&policy) {
-            for ring in rule_rings(policy.access_policy()) {
-                if let Some(g) = group {
-                    if !ring.rule.as_ref().is_some_and(|r| r.names.iter().any(|n| n == g)) {
-                        continue;
-                    }
-                }
+            for ring in matching_rings(&policy, group) {
                 let (t, why) = targets(&ring, &groups, &admins);
                 for p in people.iter().filter(|p| t.contains(*p)) {
                     let through = why.get(p).cloned().unwrap_or_else(|| vec!["admins".into()]);
@@ -819,29 +786,22 @@ fn members_removed(ctx: &mut Ctx, client: &Client, group: Option<&str>, people: 
                 );
             }
         }
-        if group.is_some() {
-            if !gone.is_empty() {
-                let devices = person_devices(ctx, client, &gone, &[])?;
-                let legacy = legacy_grant(ctx, client, &policy, &admins, &devices, LegacyOp::Revoke)?;
-                if legacy.any_ring && !legacy.all_admin {
-                    missed_ring_admin = true;
-                }
+        if (group.is_some() || has_cloak) && !gone.is_empty() {
+            let devices = person_devices(ctx, client, &gone, &[])?;
+            let legacy = legacy_grant(ctx, client, &policy, &admins, &devices, LegacyOp::Revoke)?;
+            if legacy.any_ring && !legacy.all_admin {
+                missed_ring_admin = true;
             }
-        } else if has_cloak {
+        }
+        if group.is_none() && has_cloak {
             let kept: Vec<String> = people.iter().filter(|p| !gone.contains(p) && !admins.contains(p)).cloned().collect();
-            if !gone.is_empty() {
-                let devices = person_devices(ctx, client, &gone, &[])?;
-                let legacy = legacy_grant(ctx, client, &policy, &admins, &devices, LegacyOp::Revoke)?;
-                if legacy.any_ring && !legacy.all_admin {
-                    missed_ring_admin = true;
-                }
-            }
             if !kept.is_empty() {
                 let kept_people: Vec<PersonDevices> = kept
                     .into_iter()
                     .map(|person| PersonDevices {
                         person,
                         devices: Devices::default(),
+                        lookup_error: None,
                         confirmed: Vec::new(),
                     })
                     .collect();
@@ -1022,7 +982,7 @@ pub fn access_changed(ctx: &mut Ctx, client: Option<&Client>, path: &str) -> Res
     let devices = person_devices(ctx, client, &people, &[])?;
     if let Some(o) = admin_sync(ctx, client, &ring, &t, &admins, &devices, None, true)? {
         print_outcome(&ring, &o);
-        print_unconfirmed(UnconfirmedCmd::Access, &devices, None);
+        print_unconfirmed(UnconfirmedCmd::Access, &devices);
     }
     Ok(())
 }
@@ -1050,26 +1010,7 @@ pub fn invite(ctx: &mut Ctx, client: &Client, person: &str, group: &str) -> Resu
         group: group.to_string(),
         expires_at,
     })?;
-    hub::remember_invite(&client.url.authority, &public, person)?;
-    let groups = client.groups()?;
-    let admins = admins(client)?;
-    let mut rules = Vec::new();
-    for ring in rule_rings(policy.access_policy()) {
-        if !ring.rule.as_ref().is_some_and(|r| r.names.iter().any(|n| n == group)) {
-            continue;
-        }
-        let (t, _) = targets(&ring, &groups, &admins);
-        admin_sync(ctx, client, &ring, &t, &admins, &[], Some(&[]), false)?;
-        ring_update(ctx, client, &ring.scope, |w| {
-            let st = w.ring_state(&ring.scope)?.ok_or_else(|| anyhow!("no ring"))?.map_err(|e| anyhow!(e))?;
-            if st.invites.contains_key(&public) || !me_admin(&st, w) {
-                return Ok(false);
-            }
-            w.invite(&ring.scope, person, &public, expires_at)?;
-            Ok(true)
-        })?;
-        rules.push(ring.label());
-    }
+    // Project membership is valid even if a later ring update is refused.
     let link = format!(
         "veil://{}/{}#invite={person}:{}:{}",
         client.url.authority,
@@ -1082,11 +1023,37 @@ pub fn invite(ctx: &mut Ctx, client: &Client, person: &str, group: &str) -> Resu
     println!("  {link}");
     println!();
     println!("  They run `vl join -` and paste it (on a shared machine, never put it on the command line).");
-    println!(
-        "  It works once, for {} days. The server never sees the secret in it: their device's keys{} come from it.",
-        INVITE_DAYS,
-        if rules.is_empty() { String::new() } else { format!(" for {}", rules.join(", ")) }
-    );
+    println!("  It works once, for {INVITE_DAYS} days. The server never sees the secret in it.");
+    hub::remember_invite(&client.url.authority, &public, person)?;
+    let groups = client.groups()?;
+    let admins = admins(client)?;
+    let mut rules = Vec::new();
+    for ring in matching_rings(&policy, Some(group)) {
+        let (t, _) = targets(&ring, &groups, &admins);
+        let label = ring.label();
+        if admin_sync(ctx, client, &ring, &t, &admins, &[], Some(&[]), false)?.is_none() {
+            warn(&format!("{}: a ring admin must grant the folder key after they join", safe(&label)));
+            continue;
+        }
+        let mut present = false;
+        let added = ring_update(ctx, client, &ring.scope, |w| {
+            let st = w.ring_state(&ring.scope)?.ok_or_else(|| anyhow!("no ring"))?.map_err(|e| anyhow!(e))?;
+            present = st.invites.get(&public).is_some_and(|i| !i.used && i.person == person && i.expires_at == expires_at);
+            if st.invites.contains_key(&public) || !me_admin(&st, w) {
+                return Ok(false);
+            }
+            w.invite(&ring.scope, person, &public, expires_at)?;
+            Ok(true)
+        })?;
+        if added || present {
+            rules.push(label);
+        } else {
+            warn(&format!("{}: a ring admin must grant the folder key after they join", safe(&label)));
+        }
+    }
+    if !rules.is_empty() {
+        println!("  The invite grants the keys for {}.", safe(&rules.join(", ")));
+    }
     Ok(())
 }
 
@@ -1283,7 +1250,6 @@ enum Step {
 }
 
 const PASS_EVERY: Duration = Duration::from_secs(10);
-const LOG_LIMIT: u64 = 1 << 20;
 
 /// After a command in a clone of a server project, on a device that holds a secret key or takes part in a secret share: start `vl share-keys` detached, at most every [`PASS_EVERY`] (`VEIL_KEY_SHARE=0` turns this off). Best effort.
 pub fn maybe_spawn(ctx: &Ctx) {
@@ -1312,17 +1278,7 @@ pub fn maybe_spawn(ctx: &Ctx) {
 }
 
 fn spawn(root: &Path, log: &Path) -> std::io::Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    let mut out = o.open(log)?;
-    if out.metadata()?.len() > LOG_LIMIT {
-        out.set_len(0)?;
-    }
+    let mut out = crate::auto_gc::open_private_log(log)?;
     writeln!(out, "[{}] vl share-keys", veil_core::now_millis() / 1000)?;
     let err = out.try_clone()?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
@@ -1355,16 +1311,14 @@ pub fn run_pass(ctx: &mut Ctx, client: &Client) -> Result<()> {
 
 /// The repository here, if it is a clone of a project on `authority`.
 pub fn clone_of(authority: &str) -> Option<Ctx> {
-    let root = crate::ctx::find_root(&std::env::current_dir().ok()?)?;
-    let ctx = Ctx::open(Some(&root), false).ok()?;
+    let ctx = Ctx::open(None, false).ok()?;
     let url = HubUrl::parse(&ctx.repo.config().remotes.get("origin")?.url)?.ok()?;
     (url.authority == authority).then_some(ctx)
 }
 
 /// The repository here, if it is a clone of a project on a Veil server.
 pub fn clone_here() -> Option<Ctx> {
-    let root = crate::ctx::find_root(&std::env::current_dir().ok()?)?;
-    let ctx = Ctx::open(Some(&root), false).ok()?;
+    let ctx = Ctx::open(None, false).ok()?;
     HubUrl::parse(&ctx.repo.config().remotes.get("origin")?.url)?.ok()?;
     Some(ctx)
 }
@@ -1399,7 +1353,7 @@ pub fn confirmed_here(authority: &str) {
     let _ = ctx.finish();
 }
 
-fn device_server(server: Option<&str>) -> Result<(String, String)> {
+pub(crate) fn device_server(server: Option<&str>) -> Result<(String, String)> {
     let here = server.is_none().then(|| {
         let root = crate::ctx::find_root(&std::env::current_dir().ok()?)?;
         let cfg = veil_core::repo::read_config(&veil_core::DiskBackend::new(&root)).ok()?;
@@ -1499,7 +1453,9 @@ pub fn remove_device(fingerprint: &str, server: Option<&str>) -> Result<()> {
         ),
     };
     let project = (person != me).then(|| url.project.clone());
-    match (client.remove_device(&device, project.as_deref()), &project) {
+    let removal = client.remove_device(&device, project.as_deref())
+        .with_context(|| format!("the server did not confirm removal of device {fp}"));
+    match (&removal, &project) {
         (Ok(_), None) => println!("Removed {}'s device {} on {}: it can no longer sign in", safe(&person), bold(&fp), safe(&authority)),
         (Ok(_), Some(p)) => println!(
             "Removed {}'s device {} from project {}: it can no longer use this project (only {} can remove it everywhere)",
@@ -1508,22 +1464,33 @@ pub fn remove_device(fingerprint: &str, server: Option<&str>) -> Result<()> {
             safe(p),
             safe(&person)
         ),
-        (Err(e), _) => warn_untrusted(&format!("the server did not remove it: {e:#}")),
+        (Err(_), _) => {}
     }
     let Some(c) = ctx.as_mut() else {
+        removal?;
         println!("  run this again in a clone of each of your projects to rotate the keys it held now; your devices also do it in the background");
         return Ok(());
     };
-    let member = parse_public_identity(&device)?.member_id();
+    let rotation = rotate_device_keys(c, &client, &device);
+    match (removal, rotation) {
+        (Err(e), Err(r)) => Err(e.context(format!("key rotation also failed ({r:#})"))),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(_), r) => r.context("device removed, but key rotation did not finish"),
+    }
+}
+
+fn rotate_device_keys(c: &mut Ctx, client: &Client, device: &str) -> Result<()> {
+    let member = parse_public_identity(device)?.member_id();
     let policy = accepted_policy(c)?;
     let labels: BTreeMap<String, String> = rule_rings(policy.access_policy()).into_iter().map(|r| (r.scope.clone(), r.label())).collect();
     let scopes: Vec<String> = c.repo.keys().rings()?.into_iter().map(|r| r.scope).collect();
+    let mut failed = false;
     for scope in scopes {
         let holds = c.repo.keys().ring_state(&scope)?.and_then(|s| s.ok()).is_some_and(|st| st.members.contains_key(&member));
         if !holds {
             continue;
         }
-        let changed = ring_update(c, &client, &scope, |w| {
+        let changed = ring_update(c, client, &scope, |w| {
             let st = w.ring_state(&scope)?.ok_or_else(|| anyhow!("no ring"))?.map_err(|e| anyhow!(e))?;
             if !st.members.contains_key(&member) {
                 return Ok(false);
@@ -1534,66 +1501,73 @@ pub fn remove_device(fingerprint: &str, server: Option<&str>) -> Result<()> {
         match changed {
             Ok(true) => println!("  {} the secret key of {} rotated away from it", dim("keys:"), safe(&label)),
             Ok(false) => {}
-            Err(e) => warn(&format!("the secret key of {label} was not rotated: {e:#}")),
+            Err(e) => {
+                failed = true;
+                warn(&format!("the secret key of {} was not rotated: {e:#}", safe(&label)));
+            }
         }
     }
     c.finish()?;
+    if failed {
+        bail!("one or more secret keys could not be rotated");
+    }
     Ok(())
+}
+
+/// Migrate every remaining S1 line, even if sync-secrets already added
+/// other per-rule defaults. Preserve comments and unrelated custom rules.
+fn migrate_rule_keys(text: &str) -> (String, usize) {
+    let mut changed = 0;
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let fields = veil_core::policy::split_fields(if index == 0 { line.trim_start_matches('\u{feff}') } else { line });
+        if fields.len() == 3
+            && matches!(fields[1].as_str(), "cloak" | "cloaked")
+            && fields[2] == DEFAULT_SCOPE
+            && veil_core::policy::S1_SYNCED_SECRETS_LINES.contains(&fields[0].as_str())
+        {
+            let code = line.split_once('#').map_or(line, |(code, _)| code).trim_end();
+            if let Some(prefix) = code.strip_suffix(DEFAULT_SCOPE) {
+                out.push_str(prefix);
+                out.push_str(RULE_SCOPE);
+                out.push_str(&line[code.len()..]);
+                changed += 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    (out, changed)
 }
 
 /// `vl upgrade --rule-keys` (an admin): move a project from S1's one `team` key to one key per access line. Lists every secret with its new key and who will hold it first; `dry_run` stops there. Then rewrites S1's lines to `cloak rule`, creates and grants the rule rings, and revokes every non-admin from `team`. The next commit re-seals each secret.
 pub fn upgrade_rule_keys(ctx: &mut Ctx, dry_run: bool) -> Result<std::process::ExitCode> {
-    let wc = ctx.lock_dir(None)?;
-    if ctx.repo.effective_policy(&*ctx.fs)?.accepted().is_some() {
-        bail!(
-            "{POLICY_FILE} has unaccepted changes (`vl policy show`): run `vl policy accept` or restore {POLICY_FILE} before upgrading rule keys"
-        );
-    }
-    let text = raw_policy_text(ctx);
-    let already = per_rule(&text);
+    let wc = if dry_run { Vec::new() } else { ctx.lock_dir(None)? };
+    let text = crate::upgrade_policy_text(ctx)?;
+    let (new_text, changed) = migrate_rule_keys(&text);
+    let new_policy = Policy::parse(&new_text);
+    let already = changed == 0 && per_rule_policy(&new_policy);
     if already {
         println!("This project already seals each folder's secrets with that folder's key (`cloak rule` in {POLICY_FILE}).");
     }
-    let (client, _) = crate::hub_cmd::client_for(ctx, "origin")?;
-    if !is_admin(&client) {
+    let (mut client, _) = crate::hub_cmd::client_for(ctx, "origin")?;
+    if dry_run {
+        client.disable_session_renewal();
+    }
+    if !client.tips()?.is_some_and(|t| t.admin) {
         if already {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         bail!("only an admin of the project moves its secrets to keys per folder");
     }
-    let mut changed = 0;
-    let new_text: String = if already {
-        text.clone()
-    } else {
-        text
-            .lines()
-            .map(|l| {
-                let f = veil_core::policy::split_fields(l);
-                if f.len() == 3
-                    && matches!(f[1].as_str(), "cloak" | "cloaked")
-                    && f[2] == DEFAULT_SCOPE
-                    && veil_core::policy::S1_SYNCED_SECRETS_LINES.contains(&f[0].as_str())
-                {
-                    changed += 1;
-                    format!("{:<25}cloak {RULE_SCOPE}", f[0])
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n"
-    };
     if changed == 0 && !already {
         bail!("{POLICY_FILE} has none of the lines milestone S1 wrote for shared secrets (`.env  cloak team`, …): nothing to move");
     }
-    let new_policy = Policy::parse(&new_text);
-    let access = AccessPolicy::parse(&new_text);
-    let rings = rule_rings(&access);
+    let rings = rule_rings(new_policy.access_policy());
     let groups = client.groups()?;
     let admins = admins(&client)?;
     println!("Each folder's secrets get their own key; only people who may see the folder (and admins) hold it:");
-    for f in secret_files(ctx, &new_policy)? {
+    for f in crate::secret_files(ctx, &new_policy, |_| true)? {
         let Tier::Cloaked(scope) = new_policy.classify(&VPath::new(&f)?, false).tier else { continue };
         let ring = rings.iter().find(|r| r.scope == scope);
         let who = ring.map(|r| targets(r, &groups, &admins).0.into_iter().collect::<Vec<_>>().join(", ")).unwrap_or_default();
@@ -1618,13 +1592,23 @@ pub fn upgrade_rule_keys(ctx: &mut Ctx, dry_run: bool) -> Result<std::process::E
     drop(wc);
     let people: Vec<String> = rings.iter().flat_map(|r| targets(r, &groups, &admins).0).collect::<BTreeSet<_>>().into_iter().collect();
     let devices = person_devices(ctx, &client, &people, &[])?;
+    let mut skipped = false;
     for ring in &rings {
         let (t, _) = targets(ring, &groups, &admins);
         if let Some(o) = admin_sync(ctx, &client, ring, &t, &admins, &devices, None, true)? {
             print_outcome(ring, &o);
+        } else {
+            skipped = true;
+            warn(&format!("skipped {} because this device cannot administer the key ring", safe(&ring.label())));
         }
     }
-    print_unconfirmed(UnconfirmedCmd::Access, &devices, None);
+    print_unconfirmed(UnconfirmedCmd::Access, &devices);
+    if skipped {
+        if !already {
+            println!("Rewrote {changed} line(s) of {POLICY_FILE} to `cloak rule`.");
+        }
+        bail!("some folder keys still need attention. Run `vl upgrade --rule-keys` on a device that administers the skipped rings");
+    }
     if already {
         println!("The keys of every folder are up to date. Commit and push any secret not yet re-sealed under its folder's key.");
         return Ok(std::process::ExitCode::SUCCESS);
@@ -1634,27 +1618,17 @@ pub fn upgrade_rule_keys(ctx: &mut Ctx, dry_run: bool) -> Result<std::process::E
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-fn secret_files(ctx: &Ctx, policy: &Policy) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    let mut stack = vec![ctx.root.clone()];
-    while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir)?.flatten() {
-            let p = e.path();
-            let rel = p.strip_prefix(&ctx.root)?.to_string_lossy().replace('\\', "/");
-            if rel == ".veil" {
-                continue;
-            }
-            let Ok(vp) = VPath::new(&rel) else { continue };
-            let ft = e.file_type()?;
-            if ft.is_dir() {
-                if !matches!(policy.classify(&vp, true).tier, Tier::Ignored) {
-                    stack.push(p);
-                }
-            } else if ft.is_file() && matches!(policy.classify(&vp, false).tier, Tier::Cloaked(_)) {
-                files.push(rel);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_completes_mixed_policies_without_rewriting_custom_scopes() {
+        let mixed = "\u{feff}.env cloak team # team secret\r\n.env.* cloak rule\n.envrc cloaked team\ncustom cloak team\n*.tfstate cloak finance";
+        let expected = "\u{feff}.env cloak rule # team secret\r\n.env.* cloak rule\n.envrc cloaked rule\ncustom cloak team\n*.tfstate cloak finance";
+        let (new, changed) = migrate_rule_keys(mixed);
+        assert_eq!(changed, 2);
+        assert_eq!(new, expected);
+        assert_eq!(migrate_rule_keys(&new), (new, 0));
     }
-    files.sort();
-    Ok(files)
 }

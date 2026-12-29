@@ -172,7 +172,7 @@ fn unlink_at(dir: &File, name: &str) -> io::Result<()> {
 
 /// The user id of the process at the other end of `s`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(s: &UnixStream) -> io::Result<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let r = unsafe {
@@ -189,7 +189,7 @@ pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
 
 /// The user id of the process at the other end of `s`.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn peer_uid(s: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(s: &UnixStream) -> io::Result<u32> {
     let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
     if unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) } != 0 {
         return Err(io::Error::last_os_error());
@@ -349,6 +349,21 @@ impl Drop for Count<'_> {
 }
 
 impl Server {
+    fn new(root: PathBuf, identity: Identity, snapshot_default: bool) -> Self {
+        Self {
+            root,
+            identity,
+            snapshot_default,
+            writes: Mutex::new(()),
+            slots: Mutex::new(HashMap::new()),
+            hanging_up: AtomicUsize::new(0),
+            limits: Limits::from_env(),
+            in_flight: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
+            gone: Mutex::new(None),
+        }
+    }
+
     fn check_identity(&self) -> Result<()> {
         let here = dev_ino(&self.root).ok() == Some(self.identity.root)
             && dev_ino(&veil_core::repo::state_dir(&self.root)).ok() == Some(self.identity.veil);
@@ -466,18 +481,7 @@ pub fn run(repo_arg: Option<&Path>, snapshot_default: bool) -> Result<ExitCode> 
         return Err(e.into());
     }
 
-    let server = Arc::new(Server {
-        root: root.clone(),
-        identity,
-        snapshot_default,
-        writes: Mutex::new(()),
-        slots: Mutex::new(HashMap::new()),
-        hanging_up: AtomicUsize::new(0),
-        limits: Limits::from_env(),
-        in_flight: AtomicUsize::new(0),
-        stopping: AtomicBool::new(false),
-        gone: Mutex::new(None),
-    });
+    let server = Arc::new(Server::new(root.clone(), identity, snapshot_default));
     eprintln!(
         "{} {} on {} (JSON-RPC 2.0, one request per line; Ctrl-C to stop)",
         green("Serving"),
@@ -1068,26 +1072,25 @@ struct Changed {
 
 impl Server {
     fn call(&self, method: &str, p: Value, client: &mut Client) -> Result<String, RpcError> {
-        let read = |cmd: Cmd, snapshot: Option<bool>| self.read(cmd, snapshot);
         match method {
             "status" => {
                 let p: Plain = params(p)?;
-                read(Cmd::Status { out: JSON }, p.snapshot)
+                self.read(Cmd::Status { out: JSON }, p.snapshot)
             }
             "log" => {
                 let p: LogParams = params(p)?;
-                read(Cmd::Log { limit: p.limit, filter: Default::default(), out: JSON }, p.snapshot)
+                self.read(Cmd::Log { limit: p.limit, filter: Default::default(), out: JSON }, p.snapshot)
             }
             "diff" => {
                 let p: DiffParams = params(p)?;
                 if p.rev.is_some() && (p.from.is_some() || p.to.is_some()) {
                     return Err(RpcError::new(INVALID_PARAMS, "invalid params: `rev` cannot be used with `from` or `to`"));
                 }
-                read(Cmd::Diff { rev: p.rev, from: p.from, to: p.to, stat: p.stat, renames: Default::default(), out: JSON }, p.snapshot)
+                self.read(Cmd::Diff { rev: p.rev, from: p.from, to: p.to, stat: p.stat, renames: Default::default(), out: JSON }, p.snapshot)
             }
             "show" => {
                 let p: ShowParams = params(p)?;
-                read(Cmd::Show { rev: p.rev.unwrap_or_else(|| "@".into()), stat: p.stat, renames: Default::default(), out: JSON }, p.snapshot)
+                self.read(Cmd::Show { rev: p.rev.unwrap_or_else(|| "@".into()), stat: p.stat, renames: Default::default(), out: JSON }, p.snapshot)
             }
             "blame" => {
                 let p: BlameParams = params(p)?;
@@ -1100,7 +1103,7 @@ impl Server {
                     public: p.public,
                     out: JSON,
                 };
-                read(Cmd::Blame(args), p.snapshot)
+                self.read(Cmd::Blame(args), p.snapshot)
             }
             "grep" => {
                 let p: GrepParams = params(p)?;
@@ -1118,19 +1121,19 @@ impl Server {
                     text: p.text,
                     out: JSON,
                 };
-                read(Cmd::Grep(args), p.snapshot)
+                self.read(Cmd::Grep(args), p.snapshot)
             }
             "ws.list" | "workspace.list" => {
                 let p: Plain = params(p)?;
-                read(Cmd::Workspace(WsCmd::List { out: JSON }), p.snapshot)
+                self.read(Cmd::Workspace(WsCmd::List { out: JSON }), p.snapshot)
             }
             "tag.list" => {
                 let p: Plain = params(p)?;
-                read(Cmd::Tag(TagCmd::List { out: JSON }), p.snapshot)
+                self.read(Cmd::Tag(TagCmd::List { out: JSON }), p.snapshot)
             }
             "op.log" => {
                 let p: LogParams = params(p)?;
-                read(Cmd::Op(OpCmd::Log { limit: p.limit.unwrap_or(20), out: JSON }), p.snapshot)
+                self.read(Cmd::Op(OpCmd::Log { limit: p.limit.unwrap_or(20), out: JSON }), p.snapshot)
             }
             "scan" => {
                 let p: ScanParams = params(p)?;
@@ -1141,7 +1144,7 @@ impl Server {
                         }
                         self.scan_gate(&f)
                     }
-                    None => read(Cmd::Scan { policy_from: None, out: JSON }, p.snapshot),
+                    None => self.read(Cmd::Scan { policy_from: None, out: JSON }, p.snapshot),
                 }
             }
             "secret.list" => {
@@ -1149,7 +1152,7 @@ impl Server {
                 if p.exposed_to.is_some() && p.scope.is_none() {
                     return Err(RpcError::new(INVALID_PARAMS, "invalid params: `exposed_to` needs `scope`"));
                 }
-                read(Cmd::Secret(SecretCmd::List { scope: p.scope, exposed_to: p.exposed_to, out: JSON }), p.snapshot)
+                self.read(Cmd::Secret(SecretCmd::List { scope: p.scope, exposed_to: p.exposed_to, out: JSON }), p.snapshot)
             }
             "snapshot" => {
                 let _: NoParams = params(p)?;
@@ -1291,7 +1294,9 @@ impl Server {
                 json(&api::shape::squash(&mut ctx, &rev, into.as_deref(), &choice, None)?)
             }
         };
-        ctx.finish()?;
+        if snapshot {
+            ctx.finish()?;
+        }
         Ok(doc)
     }
 
@@ -1353,13 +1358,16 @@ fn watch_loop(
     let mut next = Instant::now() + Duration::from_millis(interval);
     while !stop.load(Ordering::SeqCst) && !server.stopping.load(Ordering::SeqCst) {
         if Instant::now() < next {
-            std::thread::sleep(Duration::from_millis(interval.min(25)));
+            std::thread::sleep(Duration::from_millis(25));
             continue;
         }
         next = Instant::now() + Duration::from_millis(interval);
         if working_copy {
             let _busy = Count::up(&server.in_flight);
             let _serial = server.serialise();
+            if server.check_identity().is_err() {
+                return;
+            }
             let step = (|| -> Result<()> {
                 let c = match ctx.as_mut() {
                     Some(c) => c,
@@ -1385,27 +1393,27 @@ fn watch_loop(
         if now == head {
             continue;
         }
-        head = now;
         let Ok(op) = ops.get(&now) else { continue };
         let entry = api::op_entry(now, op);
         let note = format!(
             "{{\"jsonrpc\":\"2.0\",\"method\":\"changed\",\"params\":{}}}",
             json(&Changed { schema: CHANGED_SCHEMA, operation: entry })
         );
-        if send(writer, &note).is_err() {
+        if server.check_identity().is_err() || send(writer, &note).is_err() {
             return;
         }
+        head = now;
     }
 }
 
 fn read_document(ctx: &Ctx, cmd: &Cmd) -> Result<String> {
     match cmd {
         Cmd::Status { .. } => api::to_json(&api::status(ctx)?),
-        Cmd::Log { limit, .. } => api::to_json(&api::log(&ctx.repo, &ctx.ws, *limit)?),
-        Cmd::Show { rev, stat, .. } => api::to_json(&api::show(ctx, rev, *stat)?),
+        Cmd::Log { limit, .. } => api::to_json(&api::log_with(&ctx.repo, &ctx.ws, api::LogQuery { limit: *limit, ..Default::default() })?),
+        Cmd::Show { rev, stat, .. } => api::to_json(&api::show_with(ctx, rev, *stat, &api::Renames::default())?),
         Cmd::Diff { rev, from, to, stat, .. } => {
             let t = api::diff_trees_for(ctx, rev.as_deref(), from.as_deref(), to.as_deref())?;
-            api::to_json(&api::diff(&ctx.repo, &t, *stat)?)
+            api::to_json(&api::diff_with(&ctx.repo, &t, *stat, &api::Renames::default())?)
         }
         Cmd::Blame(a) => api::to_json(&crate::history::blame_doc(ctx, a)?),
         Cmd::Grep(a) => api::to_json(&crate::history::grep_doc(ctx, a)?),
@@ -1444,6 +1452,15 @@ struct ResponseError<'a> {
     data: Option<&'a RawValue>,
 }
 
+impl ResponseError<'_> {
+    fn document(&self) -> std::borrow::Cow<'_, str> {
+        match self.data {
+            Some(data) => data.get().into(),
+            None => json(&api::ErrorDoc::new(self.message.clone(), None)).into(),
+        }
+    }
+}
+
 /// Connect to the server of the repository at (or above) `repo_arg`, checking that it runs as this user.
 pub fn connect(repo_arg: Option<&Path>) -> Result<UnixStream> {
     let root = repo_root(repo_arg)?;
@@ -1479,9 +1496,7 @@ pub fn call(repo_arg: Option<&Path>, method: &str, params: Option<&str>) -> Resu
     }
     let resp: Response = serde_json::from_str(first.trim_end()).context("the server's answer is not a JSON-RPC response")?;
     if let Some(e) = resp.error {
-        if let Some(d) = e.data {
-            println!("{}", d.get());
-        }
+        println!("{}", e.document());
         bail!("{}", e.message);
     }
     let result = resp.result.ok_or_else(|| anyhow!("the server's answer has neither a result nor an error"))?;
@@ -1530,6 +1545,7 @@ mod tests {
         assert!(matches!(read_line(&mut r, 100, no_wait).unwrap(), Line::Closed));
         let mut big = io::BufReader::with_capacity(16, io::Cursor::new(vec![b'x'; 1000]));
         assert!(matches!(read_line(&mut big, 100, no_wait).unwrap(), Line::TooLong));
+        assert!(big.get_ref().position() <= 100 + big.capacity() as u64);
         let mut exact = io::Cursor::new([vec![b'x'; 100], b"\n".to_vec()].concat());
         assert!(matches!(read_line(&mut exact, 100, no_wait).unwrap(), Line::Request(l) if l.len() == 100));
     }
@@ -1554,6 +1570,7 @@ mod tests {
         let t = Instant::now();
         assert_eq!(read_deadline(&limits, t, false, None), Some(t + Duration::from_secs(30)));
         assert_eq!(read_deadline(&limits, t, false, Some(t)), Some(t + Duration::from_secs(5)));
+        assert_eq!(read_deadline(&limits, t, false, Some(t + Duration::from_secs(29))), Some(t + Duration::from_secs(30)));
         assert_eq!(read_deadline(&limits, t, true, Some(t)), Some(t + Duration::from_secs(5)));
         assert_eq!(read_deadline(&limits, t, true, None), None);
     }
@@ -1588,10 +1605,82 @@ mod tests {
     }
 
     #[test]
-    fn every_method_is_listed_once() {
-        let mut m = METHODS.to_vec();
-        m.sort();
-        m.dedup();
-        assert_eq!(m.len(), METHODS.len());
+    fn call_error_document_preserves_data_or_supplies_the_schema() {
+        let doc = r#"{"schema":"veil.error/1","error":{"message":"failed","hint":"try again"}}"#;
+        for (code, data) in [(COMMAND_FAILED, Some(doc)), (METHOD_NOT_FOUND, None), (INVALID_PARAMS, None)] {
+            let line = error_line("1", code, "failed", data);
+            let response: Response = serde_json::from_str(&line).unwrap();
+            let err = response.error.unwrap();
+            let text = err.document();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["schema"], "veil.error/1");
+            assert_eq!(v["error"]["message"], "failed");
+            if data.is_some() {
+                assert_eq!(text, doc);
+            }
+        }
+    }
+
+    fn local_client(root: &Path, snapshot_default: bool) -> Client {
+        let identity = Identity::of(root).unwrap();
+        let server = Arc::new(Server::new(root.to_path_buf(), identity, snapshot_default));
+        let (writer, _) = UnixStream::pair().unwrap();
+        Client { server, writer: Arc::new(Mutex::new(writer)), watch: None }
+    }
+
+    #[test]
+    fn advertised_methods_match_the_contract_and_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        veil_core::Repo::init(Arc::new(DiskBackend::new(root)), None, "test").unwrap();
+        let mut client = local_client(root, false);
+        let server = client.server.clone();
+        let info = server.call("server.info", serde_json::json!({}), &mut client).unwrap();
+        let info: Value = serde_json::from_str(&info).unwrap();
+        let expected = [
+            "status", "log", "diff", "show", "ws.list", "tag.list", "op.log", "scan", "secret.list", "blame", "grep",
+            "snapshot", "describe", "new", "commit", "split", "squash", "watch", "unwatch", "server.info",
+        ];
+        assert_eq!(info["methods"], serde_json::json!(expected));
+        for method in expected.into_iter().chain(["workspace.list"]) {
+            let e = server.call(method, serde_json::json!({"unexpected": true}), &mut client).unwrap_err();
+            assert_eq!(e.code, INVALID_PARAMS, "{method}");
+        }
+    }
+
+    #[test]
+    fn no_snapshot_writes_move_the_workspace_but_leave_the_files() {
+        // Isolate identity creation without changing the test process's environment.
+        let tmp = tempfile::tempdir().unwrap();
+        if std::env::var_os("VL_TEST_RPC_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve::tests::no_snapshot_writes_move_the_workspace_but_leave_the_files"])
+                .env("VL_TEST_RPC_CHILD", "1")
+                .env("VEIL_HOME", tmp.path().join("home"))
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        for default in [true, false] {
+            let root = tmp.path().join(default.to_string());
+            std::fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            veil_core::Repo::init(Arc::new(DiskBackend::new(&root)), None, "test").unwrap();
+            let mut client = local_client(&root, default);
+            let server = client.server.clone();
+            let file = root.join("a.txt");
+            std::fs::write(&file, b"tracked\n").unwrap();
+            server.call("snapshot", serde_json::json!({}), &mut client).unwrap();
+            let mut p = serde_json::json!({"revs": ["root()"]});
+            if default {
+                p["snapshot"] = Value::Bool(false);
+            }
+            server.call("new", p, &mut client).unwrap();
+            let ctx = server.open(false, false).unwrap();
+            let wc = ctx.repo.snapshot(&ctx.wc().unwrap()).unwrap();
+            assert_eq!(wc.parents, vec![ctx.repo.root_id()]);
+            assert!(ctx.repo.store().tree(&wc.tree).unwrap().entries.is_empty());
+            assert_eq!(std::fs::read(&file).unwrap(), b"tracked\n");
+        }
     }
 }

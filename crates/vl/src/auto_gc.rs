@@ -1,4 +1,4 @@
-//! Background maintenance (`docs/design/scale/4-background-cleanup-streaming.md`): after a command, start `vl gc --auto` detached when the store needs it ([`veil_core::maintenance::auto_due`]), and print what such a run did.
+//! Background maintenance: after a command, start `vl gc --auto` detached when the store needs it ([`veil_core::maintenance::auto_due`]), and print what such a run did.
 
 use std::{io::Write, path::Path, time::Duration};
 
@@ -39,7 +39,7 @@ pub fn maybe_spawn(ctx: &Ctx) {
 
 fn spawn(root: &Path, log: &Path, why: &str) -> std::io::Result<()> {
     let mut out = open_log(log)?;
-    writeln!(out, "[{}] vl gc --auto: {why}", epoch_secs())?;
+    writeln!(out, "[{}] vl gc --auto: {why}", veil_core::now_millis() / 1000)?;
     let err = out.try_clone()?;
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
@@ -72,6 +72,11 @@ fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    open_private_log(log)
+}
+
+/// Append to a private log in an existing directory, truncating it when it exceeds 1 MiB.
+pub(crate) fn open_private_log(log: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.create(true).append(true);
     #[cfg(unix)]
@@ -84,10 +89,6 @@ fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
         f.set_len(0)?;
     }
     Ok(f)
-}
-
-fn epoch_secs() -> String {
-    format!("{}", veil_core::now_millis() / 1000)
 }
 
 /// `vl gc --auto`: run maintenance as the background does and say what it did (into the log).

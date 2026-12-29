@@ -30,7 +30,7 @@ Options:
 | | |
 |---|---|
 | `--edits <FILE>` | The edits, as JSON (`-` reads standard input) (required) |
-| `--base <ID>` | The snapshot the edits are on, as the server shows it to you (default: the tip of `--onto`, or of the default branch) |
+| `--base <ID>` | The snapshot the edits are on, as the server shows it to you (default: the newest tested snapshot of `--onto` or the default branch, falling back to that branch's tip) |
 | `-m, --message <MESSAGE>` | The change's description |
 | `--onto <BRANCH>` | Move this branch to the change |
 | `--expected <ID>` | Move the branch only if its tip is still this snapshot id |
