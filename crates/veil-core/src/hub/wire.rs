@@ -1,5 +1,4 @@
-//! The Veil server's protocol (`docs/HUB.md` §4): JSON messages over
-//! HTTPS, and object frames for object bodies.
+//! The Veil server exchanges JSON messages over HTTPS and object frames for object bodies.
 //!
 //! ```text
 //! POST /v1/auth/challenge                 ChallengeRequest  → Challenge
@@ -22,7 +21,7 @@
 //! GET|POST /v1/projects/{p}/rings/{scope} ring JSON
 //! GET  /v1/objects/{p}/{id}               headers Veil-Grant, Veil-Chain, Veil-Signature → the object
 //! POST /v1/objects/{p}:batch              grant::BatchRequest → frames (those served)
-//! GET  /v1/epochs?since=N                                   → grant::Epochs
+//! GET  /v1/epochs?projects=a,b                              → grant::Epochs
 //! ```
 //!
 //! An object frame is `id [32] ‖ len u32be ‖ the object's canonical
@@ -143,7 +142,7 @@ pub struct HistoryRequest {
     /// Snapshots the caller already has: the walk stops there.
     #[serde(default)]
     pub stop: Vec<ObjectId>,
-    /// One page (revision 4): every tip, then their ancestors newest first (by timestamp, then id), at most this many snapshots in all. A thin clone takes its tips with it, and the history it reaches later page by page. Without it, the whole history down to `stop`.
+    /// Page size for the history walk (revision 4). The server includes all unstopped tips even if they exceed this size, then fills any remaining places with ancestors, newest first. Required attempt snapshots are additional. All frames together must fit the server's overall history limit. Without a page size, the walk continues down to `stop`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -494,25 +493,28 @@ pub fn put_frame(out: &mut Vec<u8>, id: &ObjectId, raw: &[u8]) {
     out.extend_from_slice(raw);
 }
 
+/// Take one frame, leaving content and id validation to the caller.
+pub(super) fn take_frame<'a>(body: &mut &'a [u8]) -> Result<(ObjectId, &'a [u8])> {
+    let bad = |m: &str| VeilError::Corrupt("frames".into(), m.to_string());
+    let (header, rest) = body.split_at_checked(36).ok_or_else(|| bad("truncated frame header"))?;
+    let id = ObjectId(header[..32].try_into().unwrap());
+    let len = u32::from_be_bytes(header[32..].try_into().unwrap()) as usize;
+    if len > MAX_FRAME_OBJECT || rest.len() < len {
+        return Err(bad("truncated or oversized object"));
+    }
+    *body = &rest[len..];
+    Ok((id, &rest[..len]))
+}
+
 /// Split a body of object frames, checking each object against its id.
 pub fn read_frames(mut body: &[u8]) -> Result<Vec<(ObjectId, &[u8])>> {
-    let bad = |m: &str| VeilError::Corrupt("frames".into(), m.to_string());
     let mut out = Vec::new();
     while !body.is_empty() {
-        if body.len() < 36 {
-            return Err(bad("truncated frame header"));
-        }
-        let id = ObjectId(body[..32].try_into().unwrap());
-        let len = u32::from_be_bytes(body[32..36].try_into().unwrap()) as usize;
-        if len > MAX_FRAME_OBJECT || body.len() - 36 < len {
-            return Err(bad("truncated or oversized object"));
-        }
-        let raw = &body[36..36 + len];
+        let (id, raw) = take_frame(&mut body)?;
         if ObjectId::hash(raw) != id {
             return Err(VeilError::Corrupt(id.hex(), "object does not match its id".into()));
         }
         out.push((id, raw));
-        body = &body[36 + len..];
     }
     Ok(out)
 }
@@ -533,6 +535,8 @@ mod tests {
         let mut bad = body.clone();
         bad[40] ^= 1;
         assert!(read_frames(&bad).is_err());
+        bad.pop();
+        assert!(matches!(read_frames(&bad), Err(VeilError::Corrupt(id, _)) if id == f[0].0.hex()));
         assert!(read_frames(&body[..body.len() - 1]).is_err());
     }
 

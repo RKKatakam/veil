@@ -1,6 +1,7 @@
 //! Snapshotting: turn any `StorageBackend` into a tree, applying policy.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -43,13 +44,6 @@ enum Opened {
 
 fn counted(e: &DirEntry) -> bool {
     !crate::object::is_reserved_name(&e.name) && !(e.kind == NodeKind::File && is_temp_name(&e.name))
-}
-
-struct Listed {
-    path: VPath,
-    meta: Option<Metadata>,
-    /// Its classification as a file or a symlink (the kind it was listed as): for that kind only.
-    class: Option<(EntryKind, Classification)>,
 }
 
 pub struct BuildOptions<'a> {
@@ -110,18 +104,12 @@ const HASH_BASE: u64 = 0x100_0000_01b3;
 pub(crate) fn guard_bytes_limit_error(path: Option<&str>, bytes: u64) -> VeilError {
     let mib = bytes as f64 / (1u64 << 20) as f64;
     let max_mib = MAX_GUARD_BYTES >> 20;
-    match path {
-        Some(p) => VeilError::Policy(format!(
-            "the secret-value guard exceeds the {max_mib} MiB limit ({p} brings it to {mib:.1} MiB): \
-             sealed and injected secret files in a mounted or `vl ws exec` workspace may total at most {max_mib} MiB \
-             so every recording can check for copied secrets in bounded memory; uncloak large data files (`vl uncloak` / `.veilpolicy`)"
-        )),
-        None => VeilError::Policy(format!(
-            "the secret-value guard exceeds the {max_mib} MiB limit ({mib:.1} MiB): \
-             sealed and injected secret files in a mounted or `vl ws exec` workspace may total at most {max_mib} MiB \
-             so every recording can check for copied secrets in bounded memory; uncloak large data files (`vl uncloak` / `.veilpolicy`)"
-        )),
-    }
+    let prefix = path.map(|p| format!("{p} brings it to ")).unwrap_or_default();
+    VeilError::Policy(format!(
+        "the secret-value guard exceeds the {max_mib} MiB limit ({prefix}{mib:.1} MiB): \
+         sealed and injected secret files in a mounted or `vl ws exec` workspace may total at most {max_mib} MiB \
+         so every recording can check for copied secrets in bounded memory; uncloak large data files (`vl uncloak` / `.veilpolicy`)"
+    ))
 }
 
 pub(crate) fn guard_windows_limit_error(path: &str) -> VeilError {
@@ -169,10 +157,6 @@ fn distinctive(span: &[u8]) -> bool {
 }
 
 impl WindowIndex {
-    fn len(&self) -> usize {
-        self.windows.len()
-    }
-
     fn add(&mut self, w: &[u8], src: u32, enc: Encoding) -> bool {
         let arr: [u8; WINDOW] = w.try_into().expect("window length");
         let h = window_hash(&arr);
@@ -196,9 +180,6 @@ impl WindowIndex {
     }
 
     fn add_source(&mut self, data: &[u8], src: u32) -> bool {
-        if data.len() < WINDOW / 2 {
-            return true;
-        }
         let stride = STRIDE.max(data.len().div_ceil(8192)).next_multiple_of(2);
         let mut i = 0;
         while i + WINDOW <= data.len() {
@@ -349,9 +330,9 @@ fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
 pub(crate) struct InjectedSecretsBuilder {
     total_bytes: usize,
     needles: Vec<(Vec<u8>, Vec<String>)>,
-    needle_index: std::collections::HashMap<ObjectId, usize>,
+    needle_index: HashMap<ObjectId, usize>,
     raw: Vec<(Vec<u8>, Vec<String>)>,
-    raw_index: std::collections::HashMap<ObjectId, usize>,
+    raw_index: HashMap<ObjectId, usize>,
     windows: WindowIndex,
 }
 
@@ -361,20 +342,27 @@ impl InjectedSecretsBuilder {
         if !secret_like(v) {
             return;
         }
-        let bytes = v.as_bytes();
-        let digest = ObjectId::hash(bytes);
-        if let Some(&idx) = self.needle_index.get(&digest) {
-            if self.needles[idx].0 == bytes {
-                let srcs = &mut self.needles[idx].1;
-                if !srcs.iter().any(|s| s == src) {
-                    srcs.push(src.to_string());
+        Self::add_value(&mut self.needles, &mut self.needle_index, Cow::Borrowed(v.as_bytes()), src);
+    }
+
+    fn add_value(
+        values: &mut Vec<(Vec<u8>, Vec<String>)>,
+        index: &mut HashMap<ObjectId, usize>,
+        bytes: Cow<'_, [u8]>,
+        src: &str,
+    ) {
+        let digest = ObjectId::hash(&bytes);
+        if let Some(&idx) = index.get(&digest) {
+            let (value, sources) = &mut values[idx];
+            if value.as_slice() == bytes.as_ref() {
+                if !sources.iter().any(|s| s == src) {
+                    sources.push(src.to_string());
                 }
                 return;
             }
         }
-        let idx = self.needles.len();
-        self.needles.push((bytes.to_vec(), vec![src.to_string()]));
-        self.needle_index.insert(digest, idx);
+        index.insert(digest, values.len());
+        values.push((bytes.into_owned(), vec![src.to_string()]));
     }
 
     pub(crate) fn try_add_file(&mut self, src: &str, data: &[u8]) -> Result<()> {
@@ -409,19 +397,7 @@ impl InjectedSecretsBuilder {
             if !self.windows.add_source(&b, id) {
                 return Err(guard_windows_limit_error(src));
             }
-            let digest = ObjectId::hash(&b);
-            if let Some(&idx) = self.raw_index.get(&digest) {
-                if self.raw[idx].0 == b {
-                    let srcs = &mut self.raw[idx].1;
-                    if !srcs.iter().any(|s| s == src) {
-                        srcs.push(src.to_string());
-                    }
-                    continue;
-                }
-            }
-            let idx = self.raw.len();
-            self.raw.push((b, vec![src.to_string()]));
-            self.raw_index.insert(digest, idx);
+            Self::add_value(&mut self.raw, &mut self.raw_index, Cow::Owned(b), src);
         }
         Ok(())
     }
@@ -484,7 +460,7 @@ impl InjectedSecrets {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.needles.is_empty() && self.raw.is_empty() && self.windows.len() == 0
+        self.needles.is_empty() && self.raw.is_empty()
     }
 
     /// The first secret value contained in `data`, as a printable finding.
@@ -512,28 +488,20 @@ impl InjectedSecrets {
         let excluded = |n: &(Vec<u8>, Vec<String>)| {
             allow_source.is_some_and(|a| n.1.iter().any(|s| s == a)) || prior.is_some_and(|p| memchr::memmem::find(p, &n.0).is_some())
         };
+        // Earliest byte wins, breaking ties in needle order (longest first).
+        let position = |idx: usize| memchr::memmem::find(data, &self.needles[idx].0).map(|pos| (pos, idx));
         let text = match (&self.matcher, allow_source, prior) {
             (Some(re), None, None) => {
-                let mut best: Option<(usize, usize)> = re.find(data).and_then(|m| {
+                let short = re.find(data).and_then(|m| {
                     let idx = self.needles.iter().position(|(n, _)| n == m.as_bytes())?;
                     Some((m.start(), idx))
                 });
-                for &idx in &self.long_needles {
-                    if let Some(pos) = memchr::memmem::find(data, &self.needles[idx].0) {
-                        if best.is_none_or(|(b_pos, b_idx)| (pos, idx) < (b_pos, b_idx)) {
-                            best = Some((pos, idx));
-                        }
-                    }
-                }
-                best.map(|(pos, idx)| (pos, &self.needles[idx]))
+                short.into_iter().chain(self.long_needles.iter().copied().filter_map(position)).min()
             }
-            _ => self
-                .needles
-                .iter()
-                .filter(|n| !excluded(n))
-                .find_map(|n| memchr::memmem::find(data, &n.0).map(|i| (i, n))),
+            _ => (0..self.needles.len()).filter(|&idx| !excluded(&self.needles[idx])).filter_map(position).min(),
         };
-        if let Some((start, (_, srcs))) = text {
+        if let Some((start, idx)) = text {
+            let srcs = &self.needles[idx].1;
             return Some(found(start, format!("content of {} injected into the sandbox", srcs[0])));
         }
         if let Some((start, (_, srcs))) = self
@@ -682,6 +650,8 @@ pub struct BuildReport {
     pub unreadable: Vec<(VPath, String)>,
     /// Entries whose names are not valid UTF-8 (escaped for display, with their directory). They cannot be recorded.
     pub unrepresentable: Vec<String>,
+    /// Directories to recheck for unrepresentable names or symlink targets. Warning text cannot reliably identify them.
+    pub unrepresentable_dirs: Vec<VPath>,
     /// Tracked paths that are now a symlink (below repository format 5) or another special file (a socket, FIFO, device). Veil never follows them; the tracked entry is kept unchanged.
     pub shadowed: Vec<VPath>,
     /// Symlinks recorded (format 5) whose target is new in this snapshot and deserves a word: it points outside the repository (other tools follow it, Veil never does), or at a path the policy isolates (its name becomes visible in history, its content never). With what to say.
@@ -782,6 +752,25 @@ impl WatchPlan {
 }
 
 impl BuildReport {
+    fn note_hold(&mut self, path: &VPath, class: &Classification, dir: bool) -> bool {
+        let Some((tier, force)) = &class.held_back else { return false };
+        self.policy_held_back.push(HeldBack {
+            path: path.clone(),
+            accepted: class.keyword(),
+            wanted: tier_keyword(tier, *force),
+            dir,
+        });
+        true
+    }
+
+    fn warn_local_edit(&mut self, path: &VPath, visibility: &Visibility) {
+        self.policy_warnings.push(format!(
+            "{path}: kept as recorded ({}): the policy this working copy applies keeps the file local, so \
+             its edit is not recorded",
+            visibility.label()
+        ));
+    }
+
     /// Paths that exist locally but are not in the tree.
     pub fn local_only(&self) -> Vec<VPath> {
         let mut v: Vec<VPath> = self.isolated.clone();
@@ -823,7 +812,6 @@ impl BuildReport {
             add(&mut dirs, p);
         }
         for p in &self.not_recorded {
-            add(&mut dirs, p);
             dirs.insert(VPath::root());
             for a in p.ancestors() {
                 dirs.insert(a);
@@ -833,21 +821,7 @@ impl BuildReport {
             add(&mut dirs, p);
             dirs.insert(p.clone());
         }
-        for s in &self.unrepresentable {
-            let name = s.split(" (").next().unwrap_or(s);
-            match name.rfind('/') {
-                Some(i) => {
-                    if let Ok(d) = VPath::new(&name[..i]) {
-                        dirs.insert(d);
-                    } else {
-                        dirs.insert(VPath::root());
-                    }
-                }
-                None => {
-                    dirs.insert(VPath::root());
-                }
-            }
-        }
+        dirs.extend(self.unrepresentable_dirs.iter().cloned());
         for p in &self.shadowed {
             add(&mut dirs, p);
         }
@@ -868,12 +842,10 @@ impl BuildReport {
         for p in &self.renormalizable {
             add(&mut dirs, p);
         }
-        if !self.policy_warnings.is_empty() {
-            for w in &self.policy_warnings {
-                if let Some((path, _)) = w.split_once(": ") {
-                    if let Ok(vp) = VPath::new(path) {
-                        add(&mut dirs, &vp);
-                    }
+        for w in &self.policy_warnings {
+            if let Some((path, _)) = w.split_once(": ") {
+                if let Ok(vp) = VPath::new(path) {
+                    add(&mut dirs, &vp);
                 }
             }
         }
@@ -910,7 +882,7 @@ struct Builder<'a> {
     /// For the file just read: its bytes on disk and its line-ending facts (see [`Builder::line_endings`]), for the stat cache.
     eol_now: Option<(ObjectId, EolFact)>,
     /// What was learnt of the leaf about to be built as its directory was listed (used instead of asking again, for that path only).
-    listed: Option<Listed>,
+    listed: (Option<Metadata>, Option<Classification>),
     /// For the resolution about to be built of a conflict whose rendering is public: that rendering, the path's recorded version for the injected-secret guard (BUG-1931).
     conflict_copy: Option<Vec<u8>>,
     /// When set, the daemon's file watcher vouches that only these directories changed since `parent_tree`.
@@ -1047,7 +1019,7 @@ pub(crate) fn build_tree_planned(
         links: store.format() >= crate::object::GIT_PARITY_REPO_FORMAT,
         attrs: None,
         eol_now: None,
-        listed: None,
+        listed: (None, None),
         conflict_copy: None,
         watch,
         #[cfg(feature = "os")]
@@ -1110,6 +1082,20 @@ impl<'a> Builder<'a> {
             && (self.use_hints || !self.store.has(id))
     }
 
+    fn note_deleted_secret(&self, map: &mut HashMap<(EntryKind, ObjectId), Visibility>, e: &TreeEntry) -> Result<()> {
+        if verify_sealing(self.store, e)? != Sealing::Verified {
+            return Ok(());
+        }
+        match self.store.read_blob(&e.id) {
+            Ok(plain) if !plain.is_empty() => {
+                map.entry((e.kind, Object::blob_id(&plain))).or_insert_with(|| e.visibility.clone());
+            }
+            Ok(_) | Err(VeilError::Redacted { .. }) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
     fn compute_deleted_secrets(&self) -> Result<HashMap<(EntryKind, ObjectId), Visibility>> {
         let mut map: HashMap<(EntryKind, ObjectId), Visibility> = HashMap::new();
         let Some(root_id) = self.opts.base_tree.or(self.opts.parent_tree) else {
@@ -1140,16 +1126,7 @@ impl<'a> Builder<'a> {
                     if !self.is_secret_deleted(&p, e)? {
                         continue;
                     }
-                    if verify_sealing(self.store, e)? != Sealing::Verified {
-                        continue;
-                    }
-                    match self.store.read_blob(&e.id) {
-                        Ok(plain) if !plain.is_empty() => {
-                            map.entry((e.kind, Object::blob_id(&plain))).or_insert_with(|| e.visibility.clone());
-                        }
-                        Ok(_) | Err(VeilError::Redacted { .. }) => {}
-                        Err(err) => return Err(err),
-                    }
+                    self.note_deleted_secret(&mut map, e)?;
                 }
             }
         }
@@ -1158,6 +1135,13 @@ impl<'a> Builder<'a> {
 
     fn classify(&self, path: &VPath, is_dir: bool) -> Classification {
         self.opts.policy.classify_with_folding(path, is_dir, self.folding)
+    }
+
+    fn classify_leaf(&self, path: &VPath, kind: EntryKind) -> Classification {
+        match kind {
+            EntryKind::Symlink => self.opts.policy.classify_link(path),
+            _ => self.classify(path, false),
+        }
     }
 
     fn is_secret_deleted(&self, path: &VPath, e: &TreeEntry) -> Result<bool> {
@@ -1222,10 +1206,7 @@ impl<'a> Builder<'a> {
         if disk_kind != want_node {
             return Ok(false);
         }
-        let c = match e.kind {
-            EntryKind::Symlink => self.opts.policy.classify_link(path),
-            _ => self.classify(path, false),
-        };
+        let c = self.classify_leaf(path, e.kind);
         Ok(matches!(c.tier, Tier::Ignored | Tier::Isolated) && c.held_back.is_none() && !self.keeps_sealing(path, &c, Some(e)))
     }
     fn protect_moves(&mut self, id: ObjectId) -> Result<ObjectId> {
@@ -1248,23 +1229,11 @@ impl<'a> Builder<'a> {
         if !deleted.is_empty() && !added.is_empty() {
             let mut sealed_as: HashMap<(EntryKind, ObjectId), Visibility> = HashMap::new();
             for e in &deleted {
-                if verify_sealing(self.store, e)? != Sealing::Verified {
-                    continue;
-                }
-                match self.store.read_blob(&e.id) {
-                    Ok(plain) if !plain.is_empty() => {
-                        sealed_as.entry((e.kind, Object::blob_id(&plain))).or_insert_with(|| e.visibility.clone());
-                    }
-                    Ok(_) | Err(VeilError::Redacted { .. }) => {}
-                    Err(err) => return Err(err),
-                }
+                self.note_deleted_secret(&mut sealed_as, e)?;
             }
             for (path, e) in added {
                 let Some(vis) = sealed_as.get(&(e.kind, e.id)) else { continue };
-                let class = match e.kind {
-                    EntryKind::Symlink => self.opts.policy.classify_link(path),
-                    _ => self.classify(path, false),
-                };
+                let class = self.classify_leaf(path, e.kind);
                 if class.tier != Tier::Public || (class.rule.is_some() && !class.access_rule) || class.allow_secrets {
                     continue;
                 }
@@ -1296,14 +1265,7 @@ impl<'a> Builder<'a> {
                 if crate::policy::seals_secret(c.path.as_str()) {
                     continue;
                 }
-                let in_base = c.old.as_ref().is_some_and(|o| match o.kind {
-                    EntryKind::Conflict => self
-                        .store
-                        .conflict(&o.id)
-                        .ok()
-                        .is_some_and(|cf| cf.adds.iter().chain(&cf.removes).flatten().any(|t| !t.visibility.is_public())),
-                    _ => !o.visibility.is_public(),
-                });
+                let in_base = c.old.as_ref().is_some_and(|o| crate::transaction::has_sealed_content(self.store, o));
                 let moved = deleted.iter().any(|d| matches!(&d.visibility, Visibility::Cloaked { scope: s } if s == scope));
                 if in_base || moved {
                     continue;
@@ -1313,10 +1275,7 @@ impl<'a> Builder<'a> {
                     Err(err) if err.is_unreadable() || err.is_not_found() => continue,
                     Err(err) => return Err(err),
                 };
-                let class = match e.kind {
-                    EntryKind::Symlink => self.opts.policy.classify_link(&c.path),
-                    _ => self.classify(&c.path, false),
-                };
+                let class = self.classify_leaf(&c.path, e.kind);
                 let replacement = match class.tier {
                     Tier::Public => {
                         if let Some(inj) = self.opts.injected {
@@ -1327,7 +1286,7 @@ impl<'a> Builder<'a> {
                                     .filter(|pe| pe.visibility.is_public())
                                     .and_then(|pe| crate::conflict::read_file_like(self.store, pe).ok());
                                 let f = match prior {
-                                    Some(prior) => inj.find_new(None, &data, &prior),
+                                    Some(prior) => inj.find_in(None, &data, Some(&prior)),
                                     None => Some(f),
                                 };
                                 if let Some(f) = f {
@@ -1415,26 +1374,10 @@ impl<'a> Builder<'a> {
             let class = f.classes.get_mut(f.next).and_then(Option::take);
             f.next += 1;
             let name = path.file_name();
-            self.listed = (meta.is_some() || class.is_some()).then(|| Listed {
-                path: path.clone(),
-                meta,
-                class: class.and_then(|c| match kind {
-                    NodeKind::File => Some((EntryKind::File, c)),
-                    NodeKind::Symlink => Some((EntryKind::Symlink, c)),
-                    NodeKind::Dir => None,
-                }),
-            });
+            self.listed = (meta, class);
             let parent_tree = f.parent.as_ref().map(|(t, _)| t.clone());
             let parent_entry = parent_tree.as_deref().and_then(|t| t.get(name));
-            if parent_entry.is_none() && self.opts.materialised.is_some_and(|m| m.lost(&path)) {
-                let files = match kind {
-                    NodeKind::Dir => crate::vfs::walk_leaves(self.fs, &path, &|_| false)?.into_iter().map(|(p, _)| p).collect(),
-                    _ => vec![path.clone()],
-                };
-                self.report.not_recorded.extend(files);
-                continue;
-            }
-            if self.opts.materialised.is_some_and(|m| m.left_out(&path)) {
+            if self.opts.materialised.is_some_and(|m| m.left_out(&path) || (parent_entry.is_none() && m.lost(&path))) {
                 let files = match kind {
                     NodeKind::Dir => crate::vfs::walk_leaves(self.fs, &path, &|_| false)?.into_iter().map(|(p, _)| p).collect(),
                     _ => vec![path.clone()],
@@ -1452,20 +1395,9 @@ impl<'a> Builder<'a> {
                     if class.tier == Tier::Ignored {
                         self.report.ignored += 1;
                         self.report.ignored_paths.push((path.clone(), true));
-                        if let Some((t, force)) = &class.held_back {
-                            self.report.policy_held_back.push(HeldBack {
-                                path: path.clone(),
-                                accepted: class.keyword(),
-                                wanted: tier_keyword(t, *force),
-                                dir: true,
-                            });
-                            if let Some(pe) = pdir {
-                                f.out.insert(pe.clone());
-                            } else if let Some(pe) = parent_entry {
-                                if let Some(c) = self.carry_unreadable(pe, &path)? {
-                                    f.out.insert(c);
-                                }
-                            }
+                        let held = self.report.note_hold(&path, &class, true);
+                        if let Some(pe) = pdir.filter(|_| held) {
+                            f.out.insert(pe.clone());
                         } else if let Some(pe) = parent_entry {
                             if let Some(c) = self.carry_unreadable(pe, &path)? {
                                 f.out.insert(c);
@@ -1533,40 +1465,6 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                NodeKind::File => {
-                    if let Some(e) = parent_entry.filter(|e| e.kind == EntryKind::Dir) {
-                        if let Err(err) = self.store.tree(&e.id) {
-                            if crate::tree::refused_tree(self.store, &err) {
-                                if self.opts.materialised.is_some_and(|m| m.hidden(&path)) {
-                                    self.report.not_recorded.push(path.clone());
-                                    self.report.carried.push(path.clone());
-                                    f.out.insert(e.clone());
-                                    continue;
-                                }
-                                return Err(crate::tree::no_access(&path, "the working copy holds a file where a hidden folder lives (move it out to record the rest)"));
-                            }
-                            return Err(err);
-                        }
-                    }
-                    if let Some(pe) = parent_entry.filter(|e| e.kind != EntryKind::File && e.kind != EntryKind::Conflict) {
-                        if let Some(c) = self.carry_unreadable(pe, &path)? {
-                            self.report.not_recorded.push(path.clone());
-                            f.out.insert(c);
-                            continue;
-                        }
-                    }
-                    if self.watch.is_some_and(|w| !w.inspect_leaves(&f.dir)) {
-                        if let Some(pe) = parent_entry.filter(|e| e.kind != EntryKind::Dir) {
-                            self.report.files += 1;
-                            f.out.insert(pe.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(e) = self.file_entry(&path, name, parent_entry, EntryKind::File)? {
-                        self.report.files += 1;
-                        f.out.insert(e);
-                    }
-                }
                 NodeKind::Symlink if !self.links || crate::policy::is_policy_path(&path, self.folding) => {
                     if let Some(pe) = parent_entry {
                         let tier = self.classify(&path, pe.kind == EntryKind::Dir).tier;
@@ -1578,7 +1476,8 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                NodeKind::Symlink => {
+                NodeKind::File | NodeKind::Symlink => {
+                    let kind = if kind == NodeKind::File { EntryKind::File } else { EntryKind::Symlink };
                     if let Some(e) = parent_entry.filter(|e| e.kind == EntryKind::Dir) {
                         if let Err(err) = self.store.tree(&e.id) {
                             if crate::tree::refused_tree(self.store, &err) {
@@ -1588,32 +1487,39 @@ impl<'a> Builder<'a> {
                                     f.out.insert(e.clone());
                                     continue;
                                 }
-                                return Err(crate::tree::no_access(&path, "the working copy holds a symlink where a hidden folder lives (move it out to record the rest)"));
+                                return Err(crate::tree::no_access(&path, &format!(
+                                    "the working copy holds a {} where a hidden folder lives (move it out to record the rest)",
+                                    kind.name()
+                                )));
                             }
                             return Err(err);
                         }
                     }
-                    if let Some(pe) = parent_entry.filter(|e| e.kind != EntryKind::Symlink && e.kind != EntryKind::Conflict) {
+                    if let Some(pe) = parent_entry.filter(|e| e.kind != kind && e.kind != EntryKind::Conflict) {
                         if let Some(c) = self.carry_unreadable(pe, &path)? {
                             self.report.not_recorded.push(path.clone());
                             f.out.insert(c);
                             continue;
                         }
                     }
-                    if self.watch.is_some_and(|w| !w.inspect_leaves(&f.dir)) {
-                        if let Some(pe) = parent_entry.filter(|e| e.kind != EntryKind::Dir) {
-                            self.report.files += 1;
-                            f.out.insert(pe.clone());
-                        }
-                        continue;
-                    }
-                    if let Some(e) = self.file_entry(&path, name, parent_entry, EntryKind::Symlink)? {
+                    if let Some(e) = self.file_entry(&path, name, parent_entry, kind)? {
                         self.report.files += 1;
                         f.out.insert(e);
                     }
                 }
             }
         }
+    }
+
+    fn deleted_dir(&mut self, dir: &VPath, parent: Option<(Arc<Tree>, ObjectId)>) -> Result<Opened> {
+        if let Some(run) = self.cache.as_mut() {
+            run.note_deleted_dir(dir.clone());
+        }
+        let carried = match parent {
+            Some((_, id)) => self.carry_unreadable(&TreeEntry::dir(dir.file_name(), id), dir)?.map(|e| e.id),
+            None => None,
+        };
+        Ok(Opened::Done(carried))
     }
 
     fn open_dir(&mut self, dir: VPath, parent: Option<(Arc<Tree>, ObjectId)>) -> Result<Opened> {
@@ -1654,18 +1560,7 @@ impl<'a> Builder<'a> {
         let (listing, classes) = match self.list_dir(&dir, parent.as_ref().map(|(t, _)| &**t)) {
             Ok((l, _)) if self.folding.folds() => (self.canonical_names(&dir, l, parent.as_ref().map(|(t, _)| &**t)), Vec::new()),
             Ok(l) => l,
-            Err(e) if e.is_not_found() && !dir.is_root() => {
-                if let Some(run) = self.cache.as_mut() {
-                    run.note_deleted_dir(dir.clone());
-                }
-                let carried = match parent {
-                    Some((_, id)) => self
-                        .carry_unreadable(&TreeEntry::dir(dir.file_name(), id), &dir)?
-                        .map(|e| e.id),
-                    None => None,
-                };
-                return Ok(Opened::Done(carried));
-            }
+            Err(e) if e.is_not_found() && !dir.is_root() => return self.deleted_dir(&dir, parent),
             Err(VeilError::Io { source, .. }) if !dir.is_root() => {
                 self.report.unreadable.push((dir.clone(), source.to_string()));
                 return Ok(Opened::Done(parent.map(|(_, id)| id)));
@@ -1676,17 +1571,11 @@ impl<'a> Builder<'a> {
             run.note_visited_dir(&dir);
         }
         if !dir.is_root() && crate::vfs::holds_repository(&listing) {
-            if let Some(run) = self.cache.as_mut() {
-                run.note_deleted_dir(dir.clone());
-            }
             self.report.nested.push(dir.clone());
-            let carried = match parent {
-                Some((_, id)) => self
-                    .carry_unreadable(&TreeEntry::dir(dir.file_name(), id), &dir)?
-                    .map(|e| e.id),
-                None => None,
-            };
-            return Ok(Opened::Done(carried));
+            return self.deleted_dir(&dir, parent);
+        }
+        if !listing.unrepresentable.is_empty() {
+            self.report.unrepresentable_dirs.push(dir.clone());
         }
         for name in &listing.unrepresentable {
             self.report.unrepresentable.push(match dir.is_root() {
@@ -1777,7 +1666,7 @@ impl<'a> Builder<'a> {
     fn canonical_names(&self, dir: &VPath, mut listing: DirListing, parent: Option<&Tree>) -> DirListing {
         listing.stats.clear();
         let folding = self.folding;
-        let tracked: HashMap<std::borrow::Cow<'_, str>, &str> = parent
+        let tracked: HashMap<Cow<'_, str>, &str> = parent
             .map(|t| t.entries.iter().map(|e| (folding.key(&e.name), e.name.as_str())).collect())
             .unwrap_or_default();
         let listed: HashSet<String> = listing
@@ -1822,7 +1711,7 @@ impl<'a> Builder<'a> {
         if out.entries.len() < 2 || out.entries.iter().all(|e| e.name.is_ascii() && !e.name.bytes().any(|b| b.is_ascii_uppercase())) {
             return;
         }
-        let mut first: HashMap<std::borrow::Cow<'_, str>, &str> = HashMap::new();
+        let mut first: HashMap<Cow<'_, str>, &str> = HashMap::new();
         for e in &out.entries {
             if let Some(other) = first.insert(NameFolding::MACOS.key(&e.name), &e.name) {
                 let old = |n: &str| parent.is_some_and(|t| t.get(n).is_some());
@@ -1844,10 +1733,10 @@ impl<'a> Builder<'a> {
         let open = |b: &mut Self, e: &TreeEntry, path: &VPath, depth: usize| -> Result<std::result::Result<Frame, Option<TreeEntry>>> {
             match e.kind {
                 _ if b.opts.materialised.is_some_and(|m| m.left_out(path)) => Ok(Err(Some(e.clone()))),
-                EntryKind::File => {
+                EntryKind::File | EntryKind::Symlink => {
                     let never_materialised = b.opts.materialised.is_some_and(|m| m.hidden(path));
                     let readable = b.store.entry_shown(e);
-                    if readable && !never_materialised {
+                    if (e.kind == EntryKind::File || b.links) && readable && !never_materialised {
                         Ok(Err(None))
                     } else {
                         b.report.carried.push(path.clone());
@@ -1862,16 +1751,6 @@ impl<'a> Builder<'a> {
                         Err(err) => return Err(err),
                     };
                     if all_seen && !never_materialised {
-                        Ok(Err(None))
-                    } else {
-                        b.report.carried.push(path.clone());
-                        Ok(Err(Some(e.clone())))
-                    }
-                }
-                EntryKind::Symlink => {
-                    let never_materialised = b.opts.materialised.is_some_and(|m| m.hidden(path));
-                    let readable = b.store.entry_shown(e);
-                    if b.links && readable && !never_materialised {
                         Ok(Err(None))
                     } else {
                         b.report.carried.push(path.clone());
@@ -1945,38 +1824,41 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn kept_conflict_visibility<'c>(&self, path: &VPath, class: &Classification, conflict: &'c crate::object::Conflict) -> Option<&'c Visibility> {
+        conflict
+            .adds
+            .iter()
+            .flatten()
+            .find(|t| self.keeps_sealing(path, class, Some(&t.entry(path.file_name()))))
+            .map(|t| &t.visibility)
+    }
+
+    fn unreadable_conflict(&mut self, path: &VPath, name: &str, ce: &TreeEntry, local_only: bool) -> Result<Option<TreeEntry>> {
+        if local_only {
+            return self.carry_unreadable(ce, path);
+        }
+        self.cannot_seal(
+            path,
+            name,
+            Some(ce),
+            "it is a conflict with a version you cannot read, so you cannot resolve it; the edit stays local, history keeps the conflict".into(),
+        )
+    }
+
     fn special_conflict_entry(&mut self, path: &VPath, name: &str, ce: &TreeEntry, conflict: &crate::object::Conflict, kind: EntryKind) -> Result<Option<TreeEntry>> {
         let shown = crate::conflict::shown_side(conflict).map(|(_, t)| t.entry(name));
-        let class = match kind {
-            EntryKind::Symlink => self.opts.policy.classify_link(path),
-            _ => self.classify(path, false),
-        };
+        let class = self.classify_leaf(path, kind);
         let local_only = matches!(class.tier, Tier::Ignored | Tier::Isolated);
         if local_only {
-            if let Some((t, force)) = &class.held_back {
-                self.report.policy_held_back.push(HeldBack {
-                    path: path.clone(),
-                    accepted: class.keyword(),
-                    wanted: tier_keyword(t, *force),
-                    dir: false,
-                });
+            if self.report.note_hold(path, &class, false) {
                 return Ok(Some(ce.clone()));
             }
-            if let Some(kept_term) = conflict
-                .adds
-                .iter()
-                .flatten()
-                .find(|t| self.keeps_sealing(path, &class, Some(&t.entry(name))))
-            {
+            if let Some(visibility) = self.kept_conflict_visibility(path, &class, conflict) {
                 let unchanged = shown
                     .as_ref()
                     .is_some_and(|se| se.kind == kind && self.holds_leaf(path, se).unwrap_or(false));
                 if !unchanged {
-                    self.report.policy_warnings.push(format!(
-                        "{path}: kept as recorded ({}): the policy this working copy applies keeps the file local, so \
-                         its edit is not recorded",
-                        kept_term.visibility.label()
-                    ));
+                    self.report.warn_local_edit(path, visibility);
                 }
                 return Ok(Some(ce.clone()));
             }
@@ -1993,15 +1875,7 @@ impl<'a> Builder<'a> {
         };
         let never_materialised = self.opts.materialised.is_some_and(|m| m.hidden(path));
         if unreadable_side || never_materialised {
-            if local_only {
-                return self.carry_unreadable(ce, path);
-            }
-            return self.cannot_seal(
-                path,
-                name,
-                Some(ce),
-                "it is a conflict with a version you cannot read, so you cannot resolve it; the edit stays local, history keeps the conflict".into(),
-            );
+            return self.unreadable_conflict(path, name, ce, local_only);
         }
         let pseudo = shown.filter(|se| se.kind == kind);
         let held = |r: &BuildReport| (r.cloak_failures.len(), r.quarantined.len(), r.unreadable.len(), r.unrepresentable.len());
@@ -2059,10 +1933,7 @@ impl<'a> Builder<'a> {
             }
             Err(e) => return Err(e),
         };
-        if conflict.has_special_terms() {
-            return self.special_conflict_entry(path, name, ce, &conflict, kind);
-        }
-        if kind != EntryKind::File {
+        if conflict.has_special_terms() || kind != EntryKind::File {
             return self.special_conflict_entry(path, name, ce, &conflict, kind);
         }
         let meta = match self.fs.metadata(path) {
@@ -2126,42 +1997,19 @@ impl<'a> Builder<'a> {
             }
         }
         if local_only {
-            if let Some((t, force)) = &class.held_back {
-                self.report.policy_held_back.push(HeldBack {
-                    path: path.clone(),
-                    accepted: class.keyword(),
-                    wanted: tier_keyword(t, *force),
-                    dir: false,
-                });
+            if self.report.note_hold(path, &class, false) {
                 return Ok(Some(ce.clone()));
             }
-            if let Some(kept_term) = conflict
-                .adds
-                .iter()
-                .flatten()
-                .find(|t| self.keeps_sealing(path, &class, Some(&t.entry(name))))
-            {
+            if let Some(visibility) = self.kept_conflict_visibility(path, &class, &conflict) {
                 if data != m.content || executable != m.executable {
-                    self.report.policy_warnings.push(format!(
-                        "{path}: kept as recorded ({}): the policy this working copy applies keeps the file local, so \
-                         its edit is not recorded",
-                        kept_term.visibility.label()
-                    ));
+                    self.report.warn_local_edit(path, visibility);
                 }
                 return Ok(Some(ce.clone()));
             }
         }
         let never_materialised = self.opts.materialised.is_some_and(|m| m.hidden(path));
         if m.unreadable_side || never_materialised {
-            if local_only {
-                return self.carry_unreadable(ce, path);
-            }
-            return self.cannot_seal(
-                path,
-                name,
-                Some(ce),
-                "it is a conflict with a version you cannot read, so you cannot resolve it; the edit stays local, history keeps the conflict".into(),
-            );
+            return self.unreadable_conflict(path, name, ce, local_only);
         }
         let pick = m
             .winner
@@ -2228,27 +2076,12 @@ impl<'a> Builder<'a> {
         self.eol_now = None;
         let conflict_copy = self.conflict_copy.take();
         let parent_file = parent_entry.filter(|e| e.kind == kind);
-        let (listed, listed_class) = match self.listed.take().filter(|l| l.path == *path) {
-            Some(l) => (l.meta, l.class),
-            None => (None, None),
-        };
-        let class = match listed_class.filter(|(k, _)| *k == kind) {
-            Some((_, c)) => c,
-            None => match kind {
-                EntryKind::Symlink => self.opts.policy.classify_link(path),
-                _ => self.classify(path, false),
-            },
-        };
+        let (listed, listed_class) = std::mem::take(&mut self.listed);
+        let class = listed_class.unwrap_or_else(|| self.classify_leaf(path, kind));
         if class.blocked_exposure {
             self.report.blocked_exposures.push(path.clone());
         }
-        if let Some((t, force)) = &class.held_back {
-            self.report.policy_held_back.push(HeldBack {
-                path: path.clone(),
-                accepted: class.keyword(),
-                wanted: tier_keyword(t, *force),
-                dir: false,
-            });
+        if self.report.note_hold(path, &class, false) {
             if let (Tier::Isolated | Tier::Ignored, Some(pe)) = (&class.tier, parent_file) {
                 return Ok(Some(pe.clone()));
             }
@@ -2257,31 +2090,22 @@ impl<'a> Builder<'a> {
             Tier::Ignored | Tier::Isolated if self.keeps_sealing(path, &class, parent_file) => {
                 let pe = parent_file.expect("keeps_sealing checks it");
                 if !self.holds_leaf(path, pe)? {
-                    self.report.policy_warnings.push(format!(
-                        "{path}: kept as recorded ({}): the policy this working copy applies keeps the file local, so \
-                         its edit is not recorded",
-                        pe.visibility.label()
-                    ));
+                    self.report.warn_local_edit(path, &pe.visibility);
                 }
                 return Ok(Some(pe.clone()));
             }
-            Tier::Ignored => {
+            Tier::Ignored | Tier::Isolated => {
                 if let Some(pe) = parent_file {
                     if let Some(c) = self.carry_unreadable(pe, path)? {
                         return Ok(Some(c));
                     }
                 }
-                self.report.ignored += 1;
-                self.report.ignored_paths.push((path.clone(), false));
-                return Ok(None);
-            }
-            Tier::Isolated => {
-                if let Some(pe) = parent_file {
-                    if let Some(c) = self.carry_unreadable(pe, path)? {
-                        return Ok(Some(c));
-                    }
+                if class.tier == Tier::Ignored {
+                    self.report.ignored += 1;
+                    self.report.ignored_paths.push((path.clone(), false));
+                } else {
+                    self.report.isolated.push(path.clone());
                 }
-                self.report.isolated.push(path.clone());
                 return Ok(None);
             }
             Tier::Public | Tier::Cloaked(_) => {}
@@ -2342,6 +2166,7 @@ impl<'a> Builder<'a> {
         if kind == EntryKind::Symlink {
             match crate::vfs::check_link_target(&data) {
                 Err(e) => {
+                    self.report.unrepresentable_dirs.push(path.parent().unwrap_or_default());
                     self.report.unrepresentable.push(format!("{path} ({e})"));
                     return Ok(parent_file.cloned());
                 }
@@ -2354,7 +2179,7 @@ impl<'a> Builder<'a> {
         }
         self.report.hashed += 1;
         let data = match kind {
-            EntryKind::File => self.line_endings(path, parent_file, data)?,
+            EntryKind::File => self.line_endings(path, parent_file, data),
             _ => data,
         };
         let content = Object::blob_id(&data);
@@ -2403,7 +2228,7 @@ impl<'a> Builder<'a> {
                         _ => None,
                     };
                     let f = match prior {
-                        Some(prior) => inj.find_new(own_sealed, &data, &prior),
+                        Some(prior) => inj.find_in(own_sealed, &data, Some(&prior)),
                         None => Some(f),
                     };
                     if let Some(f) = f {
@@ -2611,10 +2436,9 @@ impl<'a> Builder<'a> {
         matches!(self.opts.line_endings, LineEndings::Renormalize(f) if f(path))
     }
 
-    fn line_endings(&mut self, path: &VPath, parent_file: Option<&TreeEntry>, raw: Vec<u8>) -> Result<Vec<u8>> {
-        self.eol_now = None;
+    fn line_endings(&mut self, path: &VPath, parent_file: Option<&TreeEntry>, raw: Vec<u8>) -> Vec<u8> {
         if memchr::memchr(b'\r', &raw).is_none() {
-            return Ok(raw);
+            return raw;
         }
         let renorm = self.renormalizing(path);
         let conv = self.attrs().for_path(path).conversion;
@@ -2626,8 +2450,7 @@ impl<'a> Builder<'a> {
         };
         if !renorm {
             if let Some(pe) = parent_file {
-                let unchanged = matches_quietly(self.store, &pe.id, &raw);
-                if unchanged {
+                if self.store.matches_encoding(&pe.id, &raw).unwrap_or(false) {
                     let renormalize = renormalised(&raw) != raw;
                     if renormalize {
                         self.report.renormalizable.push(path.clone());
@@ -2640,10 +2463,10 @@ impl<'a> Builder<'a> {
                             recorded: None,
                         },
                     ));
-                    return Ok(raw);
+                    return raw;
                 }
                 if self.opts.materialised.is_some_and(|m| m.wrote_crlf(path)) {
-                    for v in self.shown_versions(pe) {
+                    if let Ok(v) = self.store.read_blob(&pe.id) {
                         if lf_to_crlf(&v) == raw {
                             let renormalize = renormalised(&raw) != v;
                             if renormalize {
@@ -2657,7 +2480,7 @@ impl<'a> Builder<'a> {
                                     recorded: Some(Object::blob_id(&v)),
                                 },
                             ));
-                            return Ok(v);
+                            return v;
                         }
                     }
                 }
@@ -2692,11 +2515,7 @@ impl<'a> Builder<'a> {
                 recorded,
             },
         ));
-        Ok(data)
-    }
-
-    fn shown_versions(&self, e: &TreeEntry) -> Vec<Vec<u8>> {
-        self.store.read_blob(&e.id).into_iter().collect()
+        data
     }
 
     fn disk_stands_for(&mut self, path: &VPath, raw: &[u8], want: &[u8]) -> bool {
@@ -2759,7 +2578,12 @@ impl<'a> Builder<'a> {
                 let id = rec.eol.as_ref().and_then(|f| f.recorded).unwrap_or(rec.content);
                 match same_as_parent(&id) {
                     Some(pe) if !self.policy_changed && !self.rescan => Some(pe.clone()),
-                    _ if parent_file.is_none() && !self.rescan && (allow_secrets || rec.scanned_clean) && self.store.has_main(&id) => {
+                    _ if parent_file.is_none()
+                        && !self.rescan
+                        && (allow_secrets || rec.scanned_clean)
+                        && self.store.has_main(&id)
+                        && rec.eol.is_none() =>
+                    {
                         Some(self.fresh_entry(name, id, meta, desired))
                     }
                     _ => None,
@@ -2769,10 +2593,6 @@ impl<'a> Builder<'a> {
                 Some((s, id)) if s == scope && self.store.keys.has(scope) => same_as_parent(id).cloned(),
                 _ => None,
             },
-        };
-        let entry = match (&rec.eol, entry) {
-            (Some(_), Some(e)) if !parent_file.is_some_and(|pe| *pe == e) => None,
-            (_, e) => e,
         };
         if entry.is_some() {
             if rec.eol.as_ref().is_some_and(|f| f.renormalize) {
@@ -2828,13 +2648,41 @@ impl<'a> Builder<'a> {
     }
 }
 
-fn matches_quietly(store: &ObjectStore, id: &ObjectId, raw: &[u8]) -> bool {
-    store.matches_encoding(id, raw).unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "os", target_os = "linux"))]
+    #[test]
+    fn watched_build_rechecks_the_directory_of_unrepresentable_names() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = VPath::new("draft (old)").unwrap();
+        let root = temp.path().join(dir.as_str());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("tracked"), b"text").unwrap();
+        std::fs::write(root.join(OsStr::from_bytes(b"bad\xff")), b"").unwrap();
+        let fs = crate::vfs::DiskBackend::new(temp.path());
+        let repo = crate::Repo::init(Arc::new(crate::MemoryBackend::new()), None, "test").unwrap();
+        let policy = Policy::builtin();
+        let mut opts = BuildOptions {
+            policy: &policy,
+            parent_tree: None,
+            base_tree: None,
+            injected: None,
+            rescan: false,
+            materialised: None,
+            line_endings: LineEndings::Convert,
+        };
+        let (tree, full) = build_tree(repo.store(), &fs, &opts).unwrap();
+        assert_eq!(full.unrepresentable, [r"draft (old)/bad\xff"]);
+        let watch = WatchPlan::new([], [], full.recheck_dirs());
+        assert!(watch.inspect_leaves(&dir));
+        opts.parent_tree = Some(tree);
+        let (again, watched) = build_tree_watched(repo.store(), &fs, &opts, None, Some(&watch)).unwrap();
+        assert_eq!(again, tree);
+        assert_eq!(watched.unrepresentable, full.unrepresentable);
+    }
 
     #[test]
     fn bug_2650_long_needles_bypass_regex_without_missing_or_reordering_matches() {
@@ -2876,6 +2724,13 @@ mod tests {
         let f2 = inj.find(short_first.as_bytes()).unwrap();
         assert_eq!((f2.line, f2.excerpt.as_str()), (1, "content of internal/.env.short injected into the sandbox"));
 
+        for f in [
+            inj.find_new(None, short_first.as_bytes(), b"").unwrap(),
+            inj.find_for(Some("internal/.env.plan"), short_first.as_bytes()).unwrap(),
+        ] {
+            assert_eq!((f.line, f.excerpt.as_str()), (1, "content of internal/.env.short injected into the sandbox"));
+        }
+
         let prefix = &long_tok[..40];
         let inj_tie = InjectedSecrets::from_files([
             ("a.env", long_tok.as_bytes()),
@@ -2894,6 +2749,35 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn duplicate_guard_values_retain_every_source() {
+        let binary: Vec<u8> = (128..192).collect();
+        for value in [b"shared_plaintext_token_12345".as_slice(), &binary] {
+            let inj = InjectedSecrets::from_files([("a", value), ("b", value), ("a", value)]);
+            assert!(inj.find(value).is_some());
+            assert!(inj.find_for(Some("a"), value).is_none());
+            assert!(inj.find_for(Some("b"), value).is_none());
+            assert!(inj.find_for(Some("other"), value).is_some());
+        }
+    }
+
+    #[test]
+    fn all_long_needles_report_the_first_eligible_match() {
+        let a = "A".repeat(MAX_REGEX_NEEDLE + 1);
+        let b = "B".repeat(MAX_REGEX_NEEDLE + 2);
+        let inj = InjectedSecrets::from_files([("first", a.as_bytes()), ("second", b.as_bytes())]);
+        assert!(inj.matcher.is_none());
+        let data = format!("{a}\n{b}");
+        for hit in [inj.find(data.as_bytes()), inj.find_new(None, data.as_bytes(), b"")] {
+            let f = hit.unwrap();
+            assert_eq!((f.line, f.excerpt.as_str()), (1, "content of first injected into the sandbox"));
+        }
+        for hit in [inj.find_for(Some("first"), data.as_bytes()), inj.find_new(None, data.as_bytes(), a.as_bytes())] {
+            let f = hit.unwrap();
+            assert_eq!((f.line, f.excerpt.as_str()), (2, "content of second injected into the sandbox"));
+        }
     }
 
     #[test]

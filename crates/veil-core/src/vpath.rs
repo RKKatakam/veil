@@ -6,9 +6,16 @@ use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 use crate::error::{Result, VeilError};
 
 /// A normalised, relative, `/`-separated path inside a storage backend.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 #[serde(transparent)]
 pub struct VPath(String);
+
+impl<'de> Deserialize<'de> for VPath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_normalised(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl VPath {
     pub fn root() -> Self {
@@ -31,6 +38,15 @@ impl VPath {
             }
         }
         Ok(VPath(parts.join("/")))
+    }
+
+    /// Read a stored path without accepting multiple spellings for a key.
+    pub(crate) fn from_normalised(s: &str) -> Result<Self> {
+        let path = Self::new(s)?;
+        if path.as_str() != s {
+            return Err(VeilError::InvalidPath(format!("'{s}' is not a normalised path")));
+        }
+        Ok(path)
     }
 
     /// Construct from a raw string without normalisation. Used for range-scan bounds such as `"a/"`; never exposed as a real path.
@@ -228,8 +244,20 @@ mod tests {
     #[test]
     fn normalises() {
         assert_eq!(VPath::new("/a//b/./c/").unwrap().as_str(), "a/b/c");
-        assert!(VPath::new("a/../b").is_err());
         assert!(VPath::new("").unwrap().is_root());
+    }
+
+    #[test]
+    fn stored_paths_must_already_be_normalised() {
+        for s in ["", "a/b"] {
+            let json = serde_json::to_string(s).unwrap();
+            let p: VPath = serde_json::from_str(&json).unwrap();
+            assert_eq!(p.as_str(), s);
+            assert_eq!(serde_json::to_string(&p).unwrap(), json);
+        }
+        for s in ["a//b", "/a", "a/", ".", "./b", "a/../b", "a\0b"] {
+            assert!(serde_json::from_str::<VPath>(&serde_json::to_string(s).unwrap()).is_err(), "{s:?}");
+        }
     }
 
     #[test]

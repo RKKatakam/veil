@@ -1,6 +1,6 @@
 //! Diff hunks of one text file, and the file with a chosen subset of them applied: the pure logic under `vl split -i` and `vl squash -i` (`crate::selection` does the trees, sealing and audiences).
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 /// What a line of a hunk is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +87,31 @@ pub fn lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
 }
 
+// Visit runs of edits as zero-based ranges in the hunk, old file and new file.
+fn visit_blocks(h: &diffy::Hunk<'_, str>, mut emit: impl FnMut(Range<usize>, Range<usize>, Range<usize>)) {
+    let start = |r: diffy::HunkRange| if r.is_empty() { r.start() } else { r.start() - 1 };
+    let (mut old, mut new) = (start(h.old_range()), start(h.new_range()));
+    let mut i = 0;
+    while i < h.lines().len() {
+        if matches!(h.lines()[i], diffy::Line::Context(_)) {
+            old += 1;
+            new += 1;
+            i += 1;
+            continue;
+        }
+        let (first, old_at, new_at) = (i, old, new);
+        while let Some(line) = h.lines().get(i) {
+            match line {
+                diffy::Line::Context(_) => break,
+                diffy::Line::Delete(_) => old += 1,
+                diffy::Line::Insert(_) => new += 1,
+            }
+            i += 1;
+        }
+        emit(first..i, old_at..old, new_at..new);
+    }
+}
+
 /// The hunks from `old` to `new` (see the module documentation).
 pub fn diff_text(old: &str, new: &str) -> TextDiff {
     let mut scratch = String::new();
@@ -96,47 +121,25 @@ pub fn diff_text(old: &str, new: &str) -> TextDiff {
         .iter()
         .map(|h| {
             let (or, nr) = (h.old_range(), h.new_range());
-            let mut old_idx = if !or.is_empty() { or.start() - 1 } else { or.start() };
-            let mut new_idx = if !nr.is_empty() { nr.start() - 1 } else { nr.start() };
-            let mut lines = Vec::with_capacity(h.lines().len());
-            let mut blocks: Vec<Block> = Vec::new();
-            let mut open: Option<Block> = None;
-            for (i, l) in h.lines().iter().enumerate() {
+            let lines: Vec<_> = h.lines().iter().map(|l| {
                 let (kind, text) = match l {
                     diffy::Line::Context(s) => (LineKind::Context, *s),
                     diffy::Line::Delete(s) => (LineKind::Removed, *s),
                     diffy::Line::Insert(s) => (LineKind::Added, *s),
                 };
-                lines.push(Line { kind, text: text.to_string() });
-                if kind == LineKind::Context {
-                    if let Some(b) = open.take() {
-                        blocks.push(b);
-                    }
-                    old_idx += 1;
-                    new_idx += 1;
-                    continue;
-                }
-                let b = open.get_or_insert_with(|| Block {
-                    old_at: old_idx,
-                    old_len: 0,
-                    new_at: new_idx,
-                    added: Vec::new(),
-                    first: i,
-                    end: i,
+                Line { kind, text: text.to_string() }
+            }).collect();
+            let mut blocks = Vec::new();
+            visit_blocks(h, |span, old, new| {
+                blocks.push(Block {
+                    old_at: old.start,
+                    old_len: old.len(),
+                    new_at: new.start,
+                    added: lines[span.clone()].iter().filter(|l| l.kind == LineKind::Added).map(|l| l.text.clone()).collect(),
+                    first: span.start,
+                    end: span.end,
                 });
-                b.end = i + 1;
-                match kind {
-                    LineKind::Removed => {
-                        b.old_len += 1;
-                        old_idx += 1;
-                    }
-                    _ => {
-                        b.added.push(text.to_string());
-                        new_idx += 1;
-                    }
-                }
-            }
-            blocks.extend(open);
+            });
             Hunk {
                 old_start: or.start(),
                 old_lines: or.len(),
@@ -156,28 +159,7 @@ pub fn blocks(old: &str, new: &str) -> Vec<(usize, usize, usize, usize)> {
     let patch = crate::textmerge::create_patch(old, new, &mut scratch);
     let mut out = Vec::new();
     for h in patch.hunks() {
-        let (or, nr) = (h.old_range(), h.new_range());
-        let mut old_idx = if !or.is_empty() { or.start() - 1 } else { or.start() };
-        let mut new_idx = if !nr.is_empty() { nr.start() - 1 } else { nr.start() };
-        let mut open: Option<(usize, usize, usize, usize)> = None;
-        for l in h.lines() {
-            match l {
-                diffy::Line::Context(_) => {
-                    out.extend(open.take());
-                    old_idx += 1;
-                    new_idx += 1;
-                }
-                diffy::Line::Delete(_) => {
-                    open.get_or_insert((old_idx, 0, new_idx, 0)).1 += 1;
-                    old_idx += 1;
-                }
-                diffy::Line::Insert(_) => {
-                    open.get_or_insert((old_idx, 0, new_idx, 0)).3 += 1;
-                    new_idx += 1;
-                }
-            }
-        }
-        out.extend(open);
+        visit_blocks(h, |_, old, new| out.push((old.start, old.len(), new.start, new.len())));
     }
     out
 }
@@ -238,6 +220,9 @@ pub fn block_view(hunk: &Hunk, b: usize) -> (String, &[Line]) {
 mod tests {
     #[test]
     fn blocks_are_diff_texts_positions() {
+        assert_eq!(blocks("", "x\n"), [(0, 0, 0, 1)]);
+        assert_eq!(blocks("x\ny\n", ""), [(0, 2, 0, 0)]);
+        assert_eq!(blocks("a\nb\nc\n", "a\nB\nc\nd\n"), [(1, 1, 1, 1), (3, 0, 3, 1)]);
         let cases = [("a\nb\nc\n", "a\nB\nc\nd\n"), ("", "x\n"), ("x\ny\n", ""), ("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "A\nb\nc\nd\ne\nf\ng\nh\ni\nJ\nk\n")];
         for (old, new) in cases {
             let want: Vec<(usize, usize, usize, usize)> =

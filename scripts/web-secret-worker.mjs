@@ -8,7 +8,7 @@
 //   4. refuses post-revocation rotated generations, wrong project fingerprints,
 //      empty/deleted ring maps, and tampered object IDs.
 import { readFileSync } from "node:fs";
-import { webcrypto } from "node:crypto";
+import { bindBuffers, loadWasm } from "./wasm-host.mjs";
 import assert from "node:assert/strict";
 
 const file = process.argv[2];
@@ -20,40 +20,14 @@ if (!file || !fixtureJson) {
 
 const fx = JSON.parse(readFileSync(fixtureJson, "utf8"));
 
-let memory;
-const imports = {
-  env: {
-    veil_now_ms: () => Date.now(),
-    veil_random_fill: (ptr, len) => {
-      for (let off = 0; off < len; off += 65536) {
-        const n = Math.min(65536, len - off);
-        webcrypto.getRandomValues(new Uint8Array(memory.buffer, ptr + off, n));
-      }
-      return 0;
-    },
-  },
-};
+const ex = await loadWasm(file);
+const { memory } = ex;
+const { putBytes, putStr, freeAll } = bindBuffers(memory, ex.veil_worker_alloc, ex.veil_worker_free);
 
-const { instance } = await WebAssembly.instantiate(readFileSync(file), imports);
-memory = instance.exports.memory;
-const ex = instance.exports;
-
-const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 function fromHex(h) {
   return Uint8Array.from(Buffer.from(h, "hex"));
-}
-
-function putBytes(bytes) {
-  if (bytes.length === 0) return [0, 0];
-  const ptr = ex.veil_worker_alloc(bytes.length);
-  new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
-  return [ptr, bytes.length];
-}
-
-function putStr(s) {
-  return putBytes(enc.encode(s));
 }
 
 // As the server's Worker script reads an answer: copy it out, then have the
@@ -68,12 +42,6 @@ function readOut() {
   return text;
 }
 
-function freeAll(allocs) {
-  for (const [ptr, len] of allocs) {
-    if (len > 0) ex.veil_worker_free(ptr, len);
-  }
-}
-
 const prfBytes = fromHex(fx.prf_hex);
 const objBytes = fromHex(fx.object_hex);
 const rotObjBytes = fromHex(fx.rotated_object_hex);
@@ -84,9 +52,8 @@ const rotObjBytes = fromHex(fx.rotated_object_hex);
   const prf = putBytes(prfBytes);
   const sealed = putStr(fx.sealed_identity_hex);
   assert.equal(ex.veil_worker_verify_device(cred[0], cred[1], prf[0], prf[1], sealed[0], sealed[1]), 0);
-  const out = readOut();
-  assert(!out.includes("signing_seed"), "private key leaked from Worker WASM");
-  const dev = JSON.parse(out);
+  const dev = JSON.parse(readOut());
+  assert.deepEqual(Object.keys(dev).sort(), ["fingerprint", "member_id", "public_identity", "signing_key"]);
   assert(dev.public_identity.startsWith("veil1"));
   assert.equal(dev.fingerprint.length, 24);
 
@@ -111,65 +78,33 @@ const rotObjBytes = fromHex(fx.rotated_object_hex);
   const oid = putStr(fx.object_id);
   const obj = putBytes(objBytes);
 
-  assert.equal(
-    ex.veil_worker_open_secret(
-      cred[0], cred[1],
-      prf[0], prf[1],
-      sealed[0], sealed[1],
-      rings[0], rings[1],
-      projFp[0], projFp[1],
-      oid[0], oid[1],
-      obj[0], obj[1]
-    ),
-    0
-  );
+  function open(ringMap, fingerprint, id, bytes) {
+    return ex.veil_worker_open_secret(...cred, ...prf, ...sealed, ...ringMap, ...fingerprint, ...id, ...bytes);
+  }
+
+  assert.equal(open(rings, projFp, oid, obj), 0);
   const opened = JSON.parse(readOut());
   assert.equal(opened.scope, "team");
   assert.equal(opened.binary, false);
   assert.equal(opened.text, fx.expected_plaintext);
 
-  // Wrong project fingerprint refused.
   const badFp = putStr("0000-0000-0000-0000-0000");
-  assert.equal(
-    ex.veil_worker_open_secret(
-      cred[0], cred[1], prf[0], prf[1], sealed[0], sealed[1],
-      rings[0], rings[1], badFp[0], badFp[1], oid[0], oid[1], obj[0], obj[1]
-    ),
-    1
-  );
-
-  // Tampered ObjectId refused.
   const badOid = putStr("f".repeat(64));
-  assert.equal(
-    ex.veil_worker_open_secret(
-      cred[0], cred[1], prf[0], prf[1], sealed[0], sealed[1],
-      rings[0], rings[1], projFp[0], projFp[1], badOid[0], badOid[1], obj[0], obj[1]
-    ),
-    1
-  );
-
-  // Empty rings (after device removal) refused.
   const emptyRings = putStr("{}");
-  assert.equal(
-    ex.veil_worker_open_secret(
-      cred[0], cred[1], prf[0], prf[1], sealed[0], sealed[1],
-      emptyRings[0], emptyRings[1], projFp[0], projFp[1], oid[0], oid[1], obj[0], obj[1]
-    ),
-    1
-  );
+  assert.equal(open(rings, badFp, oid, obj), 1);
+  assert.equal(open(rings, projFp, badOid, obj), 1);
+  assert.equal(open(emptyRings, projFp, oid, obj), 1);
 
-  // Post-revocation rotated generation refused.
   const rotOid = putStr(fx.rotated_object_id);
   const rotObj = putBytes(rotObjBytes);
-  assert.equal(
-    ex.veil_worker_open_secret(
-      cred[0], cred[1], prf[0], prf[1], sealed[0], sealed[1],
-      rings[0], rings[1], projFp[0], projFp[1], rotOid[0], rotOid[1], rotObj[0], rotObj[1]
-    ),
-    1
-  );
+  const revoked = putStr(fx.revoked_rings_json);
+  // The stale ring lacks the rotated generation. A current ring also
+  // denies the old object because the device is no longer a member.
+  assert.equal(open(rings, projFp, rotOid, rotObj), 1);
+  assert.equal(open(revoked, projFp, oid, obj), 1);
+  assert.equal(open(revoked, projFp, rotOid, rotObj), 1);
 
-  freeAll([cred, prf, sealed, rings, projFp, oid, obj, badFp, badOid, emptyRings, rotOid, rotObj]);
+  freeAll([cred, prf, sealed, rings, projFp, oid, obj, badFp, badOid, emptyRings, rotOid, rotObj, revoked]);
 }
 
 console.log("web_secret_worker: ok on wasm32-unknown-unknown");

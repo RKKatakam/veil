@@ -6,9 +6,9 @@
 //! cargo run -p veil-core --example wasm_smoke --no-default-features --features wasm
 //!
 //! # on wasm32-unknown-unknown, run under node (scripts/check-wasm.sh)
-//! RUSTFLAGS='--cfg getrandom_backend="custom"' cargo rustc -p veil-core --release \
+//! RUSTFLAGS='--cfg getrandom_backend="custom"' cargo build -p veil-core --release \
 //!     --example wasm_smoke --target wasm32-unknown-unknown \
-//!     --no-default-features --features wasm --crate-type cdylib
+//!     --no-default-features --features ruzstd
 //! node scripts/wasm-smoke.mjs target/wasm32-unknown-unknown/release/examples/wasm_smoke.wasm
 //! ```
 //!
@@ -27,10 +27,15 @@
 //! feature) through wasm-bindgen instead; the custom backend lets a plain
 //! `WebAssembly.instantiate` run the module.
 
+#[path = "support/clock.rs"]
+mod host_clock;
+use self::host_clock::install_clock;
+#[path = "support/random.rs"]
+mod random;
+
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use veil_core::{
-    clock,
     gc::{gc, GcOptions},
     object::{Object, Visibility},
     remote,
@@ -133,13 +138,16 @@ pub fn smoke() -> Result<String, String> {
     let entry = lookup(repo.store(), &tree, &p("secrets/.env.plan")).map_err(e)?.ok_or("plan missing")?;
     check(entry.visibility == Visibility::Cloaked { scope: "team".into() }, "cloaked by policy")?;
     let raw = repo.store().get_raw(&entry.id).map_err(e)?;
-    check(Object::sealed_scope(&raw).is_some(), "stored sealed")?;
+    let label = Object::sealed_scope(&raw).ok_or("plan was not sealed")?;
     check(!raw.windows(9).any(|w| w == b"team-only"), "no plaintext in the stored object")?;
     check(repo.store().read_entry(&entry).map_err(e)? == b"team-only plan\n", "a member unseals it")?;
     writeln!(out, "seal: secrets/.env.plan sealed under scope team ({} bytes), unsealed by alice", raw.len()).unwrap();
 
     let outsider = Repo::open(fs.clone(), Some(Identity::generate("mallory")), "mallory").map_err(e)?;
-    check(outsider.store().read_entry(&entry).is_err(), "an outsider cannot unseal it")?;
+    check(
+        matches!(outsider.store().read_entry(&entry), Err(veil_core::VeilError::Redacted { scope }) if scope == label),
+        "the plan is redacted for an outsider",
+    )?;
     check(read_at(&outsider, &sealed, "src/lib.rs")?.is_some(), "an outsider reads public files")?;
     writeln!(out, "seal: another identity cannot read it, but reads the public files").unwrap();
 
@@ -180,6 +188,12 @@ pub fn smoke() -> Result<String, String> {
     let stats = repo.store().stats().map_err(e)?;
     check(stats.packs >= 1 && stats.packed_objects > 0, "gc wrote a pack")?;
     check(repo.store().verify_packs().map_err(e)?.is_empty(), "packs verify")?;
+    let public = lookup(repo.store(), &t2, &p("src/lib.rs")).map_err(e)?.ok_or("library missing")?;
+    let packs = repo.store().packs().map_err(e)?;
+    let loose = repo.store().list_loose().map_err(e)?;
+    for id in [public.id, entry.id] {
+        check(packs.iter().any(|pack| pack.contains(&id)) && !loose.contains(&id), "sample must be packed with no loose fallback")?;
+    }
     check(read_at(&repo, &second, "src/lib.rs")?.as_deref() == Some(new.as_bytes()), "reads back from the pack")?;
     check(repo.store().read_entry(&entry).map_err(e)? == b"team-only plan\n", "sealed object from the pack")?;
     let ps = &report.pack_stats;
@@ -191,24 +205,6 @@ pub fn smoke() -> Result<String, String> {
     .unwrap();
 
     Ok(out)
-}
-
-/// Install a clock: the host's on WASM, the system clock otherwise (through
-/// [`clock::set_clock`] all the same, so the injected path is what runs).
-fn install_clock() {
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    {
-        #[link(wasm_import_module = "env")]
-        unsafe extern "C" {
-            fn veil_now_ms() -> f64;
-        }
-        clock::set_clock(Arc::new(|| unsafe { veil_now_ms() } as i64));
-    }
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    {
-        use veil_core::clock::Clock as _;
-        clock::set_clock(Arc::new(|| clock::SystemClock.now_millis().max(1_700_000_000_000)));
-    }
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -238,21 +234,6 @@ mod wasm_exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn veil_smoke_report_len() -> usize {
         REPORT.lock().unwrap().len()
-    }
-
-    /// Randomness from the host (`crypto.getRandomValues`), for builds with
-    /// `--cfg getrandom_backend="custom"`.
-    #[cfg(getrandom_backend = "custom")]
-    #[unsafe(no_mangle)]
-    unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom::Error> {
-        #[link(wasm_import_module = "env")]
-        unsafe extern "C" {
-            fn veil_random_fill(ptr: *mut u8, len: usize) -> i32;
-        }
-        match unsafe { veil_random_fill(dest, len) } {
-            0 => Ok(()),
-            _ => Err(getrandom::Error::UNSUPPORTED),
-        }
     }
 }
 

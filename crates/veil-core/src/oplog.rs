@@ -282,6 +282,10 @@ impl OpStore {
     /// The current heads: [`OpStore::raw_heads`] less every head that is an ancestor of another (a crash between publishing an operation and removing its parents' head files leaves one). Sorted. A head whose operation is missing or unreadable is an error naming the file.
     pub fn heads(&self) -> Result<Vec<ObjectId>> {
         let raw = self.raw_heads()?;
+        if let [one] = raw.all.as_slice() {
+            self.get_head(one)?;
+            return Ok(raw.all);
+        }
         self.drop_ancestors(&raw.all)
     }
 
@@ -322,8 +326,7 @@ impl OpStore {
             if m == full || ts < floor {
                 continue;
             }
-            let Some(op) = self.cached(&mut ops, &id)? else { continue };
-            for p in op.parents.clone() {
+            for p in ops[&id].parents.clone() {
                 let Some(pop) = self.cached(&mut ops, &p)? else { continue };
                 let pm = marks.entry(p).or_insert_with(|| vec![0; words]);
                 let before = pm.clone();
@@ -366,10 +369,10 @@ impl OpStore {
 
     /// The newest head (by timestamp, then id): the one `vl op log` starts from, and what watchers compare to notice a new operation.
     pub fn head(&self) -> Result<ObjectId> {
-        let heads = self.heads()?;
+        let heads = self.drop_ancestors(&self.raw_heads()?.all)?;
         let mut best = None;
         for h in heads {
-            let ts = self.get(&h)?.timestamp;
+            let ts = self.get_head(&h)?.timestamp;
             if best.is_none_or(|(bt, bid)| (ts, h) > (bt, bid)) {
                 best = Some((ts, h));
             }
@@ -489,14 +492,10 @@ impl OpStore {
             }
             let was = is_pending_nc(&id, &marks, &done);
             done.insert(id, (m, st));
-            let now = is_pending_nc(&id, &marks, &done);
-            if was && !now {
+            if was {
                 pending_non_common -= 1;
             }
-            let parents = match self.cached(&mut ops, &id)? {
-                Some(op) => op.parents.clone(),
-                None => Vec::new(),
-            };
+            let parents = ops[&id].parents.clone();
             if m != 3 && parents.is_empty() {
                 non_common_dead_end = true;
             }
@@ -529,22 +528,16 @@ impl OpStore {
             }
         }
         let mut out = Split::default();
-        let mut base: Option<(i64, ObjectId)> = None;
-        let mut order: Vec<(i64, ObjectId)> = marks.keys().filter_map(|id| ops.get(id).map(|o| (o.timestamp, *id))).collect();
+        let mut order: Vec<(i64, ObjectId)> = marks.keys().map(|id| (ops[id].timestamp, *id)).collect();
         order.sort_by_key(|k| Reverse(*k));
-        for (ts, id) in order {
+        for (_, id) in order {
             match marks[&id] {
                 1 => out.only_a.push(id),
                 2 => out.only_b.push(id),
-                _ if stale.contains(&id) => {}
-                _ => {
-                    if base.is_none_or(|b| (ts, id) > b) {
-                        base = Some((ts, id));
-                    }
-                }
+                _ if !stale.contains(&id) && out.base.is_none() => out.base = Some(id),
+                _ => {}
             }
         }
-        out.base = base.map(|(_, id)| id);
         out.ops = ops;
         Ok(out)
     }
@@ -556,21 +549,19 @@ impl OpStore {
 
     /// Resolve an operation id prefix among the operations `starts` reach.
     pub fn resolve_prefix_from(&self, starts: &[ObjectId], prefix: &str) -> Result<ObjectId> {
-        let mut found = Vec::new();
-        for (steps, id) in self.walk(starts).enumerate() {
-            let id = id?.0;
+        let mut found = None;
+        for entry in self.walk(starts) {
+            let (id, _) = entry?;
             if id.hex().starts_with(prefix) {
-                found.push(id);
-            }
-            if steps > 100_000 {
-                break;
+                if prefix.len() == 64 {
+                    return Ok(id);
+                }
+                if found.replace(id).is_some() {
+                    return Err(VeilError::Revset(format!("operation prefix '{prefix}' is ambiguous")));
+                }
             }
         }
-        match found.as_slice() {
-            [one] => Ok(*one),
-            [] => Err(VeilError::Revset(format!("no operation matches '{prefix}'"))),
-            _ => Err(VeilError::Revset(format!("operation prefix '{prefix}' is ambiguous"))),
-        }
+        found.ok_or_else(|| VeilError::Revset(format!("no operation matches '{prefix}'")))
     }
 }
 
@@ -619,24 +610,26 @@ pub struct Introduced {
     rebased_heads: HashMap<ObjectId, Vec<ObjectId>>,
 }
 
+/// Follow only unambiguous replacements, with a bound for cyclic rewrite histories.
+pub(crate) fn follow_rewrite(mut id: ObjectId, rewritten: &BTreeMap<ObjectId, Vec<ObjectId>>) -> ObjectId {
+    for _ in 0..64 {
+        match rewritten.get(&id).map(Vec::as_slice) {
+            Some([next]) if *next != id => id = *next,
+            _ => break,
+        }
+    }
+    id
+}
+
 impl Introduced {
     /// Record what a merge (its `view`, `parents` and `rewritten`) made of its parents' working copies and tags by following the rewrites it records: its rebase, derived from the operations it merged, not a change of anyone's (BUG-2464).
     pub fn add_rebases(&mut self, view: &View, parents: &[&View], rewritten: &BTreeMap<ObjectId, Vec<ObjectId>>) {
-        let follow = |from: ObjectId| {
-            let mut x = from;
-            for _ in 0..64 {
-                match rewritten.get(&x).map(Vec::as_slice) {
-                    Some([n]) => x = *n,
-                    _ => break,
-                }
-            }
-            x
-        };
+        let follow = |from| follow_rewrite(from, rewritten);
         let follows = |from: ObjectId, to: ObjectId| from != to && follow(from) == to;
         for p in parents {
             for h in p.heads.iter().filter(|h| !view.heads.contains(*h)) {
                 let n = follow(*h);
-                if follows(*h, n) && view.heads.contains(&n) && !parents.iter().any(|q| q.heads.contains(&n)) {
+                if view.heads.contains(&n) && !parents.iter().any(|q| q.heads.contains(&n)) {
                     self.rebased_heads.entry(n).or_default().push(*h);
                 }
             }
@@ -784,7 +777,7 @@ pub struct OpWalk<'a> {
 }
 
 impl OpWalk<'_> {
-    /// The newest pruned operation the walk met (where a branch ended).
+    /// The first pruned operation encountered, including during parent lookahead.
     pub fn pruned(&self) -> Option<ObjectId> {
         self.pruned
     }
@@ -799,7 +792,7 @@ impl OpWalk<'_> {
                 true
             }
             Ok(None) => {
-                self.pruned = Some(id);
+                self.pruned.get_or_insert(id);
                 false
             }
             Err(e) => {
@@ -841,7 +834,7 @@ impl OpWalk<'_> {
                 break;
             }
             self.queue.pop();
-            if self.done.contains(&id) || self.key.get(&id) != Some(&k) || cands.contains(&id) {
+            if self.done.contains(&id) || self.key.get(&id) != Some(&k) {
                 continue;
             }
             t = Some(k);
@@ -904,13 +897,16 @@ impl Iterator for OpWalk<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct MergedView {
     pub view: View,
-    /// What a conflict decided, for the user (names workspaces and public tags; a cloaked tag is "a cloaked tag").
+    /// Conflict decisions for the user, naming the affected workspaces and tags.
     pub warnings: Vec<String>,
     /// The losing values of those conflicts (heads of `view`).
     pub losers: Vec<ObjectId>,
 }
 
-/// A deterministic 3-way merge of `sides` against `base`. A key changed on one side only takes that side's value; changed on several sides to different values, the **first** of them wins (the caller orders the sides: by operation id for concurrent operations, the reverting side first for an undo), and the losing side's snapshot stays visible as a head, with a warning.
+/// A deterministic 3-way merge of `sides` against `base`. Independent edits
+/// survive. Conflicts prefer the first changed value in caller order over
+/// deletion. Tags prefer annotations, then descendants among plain tags.
+/// Losing snapshots stay visible as heads, with a warning.
 pub fn merge_views(base: &View, sides: &[&View], descends: &mut dyn FnMut(&ObjectId, &ObjectId) -> bool) -> MergedView {
     merge_views_with(base, sides, false, descends)
 }
@@ -959,15 +955,14 @@ fn merge_views_with(base: &View, sides: &[&View], first_wins: bool, descends: &m
         let vals: Vec<Option<&Tag>> = sides.iter().map(|s| s.tags.get(name)).collect();
         let unit = |t: &Tag| (t.target, t.annotation);
         let Some((mut winner, lost)) = pick(b.map(unit), vals.iter().map(|v| v.map(unit)).collect(), first_wins) else { continue };
-        if winner.1.is_none() {
+        if !first_wins && winner.1.is_none() {
             if let Some(a) = lost.iter().find(|u| u.1.is_some()) {
                 winner = *a;
-            }
-        }
-        if winner.1.is_none() {
-            for u in &lost {
-                if u.1.is_none() && descends(&u.0, &winner.0) {
-                    winner = *u;
+            } else {
+                for u in &lost {
+                    if descends(&u.0, &winner.0) {
+                        winner = *u;
+                    }
                 }
             }
         }
@@ -1049,4 +1044,48 @@ pub fn pruned_ops(backend: &dyn StorageBackend) -> Result<std::collections::Hash
         .lines()
         .filter_map(|l| ObjectId::from_hex(l.trim()).ok())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{repo::Repo, vfs::MemoryBackend};
+
+    #[test]
+    fn a_single_head_must_name_a_readable_operation() {
+        let fs = Arc::new(MemoryBackend::new());
+        let repo = Repo::init_bare(fs.clone()).unwrap();
+        let id = repo.op_id();
+        let path = OpStore::op_path(&id);
+        fs.remove_file(&path).unwrap();
+        let ops = repo.ops();
+        assert_eq!(ops.raw_heads().unwrap().all, vec![id]);
+        assert!(matches!(ops.heads(), Err(VeilError::NotFound(_))));
+        assert!(matches!(ops.resolve_prefix(&id.short()), Err(VeilError::NotFound(_))));
+        fs.write(&path, b"corrupt").unwrap();
+        assert!(matches!(ops.heads(), Err(VeilError::Corrupt(..))));
+    }
+
+    #[test]
+    fn revert_wins_direct_tag_conflicts_and_keeps_unrelated_later_edits() {
+        let (a, b, c) = (ObjectId([1; 32]), ObjectId([2; 32]), ObjectId([3; 32]));
+        let tagged = |id| {
+            let mut view = View::default();
+            view.tags.insert("v".into(), Tag::new(id));
+            view
+        };
+        let (base, revert) = (tagged(b), tagged(a));
+        for annotation in [None, Some(ObjectId([4; 32]))] {
+            let mut current = tagged(c);
+            current.tags.get_mut("v").unwrap().annotation = annotation;
+            current.tags.insert("later".into(), Tag::new(b));
+            let mut descends = |child: &ObjectId, parent: &ObjectId| *child == c && *parent == a;
+            let ordinary = merge_views(&base, &[&revert, &current], &mut descends);
+            assert_eq!(ordinary.view.tags["v"], current.tags["v"]);
+            let undone = revert_views(&base, &revert, &current, &mut descends);
+            assert_eq!(undone.view.tags["v"], revert.tags["v"]);
+            assert_eq!(undone.view.tags["later"], current.tags["later"]);
+            assert!(undone.view.heads.contains(&c));
+        }
+    }
 }

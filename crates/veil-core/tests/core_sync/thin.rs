@@ -10,9 +10,10 @@ use std::{
 use veil_core::{
     object::{EntryKind, Object},
     promisor::{Located, Promisor},
-    repo::{PartialConfig, PARTIAL_FORMAT},
+    repo::{PartialConfig, PARTIAL_FORMAT, REPO_FORMAT},
     store::ObjectStore,
     tree::lookup,
+    upgrade::{upgrade, UpgradeOptions},
     Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath, VeilError,
 };
 
@@ -22,10 +23,7 @@ struct Server {
     store: Arc<ObjectStore>,
     tips: Vec<ObjectId>,
     down: AtomicBool,
-    tamper: AtomicBool,
-    refuse: Mutex<HashSet<ObjectId>>,
     asked: Mutex<Vec<Located>>,
-    pages: Mutex<usize>,
 }
 
 impl Server {
@@ -75,15 +73,10 @@ impl Promisor for Server {
         Ok(wants
             .iter()
             .map(|w| {
-                if !self.there(w) || self.refuse.lock().unwrap().contains(&w.id) {
+                if !self.there(w) {
                     return None;
                 }
-                let mut raw = self.store.get_raw(&w.id).ok()?;
-                if self.tamper.load(Ordering::SeqCst) {
-                    let last = raw.len() - 1;
-                    raw[last] ^= 1;
-                }
-                Some(raw)
+                Some(self.store.get_raw(&w.id).unwrap())
             })
             .collect())
     }
@@ -92,7 +85,6 @@ impl Promisor for Server {
         if self.down.load(Ordering::SeqCst) {
             return Err(VeilError::Unavailable("test server: connection refused".into()));
         }
-        *self.pages.lock().unwrap() += 1;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut queue: std::collections::VecDeque<ObjectId> = tips.iter().copied().collect();
@@ -136,7 +128,6 @@ impl Promisor for Server {
 
 struct Project {
     server: Arc<Server>,
-    _commits: Vec<ObjectId>,
     tip: ObjectId,
     id: Identity,
 }
@@ -145,23 +136,18 @@ fn project() -> Project {
     let id = Identity::generate("alice");
     let fs = Arc::new(MemoryBackend::new());
     let mut repo = Repo::init(fs.clone(), Some(id.clone()), "alice").unwrap();
-    let mut commits = Vec::new();
-    commits.push(commit_files(&mut repo, &*fs, &[("src/a.txt", "a one\n"), ("src/b.txt", "b one\n"), ("doc/r.md", "readme\n")], "one"));
-    commits.push(commit_files(&mut repo, &*fs, &[("src/a.txt", "a two\n"), ("lib/x.rs", "fn x() {}\n")], "two"));
+    commit_files(&mut repo, &*fs, &[("src/a.txt", "a one\n"), ("src/b.txt", "b one\n"), ("doc/r.md", "readme\n")], "one");
+    let mut tip = commit_files(&mut repo, &*fs, &[("src/a.txt", "a two\n"), ("lib/x.rs", "fn x() {}\n")], "two");
     for i in 0..8 {
-        commits.push(commit_files(&mut repo, &*fs, &[(&format!("gen/f{i}.txt"), &format!("generated {i} {}\n", "x".repeat(400)))], "gen"));
+        tip = commit_files(&mut repo, &*fs, &[(&format!("gen/f{i}.txt"), &format!("generated {i} {}\n", "x".repeat(400)))], "gen");
     }
-    let tip = *commits.last().unwrap();
     let server = Arc::new(Server {
         store: repo.store().clone(),
         tips: vec![tip],
         down: AtomicBool::new(false),
-        tamper: AtomicBool::new(false),
-        refuse: Mutex::new(HashSet::new()),
         asked: Mutex::new(Vec::new()),
-        pages: Mutex::new(0),
     });
-    Project { server, _commits: commits, tip, id }
+    Project { server, tip, id }
 }
 
 fn thin(pr: &Project, limit: u64) -> (Repo, Arc<MemoryBackend>) {
@@ -172,7 +158,7 @@ fn thin(pr: &Project, limit: u64) -> (Repo, Arc<MemoryBackend>) {
 }
 
 fn thin_unconnected(pr: &Project, fs: &Arc<MemoryBackend>, limit: u64) -> Repo {
-    let mut repo = Repo::init(fs.clone(), Some(pr.id.clone()), "alice").unwrap();
+    let mut repo = Repo::init_for_clone_at(fs.clone(), Some(pr.id.clone()), "alice", 8).unwrap();
     repo.update_config(|c| {
         c.format = PARTIAL_FORMAT;
         c.min_vl = Some(veil_core::repo::min_vl_for_format(PARTIAL_FORMAT).into());
@@ -203,8 +189,42 @@ fn a_read_fetches_from_the_server_at_the_path_where_it_was_met() {
     assert!(store.has(&e.id) && !store.has_main(&e.id), "fetched objects go to the cache area only");
     assert!(store.cache().unwrap().has(&e.id));
     let asked = pr.server.asked.lock().unwrap().clone();
-    assert!(asked.iter().any(|w| w.id == e.id && w.path == "src/a.txt" && w.snapshot == pr.tip), "{asked:?}");
+    let root = repo.snapshot(&pr.tip).unwrap().tree;
+    let src = entry(&repo, &pr.tip, "src").id;
     assert_eq!(asked.len(), 3, "{asked:?}");
+    for (id, path, chain) in [(root, "", vec![]), (src, "src", vec![root]), (e.id, "src/a.txt", vec![root, src])] {
+        let want = asked.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("{path}: {asked:?}"));
+        assert_eq!((want.path.as_str(), want.snapshot), (path, pr.tip));
+        assert_eq!(want.chain.as_ref(), Some(&chain), "{path}");
+    }
+}
+
+#[test]
+fn upgrading_format_9_keeps_the_marker_cache_and_on_demand_fetches() {
+    let pr = project();
+    let (repo, fs) = thin(&pr, 1 << 28);
+    assert_eq!(repo.format(), PARTIAL_FORMAT);
+    assert_eq!(read_at(&repo, &pr.tip, "src/a.txt"), b"a two\n");
+    let cached = entry(&repo, &pr.tip, "src/a.txt").id;
+    let fresh = entry(&repo, &pr.tip, "src/b.txt").id;
+    let marker = repo.config().partial.clone().unwrap();
+    assert!(repo.store().cache().unwrap().has(&cached));
+    assert!(!repo.store().has(&fresh));
+    drop(repo);
+
+    let report = upgrade(fs.clone(), Some(pr.id.clone()), &UpgradeOptions::default()).unwrap();
+    assert_eq!((report.from, report.to), (PARTIAL_FORMAT, REPO_FORMAT));
+    let repo = Repo::open(fs, Some(pr.id), "alice").unwrap();
+    assert_eq!(repo.format(), REPO_FORMAT);
+    assert_eq!(repo.config().partial.as_ref(), Some(&marker));
+    assert!(repo.store().cache().unwrap().has(&cached));
+    assert_eq!(read_at(&repo, &pr.tip, "src/a.txt"), b"a two\n");
+    assert!(!repo.store().has(&fresh));
+    pr.server.asked.lock().unwrap().clear();
+    repo.store().set_promisor(pr.server.clone());
+    assert_eq!(read_at(&repo, &pr.tip, "src/b.txt"), b"b one\n");
+    assert!(pr.server.asked.lock().unwrap().iter().any(|w| w.id == fresh && w.path == "src/b.txt"));
+    assert!(repo.store().cache().unwrap().has(&fresh));
 }
 
 #[test]

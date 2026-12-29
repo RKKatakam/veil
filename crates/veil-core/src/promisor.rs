@@ -1,4 +1,4 @@
-//! Fetch on demand for a thin clone (milestone S3, `docs/HUB.md` §13.21; the client design of `docs/design/scale/6-partial-clone.md` as amended by `docs/design/server/phase-2-thin-clients.md` §4.2).
+//! Fetch missing objects on demand in thin clones and manage their bounded cache.
 
 use std::{
     cell::Cell,
@@ -27,7 +27,7 @@ pub const HISTORY_PAGE: usize = 2_000;
 const PREFETCH_BATCH: usize = 1_000;
 const PREFETCH_BYTES: u64 = 8 << 20;
 
-/// Most places and parents the locator holds together (BUG-1149). Measured with a counting allocator (`core_security` `thin_locator_memory`): about 70 MiB held and 100 MiB at the peak of a rehash, whatever the entries per tree. Every tree met is recorded (a location is the chain of trees above an object); a file is not when the main store's packs hold it (never evicted, BUG-1147). Past the bound, objects met later have no location, and reading one that is not held fails with [`VeilError::Unavailable`], never as hidden.
+/// Most places and parents the locator holds together (BUG-1149). Historical measurements with a counting allocator: about 70 MiB held and 100 MiB at the peak of a rehash, whatever the entries per tree. Every tree met is recorded (a location is the chain of trees above an object); a file is not when the main store's packs hold it (never evicted, BUG-1147). Past the bound, objects met later have no location, and reading one that is not held fails with [`VeilError::Unavailable`], never as hidden.
 pub(crate) const LOCATOR_CAP: usize = 1_500_000;
 
 const SERVER_ANCESTORS: usize = 8;
@@ -83,35 +83,38 @@ fn short_key(id: &ObjectId) -> u64 {
 }
 
 impl Locator {
-    fn full(&self) -> bool {
-        self.at.len() + self.parents.len() >= LOCATOR_CAP
-    }
-
-    fn packed(&mut self, parent: ObjectId, index: u32) -> u64 {
-        let parents = &mut self.parents;
-        let h = *self.handles.entry(short_key(&parent)).or_insert_with(|| {
-            parents.push(parent);
-            (parents.len() - 1) as u32
-        });
-        (u64::from(h) << 32) | u64::from(index)
-    }
-
     fn note(&mut self, child: ObjectId, parent: ObjectId, index: u32) {
-        let key = short_key(&child);
-        if self.full() || self.at.contains_key(&key) {
-            return;
-        }
-        let place = self.packed(parent, index);
-        self.at.insert(key, place);
+        self.record(child, parent, index, false);
     }
 
     fn place(&mut self, child: ObjectId, parent: ObjectId, index: u32) {
+        self.record(child, parent, index, true);
+    }
+
+    fn record(&mut self, child: ObjectId, parent: ObjectId, index: u32, replace: bool) -> bool {
         let key = short_key(&child);
-        if !self.at.contains_key(&key) && self.full() {
-            return;
+        let known = self.at.contains_key(&key);
+        if known && !replace {
+            return false;
         }
-        let place = self.packed(parent, index);
-        self.at.insert(key, place);
+        // Even a replacement can require a fresh parent handle. Reserve both
+        // slots before growing either table, allowing in-place updates at capacity.
+        let used = self.at.len() + self.parents.len() + usize::from(!known);
+        if used > LOCATOR_CAP {
+            return false;
+        }
+        let handle = match self.handles.entry(short_key(&parent)) {
+            std::collections::hash_map::Entry::Occupied(h) => *h.get(),
+            std::collections::hash_map::Entry::Vacant(h) if used < LOCATOR_CAP => {
+                let i = self.parents.len() as u32;
+                self.parents.push(parent);
+                h.insert(i);
+                i
+            }
+            _ => return false,
+        };
+        self.at.insert(key, (u64::from(handle) << 32) | u64::from(index));
+        true
     }
 
     fn get(&self, id: &ObjectId) -> Option<(ObjectId, u32)> {
@@ -123,7 +126,7 @@ impl Locator {
     }
 }
 
-/// A locator filled to its bound with `per_tree` entries a tree, for the memory test (`core_security` `thin_locator_memory`).
+/// A locator filled to its bound with `per_tree` entries a tree for external memory measurements.
 #[doc(hidden)]
 pub struct LocatorProbe(#[allow(dead_code)] Locator);
 
@@ -136,10 +139,10 @@ impl LocatorProbe {
             x[31] = tag;
             ObjectId(x)
         };
+        let per_tree = per_tree.max(1);
         let mut l = Locator::default();
         let mut i = 0u64;
-        while l.at.len() + l.parents.len() < LOCATOR_CAP {
-            l.note(id(i, 0), id(i / per_tree + (1 << 40), 1), (i % per_tree) as u32);
+        while l.record(id(i, 0), id(i / per_tree + (1 << 40), 1), (i % per_tree) as u32, false) {
             i += 1;
         }
         LocatorProbe(l)
@@ -259,6 +262,10 @@ impl ObjectStore {
 
     pub fn promisor(&self) -> Option<Arc<dyn Promisor>> {
         self.partial.get().and_then(|p| p.promisor.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    fn required_promisor(&self) -> Result<Arc<dyn Promisor>> {
+        self.promisor().ok_or_else(|| VeilError::Unavailable("this thin clone has no connection to its server".into()))
     }
 
     /// The cache's bound in bytes.
@@ -434,23 +441,12 @@ impl ObjectStore {
     }
 
     fn locate(&self, p: &Partial, id: &ObjectId) -> Result<Option<(ObjectId, String, Vec<ObjectId>)>> {
-        let first = p.locator.lock().unwrap_or_else(|e| e.into_inner()).get(id);
-        match first {
-            Some(place) => self.climb(p, *id, place),
-            None => Ok(None),
-        }
-    }
-
-    fn climb(&self, p: &Partial, id: ObjectId, first: (ObjectId, u32)) -> Result<Option<(ObjectId, String, Vec<ObjectId>)>> {
         let mut names: Vec<String> = Vec::new();
         let mut chain: Vec<ObjectId> = Vec::new();
-        let mut cur = id;
-        let mut next = Some(first);
+        let mut cur = *id;
         for _ in 0..=crate::tree::MAX_TREE_DEPTH + 2 {
-            let found = match next.take() {
-                Some(f) => Some(f),
-                None => p.locator.lock().unwrap_or_else(|e| e.into_inner()).get(&cur),
-            };
+            // Drop the locator lock before any read that may record more locations.
+            let found = p.locator.lock().unwrap_or_else(|e| e.into_inner()).get(&cur);
             let Some((parent, index)) = found else { return Ok(None) };
             match index {
                 ROOT => {
@@ -481,7 +477,7 @@ impl ObjectStore {
     }
 
     fn on_server(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> bool {
-        self.tips_reach(p, promisor, s) || self.server_knows(p, promisor, s)
+        self.tips_reach(p, promisor, s) || matches!(self.projection_in(p, promisor, s), Ok(Some(_)))
     }
 
     fn tips_reach(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> bool {
@@ -491,34 +487,17 @@ impl ObjectStore {
         if p.server_walked.load(Ordering::SeqCst) {
             return false;
         }
-        let mut seen = HashSet::new();
-        let mut stack = self.server_tips_now(p, promisor);
-        let mut found = false;
-        while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
-                continue;
-            }
-            found |= x == *s;
-            if let Ok(snap) = self.snapshot(&x) {
-                stack.extend(snap.parents.iter().copied());
-            }
-        }
-        let _ = self.take_boundary_hits_of(&seen);
+        let seen = self.server_history(&self.server_tips_now(p, promisor));
+        let found = seen.contains(s);
         p.server.lock().unwrap_or_else(|e| e.into_inner()).extend(seen);
         p.server_walked.store(true, Ordering::SeqCst);
         found
     }
 
-    fn server_knows(&self, p: &Partial, promisor: &dyn Promisor, s: &ObjectId) -> bool {
-        matches!(self.projection_in(p, promisor, s), Ok(Some(_)))
-    }
-
     /// The id of snapshot `s` in its person's current view, as the server's history gives it (the server resolves a snapshot of an older view through the real one and projects that for the view the person has now): `s` itself when the view is the one the clone met it in, another id when the person's access changed since (BUG-1509), `None` for a snapshot the server does not know (a commit only this clone holds). The projection is kept (it is the person's to read). One request a snapshot, remembered for the process. `None` in a full clone.
     pub fn current_projection(&self, s: &ObjectId) -> Result<Option<ObjectId>> {
         let Some(p) = self.partial.get() else { return Ok(None) };
-        let Some(promisor) = self.promisor() else {
-            return Err(VeilError::Unavailable("this thin clone has no connection to its server".into()));
-        };
+        let promisor = self.required_promisor()?;
         self.projection_in(p, &*promisor, s)
     }
 
@@ -557,12 +536,10 @@ impl ObjectStore {
         self.partial.get().is_some_and(|p| p.view_changed.load(Ordering::SeqCst))
     }
 
-    /// Is `s` on the server (not a commit only this clone holds)? Always `false` in a full clone. "Could not ask" is never "not the server's" (BUG-1564): a request that fails is an error, and the move it decides stops with nothing changed. `false` in a full clone.
+    /// Is `s` on the server (not a commit only this clone holds)? Always `false` in a full clone. "Could not ask" is never "not the server's" (BUG-1564): a request that fails is an error, and the move it decides stops with nothing changed.
     pub fn is_servers(&self, s: &ObjectId) -> Result<bool> {
         let Some(p) = self.partial.get() else { return Ok(false) };
-        let Some(promisor) = self.promisor() else {
-            return Err(VeilError::Unavailable("this thin clone has no connection to its server".into()));
-        };
+        let promisor = self.required_promisor()?;
         if self.tips_reach(p, &*promisor, s) {
             return Ok(true);
         }
@@ -574,9 +551,7 @@ impl ObjectStore {
     pub fn filter_servers(&self, ids: &[ObjectId]) -> Result<HashSet<ObjectId>> {
         let mut out = HashSet::new();
         let Some(p) = self.partial.get() else { return Ok(out) };
-        let Some(promisor) = self.promisor() else {
-            return Err(VeilError::Unavailable("this thin clone has no connection to its server".into()));
-        };
+        let promisor = self.required_promisor()?;
         let mut ask = Vec::new();
         let mut seen = HashSet::with_capacity(ids.len());
         for id in ids {
@@ -716,13 +691,21 @@ impl ObjectStore {
         let mut seen = HashSet::new();
         let mut queue = std::collections::VecDeque::from([*s]);
         while let Some(x) = queue.pop_front() {
-            if out.len() >= SERVER_ANCESTORS || !seen.insert(x) || seen.len() > 10_000 {
+            if out.len() >= SERVER_ANCESTORS || seen.len() >= 10_000 {
                 break;
+            }
+            if !seen.insert(x) {
+                continue;
             }
             let Ok(snap) = self.snapshot(&x) else { continue };
             for parent in &snap.parents {
                 if self.on_server(p, promisor, parent) {
-                    out.push(*parent);
+                    if !out.contains(parent) {
+                        out.push(*parent);
+                        if out.len() == SERVER_ANCESTORS {
+                            break;
+                        }
+                    }
                 } else {
                     queue.push_back(*parent);
                 }
@@ -844,23 +827,21 @@ impl ObjectStore {
 
     /// Before a thin clone's working copy moves from tree `from` to `to`: fetch what the move reads (the trees and files that differ, by path, a level at a time, in batches), so that a server that cannot be reached fails the move before it writes anything, even its journal (threat 12). Nothing for any other store.
     pub fn prefetch_diff(&self, from: Option<&ObjectId>, to: &ObjectId) -> Result<()> {
-        let Some(p) = self.partial.get() else { return Ok(()) };
-        if !self.fetching(p) {
-            return Ok(());
-        }
-        let at = self.locate(p, to)?.map(|(snapshot, path, _)| (snapshot, path));
-        self.prefetch_diff_from(p, from, to, at, &|_| false)
+        self.prefetch_diff_skipping(from, to, &|_| false)
     }
 
     /// [`ObjectStore::prefetch_diff`] for a move of a working copy that `materialised` describes: what it never wrote (a `--only` clone's, [`crate::checkout::Materialised::left_out`]) is never fetched, as the checkout never writes it (BUG-1945).
     pub fn prefetch_move(&self, from: Option<&ObjectId>, to: &ObjectId, materialised: &crate::checkout::Materialised) -> Result<()> {
+        self.prefetch_diff_skipping(from, to, &|path| VPath::new(path).is_ok_and(|v| materialised.left_out(&v)))
+    }
+
+    fn prefetch_diff_skipping(&self, from: Option<&ObjectId>, to: &ObjectId, skip: &dyn Fn(&str) -> bool) -> Result<()> {
         let Some(p) = self.partial.get() else { return Ok(()) };
         if !self.fetching(p) {
             return Ok(());
         }
         let at = self.locate(p, to)?.map(|(snapshot, path, _)| (snapshot, path));
-        let hidden = |path: &str| VPath::new(path).is_ok_and(|v| materialised.left_out(&v));
-        self.prefetch_diff_from(p, from, to, at, &hidden)
+        self.prefetch_diff_from(p, from, to, at, skip)
     }
 
     /// [`ObjectStore::prefetch_diff`] of `to`, the folder at `path` below `root` (a snapshot's tree): asked for at that path, wherever the locator met the same folder first (a sparse sandbox's `--only`).
@@ -1131,7 +1112,7 @@ impl ObjectStore {
         let mut batches: Vec<(Vec<Located>, u64)> = Vec::new();
         for (w, size) in wants {
             match batches.last_mut() {
-                Some((b, bytes)) if b.len() < PREFETCH_BATCH && (b.is_empty() || bytes.saturating_add(size) <= PREFETCH_BYTES) => {
+                Some((b, bytes)) if b.len() < PREFETCH_BATCH && bytes.saturating_add(size) <= PREFETCH_BYTES => {
                     b.push(w);
                     *bytes = bytes.saturating_add(size);
                 }
@@ -1141,7 +1122,7 @@ impl ObjectStore {
         let mut refused = Vec::new();
         for (batch, bytes) in batches {
             self.room_for(p, bytes)?;
-            let flight = InFlight { p, bytes: AtomicU64::new(0) };
+            let mut flight = InFlight { p, bytes: 0 };
             let mut incoming = crate::remote::Incoming::new(&p.cache);
             let answers = promisor.fetch(&batch)?;
             if answers.len() != batch.len() {
@@ -1157,7 +1138,7 @@ impl ObjectStore {
                         let len = raw.len() as u64;
                         self.check_object(&w.id, &raw)?;
                         self.charge(p, len, true)?;
-                        flight.bytes.fetch_add(len, Ordering::Relaxed);
+                        flight.bytes += len;
                         incoming.put(w.id, raw, &w.path)?;
                         p.fetched.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1372,19 +1353,12 @@ impl ObjectStore {
                     if keep.len() == pack.index().ids().len() {
                         continue;
                     }
-                    let mut added = 0u64;
                     if !keep.is_empty() {
                         let bases = crate::cache::LruCache::new(16 << 20);
-                        let mut objects = Vec::with_capacity(keep.len());
-                        for id in &keep {
-                            if let Some(raw) = pack.get(&**c.backend(), id, &bases)? {
-                                added += raw.len() as u64;
-                                objects.push((*id, raw));
-                            }
-                        }
                         let mut incoming = crate::remote::Incoming::new(c);
-                        for (id, raw) in objects {
-                            incoming.put(id, raw, "")?;
+                        for id in &keep {
+                            let raw = pack.get(&**c.backend(), id, &bases)?.ok_or(VeilError::Missing(*id))?;
+                            incoming.repack(*id, raw)?;
                         }
                         incoming.finish()?;
                     }
@@ -1395,7 +1369,13 @@ impl ObjectStore {
                             Err(e) => return Err(e),
                         }
                     }
-                    out.after = out.after.saturating_sub(len) + added;
+                    out.after = if keep.is_empty() {
+                        out.after.saturating_sub(len)
+                    } else {
+                        // Count the published packs and indexes, including any
+                        // compression or deduplication with existing packs.
+                        self.cache_files(p)?.iter().map(|(_, len, _)| *len).sum()
+                    };
                     out.removed += 1;
                 }
             }
@@ -1542,12 +1522,12 @@ impl ObjectStore {
 
 struct InFlight<'a> {
     p: &'a Partial,
-    bytes: AtomicU64,
+    bytes: u64,
 }
 
 impl InFlight<'_> {
-    fn landed(self) {
-        let n = self.bytes.swap(0, Ordering::SeqCst);
+    fn landed(mut self) {
+        let n = std::mem::take(&mut self.bytes);
         self.p.in_flight.fetch_sub(n, Ordering::SeqCst);
         if let Some(b) = self.p.bytes.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             *b += n;
@@ -1557,7 +1537,7 @@ impl InFlight<'_> {
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.p.in_flight.fetch_sub(self.bytes.swap(0, Ordering::SeqCst), Ordering::SeqCst);
+        self.p.in_flight.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -1598,6 +1578,83 @@ mod s3r2_tests {
     use super::*;
 
     #[test]
+    fn a_shared_ancestor_does_not_end_the_search_for_a_server_parent() {
+        struct Local;
+        impl Promisor for Local {
+            fn fetch(&self, _: &[Located]) -> Result<Vec<Option<Vec<u8>>>> {
+                panic!("the ancestor search does not fetch objects")
+            }
+            fn history(&self, _: &[ObjectId], _: usize) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+                Ok(Vec::new())
+            }
+            fn server_tips(&self) -> Vec<ObjectId> {
+                Vec::new()
+            }
+        }
+        let repo = crate::Repo::init_bare(Arc::new(crate::MemoryBackend::new())).unwrap();
+        let store = repo.store();
+        let tree = store.empty_tree().unwrap();
+        let snap = |parents, timestamp| {
+            store.put_snapshot(&crate::object::Snapshot {
+                parents,
+                timestamp,
+                ..crate::object::Snapshot::root(tree)
+            }).unwrap()
+        };
+        let tip = repo.root_id();
+        let c = snap(vec![], 1);
+        let d = snap(vec![tip], 2);
+        let a = snap(vec![c], 3);
+        let b = snap(vec![c, d], 4);
+        let s = snap(vec![a, b], 5);
+        store.set_partial(VPath::new(CACHE_DIR).unwrap(), 1 << 20);
+        store.set_local_heads(vec![s], vec![tip]);
+        assert_eq!(store.server_ancestors(store.partial.get().unwrap(), &Local, &s), [tip]);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn trimming_measures_repacked_files_and_retains_even_one_pinned_object() {
+        use crate::object::{Snapshot, Tree, TreeEntry};
+        for pins in [1, 17] {
+            let repo = crate::Repo::init_bare(Arc::new(crate::MemoryBackend::new())).unwrap();
+            let store = repo.store();
+            let mut tree = Tree::default();
+            let mut objects = Vec::new();
+            for i in 0..17 {
+                let raw = store.encode(&Object::Blob(vec![i; 32 << 10]));
+                let id = ObjectId::hash(&raw);
+                if i < pins {
+                    tree.insert(TreeEntry { kind: EntryKind::File, size: 32 << 10, ..TreeEntry::dir(&format!("f{i}"), id) });
+                }
+                objects.push((id, raw));
+            }
+            let anchor = store.put_snapshot(&Snapshot::root(store.put_tree(&tree).unwrap())).unwrap();
+            store.set_partial(VPath::new(CACHE_DIR).unwrap(), 128 << 10);
+            store.set_anchor_snapshots(vec![anchor]);
+            let cache = store.cache().unwrap();
+            let mut incoming = crate::remote::Incoming::new(cache);
+            for (id, raw) in objects {
+                assert!(incoming.put(id, raw, "").unwrap());
+            }
+            let mut data = vec![0; 200 << 10];
+            blake3::Hasher::new().finalize_xof().fill(&mut data);
+            let raw = store.encode(&Object::Blob(data));
+            assert!(incoming.put(ObjectId::hash(&raw), raw, "").unwrap());
+            assert_eq!(incoming.finish().unwrap(), 1);
+            let partial = store.partial.get().unwrap();
+            assert!(store.cache_bytes(partial).unwrap() > 128 << 10);
+            store.room_for(partial, 8 << 10).unwrap();
+            let usage = store.cache_usage().unwrap().unwrap();
+            assert_eq!(store.cache_bytes(partial).unwrap(), usage.bytes);
+            assert_eq!(usage.packs, 1);
+            for e in &tree.entries {
+                assert_eq!(cache.read_blob(&e.id).unwrap().len(), 32 << 10);
+            }
+        }
+    }
+
+    #[test]
     fn s3r2_the_locator_at_its_bound_is_about_90_mib() {
         let id = |i: u64, tag: u8| {
             let mut x = [0u8; 32];
@@ -1605,12 +1662,28 @@ mod s3r2_tests {
             x[31] = tag;
             ObjectId(x)
         };
-        for per_tree in [1u64, 10, 100] {
+        for per_tree in [1u64, 10, 100, 210] {
             let mut l = Locator::default();
             for i in 0..LOCATOR_CAP as u64 + 10 {
                 l.note(id(i, 0), id(i / per_tree + (1 << 40), 1), (i % per_tree) as u32);
             }
-            assert_eq!(l.at.len() + l.parents.len(), LOCATOR_CAP);
+            let slots = l.at.len() + l.parents.len();
+            assert!((LOCATOR_CAP - 1..=LOCATOR_CAP).contains(&slots));
+            if per_tree == 210 {
+                assert_eq!(slots, LOCATOR_CAP - 1);
+                l.note(id(u64::MAX, 0), id(1 << 40, 1), 210);
+                assert_eq!(l.at.len() + l.parents.len(), LOCATOR_CAP);
+            }
+            let first = l.get(&id(0, 0)).unwrap();
+            for i in 0..10 {
+                l.place(id(0, 0), id((1 << 41) + i, 1), 0);
+                assert_eq!(l.get(&id(0, 0)), Some(first));
+                assert_eq!(l.at.len() + l.parents.len(), LOCATOR_CAP);
+                assert_eq!(l.handles.len(), l.parents.len());
+            }
+            let existing = id((1 << 40) + 1, 1);
+            l.place(id(0, 0), existing, 0);
+            assert_eq!(l.get(&id(0, 0)), Some((existing, 0)));
             let bytes = l.at.capacity() * (std::mem::size_of::<(u64, u64)>() + 1)
                 + l.handles.capacity() * (std::mem::size_of::<(u64, u32)>() + 1)
                 + l.parents.capacity() * std::mem::size_of::<ObjectId>();

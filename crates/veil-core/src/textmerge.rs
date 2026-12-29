@@ -243,10 +243,7 @@ fn whole_conflict(base: &[u8], ours: &[u8], theirs: &[u8], ids: [&[u32]; 3], mar
         for (i, l) in lines(text).enumerate() {
             if i < p {
                 start += l.len();
-            }
-        }
-        for (i, l) in lines(text).enumerate() {
-            if i >= n - s {
+            } else if i >= n - s {
                 end -= l.len();
             }
         }
@@ -326,10 +323,19 @@ fn create_patch_within<'a>(old: &'a str, new: &'a str, scratch: &'a mut String, 
 
 /// The union merge of `ours` and `theirs` from `base` (`.veilattributes` `merge=union`): the line merge, where each conflicting hunk takes ours' lines followed by theirs'. Never fails, and never holds a line only the base has (the base's section of a conflict is dropped).
 pub fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
+    resolve_hunks(base, ours, theirs, Style::Merge)
+}
+
+/// Preserve the original lines of each conflicting hunk for a virtual merge base.
+pub(crate) fn merge_keeping_base(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
+    resolve_hunks(base, ours, theirs, Style::Diff3)
+}
+
+fn resolve_hunks(base: &[u8], ours: &[u8], theirs: &[u8], style: Style) -> Vec<u8> {
     let longest_run = [base, ours, theirs]
         .iter()
         .flat_map(|x| x.chunk_by(|a, b| a == b))
-        .filter(|run| matches!(run[0], b'<' | b'=' | b'>'))
+        .filter(|run| matches!(run[0], b'<' | b'=' | b'>') || (style == Style::Diff3 && run[0] == b'|'))
         .map(|run| run.len())
         .max()
         .unwrap_or(0);
@@ -341,7 +347,8 @@ pub fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
         m
     };
     let (start, mid, end) = (marker(b'<', b" ours"), marker(b'=', b""), marker(b'>', b" theirs"));
-    let merged = match merge(base, ours, theirs, n, Style::Merge) {
+    let orig = (style == Style::Diff3).then(|| marker(b'|', b" original"));
+    let merged = match merge(base, ours, theirs, n, style) {
         Ok(m) => return m,
         Err(m) => m,
     };
@@ -352,10 +359,17 @@ pub fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&rest[..i]);
         rest = &rest[i + start.len()..];
         let Some(m) = find(rest, &mid) else { break };
-        out.extend_from_slice(&rest[..m]);
+        if let Some(orig) = &orig {
+            let Some(o) = find(&rest[..m], orig) else { break };
+            out.extend_from_slice(&rest[o + orig.len()..m]);
+        } else {
+            out.extend_from_slice(&rest[..m]);
+        }
         rest = &rest[m + mid.len()..];
         let Some(e) = find(rest, &end) else { break };
-        out.extend_from_slice(&rest[..e]);
+        if orig.is_none() {
+            out.extend_from_slice(&rest[..e]);
+        }
         rest = &rest[e + end.len()..];
     }
     out.extend_from_slice(rest);
@@ -383,6 +397,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_work_combines_separate_edits_in_one_conflict() {
+        let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n";
+        let ours = base.replace("2\n3", "two\n3");
+        let theirs = base.replace("11\n", "eleven\n");
+        let (b, o, t) = (base.as_bytes(), ours.as_bytes(), theirs.as_bytes());
+        assert_eq!(diffy::merge_bytes(b, o, t).unwrap(), ours.replace("11\n", "eleven\n").as_bytes());
+        for style in [Style::Diff3, Style::Merge] {
+            let got = merge_within(b, o, t, 7, style, Some(0)).unwrap_err();
+            let original = match style {
+                Style::Diff3 => "||||||| original\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n",
+                Style::Merge => "",
+            };
+            let expected = format!("1\n<<<<<<< ours\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\n11\n{original}=======\n2\n3\n4\n5\n6\n7\n8\n9\n10\neleven\n>>>>>>> theirs\n12\n");
+            assert_eq!(got, expected.as_bytes());
+        }
+    }
+
+    #[test]
     fn past_the_limit_one_conflict_holds_every_side_whole() {
         let base = format!("top\n{}bottom\n", text("base", 50));
         let ours = format!("top\n{}bottom\n", text("ours", 50));
@@ -407,6 +439,14 @@ mod tests {
 
     #[test]
     fn past_the_limit_one_hunk_replaces_the_middle() {
+        let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n";
+        let new = old.replace("2\n3", "two\n3").replace("11\n", "eleven\n");
+        assert_eq!(diffy::create_patch(old, &new).hunks().len(), 2);
+        let mut scratch = String::new();
+        let patch = create_patch_within(old, &new, &mut scratch, Some(0));
+        assert_eq!(patch.hunks().len(), 1);
+        assert_eq!(diffy::apply(old, &patch).unwrap(), new);
+        assert!(!scratch.is_empty());
         let cases = [
             (format!("{}{}{}", text("top", 5), text("old", 20), text("end", 5)), format!("{}{}{}", text("top", 5), text("new", 10), text("end", 5))),
             (text("old", 3), text("new", 2)),

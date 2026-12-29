@@ -34,7 +34,7 @@ ruzstd = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
 
-# Features (see docs/ARCHITECTURE.md, "Builds without an operating system").
+# See the feature table in src/lib.rs.
 # The defaults are the native build `vl` ships; `--no-default-features
 # --features wasm` is the portable engine that builds for
 # wasm32-unknown-unknown (scripts/check-wasm.sh).

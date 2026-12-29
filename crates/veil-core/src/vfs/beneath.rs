@@ -31,8 +31,8 @@ impl From<io::Error> for WalkError {
     }
 }
 
-fn cstr(name: &str) -> io::Result<CString> {
-    CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a name holds a NUL byte"))
+fn cstr(name: impl AsRef<OsStr>) -> io::Result<CString> {
+    CString::new(name.as_ref().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a name holds a NUL byte"))
 }
 
 fn last_err() -> io::Error {
@@ -81,7 +81,7 @@ impl Dir {
     }
 
     /// `fstatat(name, AT_SYMLINK_NOFOLLOW)`: what `name` is, itself.
-    pub fn stat(&self, name: &str) -> io::Result<libc::stat> {
+    pub fn stat(&self, name: impl AsRef<OsStr>) -> io::Result<libc::stat> {
         let c = cstr(name)?;
         // SAFETY: `st` is written by the kernel on success.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -90,7 +90,7 @@ impl Dir {
     }
 
     /// Open subdirectory `name`, never through a symlink.
-    pub fn open_dir(&self, name: &str) -> std::result::Result<Dir, WalkError> {
+    pub fn open_dir(&self, name: &OsStr) -> std::result::Result<Dir, WalkError> {
         let c = cstr(name)?;
         // SAFETY: a valid C string; the fd is owned below.
         match retry(-1, || unsafe { libc::openat(self.raw(), c.as_ptr(), DIR_FLAGS) }) {
@@ -156,7 +156,7 @@ impl Dir {
     }
 
     /// `unlinkat(name)` (a file or a symlink, never followed); `dir` for an empty directory.
-    pub fn unlink(&self, name: &str, dir: bool) -> io::Result<()> {
+    pub fn unlink(&self, name: impl AsRef<OsStr>, dir: bool) -> io::Result<()> {
         let c = cstr(name)?;
         let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
         // SAFETY: a valid C string.
@@ -190,7 +190,8 @@ impl Dir {
     pub fn names(&self) -> io::Result<Vec<Vec<u8>>> {
         let dup = self.fd.try_clone()?;
         let raw = std::os::fd::IntoRawFd::into_raw_fd(dup);
-        // SAFETY: `raw` is a directory descriptor we own; `fdopendir` owns
+        // SAFETY: `raw` is our open directory descriptor. On success the
+        // stream takes ownership and `closedir` closes the descriptor.
         let d = unsafe { libc::fdopendir(raw) };
         if d.is_null() {
             let e = last_err();
@@ -200,7 +201,8 @@ impl Dir {
         }
         let mut out = Vec::new();
         let res = loop {
-            // SAFETY: `d` is a valid stream; errno is reset to tell the end
+            // SAFETY: `d` is a valid stream. Reset this thread’s errno to
+            // distinguish the end of the stream from a failed read.
             unsafe { *errno() = 0 };
             let ent = unsafe { libc::readdir(d) };
             if ent.is_null() {
@@ -219,7 +221,7 @@ impl Dir {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 fn errno() -> *mut libc::c_int {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__errno_location() }
@@ -229,12 +231,6 @@ fn errno() -> *mut libc::c_int {
 fn errno() -> *mut libc::c_int {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__error() }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn errno() -> *mut libc::c_int {
-    // SAFETY: always valid for the calling thread.
-    unsafe { libc::__errno_location() }
 }
 
 /// The directory holding `path` (its parent), opened component by component from `root` without following a symlink. With `create`, missing directories are made (their paths appended to `created`, shallowest first, each made durable by the caller syncing its parent when `durable`).
@@ -261,7 +257,7 @@ fn open_dirs(root: &Path, dirs: &[&str], create: bool, durable: bool, created: &
         Err(e) => return Err(WalkError::Io(e)),
     };
     for name in dirs {
-        cur = match cur.open_dir(name) {
+        cur = match cur.open_dir(OsStr::new(name)) {
             Ok(d) => d,
             Err(WalkError::Missing) if create => {
                 if cur.make_dir(name)? {
@@ -270,7 +266,7 @@ fn open_dirs(root: &Path, dirs: &[&str], create: bool, durable: bool, created: &
                         cur.sync()?;
                     }
                 }
-                cur.open_dir(name)?
+                cur.open_dir(OsStr::new(name))?
             }
             Err(e) => return Err(e),
         };
@@ -279,7 +275,7 @@ fn open_dirs(root: &Path, dirs: &[&str], create: bool, durable: bool, created: &
 }
 
 /// Remove `name` in `dir` and everything below it, never following a symlink: a link is unlinked, a directory emptied through descriptors opened `O_NOFOLLOW`. Missing is not an error.
-pub(super) fn remove_tree_at(dir: &Dir, name: &str) -> io::Result<()> {
+pub(super) fn remove_tree_at(dir: &Dir, name: &OsStr) -> io::Result<()> {
     match dir.unlink(name, false) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -292,43 +288,11 @@ pub(super) fn remove_tree_at(dir: &Dir, name: &str) -> io::Result<()> {
         Err(WalkError::Io(e)) => return Err(e),
     };
     for child in sub.names()? {
-        let child = OsStr::from_bytes(&child);
-        let Some(child) = child.to_str() else {
-            remove_raw(&sub, child.as_bytes())?;
-            continue;
-        };
-        remove_tree_at(&sub, child)?;
+        remove_tree_at(&sub, OsStr::from_bytes(&child))?;
     }
     match dir.unlink(name, true) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
-    }
-}
-
-fn remove_raw(dir: &Dir, name: &[u8]) -> io::Result<()> {
-    let c = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a name holds a NUL byte"))?;
-    // SAFETY: a valid C string.
-    if unsafe { libc::unlinkat(dir.raw(), c.as_ptr(), 0) } == 0 {
-        return Ok(());
-    }
-    // SAFETY: a valid C string; the fd is owned below.
-    let fd = unsafe { libc::openat(dir.raw(), c.as_ptr(), DIR_FLAGS) };
-    if fd < 0 {
-        return Err(last_err());
-    }
-    let sub = Dir {
-        // SAFETY: `openat` returned a new descriptor we own.
-        fd: unsafe { OwnedFd::from_raw_fd(fd) },
-        path: dir.path.join(OsStr::from_bytes(name)),
-    };
-    for child in sub.names()? {
-        remove_raw(&sub, &child)?;
-    }
-    // SAFETY: a valid C string.
-    if unsafe { libc::unlinkat(dir.raw(), c.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
-        Ok(())
-    } else {
-        Err(last_err())
     }
 }
 
@@ -343,33 +307,45 @@ pub(super) fn read_file(dir: &Dir, name: &str) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Write `data` to a new temp file `tmp` of `dir`, flushed if `durable`. When `secret` is `Some(executable)`, `tmp` is created owner-only (`0600` or `0700`) in `openat` and never copies permissions from `name`; otherwise `tmp` is created `0666` (`& ~umask`) with the permissions of the regular file `name` it will replace (if any).
+/// Create a temporary sibling of `path`. A replacement inherits the old
+/// regular file's permissions, except for owner-only secret writes. Return
+/// the owned name for publication only after writing and any requested sync.
 pub(super) fn write_temp(
     dir: &Dir,
-    tmp: &str,
-    name: &str,
+    path: &VPath,
     data: &[u8],
     secret: Option<bool>,
     durable: bool,
-) -> io::Result<()> {
+    replace: bool,
+) -> io::Result<String> {
     let create_mode = match secret {
         Some(exec) => super::secret_file_mode(exec) as libc::mode_t,
         None => 0o666,
     };
-    let mut f = dir.open_file(tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, create_mode)?;
-    f.write_all(data)?;
-    if secret.is_none() {
-        if let Ok(st) = dir.stat(name) {
-            if st.st_mode & libc::S_IFMT == libc::S_IFREG {
-                use std::os::unix::fs::PermissionsExt;
-                #[allow(clippy::useless_conversion)]
-                let mode = u32::from(st.st_mode) & 0o7777;
-                f.set_permissions(fs::Permissions::from_mode(mode))?;
+    let (tmp, mut f) = super::disk::create_temp(
+        || super::disk::temp_name(path),
+        |name| dir.open_file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, create_mode),
+    )?;
+    let result = (|| {
+        f.write_all(data)?;
+        if replace && secret.is_none() {
+            if let Ok(st) = dir.stat(path.file_name()) {
+                if st.st_mode & libc::S_IFMT == libc::S_IFREG {
+                    use std::os::unix::fs::PermissionsExt;
+                    #[allow(clippy::useless_conversion)]
+                    let mode = u32::from(st.st_mode) & 0o7777;
+                    f.set_permissions(fs::Permissions::from_mode(mode))?;
+                }
             }
         }
+        if durable {
+            super::disk::full_sync(&f)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = dir.unlink(&tmp, false);
+        return Err(e);
     }
-    if durable {
-        super::disk::full_sync(&f)?;
-    }
-    Ok(())
+    Ok(tmp)
 }

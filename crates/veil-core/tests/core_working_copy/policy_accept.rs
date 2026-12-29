@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use adversarial_support::*;
 use veil_core::{
+    object::Object,
     policy::{load_accepted, HeldBack}, MemoryBackend, ObjectId, Repo, StorageBackend,
 };
 
@@ -33,6 +34,12 @@ fn setup() -> (Repo, Arc<MemoryBackend>, ObjectId) {
     (repo, fs, main)
 }
 
+fn assert_public_env(repo: &Repo, snap: &ObjectId) {
+    let e = file_entry(repo, snap, ".env").unwrap();
+    assert!(e.visibility.is_public());
+    assert_eq!(repo.store().get(&e.id).unwrap(), Object::Blob(ENV.to_vec()));
+}
+
 #[test]
 fn an_incoming_weakening_is_held_back_reported_and_applied_only_once_accepted() {
     let (mut repo, fs, main) = setup();
@@ -56,7 +63,7 @@ fn an_incoming_weakening_is_held_back_reported_and_applied_only_once_accepted() 
     assert_eq!(accepted, held);
     let out = repo.snapshot_workspace(WS, &*fs).unwrap();
     assert!(out.report.policy_held_back.is_empty());
-    assert!(file_entry(&repo, &out.snapshot, ".env").is_some(), "accepted public! applies");
+    assert_public_env(&repo, &out.snapshot);
 }
 
 #[test]
@@ -65,6 +72,6 @@ fn the_members_own_edit_of_the_policy_applies_at_once() {
     fs.write(&p(".veilpolicy"), b".env public!\n").unwrap();
     let out = repo.snapshot_workspace(WS, &*fs).unwrap();
     assert!(out.report.policy_held_back.is_empty());
-    assert!(file_entry(&repo, &out.snapshot, ".env").is_some());
+    assert_public_env(&repo, &out.snapshot);
     assert_eq!(load_accepted(&*fs).unwrap().unwrap(), b".env public!\n");
 }

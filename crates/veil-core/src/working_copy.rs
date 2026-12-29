@@ -165,24 +165,21 @@ impl Repo {
         Ok(None)
     }
 
+    fn manual_switch(&self, op: &ObjectId) -> Result<Option<(String, String)>> {
+        let op = self.ops().get(op)?;
+        Ok(op.manual_undo.as_ref().and_then(|_| parse_switch_description(&op.description)))
+    }
+
     /// If `op` (what `vl undo` in `ws` undoes, see [`Repo::undo_target`]) attached the project directory to `ws`, the workspace it came from: `vl undo` then goes back to that workspace instead of restoring a view (the attachment is not in the view). The edits of either workspace are kept: each was recorded into its own workspace.
     pub fn undo_switch(&self, ws: &str, op: &ObjectId) -> Result<Option<String>> {
-        let op = self.ops().get(op)?;
-        if op.manual_undo.is_none() {
-            return Ok(None);
-        }
-        Ok(parse_switch_description(&op.description)
+        Ok(self.manual_switch(op)?
             .filter(|(from, to)| to == ws && self.view().workspaces.contains_key(from))
             .map(|(from, _)| from))
     }
 
     /// If `op` (what `vl redo` in `ws` re-applies, see [`Repo::redo_target`]) attached the project directory from `ws` to another workspace, that workspace: `vl redo` switches to it again.
     pub fn redo_switch(&self, ws: &str, op: &ObjectId) -> Result<Option<String>> {
-        let op = self.ops().get(op)?;
-        if op.manual_undo.is_none() {
-            return Ok(None);
-        }
-        Ok(parse_switch_description(&op.description)
+        Ok(self.manual_switch(op)?
             .filter(|(from, to)| from == ws && self.view().workspaces.contains_key(to))
             .map(|(_, to)| to))
     }

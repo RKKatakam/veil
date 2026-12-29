@@ -73,11 +73,7 @@ pub const POLICY_FILE: &str = ".veilpolicy";
 
 /// Does root entry `name` resolve to `.veilpolicy` under `folding`?
 pub(crate) fn is_policy_name(name: &str, folding: crate::vpath::NameFolding) -> bool {
-    if !folding.folds() {
-        name == POLICY_FILE
-    } else {
-        folding.key(name) == folding.key(POLICY_FILE)
-    }
+    folding.key(name) == POLICY_FILE
 }
 
 /// Does `path` resolve to the root `.veilpolicy` file under `folding`?
@@ -200,34 +196,36 @@ pub(crate) fn load_from_tree_or_accepted(
     folding: crate::vpath::NameFolding,
     accepted: Option<&[u8]>,
 ) -> Result<(Policy, Option<String>)> {
-    let unavailable = |why: String| {
-        let mut p = match accepted {
-            Some(t) => Policy::parse(&String::from_utf8_lossy(t)),
-            None => Policy::builtin(),
-        };
-        let w = format!(
-            "cannot read {POLICY_FILE} in this revision ({why}); the policy you accepted applies instead \
-             (a remote or an import may have recorded a broken one)"
-        );
-        p.warnings.push(w.clone());
-        (p, Some(w))
-    };
     let root = match store.tree(tree) {
         Ok(t) => t,
         Err(err) if err.is_unreadable() || err.is_not_found() || matches!(err, VeilError::Corrupt(..) | VeilError::Unsupported(_)) => {
-            return Ok(unavailable(err.to_string()));
+            return Ok(policy_fallback(accepted, &err.to_string()));
         }
         Err(err) => return Err(err),
     };
     match find_policy_entry(&root, folding) {
         PolicyEntry::Absent => Ok((Policy::builtin(), None)),
-        PolicyEntry::Ambiguous => Ok(unavailable("multiple entries fold to .veilpolicy".to_string())),
+        PolicyEntry::Ambiguous => Ok(policy_fallback(accepted, "multiple entries fold to .veilpolicy")),
         PolicyEntry::Single(e) => match read_policy_entry(store, e)? {
             PolicyTreeRead::Bytes(b) => Ok((Policy::parse(&String::from_utf8_lossy(&b)), None)),
-            PolicyTreeRead::Unavailable(why) => Ok(unavailable(why)),
+            PolicyTreeRead::Unavailable(why) => Ok(policy_fallback(accepted, &why)),
         },
     }
 }
+
+fn policy_fallback(accepted: Option<&[u8]>, why: &str) -> (Policy, Option<String>) {
+    let mut p = match accepted {
+        Some(t) => Policy::parse(&String::from_utf8_lossy(t)),
+        None => Policy::builtin(),
+    };
+    let w = format!(
+        "cannot read {POLICY_FILE} in this revision ({why}); the policy you accepted applies instead \
+         (a remote or an import may have recorded a broken one)"
+    );
+    p.warnings.push(w.clone());
+    (p, Some(w))
+}
+
 pub const DEFAULT_SCOPE: &str = "team";
 /// `cloak rule`: seal under the scope of the access line that decides the path ([`rule_scope`]); a reserved word, never a scope of its own.
 pub const RULE_SCOPE: &str = "rule";
@@ -394,7 +392,10 @@ pub fn editor_artefact(name: &str) -> Option<Artefact> {
         if let Some(b) = rest.strip_prefix('#') {
             found(Some(".#*"), &[b], &mut bases);
         }
-        if let Some(b) = rest.strip_prefix("~lock.").and_then(|r| r.strip_suffix('#')) {
+        if let Some(b) = rest.split_at_checked("~lock.".len())
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("~lock."))
+            .and_then(|(_, r)| r.strip_suffix('#'))
+        {
             found(Some(".~lock.*#"), &[b], &mut bases);
         }
     }
@@ -459,6 +460,17 @@ pub enum Tier {
 }
 
 impl Tier {
+    fn inherits_from(&self, base: &Tier) -> bool {
+        match (self, base) {
+            (_, Tier::Public) | (Tier::Isolated, _) => false,
+            (_, Tier::Isolated) => true,
+            (Tier::Ignored, _) => false,
+            (_, Tier::Ignored) => true,
+            (Tier::Public, Tier::Cloaked(_)) => true,
+            (Tier::Cloaked(own), Tier::Cloaked(theirs)) => own != theirs,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Tier::Public => "public".into(),
@@ -473,7 +485,7 @@ impl Tier {
 pub struct Rule {
     pub pattern: String,
     pub tier: Tier,
-    /// The groups and people an access line names (empty for every other rule, and for an access line that also names `public`). On the device the rule is a plain `public` rule; one with grantees publishes nothing, so it never warns that it exposes a built-in secret.
+    /// All grants on a named access line, including `public` when mixed with names. Empty for a lone `public` or any other tier rule. Only an explicit public grant can warn about exposing a built-in secret.
     pub grantees: Vec<String>,
     /// `public!` — deliberate exposure, secret scanning disabled.
     pub force: bool,
@@ -537,16 +549,11 @@ pub fn valid_principal_name(name: &str) -> bool {
 
 const TIER_KEYWORDS: &[&str] = &["public", "cloak", "cloaked", "isolate", "isolated", "local", "ignore", "ignored"];
 
-/// Is a split policy line (`fields`) an access line: a pattern, then `public` and/or one or more group or person names?
+/// Is a split policy line (`fields`) a named access line? A lone `public` is handled as a tier rule on the device.
 pub fn is_access_line(fields: &[String]) -> bool {
     fields.len() >= 2
         && fields[1..].iter().all(|f| f == "public" || valid_principal_name(f))
         && !(fields.len() == 2 && fields[1] == "public")
-}
-
-/// Split a policy line into fields: whitespace separates fields unless escaped, and an unescaped `#` starts a comment.
-pub fn split_fields(line: &str) -> Vec<String> {
-    fields(line)
 }
 
 const SPECIAL: &[char] = &['*', '?', '[', ']', '{', '}', '\\', '#'];
@@ -570,6 +577,10 @@ pub fn escape_literal(path: &str) -> String {
 
 /// Escape what would otherwise split or end a policy field (whitespace and `#`), keeping glob syntax and existing escapes as they are.
 pub fn escape_field(pattern: &str) -> String {
+    escape_field_with(pattern, &[])
+}
+
+pub(crate) fn escape_field_with(pattern: &str, extra: &[char]) -> String {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -580,7 +591,7 @@ pub fn escape_field(pattern: &str) -> String {
             }
             continue;
         }
-        if c == '#' || c.is_whitespace() {
+        if c == '#' || c.is_whitespace() || extra.contains(&c) {
             out.push('\\');
         }
         out.push(c);
@@ -588,7 +599,8 @@ pub fn escape_field(pattern: &str) -> String {
     out
 }
 
-fn fields(line: &str) -> Vec<String> {
+/// Split a policy line into fields. Whitespace separates fields unless escaped, and an unescaped `#` starts a comment.
+pub fn split_fields(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = line.chars();
@@ -703,10 +715,10 @@ fn clean_protective_pattern(raw: &str) -> String {
 }
 
 fn rule_matches_sample(r: &Rule) -> bool {
-    sample_patterns(&r.pattern)
+    sample_patterns(r)
         .into_iter()
         .filter_map(|s| VPath::new(&s).ok().filter(|vp| !vp.is_root()))
-        .any(|vp| r.matches(&vp, r.dir_only) || r.matches(&vp, false))
+        .any(|vp| r.matches(&vp, r.dir_only))
 }
 
 impl Rule {
@@ -782,12 +794,11 @@ impl Rule {
 /// Filter candidate `.gitignore`-derived ignore patterns in O(R + N), dropping any invalid pattern or any pattern that matches an already-tracked file or directory (without built-in ignore rules interfering).
 #[cfg(feature = "os")]
 pub(crate) fn filter_safe_ignore_patterns(candidates: &[String], tracked_files: &[VPath], tracked_dirs: &[VPath]) -> Vec<String> {
-    let mut valid: Vec<(usize, &String, bool)> = Vec::new();
+    let mut valid = Vec::new();
     let mut builder = GlobSetBuilder::new();
-    let mut glob_meta: Vec<(usize, bool)> = Vec::new(); // (valid_idx, is_exact)
 
     for pat in candidates {
-        let parts = fields(&format!("{pat} ignore"));
+        let parts = split_fields(&format!("{pat} ignore"));
         if parts.len() != 2 || parts[1] != "ignore" {
             continue;
         }
@@ -797,12 +808,9 @@ pub(crate) fn filter_safe_ignore_patterns(candidates: &[String], tracked_files: 
         if !rule_matches_sample(&rule) {
             continue;
         }
-        let v_idx = valid.len();
-        valid.push((v_idx, pat, rule.dir_only));
+        valid.push((pat, rule.dir_only));
         builder.add(rule.exact);
-        glob_meta.push((v_idx, true));
         builder.add(rule.under);
-        glob_meta.push((v_idx, false));
     }
 
     if valid.is_empty() {
@@ -815,12 +823,11 @@ pub(crate) fn filter_safe_ignore_patterns(candidates: &[String], tracked_files: 
     let mut hides_tracked = vec![false; valid.len()];
     let mut matches = Vec::new();
     let mut check_file_str = |s: &str| {
-        matches.clear();
         set.matches_into(s, &mut matches);
         for &m in &matches {
-            let (v_idx, is_exact) = glob_meta[m];
-            if !is_exact || !valid[v_idx].2 {
-                hides_tracked[v_idx] = true;
+            // Each rule contributes its exact glob followed by its descendant glob.
+            if m % 2 == 1 || !valid[m / 2].1 {
+                hides_tracked[m / 2] = true;
             }
         }
     };
@@ -850,18 +857,17 @@ pub(crate) fn filter_safe_ignore_patterns(candidates: &[String], tracked_files: 
     }
     for vp in tracked_dirs {
         let s = crate::vpath::nfc(vp.as_str());
-        matches.clear();
         set.matches_into(&*s, &mut matches);
         for &m in &matches {
-            let (v_idx, _) = glob_meta[m];
-            hides_tracked[v_idx] = true;
+            hides_tracked[m / 2] = true;
         }
     }
 
     valid
         .into_iter()
-        .filter(|(v_idx, _, _)| !hides_tracked[*v_idx])
-        .map(|(_, pat, _)| format!("{pat} ignore"))
+        .zip(hides_tracked)
+        .filter(|(_, hidden)| !hidden)
+        .map(|((pat, _), _)| format!("{pat} ignore"))
         .collect()
 }
 
@@ -897,7 +903,7 @@ pub struct Classification {
     pub builtin_artefact: bool,
     /// This path is an editor or backup artefact of `artefact_of` (in the same directory) and has that path's protection, which it would not have by its own rules: `rule` is the rule that decided the base.
     pub artefact_of: Option<VPath>,
-    /// The working copy's `.veilpolicy` would weaken this path's protection (see [`weakens`]), and the member has not accepted it: this is the
+    /// When the accepted policy prevents a weakening (see [`weakens`]), the tier and `allow_secrets` flag requested by the working copy's `.veilpolicy`.
     pub held_back: Option<(Tier, bool)>,
     /// May this path be sealed (a built-in secret file, or an editor/backup artefact of one, outside VCS metadata)?
     sealable: bool,
@@ -948,13 +954,22 @@ impl HeldBack {
 
 /// Does moving a path from the `accepted` classification to `current` weaken its protection? That is: isolated → cloaked or public, cloaked → public or to another scope (another audience), secret scanning turned off (`public` → `public!`), or an `ignore` lifted from a built-in secret, from VCS metadata or from an editor scratch file (other than to `isolate`). Moving to `isolate` or `ignore` never weakens anything: the file stays on this device either way. An editor or backup artefact of a protected file ([`editor_artefact`]) has that file's protection, so a policy that would publish it, or its base, weakens it too.
 pub fn weakens(accepted: &Classification, current: &Classification) -> bool {
-    match (&accepted.tier, &current.tier) {
+    tier_weakens(
+        &accepted.tier,
+        &current.tier,
+        accepted.builtin_secret || accepted.builtin_vcs || accepted.builtin_artefact,
+        current.allow_secrets && !accepted.allow_secrets,
+    )
+}
+
+fn tier_weakens(accepted: &Tier, current: &Tier, protected_ignore: bool, scanning_disabled: bool) -> bool {
+    match (accepted, current) {
         (_, Tier::Isolated | Tier::Ignored) => false,
         (Tier::Isolated, _) => true,
-        (Tier::Ignored, _) => accepted.builtin_secret || accepted.builtin_vcs || accepted.builtin_artefact,
+        (Tier::Ignored, _) => protected_ignore,
         (Tier::Cloaked(_), Tier::Public) => true,
         (Tier::Cloaked(a), Tier::Cloaked(c)) => a != c,
-        (Tier::Public, Tier::Public) => current.allow_secrets && !accepted.allow_secrets,
+        (Tier::Public, Tier::Public) => scanning_disabled,
         (Tier::Public, Tier::Cloaked(_)) => false,
     }
 }
@@ -994,7 +1009,7 @@ impl Policy {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut policy = Self::builtin();
         for (n, line) in text.lines().enumerate() {
-            let parts = fields(line);
+            let parts = split_fields(line);
             if parts.is_empty() {
                 continue;
             }
@@ -1085,18 +1100,7 @@ impl Policy {
         Ok(match read_policy_file(fs)? {
             PolicyFile::File(b) | PolicyFile::Linked(b) => (Self::parse(&String::from_utf8_lossy(&b)), None),
             PolicyFile::Absent => (Self::builtin(), None),
-            PolicyFile::Unavailable(why) => {
-                let mut p = match accepted {
-                    Some(t) => Self::parse(&String::from_utf8_lossy(t)),
-                    None => Self::builtin(),
-                };
-                let w = format!(
-                    "cannot read {POLICY_FILE} in this revision ({why}); the policy you accepted applies instead \
-                     (a remote or an import may have recorded a broken one)"
-                );
-                p.warnings.push(w.clone());
-                (p, Some(w))
-            }
+            PolicyFile::Unavailable(why) => policy_fallback(accepted, &why),
         })
     }
 
@@ -1271,7 +1275,6 @@ impl Policy {
                 }
                 c.builtin_secret = true;
                 c.tier = Tier::Isolated;
-                c.allow_secrets = false;
                 c.rule = Some(pk.to_string());
                 return c;
             }
@@ -1289,7 +1292,6 @@ impl Policy {
         while let Some(r) = hit.next_if(|r| r.builtin) {
             c.builtin_secret = r.secret;
             c.tier = r.tier.clone();
-            c.allow_secrets = false;
             c.rule = Some(r.pattern.clone());
         }
         if let Some(name) = vcs_metadata(path, is_dir) {
@@ -1326,7 +1328,9 @@ impl Policy {
             Some(o) => o.to_vec(),
             None => self.access.rules.iter().filter(|r| view.read(&r.path)).map(|r| r.path.clone()).collect(),
         };
-        let mut out = self.scopes_matching(&roots, |c| view.read(c) && view.within_narrowing(c));
+        let mut out = self.scopes_matching(&roots, |c| {
+            only.is_none_or(|paths| crate::hub::agent::within(paths, c)) && view.within_narrowing(c) && view.read(c)
+        });
         if only.is_none() {
             out.insert(DEFAULT_SCOPE.to_string());
             for r in &self.access.rules {
@@ -1343,20 +1347,29 @@ impl Policy {
         if roots.is_empty() {
             return out;
         }
-        let mut names: Vec<String> = BUILTIN_SECRETS
-            .iter()
-            .chain(BUILTIN_PUBLIC_EXCEPTIONS)
-            .flat_map(|p| sample_patterns(p))
-            .collect();
+        // Check each witness as we generate it instead of storing every
+        // combination of a directory and a candidate file name.
+        let mut consider = |path: &str| {
+            let Ok(vp) = VPath::new(path) else { return };
+            if !vp.is_root() && allow(vp.as_str()) {
+                if let Tier::Cloaked(scope) = self.classify(&vp, false).tier {
+                    out.insert(scope);
+                }
+            }
+        };
+        for root in roots {
+            consider(root);
+        }
+        let mut names: Vec<String> = builtin_rules().0.iter().flat_map(sample_patterns).collect();
         let mut dirs: Vec<String> = roots.iter().filter(|o| !seals_secret(o)).cloned().collect();
+        let root_dirs = dirs.len();
         for r in &self.access.rules {
             if crate::hub::agent::within(roots, &r.path) && !dirs.contains(&r.path) {
                 dirs.push(r.path.clone());
             }
         }
-        let mut candidates: Vec<String> = roots.to_vec();
         for r in self.rules.iter().filter(|r| !r.builtin) {
-            let mut pats = sample_patterns(&r.pattern);
+            let mut pats = sample_patterns(r);
             let raw = r.pattern.trim().trim_matches('/').to_string();
             if !raw.is_empty() && !pats.contains(&raw) {
                 pats.push(raw);
@@ -1369,7 +1382,7 @@ impl Policy {
                 }
                 let parts: Vec<&str> = sp.split('/').filter(|s| !s.is_empty()).collect();
                 let mut paths = vec![sp.clone()];
-                for o in roots.iter().filter(|o| !seals_secret(o)) {
+                for o in &dirs[..root_dirs] {
                     for k in 0..parts.len() {
                         paths.push(format!("{o}/{}", parts[k..].join("/")));
                     }
@@ -1385,153 +1398,199 @@ impl Policy {
                                 dirs.push(parent.to_string());
                             }
                         }
-                        candidates.push(p);
+                        consider(&p);
                     }
                 }
             }
         }
         for d in &dirs {
             for n in &names {
-                candidates.push(format!("{d}/{n}"));
-            }
-        }
-        for c in candidates {
-            if !allow(&c) {
-                continue;
-            }
-            let Ok(vp) = VPath::new(&c) else { continue };
-            if let Tier::Cloaked(scope) = self.classify(&vp, false).tier {
-                out.insert(scope);
+                consider(&format!("{d}/{n}"));
             }
         }
         out
     }
 }
 
-fn sample_patterns(pat: &str) -> Vec<String> {
-    let (pat, _) = strip_root_prefix(pat.trim());
+fn sample_patterns(rule: &Rule) -> Vec<String> {
+    let (pat, _) = strip_root_prefix(rule.pattern.trim());
     let pat = pat.trim_end_matches('/');
     let mut out = Vec::new();
+    // Always try both star spellings of each brace expansion. Spend a bounded
+    // number of extra samples on classes, whose first member may be shadowed.
+    let mut extra = 96; // Enough for every printable ASCII member of one class.
     for b in expand_braces(pat) {
         for empty_star in [false, true] {
-            let s = sample_glob(&b, empty_star);
-            if !s.is_empty() && !out.contains(&s) {
-                out.push(s);
+            let samples = sample_glob(&b, empty_star, rule.case_insensitive(), 1 + extra);
+            extra -= samples.len() - 1;
+            for s in samples {
+                if !s.is_empty() && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            if !b.contains('*') {
+                break;
             }
         }
     }
     out
 }
 
+// Expand only bounded lists of prefixes and alternatives. A long sequence of
+// duplicate alternatives must not cause a traversal of their Cartesian product.
 fn expand_braces(pat: &str) -> Vec<String> {
-    let mut chars = pat.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            chars.next();
-            continue;
-        }
-        if c == '{' {
-            let mut depth = 1usize;
-            let mut parts = Vec::new();
-            let mut cur = String::new();
-            let mut end = None;
-            while let Some((j, ch)) = chars.next() {
-                match ch {
-                    '\\' => {
-                        cur.push(ch);
-                        if let Some((_, n)) = chars.next() {
-                            cur.push(n);
-                        }
-                    }
-                    '{' => {
-                        depth += 1;
-                        cur.push(ch);
-                    }
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            parts.push(cur);
-                            end = Some(j);
-                            break;
-                        }
-                        cur.push(ch);
-                    }
-                    ',' if depth == 1 => {
-                        parts.push( std::mem::take(&mut cur) );
-                    }
-                    _ => cur.push(ch),
-                }
-            }
-            if let Some(j) = end {
-                let ( pre, post ) = (&pat[..i], &pat[j + 1..]);
-                let mut out = Vec::new();
-                for p in parts.into_iter().take(16) {
-                    for rest in expand_braces(&format!("{pre}{p}{post}")) {
-                        if out.len() < 16 && !out.contains(&rest) {
-                            out.push(rest);
-                        }
-                    }
-                }
-                return out;
-            }
-        }
+    const LIMIT: usize = 16;
+    if !pat.contains('{') {
+        return vec![pat.to_string()];
     }
-    vec![pat.to_string()]
-}
-
-fn sample_glob(pat: &str, empty_star: bool) -> String {
-    let mut out = String::with_capacity(pat.len());
+    let mut stack = Vec::new();
+    let mut paths = vec![String::new()];
     let mut chars = pat.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' => out.extend(chars.next()),
-            '?' => out.push('x'),
-            '*' => {
-                if chars.peek() == Some(&'*') {
-                    chars.next();
-                    if chars.peek() == Some(&'/') {
-                        chars.next();
-                        if !empty_star {
-                            out.push_str("x/");
-                        }
-                    } else if empty_star && out.ends_with('/') && chars.peek().is_none() {
-                        out.pop();
-                    } else {
-                        out.push('x');
+            '{' => stack.push((std::mem::replace(&mut paths, vec![String::new()]), Vec::new())),
+            ',' | '}' if !stack.is_empty() => {
+                let (_, options) = stack.last_mut().unwrap();
+                for path in paths.drain(..) {
+                    if options.len() == LIMIT {
+                        break;
                     }
-                } else if !empty_star || (out.is_empty() || out.ends_with('/')) && matches!(chars.peek(), None | Some('/')) {
-                    out.push('x');
+                    if !options.contains(&path) {
+                        options.push(path);
+                    }
+                }
+                if c == ',' {
+                    paths.push(String::new());
+                    continue;
+                }
+                let (prefixes, options) = stack.pop().unwrap();
+                if let [only] = options.as_slice() {
+                    paths = prefixes;
+                    for path in &mut paths {
+                        path.push_str(only);
+                    }
+                    continue;
+                }
+                'combine: for prefix in prefixes {
+                    for option in &options {
+                        let path = format!("{prefix}{option}");
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                            if paths.len() == LIMIT {
+                                break 'combine;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                for path in &mut paths {
+                    path.push(c);
+                }
+                if c == '\\' {
+                    if let Some(literal) = chars.next() {
+                        for path in &mut paths {
+                            path.push(literal);
+                        }
+                    }
+                } else if c == '[' {
+                    // Commas and braces inside a character class are literals.
+                    let class = take_class(&mut chars);
+                    for path in &mut paths {
+                        path.push_str(&class);
+                    }
+                }
+            }
+        }
+    }
+    if stack.is_empty() { paths } else { vec![pat.to_string()] }
+}
+
+// The opening '[' was consumed. A leading ']' (after any negation) is literal.
+fn take_class(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut text = String::new();
+    text.extend(chars.next_if(|c| matches!(c, '!' | '^')));
+    text.extend(chars.next());
+    for c in chars.by_ref() {
+        text.push(c);
+        if c == ']' {
+            break;
+        }
+    }
+    text
+}
+
+fn sample_glob(pat: &str, empty_star: bool, case_insensitive: bool, limit: usize) -> Vec<String> {
+    let mut paths = vec![String::with_capacity(pat.len())];
+    let mut chars = pat.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(literal) = chars.next() {
+                    for path in &mut paths {
+                        path.push(literal);
+                    }
+                }
+            }
+            '*' => {
+                let double = chars.next_if_eq(&'*').is_some();
+                let slash = double && chars.next_if_eq(&'/').is_some();
+                for path in &mut paths {
+                    if slash {
+                        if !empty_star {
+                            path.push_str("x/");
+                        }
+                    } else if double && empty_star && path.ends_with('/') && chars.peek().is_none() {
+                        path.pop();
+                    } else if double || !empty_star || (path.is_empty() || path.ends_with('/')) && matches!(chars.peek(), None | Some('/')) {
+                        path.push('x');
+                    }
                 }
             }
             '[' => {
-                let neg = matches!(chars.peek(), Some('!' | '^'));
-                if neg {
-                    chars.next();
-                }
-                let mut class = Vec::new();
-                for ch in chars.by_ref() {
-                    if ch == ']' && !class.is_empty() {
-                        break;
-                    }
-                    class.push(ch);
-                }
-                let text: String = class.iter().collect();
-                let compiled = GlobBuilder::new(&format!("[{}{text}]", if neg { "!" } else { "" }))
+                let class = take_class(&mut chars);
+                let neg = class.starts_with(['!', '^']);
+                let compiled = GlobBuilder::new(&format!("[{class}"))
                     .backslash_escape(true)
-                    .case_insensitive(neg)
+                    .case_insensitive(case_insensitive)
                     .build()
                     .ok()
                     .map(|g| g.compile_matcher());
-                let fallback = if neg { 'x' } else { class.first().copied().unwrap_or('x') };
-                let pick = compiled
-                    .and_then(|m| "xabcdefghijklmnopqrstuvwyz0123456789_-.~+=@,é".chars().find(|c| m.is_match(c.to_string())))
-                    .unwrap_or(fallback);
-                out.push(pick);
+                let mut choices = Vec::new();
+                if let Some(m) = compiled {
+                    // Preserve the preferred witness, then try the rest of the
+                    // printable ASCII range and any literal non-ASCII members.
+                    for ch in "xabcdefghijklmnopqrstuvwyz0123456789_-.~+=@,é".chars().chain(' '..='~').chain(class.chars()) {
+                        if ch != '/' && !choices.contains(&ch) && m.is_match(ch.to_string()) {
+                            choices.push(ch);
+                            if choices.len() == limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if choices.is_empty() {
+                    choices.push(if neg { 'x' } else { class.chars().next().unwrap_or('x') });
+                }
+                if let [only] = choices.as_slice() {
+                    for path in &mut paths {
+                        path.push(*only);
+                    }
+                } else {
+                    paths = paths.iter()
+                        .flat_map(|path| choices.iter().map(move |ch| format!("{path}{ch}")))
+                        .take(limit)
+                        .collect();
+                }
             }
-            c => out.push(c),
+            c => {
+                for path in &mut paths {
+                    path.push(if c == '?' { 'x' } else { c });
+                }
+            }
         }
     }
-    out
+    paths
 }
 
 /// Does the pattern `pattern`, read as a path, name a built-in secret file (`.env`, `*.pem`, …)? A `cloak` line whose pattern does not is warned about (and `vl cloak` refuses it): it seals nothing.
@@ -1599,14 +1658,7 @@ impl Classification {
 
     fn inherit(&mut self, base: &Classification, base_path: &VPath) {
         self.sealable |= base.sealable;
-        let stronger = match (&self.tier, &base.tier) {
-            (_, Tier::Public) | (Tier::Isolated, _) => false,
-            (_, Tier::Isolated) => true,
-            (Tier::Ignored, _) => false,
-            (_, Tier::Ignored) => true,
-            (Tier::Public, Tier::Cloaked(_)) => true,
-            (Tier::Cloaked(own), Tier::Cloaked(theirs)) => own != theirs,
-        };
+        let stronger = self.tier.inherits_from(&base.tier);
         if base.tier == Tier::Ignored && (stronger || self.tier == Tier::Ignored) {
             self.builtin_artefact |= base.builtin_secret || base.builtin_vcs || base.builtin_artefact;
         }
@@ -1878,14 +1930,7 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
         fn inherit(&self, base: &Self) -> Self {
             let mut out = self.clone();
             out.sealable |= base.sealable;
-            let stronger = match (&out.tier, &base.tier) {
-                (_, Tier::Public) | (Tier::Isolated, _) => false,
-                (_, Tier::Isolated) => true,
-                (Tier::Ignored, _) => false,
-                (_, Tier::Ignored) => true,
-                (Tier::Public, Tier::Cloaked(_)) => true,
-                (Tier::Cloaked(own), Tier::Cloaked(theirs)) => own != theirs,
-            };
+            let stronger = out.tier.inherits_from(&base.tier);
             if base.tier == Tier::Ignored && (stronger || out.tier == Tier::Ignored) {
                 out.builtin_artefact |= base.builtin_secret || base.builtin_vcs || base.builtin_artefact;
             }
@@ -1897,15 +1942,12 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
             out
         }
         fn weakens_to(&self, current: &Self) -> bool {
-            match (&self.tier, &current.tier) {
-                (_, Tier::Isolated | Tier::Ignored) => false,
-                (Tier::Isolated, _) => true,
-                (Tier::Ignored, _) => self.builtin_secret || self.builtin_vcs || self.builtin_artefact,
-                (Tier::Cloaked(_), Tier::Public) => true,
-                (Tier::Cloaked(a), Tier::Cloaked(c)) => a != c,
-                (Tier::Public, Tier::Public) => current.allow_secrets && !self.allow_secrets,
-                (Tier::Public, Tier::Cloaked(_)) => false,
-            }
+            tier_weakens(
+                &self.tier,
+                &current.tier,
+                self.builtin_secret || self.builtin_vcs || self.builtin_artefact,
+                current.allow_secrets && !self.allow_secrets,
+            )
         }
     }
     let classify = |k: usize, list: &[(usize, &Rule)], member: &[bool], secret: bool, vcs: bool, scratch: bool, sealable: bool, region: &str| {
@@ -1982,38 +2024,28 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
     }
     impl ReachKey {
         fn allows_same_dir(&self, other: &Self) -> bool {
-            if self.dir_bangs != other.dir_bangs {
-                return false;
-            }
-            for k in 0..3 {
-                let req_self = if self.vcs {
-                    None
-                } else if self.scratch {
-                    other.dir_iso[k]
-                } else if self.secret {
-                    other.dir_nonpub[k]
-                } else {
-                    other.dir_any[k]
-                };
-                if self.last[k] < req_self {
-                    return false;
-                }
-                let req_other = if other.vcs {
-                    None
-                } else if other.scratch {
-                    self.dir_iso[k]
-                } else if other.secret {
-                    self.dir_nonpub[k]
-                } else {
-                    self.dir_any[k]
-                };
-                if other.last[k] < req_other {
-                    return false;
-                }
-            }
-            true
+            debug_assert_eq!(self.dir_bangs, other.dir_bangs);
+            self.allows_dir_rules_of(other) && other.allows_dir_rules_of(self)
+        }
+
+        fn allows_dir_rules_of(&self, other: &Self) -> bool {
+            let required = if self.vcs {
+                return true;
+            } else if self.scratch {
+                other.dir_iso
+            } else if self.secret {
+                other.dir_nonpub
+            } else {
+                other.dir_any
+            };
+            (0..3).all(|k| self.last[k] >= required[k])
         }
     }
+
+    fn latest(a: [Option<usize>; 3], b: [Option<usize>; 3]) -> [Option<usize>; 3] {
+        std::array::from_fn(|i| a[i].max(b[i]))
+    }
+
     type DirPos = (Option<usize>, Option<usize>, Option<usize>);
     let dir_pos_of: Vec<Vec<DirPos>> = lists
         .iter()
@@ -2162,21 +2194,9 @@ fn verify_fold(accepted: &Policy, current: &Policy, folded: &Policy) -> std::res
                             sealable: own.sealable | base.sealable,
                             dir_bangs: own.dir_bangs,
                             last: own.last,
-                            dir_any: [
-                                own.dir_any[0].max(base.dir_any[0]),
-                                own.dir_any[1].max(base.dir_any[1]),
-                                own.dir_any[2].max(base.dir_any[2]),
-                            ],
-                            dir_nonpub: [
-                                own.dir_nonpub[0].max(base.dir_nonpub[0]),
-                                own.dir_nonpub[1].max(base.dir_nonpub[1]),
-                                own.dir_nonpub[2].max(base.dir_nonpub[2]),
-                            ],
-                            dir_iso: [
-                                own.dir_iso[0].max(base.dir_iso[0]),
-                                own.dir_iso[1].max(base.dir_iso[1]),
-                                own.dir_iso[2].max(base.dir_iso[2]),
-                            ],
+                            dir_any: latest(own.dir_any, base.dir_any),
+                            dir_nonpub: latest(own.dir_nonpub, base.dir_nonpub),
+                            dir_iso: latest(own.dir_iso, base.dir_iso),
                             classes: derived,
                         };
                         if !reachable.contains(&key) {
@@ -2231,7 +2251,7 @@ pub fn command_edit(recorded: &Policy, edited: &Policy) -> CommandEdit {
             break;
         }
     }
-    only_inserts &= rec[i.min(rec.len())..].iter().all(|r| r.tier == Tier::Public && r.force)
+    only_inserts &= rec[i..].iter().all(|r| r.tier == Tier::Public && r.force)
         && !access_widens_or_rescopes(&recorded.access, &edited.access);
     if verify_fold(recorded, recorded, edited).is_ok() {
         return CommandEdit::Strengthens;
@@ -2276,7 +2296,7 @@ fn fold_protection_only(accepted: &Policy, parent: &Policy, current: &Policy) ->
         true => Vec::new(),
         false => lcs(&par, &cur).into_iter().map(|(_, c)| c).collect(),
     };
-    let protective = |l: &String| matches!(fields(l).get(1).map(String::as_str), Some("isolate" | "ignore"));
+    let protective = |l: &String| matches!(split_fields(l).get(1).map(String::as_str), Some("isolate" | "ignore"));
     let tail: Vec<String> = cur
         .iter()
         .enumerate()
@@ -2317,21 +2337,10 @@ pub fn read_policy_file(fs: &dyn StorageBackend) -> Result<PolicyFile> {
             Err(e) if e.is_not_found() => return Ok(PolicyFile::Absent),
             Err(e) => return Ok(PolicyFile::Unavailable(e.to_string())),
         };
-        let mut found: Option<String> = None;
-        for name in listing.entries.iter().map(|e| e.name.as_str()).chain(listing.special.iter().map(String::as_str)) {
-            if is_policy_name(name, folding) {
-                if found.as_deref().is_some_and(|prev| prev != name) {
-                    return Ok(PolicyFile::Unavailable("multiple entries fold to .veilpolicy".to_string()));
-                }
-                found = Some(name.to_string());
-            }
-        }
-        let Some(name) = found else {
-            return Ok(PolicyFile::Absent);
-        };
-        match VPath::new(&name) {
-            Ok(p) => p,
-            Err(e) => return Ok(PolicyFile::Unavailable(e.to_string())),
+        match listing.policy_path(folding) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(PolicyFile::Absent),
+            Err(reason) => return Ok(PolicyFile::Unavailable(reason)),
         }
     };
     match fs.read_through_link(&path, MAX_LINKED_POLICY) {
@@ -2419,12 +2428,11 @@ pub fn working_copy_policy(
             return Ok(wp);
         }
         PolicyFile::Unavailable(why) => {
-            let (policy, what) = match (&acc, parent_policy) {
+            let (mut policy, what) = match (&acc, parent_policy) {
                 (Some(a), _) => (Policy::parse(&String::from_utf8_lossy(a)), "the policy you accepted on this device"),
                 (None, Some(Some(p))) => (Policy::parse(&String::from_utf8_lossy(p)), "the recorded version"),
                 (None, _) => (Policy::builtin(), "the built-in rules only"),
             };
-            let mut policy = policy.unguarded();
             policy.warnings.push(format!(
                 "cannot read {POLICY_FILE} ({why}); until it is fixed, snapshots apply {what}"
             ));
@@ -2496,6 +2504,61 @@ mod tests {
 
     fn class(p: &Policy, path: &str) -> Tier {
         p.classify(&VPath::new(path).unwrap(), false).tier
+    }
+
+    #[cfg(feature = "os")]
+    #[test]
+    fn ignore_import_checks_files_directories_and_backup_bases() {
+        let candidates = ["notes/", "notes", "src/", "*.log", "build/", "cache/"].map(String::from);
+        let files = ["notes", "src/app", "run.log.old", "README"].map(|p| VPath::new(p).unwrap());
+        let dirs = [VPath::new("build").unwrap(), VPath::new("other").unwrap()];
+        assert_eq!(filter_safe_ignore_patterns(&candidates, &files, &dirs), ["notes/ ignore", "cache/ ignore"]);
+    }
+
+    #[test]
+    fn scopes_use_unshadowed_members_of_character_classes() {
+        let p = Policy::parse(
+            "src/ devs\nsrc/.env.[ab] cloak qa\nsrc/.env.a isolate\n\
+             src/.env.[0-9][pq] cloak test\nsrc/.env.[0-8]? isolate\nsrc/.env.9p ignore\n",
+        );
+        assert_eq!(class(&p, "src/.env.a"), Tier::Isolated);
+        assert_eq!(class(&p, "src/.env.b"), Tier::Cloaked("qa".into()));
+        assert_eq!(class(&p, "src/.env.9q"), Tier::Cloaked("test".into()));
+        let only = ["src".to_string()];
+        let expected = std::collections::HashSet::from(["qa".to_string(), "test".to_string()]);
+        let view = crate::hub::access::View::new(&p.access, false, |_, name| name == "devs");
+        assert_eq!(p.scopes_within(&only), expected);
+        assert_eq!(p.scopes_for_view(&view, Some(&only)), expected);
+        assert!(p.scopes_for_view(&view, None).contains("qa"));
+        let anon = crate::hub::access::View::anonymous(&p.access);
+        assert!(p.scopes_for_view(&anon, Some(&only)).is_empty());
+        let shadowed = Policy::parse("src/.env.[ab] cloak qa\nsrc/.env.[a-z] isolate\n");
+        assert!(shadowed.scopes_within(&only).is_empty());
+        let mixed = Policy::parse("src/.env.[ab] cloak qa\nsrc/.env.[ab] ignore\n");
+        assert_eq!(class(&mixed, "src/.env.A"), Tier::Cloaked("qa".into()));
+        assert!(mixed.scopes_within(&only).contains("qa"));
+    }
+
+    #[test]
+    fn scopes_intersect_explicit_paths_and_view_narrowing() {
+        let p = Policy::parse("src/.env cloak src\ndocs/.env cloak docs\nsrc2/.env cloak other\n");
+        let view = crate::hub::access::View::admin(&p.access);
+        let only = ["src".to_string()];
+        let scopes = p.scopes_for_view(&view, Some(&only));
+        assert_eq!(scopes, std::collections::HashSet::from(["src".to_string()]));
+        let view = view.narrowed(Some(&["docs".into()]));
+        assert!(p.scopes_for_view(&view, Some(&only)).is_empty());
+    }
+
+    #[test]
+    fn brace_samples_stay_bounded_and_in_order() {
+        assert_eq!(expand_braces("{a,{b,c}}{0,1}"), ["a0", "a1", "b0", "b1", "c0", "c1"]);
+        assert_eq!(expand_braces(r"\{abc\}[{},]{x,y}"), [r"\{abc\}[{},]x", r"\{abc\}[{},]y"]);
+        let samples = expand_braces(&"{a,b}".repeat(32));
+        assert_eq!(samples.len(), 16);
+        assert_eq!(samples[0], "a".repeat(32));
+        assert_eq!(samples[15], format!("{}bbbb", "a".repeat(28)));
+        assert_eq!(expand_braces(&"{a,a}".repeat(32)), ["a".repeat(32)]);
     }
 
     #[test]
@@ -2671,16 +2734,21 @@ mod tests {
         assert_eq!(class(&p, "Secrets/.ENV.a"), Tier::Cloaked("team".into()));
         assert_eq!(class(&p, "KEYS/a"), Tier::Isolated);
         assert_eq!(class(&p, "Fixtures/a"), Tier::Public);
+        assert!(!p.classify(&VPath::new("Fixtures/a").unwrap(), false).allow_secrets);
+        assert!(p.classify(&VPath::new("fixtures/a").unwrap(), false).allow_secrets);
         assert_eq!(p.classify(&VPath::new("Fixtures/a.pem").unwrap(), false).tier, Tier::Isolated);
         assert_eq!(class(&p, "Build/a"), Tier::Public);
         assert_eq!(class(&p, ".Env.Example"), Tier::Isolated, "exceptions to secret rules stay exact");
         assert_eq!(class(&p, ".env.example"), Tier::Public);
     }
 
+    fn w(a: &str, b: &str, path: &str) -> bool {
+        let v = VPath::new(path).unwrap();
+        weakens(&Policy::parse(a).classify(&v, false), &Policy::parse(b).classify(&v, false))
+    }
+
     #[test]
     fn weakening() {
-        let c = |p: &str, path: &str| Policy::parse(p).classify(&VPath::new(path).unwrap(), false);
-        let w = |a: &str, b: &str, path: &str| weakens(&c(a, path), &c(b, path));
         assert!(w("", ".env public!\n", ".env"), "isolated → public");
         assert!(w("", ".env cloak\n", ".env"), "isolated → cloaked");
         assert!(!w("", ".env ignore\n", ".env"), "isolated → ignored stays local");
@@ -2752,10 +2820,6 @@ mod tests {
         assert_eq!(c("x/.hg/store").tier, Tier::Public);
         assert_eq!(c(".git/HEAD").tier, Tier::Ignored);
         assert!(names_vcs("a/\\.git/") && names_vcs("**/.JJ") && !names_vcs("x.git") && !names_vcs("*"));
-        let w = |a: &str, b: &str, path: &str| {
-            let v = VPath::new(path).unwrap();
-            weakens(&Policy::parse(a).classify(&v, false), &Policy::parse(b).classify(&v, false))
-        };
         assert!(w("", ".git public!\n", ".git/config"));
         assert!(!w("", ".git public\n", ".git/config"));
     }
@@ -2836,6 +2900,9 @@ mod tests {
         assert_eq!(a("id_rsa___jb_tmp___"), Some((true, v(&["id_rsa"]))));
         assert_eq!(a("id_rsa___jb_old___"), Some((true, v(&["id_rsa"]))));
         assert_eq!(a(".~lock.keys.ods#"), Some((true, v(&["keys.ods"]))));
+        assert_eq!(a(".~LoCk.Kéys.ods#"), Some((true, v(&["Kéys.ods"]))));
+        assert_eq!(a(".~locké#"), None);
+        assert_eq!(class(&Policy::builtin(), ".~LOCK.notes.ods#"), Tier::Ignored);
         for (n, b) in [(".env.orig", ".env"), ("server.pem.bak", "server.pem"), ("s.yml.tmp", "s.yml"), ("k.BAK2", "k"), ("k.save.1", "k")] {
             assert_eq!(a(n), Some((false, v(&[b]))), "{n}");
         }
@@ -2909,8 +2976,6 @@ mod tests {
 
     #[test]
     fn publishing_an_artefact_is_a_weakening() {
-        let c = |p: &str, path: &str| Policy::parse(p).classify(&VPath::new(path).unwrap(), false);
-        let w = |a: &str, b: &str, path: &str| weakens(&c(a, path), &c(b, path));
         assert!(!w("", "*.swp public!\n", "deploy/.server.pem.swp"), "still isolated through its base");
         assert!(!w("", "*.pem public!\n", "deploy/.server.pem.swp"), "still an ignored scratch file");
         assert!(w("", "*.pem public!\n*.swp public!\n", "deploy/.server.pem.swp"), "published with its base");
@@ -2977,33 +3042,40 @@ mod tests {
     }
 
     #[test]
-    fn accepted_protective_rules_match_a_sample_of_themselves() {
-        for pat in [
-            "/private/",
-            "private",
-            "private/*",
-            "private/**",
-            "src/**",
-            "PRIVATE/",
-            "**/private/",
-            "a/**/b",
-            "**",
-            "./private/",
-            "./private/notes.txt",
-            "{a,b}/*.env",
-            "[a-z]*.pem",
-            "[!0-9]*.key",
+    fn protective_rules_match_expected_paths() {
+        for (pat, hit, miss) in [
+            ("/private/", "private/file", Some("src/private/file")),
+            ("private", "src/private", Some("src/private2")),
+            ("private/*", "private/a", Some("other/private/a")),
+            ("private/**", "private/a/b", Some("other/private/a")),
+            ("src/**", "src/a/b", Some("src2/a")),
+            ("PRIVATE/", "dir/private/a", Some("private")),
+            ("**/private/", "a/b/private/file", Some("public/file")),
+            ("a/**/b", "a/x/y/b", Some("a/x/c")),
+            ("**", "a/b", None),
+            ("./private/", "private/file", Some("src/private/file")),
+            ("./private/notes.txt", "private/notes.txt", Some("private/notes.md")),
+            ("{a,b}/*.env", "b/app.env", Some("c/app.env")),
+            ("[a-z]*.pem", "cert.pem", Some("1cert.pem")),
+            ("[!0-9]*.key", "server.key", Some("1server.key")),
         ] {
             let line = format!("{pat} isolate\n");
             let p = Policy::parse(&line);
             assert!(p.warnings.is_empty(), "{pat}: {:?}", p.warnings);
-            let r = p.rules.iter().find(|r| !r.builtin).unwrap();
-            assert!(rule_matches_sample(r), "{pat} did not match any of {:?}", sample_patterns(&r.pattern));
+            let c = p.classify(&VPath::new(hit).unwrap(), false);
+            assert_eq!(c.tier, Tier::Isolated, "{pat} on {hit}");
+            assert_eq!(c.rule.as_deref(), Some(pat), "{hit}");
+            if let Some(miss) = miss {
+                let c = p.classify(&VPath::new(miss).unwrap(), false);
+                assert_ne!(c.rule.as_deref(), Some(pat), "{miss}");
+                assert_eq!(c.tier, class(&Policy::builtin(), miss), "{pat} on {miss}");
+            }
         }
         let p = Policy::parse("src/** cloak rule\n");
         assert_eq!(p.warnings.len(), 1, "only the non-secret cloak note: {:?}", p.warnings);
         let r = p.rules.iter().find(|r| !r.builtin).unwrap();
         assert_eq!(r.tier, Tier::Cloaked(RULE_SCOPE.into()));
-        assert!(rule_matches_sample(r));
+        assert_eq!(class(&p, "src/.env"), Tier::Cloaked(DEFAULT_SCOPE.into()));
+        assert_eq!(class(&p, "other/.env"), Tier::Isolated);
     }
 }

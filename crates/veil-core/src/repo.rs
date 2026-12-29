@@ -200,7 +200,7 @@ impl RepoConfig {
         self.check_partial()
     }
 
-    /// The `partial` marker and format 9 go together: a marker in another format, or format 9 without one, is a damaged `repo.json` (threat 14 of `docs/design/scale/6-partial-clone.md`).
+    /// Format 9 requires a thin-clone marker. Earlier formats forbid one and later formats allow either kind of clone.
     pub fn check_partial(&self) -> Result<()> {
         match (&self.partial, self.format) {
             (Some(_), f) if f < PARTIAL_FORMAT => Err(VeilError::Corrupt(
@@ -222,8 +222,8 @@ impl RepoConfig {
 /// Read and parse `.veil/repo.json` on `backend`.
 pub fn read_config(backend: &dyn StorageBackend) -> Result<RepoConfig> {
     let raw = backend
-        .read(&config_path())
-        .map_err(|_| VeilError::NotFound("Veil repository (run `vl init`)".into()))?;
+        .read_opt(&config_path())?
+        .ok_or_else(|| VeilError::NotFound("Veil repository (run `vl init`)".into()))?;
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -399,21 +399,20 @@ fn made_of(seen: &BTreeMap<Rewritten, Recorded>, keys: &[Rewritten]) -> Vec<Vec<
     for (o, ns) in seen.keys() {
         next.entry(*o).or_default().extend(ns.iter().copied());
     }
-    keys.iter()
-        .map(|k| {
-            let mut chain = k.1.clone();
-            let mut i = 0;
-            while i < chain.len() && chain.len() < 64 {
-                for n in next.get(&chain[i]).into_iter().flatten() {
-                    if !chain.contains(n) {
-                        chain.push(*n);
-                    }
-                }
-                i += 1;
+    keys.iter().map(|k| rewrite_chain(k.1.clone(), &next)).collect()
+}
+
+fn rewrite_chain(mut chain: Vec<ObjectId>, next: &HashMap<ObjectId, Vec<ObjectId>>) -> Vec<ObjectId> {
+    let mut i = 0;
+    while i < chain.len() && chain.len() < 64 {
+        for n in next.get(&chain[i]).into_iter().flatten() {
+            if !chain.contains(n) {
+                chain.push(*n);
             }
-            chain
-        })
-        .collect()
+        }
+        i += 1;
+    }
+    chain
 }
 
 /// See `Repo::merge_plan`.
@@ -428,6 +427,7 @@ pub(crate) struct MergePlan {
     pub(crate) pinned: std::collections::BTreeSet<RefKey>,
     pub(crate) before: Vec<View>,
     pub(crate) timestamp: i64,
+    newest: ObjectId,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -437,6 +437,16 @@ pub(crate) struct ReinstatedPlan {
     pub(crate) rewritten: BTreeMap<ObjectId, Vec<ObjectId>>,
     pub(crate) divergent: std::collections::BTreeSet<ObjectId>,
     pub(crate) pinned: std::collections::BTreeSet<RefKey>,
+}
+
+/// A full repository has no thin-clone configuration to carry into the target format.
+pub(crate) fn check_unmarked_format(format: u32) -> Result<()> {
+    if format == PARTIAL_FORMAT {
+        return Err(VeilError::Unsupported(format!(
+            "format {format} requires a thin clone with a `partial` marker. Use format {REPO_FORMAT} for a full repository"
+        )));
+    }
+    Ok(())
 }
 
 pub fn is_repo(backend: &dyn StorageBackend) -> bool {
@@ -454,14 +464,13 @@ impl Repo {
         Self::init_with(backend, identity, user, false, false, REPO_FORMAT)
     }
 
-    /// [`Repo::init_for_clone`] at a given repository format. A clone takes its source's format, so that what it writes can be pushed back and read by everyone who reads the source.
+    /// [`Repo::init_for_clone`] at a given full repository format. Format 9 requires an existing thin-clone configuration.
     pub fn init_for_clone_at(
         backend: Arc<dyn StorageBackend>,
         identity: Option<Identity>,
         user: &str,
         format: u32,
     ) -> Result<Repo> {
-        check_format_supported(format)?;
         Self::init_with(backend, identity, user, false, false, format)
     }
 
@@ -470,9 +479,8 @@ impl Repo {
         Self::init_with(backend, None, "remote", true, false, REPO_FORMAT)
     }
 
-    /// [`Repo::init_bare`] at a given repository format.
+    /// [`Repo::init_bare`] at a given full repository format. Format 9 is reserved for thin clones.
     pub fn init_bare_at(backend: Arc<dyn StorageBackend>, format: u32) -> Result<Repo> {
-        check_format_supported(format)?;
         Self::init_with(backend, None, "remote", true, false, format)
     }
 
@@ -484,6 +492,8 @@ impl Repo {
         default_scope: bool,
         format: u32,
     ) -> Result<Repo> {
+        check_format_supported(format)?;
+        check_unmarked_format(format)?;
         if is_repo(&*backend) {
             return Err(VeilError::AlreadyExists("a Veil repository".into()));
         }
@@ -492,7 +502,7 @@ impl Repo {
             format,
             repo_id: hex::encode(random_bytes::<16>()),
             remotes: BTreeMap::new(),
-            min_vl: (format > 1).then(|| min_vl_for_format(format).to_string()),
+            min_vl: Some(min_vl_for_format(format).to_string()),
             partial: None,
             unknown: BTreeMap::new(),
         };
@@ -573,7 +583,9 @@ impl Repo {
         })
     }
 
-    /// Open the repository on `backend` as a project (or a bare repository worked on directly). From format 6 its transactions take no lock; staging left by dead processes is removed, and several heads (from concurrent operations) are merged now, on disk, so that every command sees one settled view.
+    /// Open a project or work directly in a bare repository. On local storage,
+    /// remove staging left by dead processes and settle concurrent operation
+    /// heads on disk. Only publishing the merge requires the repository lock.
     pub fn open(backend: Arc<dyn StorageBackend>, identity: Option<Identity>, user: &str) -> Result<Repo> {
         Self::open_as(backend, identity, user, false)
     }
@@ -631,14 +643,16 @@ impl Repo {
         Ok(repo)
     }
 
-    /// Transactions take no lock: format ≥ 6, opened as a project, not over a network.
+    /// Ordinary transactions may publish independent heads without the
+    /// repository lock. Publishing a merge of those heads is serialized.
     pub fn lock_free(&self) -> bool {
-        self.config.format >= crate::oplog::OP_HEADS_REPO_FORMAT && !self.remote && !self.backend.is_network()
+        !self.remote && !self.backend.is_network()
     }
 
-    /// New objects are staged per transaction (format ≥ 6, not over a network, where the unsynced-object protocol and lock recovery stay).
+    /// Local transactions stage objects. Network transactions use the
+    /// unsynced-object protocol and lock recovery.
     pub(crate) fn stages_objects(&self) -> bool {
-        self.config.format >= crate::oplog::OP_HEADS_REPO_FORMAT && !self.backend.is_network()
+        !self.backend.is_network()
     }
 
     fn read_heads(&mut self) -> Result<bool> {
@@ -657,7 +671,7 @@ impl Repo {
             }
             _ => {
                 let plan = self.merge_plan(&heads, false)?;
-                (self.ops.head()?, plan.view, plan.timestamp)
+                (plan.newest, plan.view, plan.timestamp)
             }
         };
         self.raw = raw;
@@ -819,26 +833,31 @@ impl Repo {
         if op_log {
             todo.extend(self.store.op_log_heads());
         }
-        let (mut out, mut seen, mut whole) = (Vec::new(), HashSet::new(), true);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        // Deduplicate on enqueue. Roots beyond this batch stay queued.
+        todo.retain(|x| seen.insert(*x));
         for _ in 0..16 {
-            todo.retain(|x| seen.insert(*x));
             if todo.is_empty() {
                 break;
             }
             let batch: Vec<ObjectId> = todo.drain(..todo.len().min(MAX_GENERATIONS)).collect();
             let Some(gens) = promisor.generations(&batch)? else { return Ok(None) };
+            if gens.len() != batch.len() {
+                return Err(VeilError::Unavailable("the server returned the wrong number of generations".into()));
+            }
             for (x, g) in batch.iter().zip(gens) {
                 match g {
                     Some(_) => out.push(*x),
                     None => {
                         if let Some(s) = self.snapshot_held(x)? {
-                            todo.extend(s.parents.iter().copied());
+                            todo.extend(s.parents.iter().copied().filter(|id| seen.insert(*id)));
                         }
                     }
                 }
             }
         }
-        whole &= todo.is_empty() && out.len() <= MAX_RESOLVE_FROM;
+        let whole = todo.is_empty() && out.len() <= MAX_RESOLVE_FROM;
         out.truncate(MAX_RESOLVE_FROM);
         Ok(Some((out, whole)))
     }
@@ -886,19 +905,24 @@ impl Repo {
         Transaction::new(self, description.into(), Some(lock))
     }
 
-    /// Merge the heads of the op log into one operation, as long as there are several: a deterministic 3-way merge of their views against their nearest common operation, applying each side's rewrites to the other side's new snapshots, and never moving a change out of an unreleased embargo (`Transaction::for_merge`). Two processes merging the same heads write the same operation. Lock-free repositories do this at open and before every transaction; what the merges decided is in [`Repo::take_warnings`].
+    /// Merge the heads of the op log into one operation, as long as there are several: a deterministic 3-way merge of their views against their nearest common operation, applying each side's rewrites to the other side's new snapshots, and never moving a change out of an unreleased embargo (`Transaction::for_merge`). Publication is serialized so concurrent settlers reuse the winning operation, including its signed rebases. Lock-free repositories do this at open and before every transaction; what the merges decided is in [`Repo::take_warnings`].
     pub fn settle(&mut self) -> Result<()> {
         for _ in 0..16 {
             self.read_heads()?;
             if self.base.len() < 2 {
                 return Ok(());
             }
-            let heads = self.base.clone();
-            let stale = self.raw.clone();
-            let plan = self.merge_plan(&heads, true)?;
-            let tx = Transaction::for_merge(self, heads, stale, plan)?;
-            tx.commit()?;
+            let plan = self.merge_plan(&self.base, true)?;
+            Transaction::for_merge(self, plan)?.commit()?;
             self.graph.revalidate(self);
+        }
+        // The last publication may have lost a race to another settler.
+        // Never start an ordinary transaction from an unresolved merge.
+        if self.read_heads()? {
+            self.graph.revalidate(self);
+        }
+        if self.base.len() > 1 {
+            return Err(VeilError::repo("other commands keep recording operations faster than they can be merged; try again"));
         }
         Ok(())
     }
@@ -907,7 +931,7 @@ impl Repo {
     pub(crate) fn merge_plan(&self, heads: &[ObjectId], rewrites: bool) -> Result<MergePlan> {
         let mut acc_heads = vec![heads[0]];
         let first = self.ops.get(&heads[0])?;
-        let mut timestamp = first.timestamp;
+        let mut newest = (first.timestamp, heads[0]);
         let mut acc = first.view.clone();
         let mut before = vec![acc.clone()];
         let mut head_views = vec![acc.clone()];
@@ -923,7 +947,7 @@ impl Repo {
         let mut rebases: std::collections::HashSet<Rewritten> = Default::default();
         for h in &heads[1..] {
             let op = self.ops.get(h)?;
-            timestamp = timestamp.max(op.timestamp);
+            newest = newest.max((op.timestamp, *h));
             let split = self.ops.split(&acc_heads, &[*h])?;
             non_common.extend(split.only_a.iter().copied());
             non_common.extend(split.only_b.iter().copied());
@@ -936,8 +960,8 @@ impl Repo {
                 None => View::default(),
             };
             let (ia, ib) = (split.introduced(&split.only_a), split.introduced(&split.only_b));
-            let shared = crate::oplog::shared_base_with(&base, &acc, &ia, &op.view, &ib, false);
             if rewrites {
+                let shared = crate::oplog::shared_base_with(&base, &acc, &ia, &op.view, &ib, false);
                 let known: std::collections::HashSet<Rewritten> = seen.keys().cloned().collect();
                 for (ids, sides, side_heads) in [
                     (&split.only_a, &head_views[..], &acc_heads[..]),
@@ -965,14 +989,13 @@ impl Repo {
                         }
                     }
                     for (k, rec) in side_map {
-                        let was_undone = !shown_per.is_empty()
-                            && match side_heads.len() {
-                                1 => shown_per[0].contains(&k.0),
-                                _ => side_heads
-                                    .iter()
-                                    .enumerate()
-                                    .any(|(i, sh)| shown_per[i].contains(&k.0) && op_reaches_any(*sh, &rec.ops, &all_ops)),
-                            };
+                        let was_undone = match side_heads.len() {
+                            1 => shown_per[0].contains(&k.0),
+                            _ => side_heads
+                                .iter()
+                                .enumerate()
+                                .any(|(i, sh)| shown_per[i].contains(&k.0) && op_reaches_any(*sh, &rec.ops, &all_ops)),
+                        };
                         let r = seen.entry(k.clone()).or_default();
                         r.ops.extend(rec.ops);
                         r.commands.extend(rec.commands);
@@ -1120,7 +1143,8 @@ impl Repo {
             divergent: versioned,
             pinned,
             before,
-            timestamp,
+            timestamp: newest.0,
+            newest: newest.1,
             warnings,
         })
     }
@@ -1188,48 +1212,27 @@ impl Repo {
             anc
         };
         let mut candidates: Vec<(ObjectId, RefKey, ObjectId)> = Vec::new();
-        for (name, changers) in &ws_changers {
-            let raw: Vec<(ObjectId, ObjectId)> = changers
-                .iter()
-                .filter_map(|&c_id| {
-                    let wc = all_ops[&c_id].view.workspaces.get(*name)?.wc;
-                    if acc.workspaces.get(*name).map(|aw| aw.wc) == Some(wc) || acc.heads.contains(&wc) {
-                        return None;
+        let mut collect = |by_name: &HashMap<&str, Vec<ObjectId>>,
+                           value: fn(&View, &str) -> Option<ObjectId>,
+                           key: fn(String) -> RefKey| {
+            for (&name, changers) in by_name {
+                let winner = value(acc, name);
+                let mut ancestors = None;
+                for &id in changers {
+                    let Some(target) = value(&all_ops[&id].view, name) else { continue };
+                    if winner == Some(target) || acc.heads.contains(&target) {
+                        continue;
                     }
-                    Some((c_id, wc))
-                })
-                .collect();
-            if raw.is_empty() {
-                continue;
-            }
-            let anc = if changers.len() > 1 { ancestors_of(changers) } else { Default::default() };
-            for (c_id, wc) in raw {
-                if !anc.contains(&c_id) {
-                    candidates.push((c_id, RefKey::Ws((*name).to_string()), wc));
+                    // A later deletion supersedes its ancestors too.
+                    if changers.len() > 1 && ancestors.get_or_insert_with(|| ancestors_of(changers)).contains(&id) {
+                        continue;
+                    }
+                    candidates.push((id, key(name.to_owned()), target));
                 }
             }
-        }
-        for (name, changers) in &tag_changers {
-            let raw: Vec<(ObjectId, ObjectId)> = changers
-                .iter()
-                .filter_map(|&c_id| {
-                    let target = all_ops[&c_id].view.tags.get(*name)?.target;
-                    if acc.tags.get(*name).map(|at| at.target) == Some(target) || acc.heads.contains(&target) {
-                        return None;
-                    }
-                    Some((c_id, target))
-                })
-                .collect();
-            if raw.is_empty() {
-                continue;
-            }
-            let anc = if changers.len() > 1 { ancestors_of(changers) } else { Default::default() };
-            for (c_id, target) in raw {
-                if !anc.contains(&c_id) {
-                    candidates.push((c_id, RefKey::Tag((*name).to_string()), target));
-                }
-            }
-        }
+        };
+        collect(&ws_changers, |v, n| v.workspaces.get(n).map(|w| w.wc), RefKey::Ws);
+        collect(&tag_changers, |v, n| v.tags.get(n).map(|t| t.target), RefKey::Tag);
         candidates.sort();
         if candidates.is_empty() {
             return Ok(());
@@ -1256,16 +1259,7 @@ impl Repo {
             if retracted.contains(&c_id) || acc.heads.contains(&v) {
                 continue;
             }
-            let mut chain = vec![v];
-            let mut idx = 0;
-            while idx < chain.len() && chain.len() < 64 {
-                for n in fwd.get(&chain[idx]).into_iter().flatten() {
-                    if !chain.contains(n) {
-                        chain.push(*n);
-                    }
-                }
-                idx += 1;
-            }
+            let chain = rewrite_chain(vec![v], &fwd);
             let winner = match &key {
                 RefKey::Ws(n) => acc.workspaces.get(n).map(|w| w.wc),
                 RefKey::Tag(n) => acc.tags.get(n).map(|t| t.target),
@@ -1589,7 +1583,9 @@ impl Repo {
             let from = applied.partition_point(|(k, _)| k.0 < d);
             let to = from + applied[from..].partition_point(|(k, _)| k.0 == d);
             let mut rebased: Vec<&(Rewritten, Recorded)> = Vec::new();
-            let mut versions_rec: Vec<&(Rewritten, Recorded)> = Vec::new();
+            // The applied slice is ordered and unique by (old, replacements).
+            let mut versions = Vec::new();
+            let mut made = 0;
             for item in &applied[from..to] {
                 let (k, r) = item;
                 let is_reb = r.commands.is_empty()
@@ -1601,20 +1597,13 @@ impl Repo {
                 if is_reb {
                     rebased.push(item);
                 } else {
-                    versions_rec.push(item);
+                    versions.push(&k.1);
+                    if !r.commands.is_empty() {
+                        made += 1;
+                    }
                 }
             }
-            let mut versions: Vec<&Vec<ObjectId>> = versions_rec.iter().map(|(k, _)| &k.1).collect();
-            versions.sort();
-            versions.dedup();
-            let mut made: Vec<&Vec<ObjectId>> = applied[from..to]
-                .iter()
-                .filter(|(_, r)| r.commands.iter().any(|o| !retracted.contains(o)))
-                .map(|(k, _)| &k.1)
-                .collect();
-            made.sort();
-            made.dedup();
-            if made.len() > 1 {
+            if made > 1 {
                 versioned.insert(d);
             }
             let new = match versions[..] {
@@ -1662,7 +1651,7 @@ impl Repo {
                         .copied()
                         .filter(|id| !retracted.contains(id))
                         .collect();
-                    if commands.is_empty() || !self.set_after(Some(&active_intro), commands)? {
+                    if commands.is_empty() || !self.set_after(&active_intro, commands)? {
                         deliberate = false;
                         break;
                     }
@@ -1692,7 +1681,7 @@ impl Repo {
         }
         let mut todo: Vec<ObjectId> = ops.iter().copied().filter(|id| !retracted.contains(id)).collect();
         let mut visited: std::collections::HashSet<ObjectId> = Default::default();
-        let mut checked_any = false;
+        debug_assert!(!todo.is_empty());
         while let Some(m_id) = todo.pop() {
             if !visited.insert(m_id) {
                 continue;
@@ -1726,9 +1715,8 @@ impl Repo {
                     todo.push(*x_id);
                 }
             }
-            checked_any = true;
         }
-        Ok(checked_any)
+        Ok(true)
     }
 
     fn non_common_of_parents(
@@ -1737,9 +1725,6 @@ impl Repo {
         all_ops: &mut HashMap<ObjectId, crate::oplog::Operation>,
     ) -> Result<Option<Vec<ObjectId>>> {
         let n = parents.len();
-        if n < 2 {
-            return Ok(Some(Vec::new()));
-        }
         if n > 128 {
             let mut nc: std::collections::HashSet<ObjectId> = Default::default();
             for i in 1..n {
@@ -1794,8 +1779,7 @@ impl Repo {
             }
             let was = is_pending_nc(&id, &marks, &done);
             done.insert(id, m);
-            let now = is_pending_nc(&id, &marks, &done);
-            if was && !now {
+            if was {
                 pending_non_common -= 1;
             }
             let ps = all_ops[&id].parents.clone();
@@ -1885,21 +1869,12 @@ impl Repo {
     }
 
     fn one_rebase(&self, rebases: &[&(Rewritten, Recorded)], rewritten: &BTreeMap<ObjectId, Vec<ObjectId>>) -> Result<Option<ObjectId>> {
-        let resolve = |mut x: ObjectId| {
-            for _ in 0..64 {
-                match rewritten.get(&x).map(Vec::as_slice) {
-                    Some([n]) if *n != x => x = *n,
-                    _ => break,
-                }
-            }
-            x
-        };
         let mut now: Option<Vec<ObjectId>> = None;
         let mut there = None;
         for ((_, n), _) in rebases {
             let [copy] = n[..] else { return Ok(None) };
             let Some(snap) = self.exact().snapshot(&copy)? else { return Ok(None) };
-            let at: Vec<ObjectId> = snap.parents.iter().map(|p| resolve(*p)).collect();
+            let at: Vec<ObjectId> = snap.parents.iter().map(|p| crate::oplog::follow_rewrite(*p, rewritten)).collect();
             match &now {
                 Some(a) if *a != at => return Ok(None),
                 _ => now = Some(at.clone()),
@@ -1911,8 +1886,8 @@ impl Repo {
         Ok(there)
     }
 
-    fn set_after(&self, introducers: Option<&Vec<ObjectId>>, commands: &[ObjectId]) -> Result<bool> {
-        for x in introducers.into_iter().flatten() {
+    fn set_after(&self, introducers: &[ObjectId], commands: &[ObjectId]) -> Result<bool> {
+        for x in introducers {
             for c in commands {
                 if x == c || self.ops.split(&[*x], &[*c])?.only_b.is_empty() {
                     return Ok(true);
@@ -1924,21 +1899,32 @@ impl Repo {
 
     /// What operation `o` takes back, by the op log: an undo the operation it undid, a redo the undo it reverts, an op restore every operation between the restored one and its parents (a restore written before `restore_of` names the restored operation in its description).
     pub(crate) fn retractor(&self, o: &crate::oplog::Operation) -> Result<Option<Retractor>> {
-        if let Some(u) = o.undo_of {
+        self.classify_retractor(&o.parents, &o.description, o.is_merge(), o.undo_of, o.redo_of, o.restore_of)
+    }
+
+    pub(crate) fn classify_retractor(
+        &self,
+        parents: &[ObjectId],
+        description: &str,
+        is_merge: bool,
+        undo_of: Option<ObjectId>,
+        redo_of: Option<ObjectId>,
+        restore_of: Option<ObjectId>,
+    ) -> Result<Option<Retractor>> {
+        if let Some(u) = undo_of {
             return Ok(Some(Retractor::Undo(u)));
         }
-        if let Some(u) = o.redo_of {
+        if let Some(u) = redo_of {
             return Ok(Some(Retractor::Redo(u)));
         }
-        let target = match o.restore_of {
-            Some(t) => Some(t),
-            None => match o.description.strip_prefix("restore to operation ") {
-                Some(prefix) if !o.parents.is_empty() && !o.is_merge() => self.ops.resolve_prefix_from(&o.parents, prefix).ok(),
-                _ => None,
-            },
-        };
+        let target = restore_of.or_else(|| {
+            description
+                .strip_prefix("restore to operation ")
+                .filter(|_| !parents.is_empty() && !is_merge)
+                .and_then(|prefix| self.ops.resolve_prefix_from(parents, prefix).ok())
+        });
         match target {
-            Some(t) => Ok(Some(Retractor::Restore(self.ops.split(&o.parents, &[t])?.only_a.into_iter().collect()))),
+            Some(t) => Ok(Some(Retractor::Restore(self.ops.split(parents, &[t])?.only_a.into_iter().collect()))),
             None => Ok(None),
         }
     }
@@ -2030,6 +2016,15 @@ impl Repo {
                 false => self.store.set_partial(VPath::new(crate::promisor::CACHE_DIR)?, p.cache_limit),
                 true => self.store.set_cache_limit(p.cache_limit),
             }
+        } else if self.store.is_partial() {
+            // The old store has a permanent link to the cache and promisor.
+            // Promotion must also detach them from this open handle.
+            let store = ObjectStore::new(self.backend.clone(), self.store.root().clone(), self.store.keys.clone());
+            if let Some(drivers) = self.store.device_drivers() {
+                store.set_device_drivers(drivers);
+            }
+            self.store = Arc::new(store);
+            self.graph.discard();
         }
         self.store.set_format(config.format);
         self.ops.set_format(config.format);
@@ -2095,14 +2090,6 @@ impl Repo {
         self.topo_children_first(self.view.refs())
     }
 
-    fn topo_iter(&self, roots: impl IntoIterator<Item = ObjectId>) -> crate::graph_index::TopoIter<'_> {
-        self.graph.topo_iter(self, roots)
-    }
-
-    fn visible_iter(&self) -> crate::graph_index::TopoIter<'_> {
-        self.topo_iter(self.view.refs())
-    }
-
     fn visible_embargoed(&self) -> Result<Vec<ObjectId>> {
         let found = self.graph.embargoed_among(self, self.view.refs())?;
         let mut out = Vec::with_capacity(found.len());
@@ -2119,16 +2106,7 @@ impl Repo {
     }
 
     fn ancestors(&self, id: &ObjectId) -> Result<HashSet<ObjectId>> {
-        let mut seen = HashSet::new();
-        let mut stack = vec![*id];
-        while let Some(x) = stack.pop() {
-            if seen.insert(x) {
-                if let Some(s) = self.snapshot_held(&x)? {
-                    stack.extend(s.parents.iter().copied());
-                }
-            }
-        }
-        Ok(seen)
+        self.ancestors_of(std::slice::from_ref(id))
     }
 
     /// Is `a` an ancestor of (or equal to) `b`? Reads only the history between them (the history index stops the walk below `a`).
@@ -2168,6 +2146,13 @@ impl Repo {
         Ok(self.root_id)
     }
 
+    fn restrict_tree(&self, tree: ObjectId, within: Option<&crate::vfs::SparseSet>) -> Result<ObjectId> {
+        match within {
+            Some(set) => crate::vfs::restrict(&self.store, &tree, set),
+            None => Ok(tree),
+        }
+    }
+
     /// The tree a new child of `parents` starts from (merging if several).
     pub fn parents_tree(&self, parents: &[ObjectId]) -> Result<MergeOutcome> {
         self.parents_tree_within(parents, None)
@@ -2175,12 +2160,7 @@ impl Repo {
 
     /// [`Repo::parents_tree`], optionally restricted to `within` before any parent trees are merged so paths outside `within` are never read or fetched.
     pub fn parents_tree_within(&self, parents: &[ObjectId], within: Option<&crate::vfs::SparseSet>) -> Result<MergeOutcome> {
-        let restrict = |tree: ObjectId| -> Result<ObjectId> {
-            match within {
-                Some(set) => crate::vfs::restrict(&self.store, &tree, set),
-                None => Ok(tree),
-            }
-        };
+        let restrict = |tree| self.restrict_tree(tree, within);
         match parents {
             [] => Ok(MergeOutcome::clean(self.store.empty_tree()?)),
             [p] => Ok(MergeOutcome::clean(restrict(self.snapshot(p)?.tree)?)),
@@ -2233,20 +2213,13 @@ impl Repo {
     fn merge_bases_naive(&self, a: &[ObjectId], b: &[ObjectId]) -> Result<Vec<ObjectId>> {
         let from_a = self.ancestors_of(a)?;
         let common: HashSet<ObjectId> = self.ancestors_of(b)?.into_iter().filter(|x| from_a.contains(x)).collect();
-        let mut below = HashSet::new();
         let mut stack = Vec::new();
         for c in &common {
             if let Some(s) = self.snapshot_held(c)? {
                 stack.extend(s.parents.iter().copied());
             }
         }
-        while let Some(x) = stack.pop() {
-            if below.insert(x) {
-                if let Some(s) = self.snapshot_held(&x)? {
-                    stack.extend(s.parents.iter().copied());
-                }
-            }
-        }
+        let below = self.ancestors_of(&stack)?;
         let mut best = Vec::new();
         for c in common {
             if below.contains(&c) {
@@ -2267,12 +2240,7 @@ impl Repo {
 
     fn merge_base_tree_at(&self, a: &[ObjectId], b: &[ObjectId], depth: usize, within: Option<&crate::vfs::SparseSet>) -> Result<ObjectId> {
         const MAX_VIRTUAL_BASE_DEPTH: usize = 8;
-        let restrict = |tree: ObjectId| -> Result<ObjectId> {
-            match within {
-                Some(set) => crate::vfs::restrict(&self.store, &tree, set),
-                None => Ok(tree),
-            }
-        };
+        let restrict = |tree| self.restrict_tree(tree, within);
         let bases = self.merge_bases(a, b)?;
         match bases.as_slice() {
             [] => self.store.empty_tree(),
@@ -2387,9 +2355,6 @@ impl StorageBackend for InitWrites {
     fn write(&self, path: &VPath, data: &[u8]) -> Result<()> {
         self.0.write_unsynced(path, data)
     }
-    fn write_unsynced(&self, path: &VPath, data: &[u8]) -> Result<()> {
-        self.0.write_unsynced(path, data)
-    }
     fn sync_barrier(&self) -> Result<()> {
         self.0.sync_barrier()
     }
@@ -2460,12 +2425,12 @@ impl<'r> Held<'r> {
 
     /// [`Held::topo_children_first`], lazily (the history index).
     pub fn topo_iter(&self, roots: impl IntoIterator<Item = ObjectId>) -> crate::graph_index::TopoIter<'r> {
-        self.0.topo_iter(roots)
+        self.0.graph.topo_iter(self.0, roots)
     }
 
     /// [`Held::visible`], lazily.
     pub fn visible_iter(&self) -> crate::graph_index::TopoIter<'r> {
-        self.0.visible_iter()
+        self.topo_iter(self.0.view.refs())
     }
 
     /// Merge bases by full ancestor sets, without the history index: the reference the index is tested against.
@@ -2510,7 +2475,8 @@ impl<'r> Held<'r> {
         self.0.graph.reachable_among_tips(self.0, roots, wanted, tips, under)
     }
 
-    /// Held snapshots reachable from `roots` whose index entry `keep`s, after indexing them (candidates for a change-id prefix or a flag; the caller confirms what it uses against the store).
+    /// Index `roots` and return matching candidates from the entire held index.
+    /// Callers must confirm reachability and contents against the store.
     pub fn entries_matching(
         &self,
         roots: impl IntoIterator<Item = ObjectId>,
@@ -2598,28 +2564,107 @@ impl Exact<'_> {
 }
 
 impl Repo {
-    /// Persist the history index's new entries (best effort).
-    pub(crate) fn persist_index(&self) {
-        self.graph.persist(self);
-    }
-
-    /// Does the history index persist (not over a network)?
-    pub(crate) fn graph_persists(&self) -> bool {
-        self.graph.persists()
-    }
-
-    /// [`GraphIndex::voids`].
-    pub(crate) fn graph_voids(&self) -> u64 {
-        self.graph.voids()
-    }
-
-    /// [`GraphIndex::missing_below`].
-    pub(crate) fn graph_missing_below(&self, heads: &[ObjectId], voids: u64) -> Result<Option<Vec<ObjectId>>> {
-        self.graph.missing_below(self, heads, voids)
-    }
-
     /// Drop the history index, to be computed again: after a thin clone is made full, whose entries at its boundary list no missing parents (BUG-1960).
     pub fn discard_history_index(&self) {
         self.graph.discard();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{hub::wire::MAX_GENERATIONS, promisor::{Located, Promisor}, vfs::MemoryBackend};
+
+    #[test]
+    fn only_missing_config_suggests_initializing_a_repository() {
+        let fs = MemoryBackend::new();
+        assert!(matches!(read_config(&fs), Err(VeilError::NotFound(_))));
+        fs.create_dir_all(&config_path()).unwrap();
+        assert!(matches!(read_config(&fs), Err(VeilError::InvalidPath(_))));
+    }
+
+    struct Generations(ObjectId);
+
+    impl Promisor for Generations {
+        fn fetch(&self, _: &[Located]) -> Result<Vec<Option<Vec<u8>>>> {
+            panic!("unexpected fetch")
+        }
+
+        fn history(&self, _: &[ObjectId], _: usize) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+            panic!("unexpected history request")
+        }
+
+        fn server_tips(&self) -> Vec<ObjectId> {
+            vec![self.0]
+        }
+
+        fn generations(&self, ids: &[ObjectId]) -> Result<Option<Vec<Option<u64>>>> {
+            assert!(ids.len() <= MAX_GENERATIONS);
+            Ok(Some(ids.iter().map(|id| (*id == self.0).then_some(1)).collect()))
+        }
+    }
+
+    #[test]
+    fn server_roots_retains_an_op_log_tip_beyond_the_first_batch() {
+        let mut repo = Repo::init_bare(Arc::new(MemoryBackend::new())).unwrap();
+        let mut cfg = repo.config().clone();
+        cfg.partial = Some(PartialConfig { remote: "origin".into(), cache_limit: 1024 });
+        repo.save_config(cfg.clone()).unwrap();
+        let root = repo.root_id();
+        repo.view.heads.clear();
+        for n in 0..MAX_GENERATIONS {
+            // The op log still names the server root after these local tips.
+            repo.view.heads.insert(ObjectId::hash(&n.to_le_bytes()));
+        }
+        repo.store.set_promisor(Arc::new(Generations(root)));
+        assert_eq!(repo.server_roots(true).unwrap(), Some((vec![root], true)));
+        assert!(repo.store.may_fetch());
+
+        cfg.partial = None;
+        repo.save_config(cfg).unwrap();
+        assert!(!repo.is_partial());
+        assert!(!repo.store.is_partial());
+        assert!(!repo.store.may_fetch());
+        assert!(repo.store.promisor().is_none());
+        assert!(repo.store.cache().is_none());
+    }
+
+    #[test]
+    fn concurrent_settlers_reuse_the_winning_signed_rebase() {
+        let fs = Arc::new(MemoryBackend::new());
+        let alice = Identity::generate("alice");
+        let mut a = Repo::init_for_clone(fs.clone(), Some(alice.clone()), "alice").unwrap();
+        let mut b = Repo::open(fs, Some(Identity::generate("bob")), "bob").unwrap();
+        let old = a.workspace_wc(DEFAULT_WORKSPACE).unwrap();
+        let mut updated = (*a.snapshot(&old).unwrap()).clone();
+        updated.description = Text::Plain("updated".into());
+        updated.predecessors = vec![old];
+
+        let mut amend = a.transaction("describe parent").unwrap();
+        let mut append = b.transaction("add child").unwrap();
+        let parent = amend.rewrite(old, updated).unwrap();
+        let child = append.new_change(vec![old], "child").unwrap();
+        amend.commit().unwrap();
+        append.commit().unwrap();
+
+        // Both readers plan from precisely the same heads before either publishes.
+        a.read_heads().unwrap();
+        b.read_heads().unwrap();
+        assert_eq!(a.heads().len(), 2);
+        assert_eq!(a.heads(), b.heads());
+        let first = a.merge_plan(a.heads(), true).unwrap();
+        let second = b.merge_plan(b.heads(), true).unwrap();
+        let tx_a = Transaction::for_merge(&mut a, first).unwrap();
+        let tx_b = Transaction::for_merge(&mut b, second).unwrap();
+        let winner = tx_a.commit().unwrap().unwrap();
+        assert_eq!(tx_b.commit().unwrap(), None);
+        b.settle().unwrap();
+        assert_eq!(b.ops().heads().unwrap(), vec![winner]);
+        assert_eq!(b.op_id(), winner);
+        let op = b.ops().get(&winner).unwrap();
+        let rebased = b.snapshot(&op.rewritten[&child][0]).unwrap();
+        assert_eq!(rebased.parents, vec![parent]);
+        assert_eq!(rebased.signature_valid(), Some(true));
+        assert_eq!(rebased.signature.as_ref().unwrap().signer, alice.public_hex());
     }
 }

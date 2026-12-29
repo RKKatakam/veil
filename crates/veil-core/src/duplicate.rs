@@ -102,18 +102,7 @@ impl Repo {
         ns.conflicts.sort();
         ns.conflicts.dedup();
         let new_wc = tx.rewrite(wc_id, ns)?;
-        let (mut advanced, mut kept) = (Vec::new(), Vec::new());
-        for (name, tag) in tx.view.tags.iter_mut() {
-            if tag.target != onto {
-                continue;
-            }
-            if tag.annotation.is_some() {
-                kept.push((name.clone(), crate::commands::TagKept::Release));
-                continue;
-            }
-            tag.target = last;
-            advanced.push(name.clone());
-        }
+        let (advanced, kept) = crate::commands::advance_parent_tags(&mut tx.view.tags, Some(&onto), last, true);
         tx.set_description(describe_op("cherry-pick", &tx, &done)?);
         tx.commit()?;
         Ok(CherryPicked { duplicates: done, wc: new_wc, advanced, kept })
@@ -252,4 +241,35 @@ fn duplicate_in(tx: &mut Transaction, sources: &[ObjectId], placement: &Placemen
         });
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{TagKept, TagSpec};
+
+    #[test]
+    fn cherry_pick_and_commit_keep_release_tags_fixed() {
+        let mut repo = Repo::init(std::sync::Arc::new(crate::MemoryBackend::new()), None, "test").unwrap();
+        let base = repo.commit("default", "base", true).unwrap().committed;
+        let spec = TagSpec { annotate: Some("release".into()), ..TagSpec::default() };
+        repo.set_tag("beta", base, false).unwrap();
+        repo.set_tag("alpha", base, false).unwrap();
+        repo.set_tag_with("v1", base, &spec).unwrap();
+
+        let picked = repo.cherry_pick("default", &[base], &DuplicateOptions::default()).unwrap();
+        let tip = picked.duplicates[0].duplicate;
+        assert_eq!(picked.advanced, ["alpha", "beta"]);
+        assert_eq!(picked.kept, [("v1".into(), TagKept::Release)]);
+        assert_eq!(repo.view().tags["v1"].target, base);
+        assert_eq!(repo.view().tags["alpha"].target, tip);
+
+        repo.set_tag_with("v2", tip, &spec).unwrap();
+        let next = repo.commit("default", "keep tags", false).unwrap();
+        assert!(next.advanced.is_empty());
+        assert_eq!(
+            next.kept,
+            [("alpha".into(), TagKept::NoAdvance), ("beta".into(), TagKept::NoAdvance), ("v2".into(), TagKept::Release)]
+        );
+    }
 }

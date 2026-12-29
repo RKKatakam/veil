@@ -393,7 +393,7 @@ impl ObjectStore {
         self.tx.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// From now until [`ObjectStore::publish_tx_staging`] or [`ObjectStore::abort_tx_staging`], new loose objects are written (unsynced) to `<root>/incoming/tx-<owner>/ab/cdef…` and read from there first; nobody else ever looks in it (format 6). A staged object is published only after a successful barrier, so another process never adopts one that may not reach the disk (BUG-044's class across processes).
+    /// From now until publication ([`ObjectStore::publish_tx_staging`], also attempted when an unfinished transaction is dropped), new loose objects are written (unsynced) to `<root>/incoming/tx-<owner>/ab/cdef…` and read from there first; nobody else ever looks in it (format 6). A staged object is published only after a successful barrier, so another process never adopts one that may not reach the disk (BUG-044's class across processes).
     pub(crate) fn begin_tx_staging(&self, owner: &str) -> Result<()> {
         let mut t = self.tx_list();
         if t.is_some() {
@@ -413,10 +413,8 @@ impl ObjectStore {
     }
 
     /// Objects staged so far by the current transaction.
-    pub(crate) fn tx_staged(&self) -> Vec<ObjectId> {
-        let mut v: Vec<ObjectId> = self.tx_list().as_ref().map(|t| t.staged.iter().copied().collect()).unwrap_or_default();
-        v.sort();
-        v
+    pub(crate) fn tx_staged(&self) -> HashSet<ObjectId> {
+        self.tx_list().as_ref().map(|t| t.staged.clone()).unwrap_or_default()
     }
 
     /// The staged objects that may name others (trees, snapshots, conflicts, annotated tags; not blobs, not sealed objects).
@@ -461,11 +459,6 @@ impl ObjectStore {
         Ok(path)
     }
 
-    /// Remove a staging directory kept by [`ObjectStore::publish_tx_staging_keeping_dir`] (best effort: what a crash leaves is swept by [`ObjectStore::sweep_staging`]).
-    pub(crate) fn drop_tx_dir(&self, dir: &VPath) {
-        self.drop_staging_dir(dir);
-    }
-
     fn publish_tx(&self, keep_dir: bool) -> Result<Option<VPath>> {
         let Some(mut t) = self.tx_list().take() else { return Ok(None) };
         let buffered: Vec<(ObjectId, Vec<u8>)> = std::mem::take(&mut t.buffered).into_iter().collect();
@@ -480,15 +473,15 @@ impl ObjectStore {
             }),
         };
         if let Err(e) = written {
-            self.drop_staging_dir(&t.dir);
+            self.drop_tx_dir(&t.dir);
             return Err(e);
         }
         if let Err(e) = self.backend.sync_barrier() {
-            self.drop_staging_dir(&t.dir);
+            self.drop_tx_dir(&t.dir);
             return Err(e);
         }
         if self.backend.barrier_failures() != t.failures_at {
-            self.drop_staging_dir(&t.dir);
+            self.drop_tx_dir(&t.dir);
             return Err(VeilError::Io {
                 path: t.dir.to_string(),
                 source: std::io::Error::other("a write barrier failed while this command ran; its writes may not be on disk: run it again"),
@@ -509,7 +502,7 @@ impl ObjectStore {
         if res.is_ok() && keep_dir {
             return Ok(Some(t.dir));
         }
-        self.drop_staging_dir(&t.dir);
+        self.drop_tx_dir(&t.dir);
         res.map(|()| None)
     }
 
@@ -545,7 +538,9 @@ impl ObjectStore {
         Ok(())
     }
 
-    fn drop_staging_dir(&self, dir: &VPath) {
+    /// Best-effort cleanup after publication or failure. A crash can leave a
+    /// directory for [`ObjectStore::sweep_staging`] to remove.
+    pub(crate) fn drop_tx_dir(&self, dir: &VPath) {
         let _ = self.backend.remove_dir_all(dir);
     }
 
@@ -627,13 +622,11 @@ impl ObjectStore {
     }
 
     fn write_loose(&self, id: &ObjectId, raw: &[u8]) -> Result<()> {
-        if let Some(r) = self.stage(id, raw) {
-            return r.map(|_| ());
-        }
         let staging = self.tx_list().as_ref().map(|t| t.dir.clone());
         if let Some(dir) = staging {
             let content = Object::is_blob_raw(raw) || Object::sealed_scope(raw).is_some();
-            if content && raw.len() <= TX_BUFFER_OBJECT && self.packs_new_objects() {
+            // Oversized objects must stay loose, including when the buffer spills.
+            if content && raw.len() <= TX_BUFFER_OBJECT && raw.len() as u64 <= crate::pack::max_object_size() && self.packs_new_objects() {
                 let spill = {
                     let mut t = self.tx_list();
                     let Some(t) = t.as_mut() else { return Err(VeilError::repo("the transaction ended while it wrote")) };
@@ -660,7 +653,7 @@ impl ObjectStore {
             self.backend.stage_unsynced(&dir.join(&h[..2]).join(&h[2..]), raw)?;
             if let Some(t) = self.tx_list().as_mut() {
                 t.staged.insert(*id);
-                if !Object::is_blob_raw(raw) && Object::sealed_scope(raw).is_none() {
+                if !content {
                     t.naming.insert(*id);
                 }
             }
@@ -714,7 +707,7 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Re-scan the pack directory: open new packs, forget removed ones. Returns true if the set of packs changed.
+    /// Re-scan the pack directory, queuing new packs to open on demand and forgetting removed ones. Returns true if the set of packs changed.
     pub fn reload_packs(&self) -> Result<bool> {
         let dir = self.pack_dir();
         let names: Vec<String> = match self.backend.list_dir(&dir) {
@@ -760,6 +753,10 @@ impl ObjectStore {
     fn open_pending(&self, id: Option<&ObjectId>) -> bool {
         let dir = self.pack_dir();
         let mut set = self.packs.write().unwrap();
+        // Another reader may have opened the matching pack between locks.
+        if id.is_some_and(|id| set.packs.iter().any(|p| p.contains(id))) {
+            return true;
+        }
         while let Some(name) = set.pending.pop() {
             match Pack::open(&*self.backend, &dir, &name) {
                 Ok(p) => {
@@ -807,8 +804,15 @@ impl ObjectStore {
 
     /// Is `id` in a pack of the list as loaded (opening those not opened yet until one holds it)?
     pub(crate) fn in_loaded_packs(&self, id: &ObjectId) -> bool {
-        let opened = self.packs.read().unwrap().packs.iter().any(|p| p.contains(id));
-        opened || self.open_pending(Some(id))
+        let set = self.packs.read().unwrap();
+        if set.packs.iter().any(|p| p.contains(id)) {
+            return true;
+        }
+        if set.pending.is_empty() {
+            return false;
+        }
+        drop(set);
+        self.open_pending(Some(id))
     }
 
     /// The length of the canonical encoding of `id` and its first bytes (at most `want`), from the head of its entry in a pack of this store's own files ([`Pack::head`]), never the whole object. `None` when no pack listed here tells: read it whole then.
@@ -830,16 +834,30 @@ impl ObjectStore {
             corrupt = None;
             let searched = self.pack_gen.load(Ordering::SeqCst);
             let mut vanished = false;
-            if !self.packs.read().unwrap().packs.iter().any(|p| p.contains(id)) {
-                self.open_pending(Some(id));
-            }
-            let packs = self.packs.read().unwrap().packs.clone();
-            for p in packs.iter().filter(|p| p.contains(id)) {
-                match p.get(&*self.backend, id, &self.bases) {
-                    Ok(Some(raw)) => return Ok(Some(raw)),
-                    Ok(None) => {}
-                    Err(e) if e.is_not_found() => vanished = true,
-                    Err(e) => corrupt = Some(e),
+            if self.in_loaded_packs(id) {
+                let packs = self.packs.read().unwrap().packs.clone();
+                let mut try_copy = |p: &Arc<Pack>| match p.get(&*self.backend, id, &self.bases) {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        if e.is_not_found() {
+                            vanished = true;
+                        } else {
+                            corrupt = Some(e);
+                        }
+                        None
+                    }
+                };
+                if let Some(raw) = packs.iter().filter(|p| p.contains(id)).find_map(&mut try_copy) {
+                    return Ok(Some(raw));
+                }
+                // A damaged copy says nothing about unopened packs. Include
+                // packs opened by other readers while we were reading, too.
+                for p in self.packs()? {
+                    if p.contains(id) && !packs.iter().any(|old| Arc::ptr_eq(old, &p)) {
+                        if let Some(raw) = try_copy(&p) {
+                            return Ok(Some(raw));
+                        }
+                    }
                 }
             }
             if self.search_settled(searched)? && !vanished {
@@ -919,7 +937,17 @@ impl ObjectStore {
 
     fn read_raw_as(&self, id: &ObjectId, snapshot: bool) -> Result<Vec<u8>> {
         match self.read_main(id) {
-            Err(VeilError::Missing(_)) if self.partial.get().is_some() => self.read_partial(id, snapshot),
+            Err(VeilError::Missing(_)) if self.partial.get().is_some() => {
+                if !self.may_fetch() {
+                    // Diagnostic and maintenance reads must not repair the cache.
+                    // Treat a damaged cache copy as absent, as read_partial does.
+                    return match self.cache().expect("partial store").read_raw(id) {
+                        Err(VeilError::Corrupt(..)) => Err(VeilError::Missing(*id)),
+                        r => r,
+                    };
+                }
+                self.read_partial(id, snapshot)
+            }
             r => r,
         }
     }
@@ -1278,6 +1306,23 @@ impl ObjectStore {
         Ok(s)
     }
 
+    /// For fsck and gc, include attempts supplied by the server and their
+    /// history. Attempts do not count as parents for ancestry queries.
+    pub(crate) fn server_provenance(&self, tips: &[ObjectId]) -> HashSet<ObjectId> {
+        self.without_fetching(|| {
+            let mut seen = HashSet::new();
+            let mut stack = tips.to_vec();
+            while let Some(id) = stack.pop() {
+                if seen.insert(id) {
+                    if let Ok(s) = self.snapshot(&id) {
+                        stack.extend(s.parents.iter().chain(&s.attempts).copied());
+                    }
+                }
+            }
+            seen
+        })
+    }
+
     fn promote_to_main(&self, id: &ObjectId, allow_fetch: bool) -> Result<()> {
         if self.has_main(id) {
             return Ok(());
@@ -1369,13 +1414,11 @@ impl ObjectStore {
                         } else {
                             self.without_fetching(|| self.conflict(&e.id))
                         };
+                        self.promote_to_main(&e.id, child_fetch)?;
                         if let Ok(c) = conflict {
-                            self.promote_to_main(&e.id, child_fetch)?;
                             for t in c.adds.iter().chain(&c.removes).flatten() {
                                 self.promote_to_main(&t.id, child_fetch)?;
                             }
-                        } else {
-                            self.promote_to_main(&e.id, child_fetch)?;
                         }
                     }
                     EntryKind::File | EntryKind::Symlink => {
@@ -1465,4 +1508,37 @@ impl ObjectStore {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{pack::{pack_file, PackBuilder, DEFAULT_LEVEL}, repo::Repo, vfs::MemoryBackend};
+
+    #[test]
+    fn pending_lookup_rechecks_opened_packs_and_tries_other_copies() {
+        let fs = Arc::new(MemoryBackend::new());
+        let repo = Repo::init(fs.clone(), None, "test").unwrap();
+        let store = repo.store();
+        let raw = Object::Blob(b"two copies".to_vec()).encode();
+        let id = ObjectId::hash(&raw);
+        for n in [0, 1] {
+            let mut pack = PackBuilder::new(DEFAULT_LEVEL).unwrap();
+            pack.add(id, &raw, None).unwrap();
+            let other = Object::Blob(vec![n]).encode();
+            pack.add(ObjectId::hash(&other), &other, None).unwrap();
+            pack.finish(&*fs, &store.pack_dir()).unwrap();
+        }
+        store.invalidate().unwrap();
+        let first = store.packs.read().unwrap().pending.last().unwrap().clone();
+        let path = pack_file(&store.pack_dir(), &first);
+        let mut damaged = fs.read(&path).unwrap();
+        damaged[12 + 9] ^= 1;
+        fs.write(&path, &damaged).unwrap();
+        assert_eq!(store.get_raw(&id).unwrap(), raw);
+        assert!(store.packs.read().unwrap().pending.is_empty());
+        // Simulate a second reader that saw an empty list before acquiring
+        // the write lock, after the other reader opened both entries.
+        assert!(store.open_pending(Some(&id)));
+    }
 }

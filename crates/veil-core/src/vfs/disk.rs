@@ -52,6 +52,13 @@ fn is_missing(e: &io::Error) -> bool {
     )
 }
 
+fn removal_result(path: &Path, result: io::Result<()>) -> Result<()> {
+    match result {
+        Err(e) if !is_missing(&e) => Err(io_err(path, e)),
+        _ => Ok(()),
+    }
+}
+
 fn read_err(path: &Path, e: io::Error) -> VeilError {
     if is_missing(&e) {
         VeilError::NotFound(path.display().to_string())
@@ -91,25 +98,10 @@ impl DiskBackend {
         let parent = full.parent().expect("non-root path has a parent");
         let mut created = Vec::new();
         create_dir_all_tracked(parent, &mut created).map_err(|e| io_err(parent, e))?;
-        if names && !created.is_empty() {
-            let mut u = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
-            u.dirs.extend(created.iter().filter_map(|d| d.parent().map(Path::to_path_buf)));
+        if names {
+            self.record_created(&created);
         }
-        let tmp = temp_path(parent, path);
-        let res = (|| {
-            create_new_file(&tmp, secret)?.write_all(data)?;
-            #[cfg(unix)]
-            if secret.is_none() {
-                if let Ok(old) = fs::metadata(&full) {
-                    fs::set_permissions(&tmp, old.permissions())?;
-                }
-            }
-            fs::rename(&tmp, &full)
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(&full, e));
-        }
+        replace_file(&full, path, data, secret, false).map_err(|e| io_err(&full, e))?;
         let parent = parent.to_path_buf();
         let mut u = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
         u.files.push(full);
@@ -124,10 +116,7 @@ impl DiskBackend {
         let parent = dst.parent().expect("non-root path has a parent");
         let mut created = Vec::new();
         create_dir_all_tracked(parent, &mut created).map_err(|e| io_err(parent, e))?;
-        {
-            let mut u = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
-            u.dirs.extend(created.iter().filter_map(|d| d.parent().map(Path::to_path_buf)));
-        }
+        self.record_created(&created);
         fs::rename(&src, &dst).map_err(|e| io_err(&dst, e))?;
         let mut u = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
         u.dirs.insert(parent.to_path_buf());
@@ -147,7 +136,7 @@ impl DiskBackend {
         }
     }
 
-    /// From now until [`DiskBackend::end_deferral`], every write this backend would make durable on its own (`write`, `create_new`, a durable stream, their new directories) is made as an unsynced one is, its file and directories left to one barrier at the end, and every barrier asked for meanwhile waits for that one (BUG-1945).
+    /// From now until [`DiskBackend::end_deferral`], every write this backend would make durable on its own (`write`, `create_new`, a durable stream, their new directories) is made as an unsynced one is, its file and directories left to one barrier at the end, and intermediate barriers return immediately. Durability requires a successful `end_deferral` (BUG-1945).
     pub fn defer_durability(&self) {
         self.deferring.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -195,11 +184,7 @@ impl DiskBackend {
         let mut created = Vec::new();
         create_dir_all_tracked(parent, &mut created).map_err(|e| io_err(parent, e))?;
         self.record_created(&created);
-        let tmp = temp_path(parent, path);
-        if let Err(e) = create_new_file(&tmp, secret).and_then(|mut f| f.write_all(data)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(&full, e));
-        }
+        let tmp = write_temp_path(parent, path, data, secret, false).map_err(|e| io_err(&full, e))?;
         let linked = fs::hard_link(&tmp, &full);
         let _ = fs::remove_file(&tmp);
         match linked {
@@ -281,16 +266,9 @@ impl DiskBackend {
     fn write_beneath(&self, path: &VPath, data: &[u8], secret: Option<bool>, durable: bool) -> Result<Vec<PathBuf>> {
         let mut created = Vec::new();
         let dir = super::beneath::open_parent(&self.root, path, true, durable, &mut created).map_err(|e| self.write_walk_err(path, e))?;
-        let name = path.file_name();
-        let tmp = temp_name(path);
         let full = self.full_path(path);
-        let res = super::beneath::write_temp(&dir, &tmp, name, data, secret, durable)
-            .and_then(|()| dir.rename(&tmp, name))
-            .and_then(|()| if durable { dir.sync() } else { Ok(()) });
-        if let Err(e) = res {
-            let _ = dir.unlink(&tmp, false);
-            return Err(io_err(&full, e));
-        }
+        let tmp = super::beneath::write_temp(&dir, path, data, secret, durable, true).map_err(|e| io_err(&full, e))?;
+        publish_temp(&dir, &tmp, path.file_name(), durable).map_err(|e| io_err(&full, e))?;
         Ok(created)
     }
 
@@ -309,23 +287,7 @@ impl DiskBackend {
         let full = self.full_path(path);
         let parent = full.parent().expect("non-root path has a parent");
         create_dir_all_durable(parent).map_err(|e| io_err(parent, e))?;
-        let tmp = temp_path(parent, path);
-        let res = (|| {
-            write_synced(&tmp, data, secret)?;
-            #[cfg(unix)]
-            if secret.is_none() {
-                if let Ok(old) = fs::metadata(&full) {
-                    fs::set_permissions(&tmp, old.permissions())?;
-                }
-            }
-            fs::rename(&tmp, &full)?;
-            sync_dir(parent)
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(&full, e));
-        }
-        Ok(())
+        replace_file(&full, path, data, secret, true).map_err(|e| io_err(&full, e))
     }
 
     fn write_file_unsynced(&self, path: &VPath, data: &[u8], secret: Option<bool>) -> Result<()> {
@@ -355,15 +317,8 @@ impl DiskBackend {
         let mut created = Vec::new();
         let dir = super::beneath::open_parent(&self.root, path, true, false, &mut created).map_err(|e| self.write_walk_err(path, e))?;
         let parent = full.parent().expect("non-root path has a parent").to_path_buf();
-        {
-            let mut u = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
-            u.dirs.extend(created.iter().filter_map(|d| d.parent().map(Path::to_path_buf)));
-        }
-        let tmp = temp_name(path);
-        if let Err(e) = super::beneath::write_temp(&dir, &tmp, path.file_name(), data, secret, false) {
-            let _ = dir.unlink(&tmp, false);
-            return Err(io_err(&full, e));
-        }
+        self.record_created(&created);
+        let tmp = super::beneath::write_temp(&dir, path, data, secret, false, true).map_err(|e| io_err(&full, e))?;
         self.unsynced.lock().unwrap_or_else(|e| e.into_inner()).files.push(parent.join(&tmp));
         Ok(path.parent().expect("non-root path has a parent").join(&tmp))
     }
@@ -373,7 +328,6 @@ impl DiskBackend {
             return Err(VeilError::InvalidPath("cannot write to the root".into()));
         }
         if self.deferring() && Self::own_path(path) {
-            self.refuse_symlinked_parent(path)?;
             if let Some(done) = self.create_new_deferred(path, data, secret)? {
                 return Ok(done);
             }
@@ -382,11 +336,8 @@ impl DiskBackend {
         if !Self::own_path(path) {
             let full = self.full_path(path);
             let dir = super::beneath::open_parent(&self.root, path, true, true, &mut Vec::new()).map_err(|e| self.write_walk_err(path, e))?;
-            let (name, tmp) = (path.file_name(), temp_name(path));
-            if let Err(e) = super::beneath::write_temp(&dir, &tmp, &tmp, data, secret, true) {
-                let _ = dir.unlink(&tmp, false);
-                return Err(io_err(&full, e));
-            }
+            let name = path.file_name();
+            let tmp = super::beneath::write_temp(&dir, path, data, secret, true, false).map_err(|e| io_err(&full, e))?;
             let linked = dir.hard_link(&tmp, name);
             let _ = dir.unlink(&tmp, false);
             return match linked {
@@ -415,11 +366,7 @@ impl DiskBackend {
         let full = self.full_path(path);
         let parent = full.parent().expect("non-root path has a parent");
         create_dir_all_durable(parent).map_err(|e| io_err(parent, e))?;
-        let tmp = temp_path(parent, path);
-        if let Err(e) = write_synced(&tmp, data, secret) {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(&full, e));
-        }
+        let tmp = write_temp_path(parent, path, data, secret, true).map_err(|e| io_err(&full, e))?;
         let linked = fs::hard_link(&tmp, &full);
         let _ = fs::remove_file(&tmp);
         match linked {
@@ -499,6 +446,7 @@ impl super::StreamWriter for DiskStream {
                 full_sync(&self.file)?;
             }
             fs::rename(&self.tmp, &to)?;
+            self.done = true;
             if self.durable {
                 sync_dir(&self.dir)?;
             }
@@ -509,7 +457,6 @@ impl super::StreamWriter for DiskStream {
             }
             Ok(())
         })();
-        self.done = res.is_ok();
         res.map_err(|e| io_err(&to, e))
     }
 }
@@ -535,10 +482,62 @@ fn create_new_file(path: &Path, secret: Option<bool>) -> io::Result<fs::File> {
     opts.open(path)
 }
 
-fn write_synced(path: &Path, data: &[u8], secret: Option<bool>) -> io::Result<()> {
-    let mut f = create_new_file(path, secret)?;
-    f.write_all(data)?;
-    full_sync(&f)
+/// Retry only the exclusive creation step. A collision never grants
+/// ownership of a name, so callers clean up only a successful result.
+pub(super) fn create_temp<N, T>(mut name: impl FnMut() -> N, mut create: impl FnMut(&N) -> io::Result<T>) -> io::Result<(N, T)> {
+    let mut retries = 8;
+    loop {
+        let tmp = name();
+        match create(&tmp) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+            result => return result.map(|value| (tmp, value)),
+        }
+    }
+}
+
+fn write_temp_path(parent: &Path, path: &VPath, data: &[u8], secret: Option<bool>, durable: bool) -> io::Result<PathBuf> {
+    let (tmp, mut f) = create_temp(|| temp_path(parent, path), |tmp| create_new_file(tmp, secret))?;
+    let result = f.write_all(data).and_then(|()| if durable { full_sync(&f) } else { Ok(()) });
+    if let Err(e) = result {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+fn replace_file(full: &Path, path: &VPath, data: &[u8], secret: Option<bool>, durable: bool) -> io::Result<()> {
+    let parent = full.parent().expect("non-root path has a parent");
+    let tmp = write_temp_path(parent, path, data, secret, durable)?;
+    let result = (|| {
+        #[cfg(unix)]
+        if secret.is_none() {
+            if let Ok(old) = fs::metadata(full) {
+                fs::set_permissions(&tmp, old.permissions())?;
+            }
+        }
+        fs::rename(&tmp, full)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if durable {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn publish_temp(dir: &super::beneath::Dir, tmp: &str, name: &str, durable: bool) -> io::Result<()> {
+    if let Err(e) = dir.rename(tmp, name) {
+        let _ = dir.unlink(tmp, false);
+        return Err(e);
+    }
+    if durable {
+        dir.sync()?;
+    }
+    Ok(())
 }
 
 /// Flush `f` to stable storage. On macOS `File::sync_all` is `fcntl(F_FULLFSYNC)`, the only call that empties the drive's write cache; filesystems that do not implement it (some network and FUSE ones) get a plain `fsync`, the best they offer.
@@ -661,6 +660,7 @@ fn create_exclusive(full: &Path, data: &[u8], secret: Option<bool>) -> io::Resul
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     match fs::File::open(dir).and_then(|d| full_sync(&d)) {
         Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => Ok(()),
         r => r,
@@ -674,20 +674,9 @@ fn sync_dir(_dir: &Path) -> io::Result<()> {
 
 /// `create_dir_all` that also makes every newly created directory durable by syncing its parent.
 pub(super) fn create_dir_all_durable(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    let mut cur = Some(dir);
-    while let Some(d) = cur {
-        if d.is_dir() {
-            break;
-        }
-        missing.push(d);
-        cur = d.parent();
-    }
-    fs::create_dir_all(dir)?;
-    for d in missing.iter().rev() {
+    let mut created = Vec::new();
+    create_dir_all_tracked(dir, &mut created)?;
+    for d in created {
         if let Some(p) = d.parent() {
             sync_dir(p)?;
         }
@@ -702,7 +691,7 @@ fn create_dir_all_tracked(dir: &Path, created: &mut Vec<PathBuf>) -> io::Result<
     let mut missing = Vec::new();
     let mut cur = Some(dir);
     while let Some(d) = cur {
-        if d.is_dir() {
+        if d.as_os_str().is_empty() || d.is_dir() {
             break;
         }
         missing.push(d.to_path_buf());
@@ -732,6 +721,7 @@ fn barrier_sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
         let d = match fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir) {
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) || e.kind() == io::ErrorKind::NotADirectory => return Ok(()),
             r => r?,
@@ -828,6 +818,16 @@ pub(super) fn file_metadata(m: &fs::Metadata) -> Metadata {
     }
 }
 
+fn leaf_metadata(m: &fs::Metadata) -> Option<Metadata> {
+    if m.is_file() {
+        Some(file_metadata(m))
+    } else if m.file_type().is_symlink() {
+        Some(Metadata { kind: NodeKind::Symlink, executable: false, ..file_metadata(m) })
+    } else {
+        None
+    }
+}
+
 impl StorageBackend for DiskBackend {
     fn kind(&self) -> &'static str {
         "disk"
@@ -879,13 +879,8 @@ impl StorageBackend for DiskBackend {
         if dir.stat(name).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR) {
             return Err(VeilError::InvalidPath(format!("{path} is a directory")));
         }
-        let tmp = temp_name(path);
-        let res = dir.symlink(target, &tmp).and_then(|()| dir.rename(&tmp, name)).and_then(|()| dir.sync());
-        if let Err(e) = res {
-            let _ = dir.unlink(&tmp, false);
-            return Err(io_err(&full, e));
-        }
-        Ok(())
+        let (tmp, ()) = create_temp(|| temp_name(path), |tmp| dir.symlink(target, tmp)).map_err(|e| io_err(&full, e))?;
+        publish_temp(&dir, &tmp, name, true).map_err(|e| io_err(&full, e))
     }
 
     fn supports_links(&self) -> bool {
@@ -928,7 +923,7 @@ impl StorageBackend for DiskBackend {
             return Err(refuse("a symlink to something other than a regular file"));
         }
         let mut data = Vec::new();
-        f.take(limit + 1).read_to_end(&mut data).map_err(|e| io_err(&full, e))?;
+        f.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(|e| io_err(&full, e))?;
         if data.len() as u64 > limit {
             return Err(refuse(&format!("a symlink to a file larger than {limit} bytes")));
         }
@@ -950,6 +945,9 @@ impl StorageBackend for DiskBackend {
         };
         #[cfg(not(unix))]
         let mut f = fs::File::open(&full).map_err(|e| read_err(&full, e))?;
+        if len == 0 && offset > f.metadata().map_err(|e| io_err(&full, e))?.len() {
+            return Err(io_err(&full, io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file")));
+        }
         f.seek(SeekFrom::Start(offset)).map_err(|e| io_err(&full, e))?;
         let mut buf = vec![0; len];
         f.read_exact(&mut buf).map_err(|e| io_err(&full, e))?;
@@ -973,14 +971,14 @@ impl StorageBackend for DiskBackend {
     }
 
     fn stage_unsynced(&self, path: &VPath, data: &[u8]) -> Result<()> {
-        match Self::own_path(path) && !path.is_root() {
+        match Self::own_path(path) {
             true => self.write_own_unsynced(path, data, None, false),
             false => self.write_unsynced(path, data),
         }
     }
 
     fn publish_unsynced(&self, from: &VPath, to: &VPath) -> Result<()> {
-        match Self::own_path(from) && Self::own_path(to) && !to.is_root() {
+        match Self::own_path(from) && Self::own_path(to) {
             true => self.rename_own_unsynced(from, to, false),
             false => self.rename_unsynced(from, to),
         }
@@ -1009,6 +1007,9 @@ impl StorageBackend for DiskBackend {
         }
         if !Self::own_path(from) || !Self::own_path(to) {
             let data = self.read(from)?;
+            if from == to {
+                return Ok(());
+            }
             self.write_unsynced(to, &data)?;
             return self.remove_file(from);
         }
@@ -1061,7 +1062,7 @@ impl StorageBackend for DiskBackend {
     }
 
     fn create_stream<'a>(&'a self, dir: &VPath, durable: bool) -> Result<Box<dyn super::StreamWriter + 'a>> {
-        if dir.is_root() || !Self::own_path(dir) {
+        if !Self::own_path(dir) {
             return Ok(Box::new(super::Buffered {
                 backend: self,
                 dir: dir.clone(),
@@ -1080,8 +1081,8 @@ impl StorageBackend for DiskBackend {
             (false, _) => fs::create_dir_all(&full),
         }
         .map_err(|e| io_err(&full, e))?;
-        let tmp = full.join(super::stream_temp_name());
-        let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| io_err(&tmp, e))?;
+        let (tmp, file) = create_temp(|| full.join(super::stream_temp_name()), |tmp| create_new_file(tmp, None))
+            .map_err(|e| io_err(&full, e))?;
         Ok(Box::new(DiskStream {
             file,
             tmp,
@@ -1125,10 +1126,9 @@ impl StorageBackend for DiskBackend {
     }
 
     fn create_new_unsynced(&self, path: &VPath, data: &[u8]) -> Result<bool> {
-        if path.is_root() || !Self::own_path(path) {
+        if !Self::own_path(path) {
             return self.create_new(path, data);
         }
-        self.refuse_symlinked_parent(path)?;
         let full = self.full_path(path);
         let parent = full.parent().expect("non-root path has a parent");
         if self.deferring() {
@@ -1138,12 +1138,7 @@ impl StorageBackend for DiskBackend {
         } else {
             create_dir_all_durable(parent).map_err(|e| io_err(parent, e))?;
         }
-        let tmp = temp_path(parent, path);
-        let written = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(data));
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(io_err(&full, e));
-        }
+        let tmp = write_temp_path(parent, path, data, None, false).map_err(|e| io_err(&full, e))?;
         let linked = fs::hard_link(&tmp, &full);
         let _ = fs::remove_file(&tmp);
         match linked {
@@ -1158,15 +1153,9 @@ impl StorageBackend for DiskBackend {
         #[cfg(unix)]
         if !Self::own_path(path) && !path.is_root() {
             let Some(dir) = self.read_parent(path)? else { return Ok(()) };
-            return match dir.unlink(path.file_name(), false) {
-                Err(e) if !is_missing(&e) => Err(io_err(&full, e)),
-                _ => Ok(()),
-            };
+            return removal_result(&full, dir.unlink(path.file_name(), false));
         }
-        match fs::remove_file(&full) {
-            Err(e) if !is_missing(&e) => Err(io_err(&full, e)),
-            _ => Ok(()),
-        }
+        removal_result(&full, fs::remove_file(&full))
     }
 
     fn remove_dir_all(&self, path: &VPath) -> Result<()> {
@@ -1177,15 +1166,9 @@ impl StorageBackend for DiskBackend {
         #[cfg(unix)]
         if !Self::own_path(path) {
             let Some(dir) = self.read_parent(path)? else { return Ok(()) };
-            return match super::beneath::remove_tree_at(&dir, path.file_name()) {
-                Err(e) if !is_missing(&e) => Err(io_err(&full, e)),
-                _ => Ok(()),
-            };
+            return removal_result(&full, super::beneath::remove_tree_at(&dir, path.file_name().as_ref()));
         }
-        match fs::remove_dir_all(&full) {
-            Err(e) if !is_missing(&e) => Err(io_err(&full, e)),
-            _ => Ok(()),
-        }
+        removal_result(&full, fs::remove_dir_all(&full))
     }
 
     fn create_dir_all(&self, path: &VPath) -> Result<()> {
@@ -1206,6 +1189,7 @@ impl StorageBackend for DiskBackend {
     fn list_dir_full(&self, path: &VPath) -> Result<DirListing> {
         let full = self.full_path(path);
         let mut out = DirListing::default();
+        let mut both = Vec::new();
         let mut parent_dev = None;
         for entry in fs::read_dir(&full).map_err(|e| read_err(&full, e))? {
             let entry = entry.map_err(|e| io_err(&full, e))?;
@@ -1232,20 +1216,9 @@ impl StorageBackend for DiskBackend {
                 out.special.push(name); // sockets, FIFOs, devices
                 continue;
             };
-            let stat = match (kind, entry.metadata()) {
-                (NodeKind::Dir, _) | (_, Err(_)) => None,
-                (_, Ok(m)) if m.is_file() => Some(file_metadata(&m)),
-                (_, Ok(m)) if m.file_type().is_symlink() => Some(Metadata {
-                    kind: NodeKind::Symlink,
-                    executable: false,
-                    ..file_metadata(&m)
-                }),
-                (_, Ok(_)) => None,
-            };
-            out.stats.push(stat);
-            out.entries.push(DirEntry { name, kind });
+            let stat = if kind == NodeKind::Dir { None } else { entry.metadata().ok().as_ref().and_then(leaf_metadata) };
+            both.push((DirEntry { name, kind }, stat));
         }
-        let mut both: Vec<(DirEntry, Option<Metadata>)> = std::mem::take(&mut out.entries).into_iter().zip(std::mem::take(&mut out.stats)).collect();
         both.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         (out.entries, out.stats) = both.into_iter().unzip();
         out.special.sort();
@@ -1271,13 +1244,7 @@ impl StorageBackend for DiskBackend {
         let full = self.full_path(path);
         match fs::symlink_metadata(&full) {
             Ok(m) if m.is_dir() => Ok(Some(Metadata::unstamped(NodeKind::Dir, 0, false))),
-            Ok(m) if m.is_file() => Ok(Some(file_metadata(&m))),
-            Ok(m) if m.file_type().is_symlink() => Ok(Some(Metadata {
-                kind: NodeKind::Symlink,
-                executable: false,
-                ..file_metadata(&m)
-            })),
-            Ok(_) => Ok(None),
+            Ok(m) => Ok(leaf_metadata(&m)),
             Err(e) if is_missing(&e) => Ok(None),
             Err(e) => Err(io_err(&full, e)),
         }
@@ -1308,6 +1275,8 @@ impl StorageBackend for DiskBackend {
     #[allow(unused_variables)]
     fn set_executable(&self, path: &VPath, executable: bool) -> Result<()> {
         #[cfg(unix)]
+        let new_mode = |mode: u32| if executable { mode | ((mode & 0o444) >> 2) } else { mode & !0o111 };
+        #[cfg(unix)]
         if !Self::own_path(path) && !path.is_root() {
             use std::os::unix::fs::PermissionsExt;
             let full = self.full_path(path);
@@ -1319,11 +1288,7 @@ impl StorageBackend for DiskBackend {
                 _ => read_err(&full, e),
             })?;
             let mode = f.metadata().map_err(|e| io_err(&full, e))?.permissions().mode();
-            let new = if executable {
-                mode | ((mode & 0o444) >> 2)
-            } else {
-                mode & !0o111
-            };
+            let new = new_mode(mode);
             if new != mode {
                 f.set_permissions(fs::Permissions::from_mode(new)).map_err(|e| io_err(&full, e))?;
             }
@@ -1335,11 +1300,7 @@ impl StorageBackend for DiskBackend {
             let full = self.full_path(path);
             let m = fs::metadata(&full).map_err(|e| io_err(&full, e))?;
             let mode = m.permissions().mode();
-            let new = if executable {
-                mode | ((mode & 0o444) >> 2)
-            } else {
-                mode & !0o111
-            };
+            let new = new_mode(mode);
             if new != mode {
                 fs::set_permissions(&full, fs::Permissions::from_mode(new)).map_err(|e| io_err(&full, e))?;
             }
@@ -1399,10 +1360,26 @@ fn probe_case_insensitive(root: &Path) -> Option<bool> {
             continue;
         }
         let Ok(original) = fs::symlink_metadata(root.join(&name)) else { continue };
-        return Some(match fs::symlink_metadata(root.join(&swapped)) {
-            Ok(alias) => same_file(&original, &alias),
-            Err(_) => false,
-        });
+        match fs::symlink_metadata(root.join(&swapped)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+            Err(_) => continue,
+            Ok(alias) if !same_file(&original, &alias) => return Some(false),
+            Ok(_) => {}
+        }
+        // Two independently listed hard links can share the same inode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if original.is_dir() || original.nlink() == 1 {
+                return Some(true);
+            }
+        }
+        for entry in fs::read_dir(root).ok()? {
+            if entry.ok()?.file_name() == std::ffi::OsStr::new(&swapped) {
+                return Some(false);
+            }
+        }
+        return Some(true);
     }
     None
 }
@@ -1416,4 +1393,89 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn same_file(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_creation_retries_without_owning_the_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::write(&existing, b"other writer").unwrap();
+        let free = dir.path().join("free");
+        let mut names = [existing.clone(), free.clone()].into_iter();
+        let (temp, mut file) = create_temp(|| names.next().unwrap(), |p| create_new_file(p, None)).unwrap();
+        file.write_all(b"mine").unwrap();
+        assert_eq!(temp, free);
+        assert_eq!(fs::read(&existing).unwrap(), b"other writer");
+        let err = create_temp(|| existing.clone(), |p| create_new_file(p, None)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn zero_length_range_may_start_at_eof_but_not_beyond_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = DiskBackend::new(dir.path());
+        let path = VPath::new("x").unwrap();
+        fs.write(&path, b"x").unwrap();
+        assert!(fs.read_range(&path, 1, 0).unwrap().is_empty());
+        assert!(matches!(fs.read_range(&path, 2, 0), Err(VeilError::Io { source, .. }) if source.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_durable_write_creates_relative_root() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let root = PathBuf::from(dir.path().file_name().unwrap());
+        fs::remove_dir(&root).unwrap();
+        let fs = DiskBackend::new(root);
+        let path = VPath::new("x").unwrap();
+        fs.write(&path, b"x").unwrap();
+        assert_eq!(fs.read(&path).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_distinct_hard_links_are_not_folding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a"), b"x").unwrap();
+        match fs::hard_link(root.join("a"), root.join("A")) {
+            Ok(()) => assert_eq!(probe_case_insensitive(root), Some(false)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => assert_eq!(probe_case_insensitive(root), Some(true)),
+            Err(e) => panic!("cannot make a hard link: {e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_through_link_accepts_the_largest_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = DiskBackend::new(dir.path());
+        fs.write(&VPath::new("file").unwrap(), b"x").unwrap();
+        let link = VPath::new("link").unwrap();
+        fs.write_link(&link, b"file").unwrap();
+        assert_eq!(fs.read_through_link(&link, u64::MAX).unwrap().unwrap().1, b"x");
+        assert!(fs.read_through_link(&link, 0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_removal_preserves_raw_names_and_never_follows_links() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let raw = std::ffi::OsStr::from_bytes(b"x\xff");
+        let child = dir.path().join("tree").join(raw);
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join(raw), b"remove").unwrap();
+        fs::write(dir.path().join("keep"), b"keep").unwrap();
+        symlink(dir.path(), child.join("link")).unwrap();
+        let fs = DiskBackend::new(dir.path());
+        fs.remove_dir_all(&VPath::new("tree").unwrap()).unwrap();
+        assert!(!dir.path().join("tree").exists());
+        assert_eq!(fs.read(&VPath::new("keep").unwrap()).unwrap(), b"keep");
+    }
 }

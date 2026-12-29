@@ -6,7 +6,7 @@ use std::{
 };
 
 use veil_core::{
-    lock::{LockInfo, LockOptions, RepoLock, LOCK_PATH},
+    lock::{LockClock, LockContext, LockInfo, LockOptions, RepoLock, SystemClock, LOCK_PATH},
     now_millis, DiskBackend, MemoryBackend, StorageBackend, VPath, VeilError,
 };
 
@@ -72,6 +72,25 @@ fn acquire_and_release() {
     }
 }
 
+#[derive(Debug)]
+struct WaitClock(std::sync::mpsc::Sender<()>);
+
+impl LockClock for WaitClock {
+    fn wall_ms(&self) -> i64 {
+        SystemClock.wall_ms()
+    }
+    fn now(&self) -> Duration {
+        SystemClock.now()
+    }
+    fn sleep(&self, d: Duration) {
+        SystemClock.sleep(d);
+    }
+    fn pause(&self, d: Duration, wake: &dyn Fn(Duration)) {
+        let _ = self.0.send(());
+        SystemClock.pause(d, wake);
+    }
+}
+
 #[test]
 fn contended_lock_waits_then_times_out_then_succeeds() {
     for (fs, _tmp) in backends() {
@@ -82,8 +101,10 @@ fn contended_lock_waits_then_times_out_then_succeeds() {
         assert!(start.elapsed() >= Duration::from_millis(150));
 
         let fs2 = fs.clone();
-        let waiter = thread::spawn(move || RepoLock::acquire_with(fs2, &quick(5000)).map(|_| Instant::now()));
-        thread::sleep(Duration::from_millis(100));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = LockContext { clock: Arc::new(WaitClock(tx)), ..LockContext::for_backend(&*fs) };
+        let waiter = thread::spawn(move || RepoLock::acquire_in(fs2, &quick(5000), &ctx).map(|_| Instant::now()));
+        rx.recv_timeout(Duration::from_secs(5)).expect("the contender never waited");
         let released = Instant::now();
         drop(held);
         let got = waiter.join().unwrap().unwrap();
@@ -161,7 +182,8 @@ fn long_transaction_keeps_its_lock() {
     thread::sleep(Duration::from_millis(700)); // > 3 leases
     let info = RepoLock::holder(&*fs).unwrap().unwrap();
     assert!(!info.lease_expired(now_millis()), "lease kept fresh by the heartbeat");
-    assert!(RepoLock::acquire_with(fs.clone(), &quick(300)).is_err());
+    let err = RepoLock::acquire_with(fs.clone(), &quick(300)).unwrap_err();
+    assert!(matches!(err, VeilError::Locked(_)), "{err}");
     held.ensure_held().unwrap();
 }
 

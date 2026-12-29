@@ -16,7 +16,8 @@ use crate::{
     rename::{Pair, RenameOptions},
     secrets::looks_binary,
     store::ObjectStore,
-    tree::{lookup, TreeChange, MAX_TREE_DEPTH},
+    textmerge::{merge_keeping_base, Style},
+    tree::{lookup, same, TreeChange, MAX_TREE_DEPTH},
     vpath::VPath,
 };
 
@@ -24,7 +25,7 @@ use crate::{
 pub struct MergeOutcome {
     pub tree: ObjectId,
     pub conflicts: Vec<VPath>,
-    /// Renames the merge followed, for this reader's report only: never stored (threat review 1 of `docs/design/git-parity/2-renames.md`).
+    /// Renames the merge followed, reported only to this reader and never stored.
     pub renames: Vec<FollowedRename>,
 }
 
@@ -45,27 +46,16 @@ enum Mode {
 
 /// Three-way merge of trees. In a repository of format 4 or later, files that do not merge become conflict entries ([`crate::conflict`]); below format 4, they get conflict markers in their content, as before.
 pub fn merge_trees(store: &ObjectStore, base: Option<ObjectId>, ours: ObjectId, theirs: ObjectId) -> Result<MergeOutcome> {
-    let markers = store.format() < crate::object::CONFLICT_REPO_FORMAT;
-    merge_trees_in(store, base, ours, theirs, Mode::Merge, markers)
+    merge_trees_in(store, base, ours, theirs, Mode::Merge)
 }
 
 /// The virtual merge base of two merge bases `ours` and `theirs` (whose own merge base is `base`), for a criss-cross merge (see [`crate::repo::Repo::merge_base_tree`]). What the two bases disagree on is left as `base` has it, so neither base's version of it is taken silently (BUG-244). Markers in the virtual base, as Git writes them, would line up with one side's resolution in a line diff and let it win.
 pub fn virtual_merge_base(store: &ObjectStore, base: Option<ObjectId>, ours: ObjectId, theirs: ObjectId) -> Result<ObjectId> {
+    Ok(merge_trees_in(store, base, ours, theirs, Mode::VirtualBase)?.tree)
+}
+
+fn merge_trees_in(store: &ObjectStore, base: Option<ObjectId>, ours: ObjectId, theirs: ObjectId, mode: Mode) -> Result<MergeOutcome> {
     let markers = store.format() < crate::object::CONFLICT_REPO_FORMAT;
-    Ok(merge_trees_in(store, base, ours, theirs, Mode::VirtualBase, markers)?.tree)
-}
-
-fn merge_trees_in(store: &ObjectStore, base: Option<ObjectId>, ours: ObjectId, theirs: ObjectId, mode: Mode, markers: bool) -> Result<MergeOutcome> {
-    if ours == theirs || Some(theirs) == base {
-        return Ok(MergeOutcome::clean(ours));
-    }
-    if Some(ours) == base {
-        return Ok(MergeOutcome::clean(theirs));
-    }
-    merge_resolved(store, base, ours, theirs, mode, markers)
-}
-
-fn merge_resolved(store: &ObjectStore, base: Option<ObjectId>, ours: ObjectId, theirs: ObjectId, mode: Mode, markers: bool) -> Result<MergeOutcome> {
     if ours == theirs || Some(theirs) == base {
         return Ok(MergeOutcome::clean(ours));
     }
@@ -87,16 +77,8 @@ fn merge_resolved(store: &ObjectStore, base: Option<ObjectId>, ours: ObjectId, t
         Some(id) => id,
         None => store.empty_tree()?,
     };
-    let (tree, renames) = finish_renames(store, tree, plan.renames, mode, markers, &mut conflicts)?;
+    let (tree, renames) = finish_renames(store, tree, plan, mode, markers, &mut conflicts)?;
     Ok(MergeOutcome { tree, conflicts, renames })
-}
-
-fn same(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x.same_content(y),
-        _ => false,
-    }
 }
 
 fn refused_as(store: &ObjectStore, err: VeilError, path: &VPath) -> VeilError {
@@ -263,7 +245,7 @@ fn merge_dir(
                 merge_terms(store, &path, &name, be, oe, te, mode, conflicts, attrs)?
             } else if let (Some(oe), Some(te), [EntryKind::File, EntryKind::File]) = (oe, te, kinds.as_slice()) {
                 let be = be.filter(|e| e.kind == EntryKind::File);
-                Some(merge_file(store, &path, be, oe, te, mode, conflicts, attrs)?)
+                merge_file(store, &path, be, oe, te, mode, FilePolicy::Resolve(conflicts), attrs)?
             } else if mode == Mode::VirtualBase {
                 be.cloned()
             } else if oe.is_some_and(|e| e.kind != EntryKind::Dir) && te.is_some_and(|e| e.kind != EntryKind::Dir) {
@@ -353,12 +335,10 @@ fn resolve_by_content(store: &ObjectStore, path: &VPath, name: &str, m: &Merge, 
     for i in 1..m.adds.len() {
         let base = entry(&m.removes[i - 1]);
         let side = entry(&m.adds[i]).expect("present");
-        let mut found = Vec::new();
-        let merged = merge_file_content(store, path, base.as_ref(), &acc, &side, &mut found, attrs, mode)?;
-        match merged {
-            Some(e) if found.is_empty() => acc = e,
-            _ => return Ok(None),
-        }
+        let Some(merged) = merge_file(store, path, base.as_ref(), &acc, &side, mode, FilePolicy::CleanOnly, attrs)? else {
+            return Ok(None);
+        };
+        acc = merged;
     }
     acc.executable = crate::conflict::merged_executable(m);
     Ok(Some(acc))
@@ -396,8 +376,7 @@ fn strategy(store: &ObjectStore, attrs: &MergeAttrs<'_>, audience: &Visibility, 
     }
 }
 
-fn attribute_merge(store: &ObjectStore, path: &VPath, how: &MergeAttr, base: &[u8], ours: &[u8], theirs: &[u8], base_ok: bool) -> Option<Result<Vec<u8>, ()>> {
-    let base: &[u8] = if base_ok { base } else { &[] };
+fn attribute_merge(store: &ObjectStore, path: &VPath, how: &MergeAttr, base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Result<Vec<u8>, ()>> {
     match how {
         MergeAttr::Text => None,
         MergeAttr::Binary => Some(Err(())),
@@ -412,46 +391,6 @@ fn attribute_merge(store: &ObjectStore, path: &VPath, how: &MergeAttr, base: &[u
             })
         }
     }
-}
-
-fn merge_keeping_base(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
-    let longest_run = [base, ours, theirs]
-        .iter()
-        .flat_map(|x| x.chunk_by(|a, b| a == b))
-        .filter(|run| matches!(run[0], b'<' | b'|' | b'=' | b'>'))
-        .map(|run| run.len())
-        .max()
-        .unwrap_or(0);
-    let n = longest_run.max(63) + 1;
-    let marker = |c: u8, label: &[u8]| {
-        let mut m = vec![c; n];
-        m.extend_from_slice(label);
-        m.push(b'\n');
-        m
-    };
-    let (start, orig, mid, end) = (marker(b'<', b" ours"), marker(b'|', b" original"), marker(b'=', b""), marker(b'>', b" theirs"));
-    let merged = match crate::textmerge::merge(base, ours, theirs, n, crate::textmerge::Style::Diff3) {
-        Ok(m) => return m,
-        Err(m) => m,
-    };
-    let mut out = Vec::with_capacity(merged.len());
-    let mut rest = merged.as_slice();
-    while let Some(i) = find(rest, &start) {
-        out.extend_from_slice(&rest[..i]);
-        rest = &rest[i + start.len()..];
-        let (Some(o), Some(m)) = (find(rest, &orig), find(rest, &mid)) else { break };
-        let base_part = &rest[o + orig.len()..m];
-        out.extend_from_slice(base_part);
-        rest = &rest[m + mid.len()..];
-        let Some(e) = find(rest, &end) else { break };
-        rest = &rest[e + end.len()..];
-    }
-    out.extend_from_slice(rest);
-    out
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    memchr::memmem::find(hay, needle)
 }
 
 fn aside_name(f: &MergeFrame, name: &str, side: &str) -> String {
@@ -469,16 +408,23 @@ fn aside_name(f: &MergeFrame, name: &str, side: &str) -> String {
     candidate
 }
 
+enum FilePolicy<'a> {
+    /// Structured terms can only be collapsed by a clean content merge.
+    CleanOnly,
+    /// Resolve ordinary files with markers or the virtual base policy.
+    Resolve(&'a mut Vec<VPath>),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn merge_file_content(
+fn merge_file(
     store: &ObjectStore,
     path: &VPath,
     be: Option<&TreeEntry>,
     oe: &TreeEntry,
     te: &TreeEntry,
-    conflicts: &mut Vec<VPath>,
-    attrs: &MergeAttrs<'_>,
     mode: Mode,
+    policy: FilePolicy<'_>,
+    attrs: &MergeAttrs<'_>,
 ) -> Result<Option<TreeEntry>> {
     let ours = read_for_merge(store, oe, path)?;
     let theirs = read_for_merge(store, te, path)?;
@@ -491,8 +437,9 @@ fn merge_file_content(
         if ours == theirs {
             return Ok(Some(TreeEntry { executable, ..keep }));
         }
+        let FilePolicy::Resolve(conflicts) = policy else { return Ok(None) };
         conflicts.push(path.clone());
-        return Ok(None);
+        return Ok(Some(keep));
     }
     let (oe, te) = (&checked(store, oe, path)?, &checked(store, te, path)?);
     let visibility = merged_visibility(oe, te);
@@ -506,11 +453,27 @@ fn merge_file_content(
         None => Vec::new(),
     };
     let how = strategy(store, attrs, &visibility, path, mode);
-    let merged = match content_merge(store, path, &how, &base, &ours, &theirs, base_ok, crate::textmerge::Style::Diff3) {
-        Ok(m) => m,
-        Err(_) => {
-            conflicts.push(path.clone());
-            return Ok(None);
+    let merged = match policy {
+        FilePolicy::CleanOnly => match content_merge(store, path, &how, &base, &ours, &theirs, Style::Diff3) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
+        },
+        FilePolicy::Resolve(_) if mode == Mode::VirtualBase => {
+            if how == MergeAttr::Binary || looks_binary(&ours) || looks_binary(&theirs) || looks_binary(&base) {
+                base
+            } else {
+                merge_keeping_base(&base, &ours, &theirs)
+            }
+        }
+        FilePolicy::Resolve(conflicts) => {
+            let style = if base_ok { Style::Diff3 } else { Style::Merge };
+            match content_merge(store, path, &how, &base, &ours, &theirs, style) {
+                Ok(m) => m,
+                Err(marked) => {
+                    conflicts.push(path.clone());
+                    marked.unwrap_or(ours)
+                }
+            }
         }
     };
     let id = store.store_file(&merged, &visibility)?;
@@ -524,79 +487,6 @@ fn merge_file_content(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn merge_file(
-    store: &ObjectStore,
-    path: &VPath,
-    be: Option<&TreeEntry>,
-    oe: &TreeEntry,
-    te: &TreeEntry,
-    mode: Mode,
-    conflicts: &mut Vec<VPath>,
-    attrs: &MergeAttrs<'_>,
-) -> Result<TreeEntry> {
-    let ours = read_for_merge(store, oe, path)?;
-    let theirs = read_for_merge(store, te, path)?;
-    let executable = if be.is_some_and(|b| b.executable == oe.executable) {
-        te.executable
-    } else {
-        oe.executable
-    };
-    if let Some(keep) = audience_clash(store, be, oe, te)? {
-        if ours == theirs {
-            return Ok(TreeEntry { executable, ..keep });
-        }
-        conflicts.push(path.clone());
-        return Ok(keep);
-    }
-    let (oe, te) = (&checked(store, oe, path)?, &checked(store, te, path)?);
-    let visibility = merged_visibility(oe, te);
-    if ours == theirs {
-        let keep = if oe.visibility == visibility { oe } else { te };
-        return Ok(TreeEntry { executable, ..keep.clone() });
-    }
-    let base_ok = base_shown(store, be, &visibility)?;
-    let base = match be.filter(|e| base_ok && e.kind == EntryKind::File) {
-        Some(e) => read_for_merge(store, e, path)?,
-        None => Vec::new(),
-    };
-    let style = match base_ok {
-        true => crate::textmerge::Style::Diff3,
-        false => crate::textmerge::Style::Merge,
-    };
-    let how = strategy(store, attrs, &visibility, path, mode);
-    let merged = if mode == Mode::VirtualBase {
-        let kept: &[u8] = if base_ok { &base } else { &[] };
-        if how == MergeAttr::Binary || looks_binary(&ours) || looks_binary(&theirs) || looks_binary(kept) {
-            kept.to_vec()
-        } else {
-            merge_keeping_base(kept, &ours, &theirs)
-        }
-    } else {
-        match content_merge(store, path, &how, &base, &ours, &theirs, base_ok, style) {
-            Ok(m) => m,
-            Err(Some(m)) => {
-                conflicts.push(path.clone());
-                m
-            }
-            Err(None) => {
-                conflicts.push(path.clone());
-                ours
-            }
-        }
-    };
-    let id = store.store_file(&merged, &visibility)?;
-    Ok(TreeEntry {
-        name: oe.name.clone(),
-        kind: EntryKind::File,
-        id,
-        size: merged.len() as u64,
-        executable,
-        visibility,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn content_merge(
     store: &ObjectStore,
     path: &VPath,
@@ -604,13 +494,11 @@ fn content_merge(
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
-    base_ok: bool,
-    style: crate::textmerge::Style,
+    style: Style,
 ) -> std::result::Result<Vec<u8>, Option<Vec<u8>>> {
-    if let Some(r) = attribute_merge(store, path, how, base, ours, theirs, base_ok) {
+    if let Some(r) = attribute_merge(store, path, how, base, ours, theirs) {
         return r.map_err(|()| None);
     }
-    let base: &[u8] = if base_ok { base } else { &[] };
     if looks_binary(ours) || looks_binary(theirs) || looks_binary(base) {
         return Err(None);
     }
@@ -706,7 +594,7 @@ pub enum RenameMerge {
 pub struct FollowedRename {
     pub from: VPath,
     pub to: VPath,
-    /// Similarity in percent (100: the same object).
+    /// Similarity in percent. Reordered spans can score 100 even for distinct objects.
     pub score: u8,
     pub side: RenameSide,
     pub how: RenameMerge,
@@ -885,42 +773,55 @@ fn follow_renames(store: &ObjectStore, base: ObjectId, ours: ObjectId, theirs: O
 fn finish_renames(
     store: &ObjectStore,
     mut tree: ObjectId,
-    planned: Vec<PlannedRename>,
+    plan: RenamePlan,
     mode: Mode,
     markers: bool,
     conflicts: &mut Vec<VPath>,
 ) -> Result<(ObjectId, Vec<FollowedRename>)> {
-    let mut out = Vec::with_capacity(planned.len());
-    for p in planned {
+    let mut out = Vec::with_capacity(plan.renames.len());
+    for p in plan.renames {
         let mut r = p.r;
-        if mode == Mode::Merge {
-            let sites: Vec<(VPath, &TreeEntry, Option<&TreeEntry>, Option<&TreeEntry>)> = match (&r.how, &p.ours, &p.theirs) {
-                (RenameMerge::RenameDelete, Some(oe), None) => vec![(r.to.clone(), oe, Some(oe), None)],
-                (RenameMerge::RenameDelete, None, Some(te)) => vec![(r.to.clone(), te, None, Some(te))],
-                (RenameMerge::RenameRename { other }, Some(oe), Some(te)) => {
-                    vec![(r.to.clone(), oe, Some(oe), None), (other.clone(), te, None, Some(te))]
-                }
-                _ => vec![],
-            };
-            for (path, expect, oe, te) in sites {
-                if !lookup(store, &tree, &path)?.is_some_and(|e| e.same_content(expect)) {
-                    continue;
-                }
-                if !markers {
-                    let name = path.file_name().to_string();
-                    let m = Merge::three_way(Merge::of_entry(store, Some(&p.base))?, Merge::of_entry(store, oe)?, Merge::of_entry(store, te)?);
-                    let m = Merge {
-                        adds: m.adds.iter().map(|x| relabelled(store, x, &name)).collect::<Result<_>>()?,
-                        removes: m.removes.iter().map(|x| relabelled(store, x, &name)).collect::<Result<_>>()?,
-                    };
-                    let Some(c) = m.into_conflict()? else { continue };
-                    let entry = TreeEntry::conflict(&name, store.put_conflict(&c)?);
-                    tree = crate::conflict::set_entry(store, &tree, &path, Some(entry))?;
-                }
-                if !conflicts.contains(&path) {
-                    conflicts.push(path);
-                }
+        let sites: Vec<(VPath, &TreeEntry, Option<&TreeEntry>, Option<&TreeEntry>)> = match (&r.how, &p.ours, &p.theirs) {
+            (RenameMerge::RenameDelete, Some(oe), None) => vec![(r.to.clone(), oe, Some(oe), None)],
+            (RenameMerge::RenameDelete, None, Some(te)) => vec![(r.to.clone(), te, None, Some(te))],
+            (RenameMerge::RenameRename { other }, Some(oe), Some(te)) => {
+                vec![(r.to.clone(), oe, Some(oe), None), (other.clone(), te, None, Some(te))]
             }
+            _ => vec![],
+        };
+        let mut restored = tree;
+        for (path, expect, oe, te) in sites {
+            if !lookup(store, &tree, &path)?.is_some_and(|e| e.same_content(expect)) {
+                continue;
+            }
+            if mode == Mode::VirtualBase {
+                // Only undo this rename's addition. The other side may have
+                // independently added a file (even the same one) at this path.
+                let opposite = if oe.is_some() { plan.theirs } else { plan.ours };
+                if lookup(store, &opposite, &path)?.is_none() {
+                    restored = put_at(store, &restored, &path, None)?.unwrap_or(restored);
+                }
+                continue;
+            }
+            if !markers {
+                let name = path.file_name().to_string();
+                let m = Merge::three_way(Merge::of_entry(store, Some(&p.base))?, Merge::of_entry(store, oe)?, Merge::of_entry(store, te)?);
+                let m = Merge {
+                    adds: m.adds.iter().map(|x| relabelled(store, x, &name)).collect::<Result<_>>()?,
+                    removes: m.removes.iter().map(|x| relabelled(store, x, &name)).collect::<Result<_>>()?,
+                };
+                let Some(c) = m.into_conflict()? else { continue };
+                let entry = TreeEntry::conflict(&name, store.put_conflict(&c)?);
+                tree = crate::conflict::set_entry(store, &tree, &path, Some(entry))?;
+            }
+            if !conflicts.contains(&path) {
+                conflicts.push(path);
+            }
+        }
+        if mode == Mode::VirtualBase && restored != tree {
+            // Restore the common source atomically with dropping its destinations.
+            // Otherwise each resolution can look like a deletion of the other.
+            tree = put_at(store, &restored, &r.from, Some(p.base))?.unwrap_or(tree);
         }
         if let Some(e) = lookup(store, &tree, &r.to)?.filter(|e| e.kind == EntryKind::File) {
             r.sealed = match verified_visibility(store, &e)? {
@@ -951,36 +852,36 @@ fn put_at(store: &ObjectStore, root: &ObjectId, path: &VPath, entry: Option<Tree
         };
         chain.push(next);
     }
-    let mut leaf = chain.pop().expect("non-empty");
-    match entry {
-        Some(_) if leaf.get(last).is_some() => return Ok(None),
-        Some(e) => leaf.insert(TreeEntry {
-            name: last.to_string(),
-            ..e
-        }),
-        None => {
-            leaf.remove(last);
-        }
+    if entry.is_some() && chain.last().expect("non-empty").get(last).is_some() {
+        return Ok(None);
     }
-    let mut child: Option<ObjectId> = (!leaf.is_empty()).then(|| store.put_tree(&leaf)).transpose()?;
-    for (mut t, name) in chain.into_iter().rev().zip(dirs.iter().rev()) {
-        match child {
-            Some(id) => t.insert(TreeEntry::dir(name, id)),
-            None => {
-                t.remove(name);
-            }
-        }
-        child = (!t.is_empty()).then(|| store.put_tree(&t)).transpose()?;
-    }
-    Ok(Some(match child {
-        Some(id) => id,
-        None => store.empty_tree()?,
-    }))
+    crate::tree::rebuild_path(store, chain, dirs, last, entry).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::merge_keeping_base;
+    use super::*;
+
+    #[test]
+    fn criss_cross_rename_resolutions_still_conflict() {
+        let repo = crate::Repo::init_bare(Arc::new(crate::MemoryBackend::new())).unwrap();
+        let store = repo.store();
+        let id = store.store_file(b"content\n", &Visibility::Public).unwrap();
+        let at = |name: &str| {
+            let mut tree = Tree::default();
+            tree.insert(TreeEntry { kind: EntryKind::File, size: 8, ..TreeEntry::dir(name, id) });
+            store.put_tree(&tree).unwrap()
+        };
+        let (a, b, c) = (at("a"), at("b"), at("c"));
+        let base = virtual_merge_base(store, Some(a), b, c).unwrap();
+        assert_eq!(base, a);
+        let outcome = merge_trees(store, Some(base), b, c).unwrap();
+        assert_eq!(outcome.conflicts, [VPath::new("b").unwrap(), VPath::new("c").unwrap()]);
+        for name in ["b", "c"] {
+            let entry = lookup(store, &outcome.tree, &VPath::new(name).unwrap()).unwrap().unwrap();
+            assert_eq!(entry.kind, EntryKind::Conflict);
+        }
+    }
 
     #[test]
     fn conflicting_hunks_take_the_base() {

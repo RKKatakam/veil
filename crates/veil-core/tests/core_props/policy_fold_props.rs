@@ -1,7 +1,7 @@
 
 use proptest::prelude::*;
 use veil_core::{
-    policy::{save_accepted, weakens, working_copy_policy, Classification, Policy, POLICY_FILE},
+    policy::{save_accepted, weakens, working_copy_policy, Classification, Policy, Tier, POLICY_FILE},
     vpath::VPath,
     MemoryBackend, StorageBackend,
 };
@@ -124,35 +124,48 @@ fn check(a: &[String], pending: &[Edit], mine: &[Edit]) -> Result<(), TestCaseEr
             kc.tier
         );
         let ke = effective.classify(&VPath::new(path).unwrap(), dir);
+        if p == c {
+            prop_assert!(!weakens(&ka, &kn) && !weakens(&ka, &ke), "{path}: pending-only change applied: {pt}");
+        }
         prop_assert!(
             !(weakens(&ka, &ke) && weakens(&kc, &ke)),
             "{path}: the snapshot applies {:?}\naccepted:\n{at}pending:\n{pt}member:\n{ct}",
             ke.tier
         );
     }
-    let auto = cur.same_rules(&acc) || cur.only_adds_protection_to(&acc) || Policy::parse(&pt).same_rules(&acc);
-    let lines = |t: &str| Policy::parse(t).rules().iter().filter(|r| !r.builtin).map(|r| r.to_line()).collect::<Vec<_>>();
-    let (la, lp, lc) = (lines(&at), lines(&pt), lines(&ct));
-    for l in lines(&pin) {
-        let added_by_member = lc.iter().filter(|x| **x == l).count() > lp.iter().filter(|x| **x == l).count();
-        let protective = lc.contains(&l) && (l.ends_with(" isolate") || l.ends_with(" ignore"));
+    let lines = |policy: &Policy| policy.rules().iter().filter(|r| !r.builtin).map(|r| r.to_line()).collect::<Vec<_>>();
+    let (la, lp, lc) = (lines(&acc), lines(&Policy::parse(&pt)), lines(&cur));
+    let pinned = lines(&new);
+    for l in &pinned {
+        let added_by_member = lc.iter().filter(|x| *x == l).count() > lp.iter().filter(|x| *x == l).count();
+        let protective = lc.contains(l) && (l.ends_with(" isolate") || l.ends_with(" ignore"));
         prop_assert!(
-            auto || la.contains(&l) || added_by_member || protective,
+            la.contains(l) || added_by_member || protective,
             "'{l}' came from the pending change\naccepted:\n{at}pending:\n{pt}member:\n{ct}new accepted:\n{pin}"
         );
     }
     let (_, again) = snapshot(&pin, &pt, &ct);
-    let moves_on = cur.same_rules(&new) || cur.only_adds_protection_to(&new) || Policy::parse(&pt).same_rules(&new);
-    prop_assert!(
-        moves_on || new.same_rules(&Policy::parse(&again)),
-        "a second snapshot moved the accepted policy again:\n{pin}then\n{again}"
-    );
+    let after = lines(&Policy::parse(&again));
+    if after != pinned {
+        // A second snapshot can take the current file only when the pending
+        // change is settled or the remaining changes cannot weaken protection.
+        prop_assert_eq!(&after, &lc, "second snapshot changed the pin: {} then {}", pin, again);
+        if lp != pinned {
+            for &(path, dir) in PATHS {
+                prop_assert!(
+                    !weakens(&classify(&new, path, dir), &classify(&cur, path, dir)),
+                    "{path}: second snapshot weakened the pin: {pin} then {again}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(1000),
+        cases: 1000,
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"))),
         ..ProptestConfig::default()
     })]
 
@@ -163,6 +176,34 @@ proptest! {
         mine in prop::collection::vec(edit(), 1..4),
     ) {
         check(&a, &pending, &mine)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    #[test]
+    fn a_pending_exposure_is_not_accepted_by_an_unrelated_edit(
+        stem in "[a-z]{1,10}",
+        wildcard in any::<bool>(),
+        mine in prop::collection::vec("[a-z]{1,8}", 0..4),
+    ) {
+        // The member changes only unrelated notes, or makes no effective change.
+        let path = format!("{stem}.pem");
+        let pattern = if wildcard { "*.pem" } else { &path };
+        let pending = format!("{pattern} public!\n");
+        prop_assert_eq!(classify(&Policy::parse(&pending), &path, false).tier, Tier::Public);
+        let mut current = pending.clone();
+        for note in mine {
+            current.push_str(&format!("notes/{note} isolate\n"));
+        }
+        let mut pin = String::new();
+        for _ in 0..2 {
+            let (effective, next) = snapshot(&pin, &pending, &current);
+            prop_assert_eq!(classify(&effective, &path, false).tier, Tier::Isolated);
+            prop_assert_eq!(classify(&Policy::parse(&next), &path, false).tier, Tier::Isolated);
+            pin = next;
+        }
     }
 }
 

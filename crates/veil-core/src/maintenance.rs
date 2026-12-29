@@ -1,6 +1,6 @@
-//! Maintenance of the object store (`docs/design/scale/4-background-cleanup-streaming.md`) and how gc coexists with lock-free transactions.
+//! Maintenance of the object store and how gc coexists with lock-free transactions.
 
-use std::{cell::Cell, sync::Arc, time::Duration};
+use std::{cell::RefCell, sync::{Arc, Weak}, time::Duration};
 
 use crate::{
     error::{Result, VeilError},
@@ -33,15 +33,13 @@ const QUIET_WAIT: Duration = Duration::from_secs(5);
 const DRAIN_WAIT: Duration = Duration::from_secs(60);
 
 thread_local! {
-    static HELD: Cell<usize> = const { Cell::new(0) };
+    // A registration can be dropped on a different thread. A weak reference
+    // stops counting it as soon as its last owner starts unregistering.
+    static HELD: RefCell<Vec<Weak<Registered>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn incoming(store: &ObjectStore) -> VPath {
     store.root().join("incoming")
-}
-
-fn fence_path(_store: &ObjectStore) -> VPath {
-    local(FENCE_FILE)
 }
 
 #[cfg(feature = "os")]
@@ -54,7 +52,7 @@ fn fence_owner(store: &ObjectStore) -> Result<Option<String>> {
     if cfg!(not(feature = "os")) {
         return Ok(None);
     }
-    let Some(raw) = store.backend().read_opt(&fence_path(store))? else { return Ok(None) };
+    let Some(raw) = store.backend().read_opt(&local(FENCE_FILE))? else { return Ok(None) };
     let tag = String::from_utf8_lossy(&raw).trim().to_string();
     Ok((!owner_gone(&tag, &LockContext::default())).then_some(tag))
 }
@@ -72,26 +70,41 @@ pub(crate) fn bump_prune_epoch(store: &ObjectStore) -> Result<()> {
 
 /// A live lock-free transaction, as gc sees it: see the module docs.
 #[derive(Debug)]
-pub struct Registration {
+pub struct Registration(Arc<Registered>);
+
+#[derive(Debug)]
+struct Registered {
     backend: Arc<dyn StorageBackend>,
     dir: VPath,
     owner: Owner,
 }
 
 impl Registration {
+    fn held_here(store: &ObjectStore) -> bool {
+        HELD.with(|h| {
+            let mut held = h.borrow_mut();
+            held.retain(|r| r.strong_count() > 0);
+            held.iter().filter_map(Weak::upgrade).any(|r| {
+                Arc::ptr_eq(&r.backend, store.backend())
+                    || r.backend.local_path(store.root()).is_some_and(|p| {
+                        store.backend().local_path(store.root()).as_ref() == Some(&p)
+                    })
+            })
+        })
+    }
+
     /// Register a new transaction on `store`, waiting while gc's fence is raised.
     pub(crate) fn enter(store: &ObjectStore) -> Result<Registration> {
         let owner = Owner::new();
         let backend = store.backend().clone();
         let dir = incoming(store).join(&format!("{LIVE_PREFIX}{}", owner.tag()));
-        let nested = HELD.with(|h| h.get()) > 0;
         #[cfg(feature = "os")]
         let started = crate::clock::monotonic();
         #[cfg(feature = "os")]
         let mut backoff = Duration::from_millis(1);
         loop {
             backend.create_dir_all(&dir)?;
-            if nested {
+            if Self::held_here(store) {
                 break;
             }
             let Some(_gc) = fence_owner(store)? else { break };
@@ -102,26 +115,26 @@ impl Registration {
                     return Err(VeilError::Locked(format!(
                         "`vl gc` has been deleting objects for {} minutes ({} is still there); run the command again",
                         FENCE_WAIT.as_secs() / 60,
-                        fence_path(store)
+                        local(FENCE_FILE)
                     )));
                 }
                 pause(&mut backoff);
             }
         }
-        HELD.with(|h| h.set(h.get() + 1));
-        Ok(Registration { backend, dir, owner })
+        let registered = Arc::new(Registered { backend, dir, owner });
+        HELD.with(|h| h.borrow_mut().push(Arc::downgrade(&registered)));
+        Ok(Registration(registered))
     }
 
     /// The owner tag (also naming the transaction's staging directory).
     pub(crate) fn tag(&self) -> &str {
-        self.owner.tag()
+        self.0.owner.tag()
     }
 }
 
-impl Drop for Registration {
+impl Drop for Registered {
     fn drop(&mut self) {
         let _ = self.backend.remove_dir_all(&self.dir);
-        HELD.with(|h| h.set(h.get().saturating_sub(1)));
     }
 }
 
@@ -196,7 +209,7 @@ pub(crate) fn raise_fence(store: &ObjectStore) -> Result<std::result::Result<Fen
 }
 
 fn drain(store: &ObjectStore) -> Result<std::result::Result<Fence, String>> {
-    if HELD.with(|h| h.get()) > 0 {
+    if Registration::held_here(store) {
         return Ok(Err(FENCE_REFUSED_SELF.into()));
     }
     #[cfg(feature = "os")]
@@ -237,7 +250,7 @@ fn drain(store: &ObjectStore) -> Result<std::result::Result<Fence, String>> {
 
 fn raise(store: &ObjectStore) -> Result<Fence> {
     let owner = Owner::new();
-    let path = fence_path(store);
+    let path = local(FENCE_FILE);
     store.backend().write(&path, owner.tag().as_bytes())?;
     Ok(Fence {
         backend: store.backend().clone(),
@@ -247,10 +260,10 @@ fn raise(store: &ObjectStore) -> Result<Fence> {
     })
 }
 
-/// The gc lease: one gc or maintenance run at a time on a lock-free repository, without taking `.veil/lock` (so writers never wait for it). On a local disk it is an `flock` on [`GC_LEASE_PATH`], released by the kernel when its holder dies, so it is never stale. Elsewhere (memory, tests) it is held within this process only, which is all that can reach such a store.
+/// The gc lease: one gc or maintenance run at a time on a lock-free repository, without taking `.veil/lock` (so writers never wait for it). On a local disk it uses [`GC_LEASE_PATH`] with `flock` on Unix or exclusive sharing on Windows, released by the kernel when its holder dies, so it is never stale. Elsewhere (memory, tests) it is held within this process only, which is all that can reach such a store.
 #[derive(Debug)]
 pub struct GcLease {
-    #[cfg(all(feature = "os", unix))]
+    #[cfg(all(feature = "os", any(unix, windows)))]
     _file: Option<std::fs::File>,
     key: Option<usize>,
 }
@@ -266,14 +279,17 @@ const LEASE_WAIT: Duration = Duration::from_secs(15);
 impl GcLease {
     /// Take the lease of the repository on `backend`. With `wait`, wait up 15 seconds for another holder; `Ok(None)` if it is held.
     pub fn acquire(backend: &Arc<dyn StorageBackend>, wait: bool) -> Result<Option<GcLease>> {
-        #[cfg(all(feature = "os", unix))]
-        if let Some(os) = backend.local_path(&VPath::new(GC_LEASE_PATH)?) {
-            return Self::flock(&os, wait);
+        #[cfg(feature = "os")]
+        if let Some(os) = backend.local_path(&local(GC_LEASE_PATH)) {
+            #[cfg(any(unix, windows))]
+            return Self::disk(&os, wait);
+            #[cfg(not(any(unix, windows)))]
+            return Err(VeilError::Unsupported(format!("no disk gc lease available for {}", os.display())));
         }
         let key = Arc::as_ptr(backend) as *const () as usize;
         let take = || {
             in_process_leases().insert(key).then(|| GcLease {
-                #[cfg(all(feature = "os", unix))]
+                #[cfg(all(feature = "os", any(unix, windows)))]
                 _file: None,
                 key: Some(key),
             })
@@ -299,26 +315,42 @@ impl GcLease {
         }
     }
 
-    #[cfg(all(feature = "os", unix))]
-    fn flock(os: &std::path::Path, wait: bool) -> Result<Option<GcLease>> {
-        use std::os::unix::io::AsRawFd;
+    #[cfg(all(feature = "os", any(unix, windows)))]
+    fn disk(os: &std::path::Path, wait: bool) -> Result<Option<GcLease>> {
         let io = |e: std::io::Error| VeilError::Io {
             path: os.display().to_string(),
             source: e,
         };
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(os).map_err(io)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        let file = options.open(os).map_err(io)?;
         let started = crate::clock::monotonic();
         let mut backoff = Duration::from_millis(1);
         loop {
-            // SAFETY: a valid descriptor we own; `flock` only takes a lock.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(GcLease { _file: Some(file), key: None }));
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: a valid descriptor we own; `flock` only takes a lock.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return Ok(Some(GcLease { _file: Some(file), key: None }));
+                }
+                let e = std::io::Error::last_os_error();
+                match e.kind() {
+                    std::io::ErrorKind::Interrupted => continue,
+                    std::io::ErrorKind::WouldBlock => {}
+                    _ => return Err(io(e)),
+                }
             }
-            let e = std::io::Error::last_os_error();
-            match e.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::WouldBlock => {}
-                _ => return Err(io(e)),
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const ERROR_SHARING_VIOLATION: i32 = 32;
+                match options.share_mode(0).open(os) {
+                    Ok(file) => return Ok(Some(GcLease { _file: Some(file), key: None })),
+                    Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
+                    Err(e) => return Err(io(e)),
+                }
             }
             if !wait || crate::clock::monotonic().saturating_sub(started) >= LEASE_WAIT {
                 return Ok(None);
@@ -375,7 +407,7 @@ pub const CONSOLIDATE_AFTER: Duration = Duration::from_secs(10 * 60);
 const HINT_DIR: u8 = 0;
 const HINT_FILE: u8 = 1;
 
-/// Pack every loose object last written at least `min_age` ago into one new pack (reachable or not: pruning decides that), then remove the loose copies, **in this order**: the pack (fsynced, renamed, its directory fsynced), its index written durably, and only then each loose file (threat 1 of the design). Loose objects already in a pack are only removed. Successive versions of a path, found by walking the new snapshots' new trees, are delta candidates (the newest stored whole). Those in `apart` (what a prune just found unreachable) go into a pack of their own, which a later prune drops whole.
+/// Pack every loose object last written at least `min_age` ago into one new pack (reachable or not: pruning decides that), then remove the loose copies, **in this order**: the pack (fsynced, renamed, its directory fsynced), its index written durably, and only then each loose file. A loose object already in a pack is removed only once that entry verifies on disk. Successive versions of a path, found by walking the new snapshots' new trees, are delta candidates (the newest stored whole). Those in `apart` (what a prune just found unreachable) go into a pack of their own, which a later prune drops whole.
 pub(crate) fn consolidate(
     store: &ObjectStore,
     min_age: Duration,
@@ -399,36 +431,41 @@ pub(crate) fn consolidate(
     if loose.is_empty() {
         return Ok(Packed::default());
     }
-    let (already, fresh): (Vec<ObjectId>, Vec<ObjectId>) = loose.into_iter().partition(|id| packs.iter().any(|p| p.contains(id)));
+    let mut done = Vec::with_capacity(loose.len());
+    let mut fresh = Vec::new();
+    for id in loose {
+        if let Some(pack) = packs.iter().find(|p| p.contains(&id)) {
+            pack.verify_copy(&*backend, &id)?;
+            done.push(id);
+        } else {
+            fresh.push(id);
+        }
+    }
+    let max_object = crate::pack::max_object_size();
     let mut out = crate::gc::GcPacks::new(level, &*backend, store.pack_dir());
     if deltas {
         let set: std::collections::HashSet<ObjectId> = fresh.iter().filter(|id| !apart.contains(id)).copied().collect();
         for ids in path_hints(store, &fresh, &set)?.values() {
             let mut prev: Option<(ObjectId, Vec<u8>)> = None;
             for id in ids {
-                if out.contains(id) {
-                    continue;
-                }
                 let raw = match store.read_raw(id) {
+                    Ok(r) if r.len() as u64 > max_object => continue,
                     Ok(r) => r,
                     Err(VeilError::Missing(_)) => continue,
                     Err(e) => return Err(e),
                 };
-                let base = match &prev {
-                    Some((b, r)) if out.current_has(b) => Some((b, r.as_slice())),
-                    _ => None,
-                };
+                let base = prev.as_ref().map(|(b, r)| (b, r.as_slice()));
                 out.add(*id, &raw, base)?;
                 prev = Some((*id, raw));
             }
         }
     }
-    let mut done = Vec::with_capacity(fresh.len());
     let mut garbage = crate::gc::GcPacks::new(level, &*backend, store.pack_dir());
     for id in fresh {
         if !out.contains(&id) {
             let to = if apart.contains(&id) { &mut garbage } else { &mut out };
             match store.read_raw(&id) {
+                Ok(raw) if raw.len() as u64 > max_object => continue,
                 Ok(raw) => to.add(id, &raw, None)?,
                 Err(VeilError::Missing(_)) => continue,
                 Err(e) => return Err(e),
@@ -436,23 +473,18 @@ pub(crate) fn consolidate(
         }
         done.push(id);
     }
-    let (mut names, mut stats) = out.finish()?;
-    let (more, s) = garbage.finish()?;
-    names.extend(more);
-    stats.objects += s.objects;
-    stats.stored += s.stored;
-    stats.compressed += s.compressed;
-    stats.deltas += s.deltas;
-    stats.raw_bytes += s.raw_bytes;
-    stats.pack_bytes += s.pack_bytes;
-    for id in done.iter().chain(&already) {
+    let (names, stats) = out.finish()?;
+    let mut written = crate::gc::Written { names, stats };
+    let (names, stats) = garbage.finish()?;
+    written.add(names, stats);
+    for id in &done {
         backend.remove_file(&store.loose_path(id))?;
     }
     Ok(Packed {
-        objects: done.len() + already.len(),
+        objects: done.len(),
         merged: 0,
-        packs: names,
-        stats,
+        packs: written.names,
+        stats: written.stats,
     })
 }
 
@@ -539,13 +571,26 @@ pub(crate) fn merge_packs(store: &ObjectStore, level: i32) -> Result<Packed> {
     let backend = store.backend().clone();
     let mut out = crate::gc::GcPacks::new(level, &*backend, store.pack_dir());
     let none = std::collections::HashSet::new();
+    let mut duplicates = Vec::new();
     for p in &packs[..split] {
         let bases = crate::cache::LruCache::new(32 << 20);
         for id in p.ids_in_pack_order() {
+            if out.contains(&id) {
+                duplicates.push(id);
+                continue;
+            }
             crate::gc::copy_entry(store, p, &id, &mut out, &none, &bases)?;
         }
     }
     let (names, stats) = out.finish()?;
+    // A byte-for-byte merge may have copied the damaged version of a
+    // duplicate. Verify the surviving version before deleting either source.
+    if !duplicates.is_empty() {
+        let merged = crate::pack::Pack::open(&*backend, &store.pack_dir(), &names[0])?;
+        for id in duplicates {
+            merged.verify_copy(&*backend, &id)?;
+        }
+    }
     for p in &packs[..split] {
         if names.iter().any(|n| n == p.name()) {
             continue;
@@ -720,4 +765,63 @@ fn auto_here(repo: &mut crate::repo::Repo, now: i64) -> Result<Option<AutoReport
     };
     let gc = crate::gc::run(repo, &opts, pruned, CONSOLIDATE_AFTER)?;
     Ok(Some(AutoReport { pruned, gc }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cache::LruCache, object::Object, pack::{PackBuilder, DEFAULT_LEVEL}, repo::Repo, vfs::MemoryBackend};
+
+    #[test]
+    fn nested_registrations_only_count_on_their_repository() {
+        let a = Repo::init(Arc::new(MemoryBackend::new()), None, "a").unwrap();
+        let b = Repo::init(Arc::new(MemoryBackend::new()), None, "b").unwrap();
+        let outer = Registration::enter(a.store()).unwrap();
+        assert!(Registration::held_here(a.store()));
+        assert!(!Registration::held_here(b.store()));
+        let fence = drain(b.store()).unwrap().unwrap();
+        drop(fence);
+        let inner = Registration::enter(a.store()).unwrap();
+        drop(outer);
+        assert_eq!(drain(a.store()).unwrap().unwrap_err(), FENCE_REFUSED_SELF);
+        drop(inner);
+        assert!(!Registration::held_here(a.store()));
+    }
+
+    #[cfg(all(feature = "os", any(unix, windows)))]
+    #[test]
+    fn independent_disk_handles_share_one_gc_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = || -> Arc<dyn StorageBackend> { Arc::new(crate::vfs::DiskBackend::new(tmp.path())) };
+        let a = disk();
+        let b = disk();
+        a.create_dir_all(&local(".veil")).unwrap();
+        let lease = GcLease::acquire(&a, false).unwrap().unwrap();
+        assert!(GcLease::acquire(&b, false).unwrap().is_none());
+        drop(lease);
+        assert!(GcLease::acquire(&b, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn damaged_packed_copy_cannot_displace_a_good_loose_object() {
+        let fs = Arc::new(MemoryBackend::new());
+        let repo = Repo::init(fs.clone(), None, "test").unwrap();
+        let store = repo.store();
+        let id = store.put(&Object::Blob(b"good copy".to_vec())).unwrap();
+        let raw = store.get_raw(&id).unwrap();
+        let mut writer = PackBuilder::new(DEFAULT_LEVEL).unwrap();
+        writer.add(id, &raw, None).unwrap();
+        writer.finish(&*fs, &store.pack_dir()).unwrap();
+        store.invalidate().unwrap();
+        let pack = store.packs().unwrap().pop().unwrap();
+        let bases = LruCache::new(4096);
+        for _ in 0..70 {
+            pack.get(&*fs, &id, &bases).unwrap().unwrap();
+        }
+        let mut bytes = fs.read(pack.path()).unwrap();
+        bytes[12 + 9] ^= 1; // Keep the index, header and trailer intact.
+        fs.write(pack.path(), &bytes).unwrap();
+        assert!(consolidate(store, Duration::ZERO, DEFAULT_LEVEL, true, &Default::default()).is_err());
+        assert_eq!(fs.read(&store.loose_path(&id)).unwrap(), raw);
+    }
 }

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use veil_core::{
     id::ChangeId,
     object::{EntryKind, Object, Snapshot, Text, Tree, TreeEntry, Visibility},
-    oplog::Tag,
     tree::lookup,
     Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
 };
@@ -24,12 +23,6 @@ pub fn new_repo(name: &str) -> (Repo, Arc<MemoryBackend>, Identity) {
     (repo, fs, id)
 }
 
-pub fn repo_for(name: &str, id: &Identity) -> (Repo, Arc<MemoryBackend>) {
-    let fs = Arc::new(MemoryBackend::new());
-    let repo = Repo::init(fs.clone(), Some(id.clone()), name).unwrap();
-    (repo, fs)
-}
-
 pub fn snap(repo: &mut Repo, fs: &dyn StorageBackend) -> ObjectId {
     repo.snapshot_workspace(WS, fs).unwrap().snapshot
 }
@@ -44,62 +37,12 @@ pub fn read_at(repo: &Repo, rev: &ObjectId, path: &str) -> Vec<u8> {
     veil_core::conflict::read_file_like(repo.store(), &e).unwrap()
 }
 
-pub fn seen(repo: &Repo, e: &TreeEntry) -> (Visibility, Vec<u8>) {
-    match e.kind {
-        EntryKind::Conflict => {
-            let m = veil_core::conflict::materialize_entry(repo.store(), e, veil_core::conflict::Audience::Reader).unwrap();
-            (m.visibility, m.content)
-        }
-        _ => (e.visibility.clone(), repo.store().read_entry(e).unwrap()),
-    }
-}
-
-pub fn versions(repo: &Repo, e: &TreeEntry) -> Vec<(Visibility, Option<Vec<u8>>)> {
-    let terms: Vec<TreeEntry> = match e.kind {
-        EntryKind::Conflict => repo
-            .store()
-            .conflict(&e.id)
-            .unwrap()
-            .interleaved()
-            .flatten()
-            .map(|t| t.entry(&e.name))
-            .collect(),
-        _ => vec![e.clone()],
-    };
-    terms
-        .into_iter()
-        .map(|t| {
-            let real = match repo.store().get_raw(&t.id) {
-                Ok(raw) => veil_core::builder::object_visibility(&raw).unwrap_or(t.visibility.clone()),
-                Err(_) => t.visibility.clone(),
-            };
-            (real, repo.store().read_blob(&t.id).ok())
-        })
-        .collect()
-}
-
 pub fn commit_files(repo: &mut Repo, fs: &dyn StorageBackend, files: &[(&str, &str)], msg: &str) -> ObjectId {
     for (path, data) in files {
         fs.write(&p(path), data.as_bytes()).unwrap();
     }
     snap(repo, fs);
     repo.commit_working_copy(WS, msg).unwrap().0
-}
-
-pub fn all_objects(backend: &dyn StorageBackend) -> Vec<(String, Vec<u8>)> {
-    let root = p(".veil/objects");
-    let mut out = Vec::new();
-    if !backend.exists(&root).unwrap() {
-        return out;
-    }
-    for d in backend.list_dir(&root).unwrap() {
-        let dir = root.join(&d.name);
-        for f in backend.list_dir(&dir).unwrap() {
-            let data = backend.read(&dir.join(&f.name)).unwrap();
-            out.push((format!("{}{}", d.name, f.name), data));
-        }
-    }
-    out
 }
 
 pub fn backend_contains(backend: &dyn StorageBackend, needle: &[u8]) -> Vec<String> {
@@ -152,10 +95,6 @@ pub fn file(name: &str, id: ObjectId) -> TreeEntry {
     }
 }
 
-pub fn dir(name: &str, id: ObjectId) -> TreeEntry {
-    TreeEntry::dir(name, id)
-}
-
 pub fn raw_tree(repo: &Repo, entries: Vec<TreeEntry>) -> ObjectId {
     repo.store().put(&Object::Tree(Tree { entries })).unwrap()
 }
@@ -182,38 +121,4 @@ pub fn raw_snapshot(repo: &Repo, parents: Vec<ObjectId>, tree: ObjectId, desc: &
             attempts: vec![],
         })
         .unwrap()
-}
-
-pub fn evil_remote(build: impl FnOnce(&Repo) -> ObjectId) -> (Arc<MemoryBackend>, ObjectId) {
-    let backend = Arc::new(MemoryBackend::new());
-    let mut remote = Repo::init_bare(backend.clone()).unwrap();
-    let tree = build(&remote);
-    let root = remote.root_id();
-    let s = raw_snapshot(&remote, vec![root], tree, "totally normal commit");
-    set_remote_tag(&mut remote, "main", s);
-    (backend, s)
-}
-
-pub fn set_remote_tag(remote: &mut Repo, name: &str, target: ObjectId) {
-    let mut tx = remote.transaction("evil").unwrap();
-    tx.view.tags.insert(name.to_string(), Tag::new(target));
-    tx.view.heads.insert(target);
-    tx.commit().unwrap();
-}
-
-pub fn plant_raw_object(backend: &dyn StorageBackend, id: &ObjectId, raw: &[u8]) {
-    let h = id.hex();
-    backend
-        .write(&p(&format!(".veil/objects/{}/{}", &h[..2], &h[2..])), raw)
-        .unwrap();
-}
-
-pub fn pull_and_checkout(victim: &mut Repo, wc: &dyn StorageBackend, remote: Arc<dyn StorageBackend>) -> veil_core::Result<()> {
-    veil_core::remote::pull(victim, "origin", remote)?;
-    let main = victim.view().tags["main"].target;
-    let old = victim.snapshot(&victim.workspace_wc(WS)?)?.tree;
-    let wc_id = victim.new_change(WS, vec![main], "")?;
-    let to = victim.snapshot(&wc_id)?.tree;
-    victim.checkout_tree(wc, Some(&old), &to)?;
-    Ok(())
 }

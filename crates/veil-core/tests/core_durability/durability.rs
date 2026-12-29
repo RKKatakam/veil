@@ -7,9 +7,7 @@ use veil_core::{
     DiskBackend, Identity, MemoryBackend, Repo, Result, StorageBackend, VPath,
 };
 
-fn p(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
+use crate::adversarial_support::p;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
@@ -103,29 +101,6 @@ impl StorageBackend for Recorder {
     }
 }
 
-fn assert_ordered(calls: &[Call], what: &str, format: u32) {
-    if format >= 6 {
-        return assert_ordered_staged(calls, what);
-    }
-    let pos = |pred: &dyn Fn(&Call) -> bool| calls.iter().position(pred);
-    let op = pos(&|c| matches!(c, Call::Write(p) if p.starts_with(".veil/ops/")))
-        .unwrap_or_else(|| panic!("{what}: no op written: {calls:?}"));
-    let head = pos(&|c| matches!(c, Call::Write(p) if p == ".veil/op_head")).expect("head written");
-    let barrier = calls[..op]
-        .iter()
-        .rposition(|c| *c == Call::Barrier)
-        .unwrap_or_else(|| panic!("{what}: no barrier before the op: {calls:?}"));
-    let unsynced: Vec<usize> = (0..calls.len()).filter(|i| matches!(calls[*i], Call::Unsynced(_))).collect();
-    assert!(!unsynced.is_empty(), "{what}: objects were written durably one by one");
-    assert!(barrier < op && op < head, "{what}: order is objects, barrier, op, head: {calls:?}");
-    assert!(unsynced.iter().all(|i| *i < barrier), "{what}: unsynced write after the barrier: {calls:?}");
-    for c in calls {
-        if let Call::Unsynced(p) = c {
-            assert!(p.starts_with(".veil/objects/"), "{what}: only objects are written unsynced ({p})");
-        }
-    }
-}
-
 fn assert_ordered_staged(calls: &[Call], what: &str) {
     let pos = |pred: &dyn Fn(&Call) -> bool| calls.iter().position(pred).unwrap_or_else(|| panic!("{what}: {calls:?}"));
     let barrier_after = |i: usize| i + 1 + calls[i + 1..].iter().position(|c| *c == Call::Barrier).unwrap_or_else(|| panic!("{what}: no barrier after call {i}: {calls:?}"));
@@ -145,6 +120,9 @@ fn assert_ordered_staged(calls: &[Call], what: &str) {
     assert!(objects.iter().all(|i| *i > first), "{what}: {calls:?}");
     let second = barrier_after(*objects.last().unwrap());
     assert!(op > second, "{what}: the operation is named after its objects are durable: {calls:?}");
+    // One barrier for the entire staging batch and one for all object publications.
+    let barriers = calls[staged[0].0..op].iter().filter(|c| **c == Call::Barrier).count();
+    assert_eq!(barriers, 2, "{what}: extra object barriers: {calls:?}");
     let third = barrier_after(op);
     assert!(head > third, "{what}: the head is named after its operation is durable: {calls:?}");
     barrier_after(head);
@@ -154,14 +132,11 @@ fn assert_ordered_staged(calls: &[Call], what: &str) {
 #[test]
 fn transactions_sync_objects_once_before_the_operation() {
     let tmp = tempfile::tempdir().unwrap();
-    for (n, (format, inner)) in [
-        (REPO_FORMAT, Arc::new(MemoryBackend::new()) as Arc<dyn StorageBackend>),
-        (REPO_FORMAT, Arc::new(DiskBackend::new(tmp.path().join("8"))) as Arc<dyn StorageBackend>),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let _ = n;
+    let format = REPO_FORMAT;
+    for inner in [
+        Arc::new(MemoryBackend::new()) as Arc<dyn StorageBackend>,
+        Arc::new(DiskBackend::new(tmp.path().join("repo"))),
+    ] {
         let rec = Arc::new(Recorder {
             inner: inner.clone(),
             calls: Mutex::default(),
@@ -173,7 +148,7 @@ fn transactions_sync_objects_once_before_the_operation() {
         }
         rec.take();
         repo.snapshot_workspace("default", &*inner).unwrap();
-        assert_ordered(&rec.take(), "snapshot", format);
+        assert_ordered_staged(&rec.take(), "snapshot");
         let (c, _) = repo.commit_working_copy("default", "c").unwrap();
         repo.set_tag("main", c, false).unwrap();
 
@@ -184,7 +159,7 @@ fn transactions_sync_objects_once_before_the_operation() {
         let mut clone = Repo::init_for_clone_at(clone_fs.clone(), Some(id.clone()), "alice", format).unwrap();
         clone_fs.take();
         remote::pull(&mut clone, "origin", rec.clone()).unwrap();
-        assert_ordered(&clone_fs.take(), "pull", format);
+        assert_ordered_staged(&clone_fs.take(), "pull");
         assert_eq!(clone.view().tags["main"].target, c);
     }
 }

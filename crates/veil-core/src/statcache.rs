@@ -97,19 +97,7 @@ pub struct EolFact {
 
 impl Record {
     fn vouches_for(&self, stamp: &Stamp, exact: bool) -> bool {
-        if self.stamp != *stamp {
-            return false;
-        }
-        let latest = self.stamp.latest();
-        if exact {
-            return latest <= self.verified_at;
-        }
-        let window = if self.stamp.whole_seconds() {
-            COARSE_WINDOW_NS
-        } else {
-            FINE_WINDOW_NS
-        };
-        latest.saturating_add(window) <= self.verified_at
+        self.stamp == *stamp && stamp.trusted_from(exact) <= self.verified_at
     }
 
     fn absorb(&mut self, old: &Record) {
@@ -289,6 +277,16 @@ impl StatCache {
         }
     }
 
+    /// Validate a complete cache file, including its checksum and records.
+    /// A valid empty cache returns `Some(0)`, a damaged file returns `None`.
+    pub fn validated_len(raw: Vec<u8>) -> Option<usize> {
+        let loaded = decode(raw)?.loaded?;
+        if !loaded.intact() {
+            return None;
+        }
+        Some(decode_records(loaded.encoded(), loaded.count, None)?.len())
+    }
+
     fn all(&self) -> &HashMap<VPath, Record> {
         self.records.get_or_init(|| self.loaded.as_ref().map(Loaded::decode).unwrap_or_default())
     }
@@ -382,18 +380,14 @@ impl StatCache {
         }
         if counts.contains_key(path) {
             let prefix = path.child_prefix();
-            let mut removed = Vec::new();
             records.retain(|p, _| {
                 if p.as_str().starts_with(&prefix) {
-                    removed.push(p.clone());
+                    dec(&mut counts, p);
                     false
                 } else {
                     true
                 }
             });
-            for p in &removed {
-                dec(&mut counts, p);
-            }
         }
         let after = records.len();
         self.dir_counts = Some(counts);
@@ -887,16 +881,31 @@ mod tests {
         assert!(!r.vouches_for(&other, false));
     }
 
-    #[test]
-    fn encoding_round_trips_and_rejects_corruption() {
-        let mut c = StatCache {
+    fn keyed_empty() -> StatCache {
+        StatCache {
             key: Some(CacheKey {
                 policy: Some(ObjectId::hash(b"p")),
                 keys: ObjectId::hash(b"k"),
                 exact: false,
             }),
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn validation_distinguishes_an_empty_cache_from_a_bad_file() {
+        let mut c = keyed_empty();
+        c.key.as_mut().unwrap().policy = None;
+        let mut raw = encode(&c);
+        assert_eq!(StatCache::validated_len(raw.clone()), Some(0));
+        *raw.last_mut().unwrap() ^= 1;
+        assert_eq!(StatCache::validated_len(raw), None);
+        assert_eq!(StatCache::validated_len(vec![0]), None);
+    }
+
+    #[test]
+    fn encoding_round_trips_and_rejects_corruption() {
+        let mut c = keyed_empty();
         c.all_mut().insert(VPath::new("a/b.txt").unwrap(), rec(5, 9));
         let mut r2 = rec(6, 9);
         r2.sealed = None;
@@ -923,6 +932,7 @@ mod tests {
         assert!(back.records.get().is_none());
         assert_eq!(back.all(), c.all());
         assert_eq!(back.len(), 4);
+        assert_eq!(StatCache::validated_len(raw.clone()), Some(4));
         for at in [MAGIC.len() + 10, raw.len() / 2, raw.len() - 40, raw.len() - 1] {
             let mut bad = raw.clone();
             bad[at] ^= 1;
@@ -943,6 +953,7 @@ mod tests {
         body[at..at + 8].copy_from_slice(&(n + 1).to_le_bytes());
         let sum = blake3::hash(&body);
         body.extend_from_slice(sum.as_bytes());
+        assert_eq!(StatCache::validated_len(body.clone()), None);
         let back = decode(body.clone()).unwrap();
         assert_eq!(back.key, c.key);
         assert!(back.is_empty());
@@ -988,14 +999,7 @@ mod tests {
     const CLOCK: StatClock = StatClock { now: 9, exact: false };
 
     fn sample() -> StatCache {
-        let mut c = StatCache {
-            key: Some(CacheKey {
-                policy: Some(ObjectId::hash(b"p")),
-                keys: ObjectId::hash(b"k"),
-                exact: false,
-            }),
-            ..Default::default()
-        };
+        let mut c = keyed_empty();
         for (i, p) in ["top", "a/x", "a/y", "a/s/t", "a/s/u/v", "ab/x", "b/z", "b/c/w"].into_iter().enumerate() {
             c.all_mut().insert(VPath::new(p).unwrap(), rec(i as i64, 9));
         }
@@ -1140,13 +1144,20 @@ mod tests {
             decoded.end_run(run);
             assert_eq!(loaded.dirty, saves, "{name}: something to save");
             assert_eq!(decoded.dirty, saves, "{name}: something to save (decoded first)");
+            let mut again = loaded.clone();
             assert_eq!(loaded.all(), decoded.all(), "{name}");
             assert_eq!(decode(encode(&loaded)).unwrap().all(), decoded.all(), "{name}");
-            let mut again = loaded.clone();
             let run = again.begin_watched_run(sample().key.unwrap(), CLOCK, &Lookups { dirs: HashSet::from(["a"]), subtrees: vec![] });
-            let seen: HashSet<&VPath> = run.old.keys().collect();
-            let expect: HashSet<&VPath> = decoded.all().keys().filter(|p| run.encoded.is_none() || p.as_str().starts_with("a/") && !p.as_str()[2..].contains('/')).collect();
-            assert_eq!(seen, expect, "{name}: a second build");
+            if lookups.is_empty() {
+                assert!(run.encoded.is_some(), "{name}");
+                assert_eq!(run.old.len(), 2, "{name}");
+                for path in [vp("a/x"), vp("a/y")] {
+                    assert_eq!(run.old.get(&path), decoded.get(&path), "{name}");
+                }
+            } else {
+                assert!(run.encoded.is_none(), "{name}: pending patches and decoded records require a full lookup");
+                assert_eq!(&run.old, decoded.all(), "{name}: a second build");
+            }
             again.end_run(run);
             assert_eq!(again.all(), decoded.all(), "{name}: after a second build that changed nothing");
         }

@@ -87,6 +87,34 @@ fn a_rewrite_beside_an_old_head_does_not_read_the_history_between() {
     assert!(read < LINE / 4, "the rewrite read {read} objects: the line of {LINE} snapshots between the old head and the tip");
 }
 
+fn arrive(tx: &mut veil_core::transaction::Transaction<'_>, old: ObjectId) -> ObjectId {
+    let tree = tx.repo().store().empty_tree().unwrap();
+    let mut parent = old;
+    for i in 0..2i64 {
+        parent = tx
+            .repo()
+            .store()
+            .put_snapshot(&veil_core::Snapshot {
+                parents: vec![parent],
+                change_id: veil_core::ChangeId::random(),
+                tree,
+                description: veil_core::object::Text::default(),
+                author: "t".into(),
+                timestamp: veil_core::now_millis() + i,
+                predecessors: vec![],
+                conflicts: vec![],
+                embargo: None,
+                agent: None,
+                abandoned: None,
+                attempts: vec![],
+                signature: None,
+            })
+            .unwrap();
+    }
+    tx.add_head(parent).unwrap();
+    parent
+}
+
 #[test]
 fn an_old_head_under_a_new_one_is_dropped_whatever_the_operation_before_was() {
     for settled in [false, true] {
@@ -100,30 +128,7 @@ fn an_old_head_under_a_new_one_is_dropped_whatever_the_operation_before_was() {
         }
         assert_eq!(heads(&repo), HashSet::from([old, other]), "settled: {settled}");
         let mut tx = repo.transaction("arrive and rewrite").unwrap();
-        let tree = tx.repo().store().empty_tree().unwrap();
-        let mut parent = old;
-        for i in 0..2i64 {
-            parent = tx
-                .repo()
-                .store()
-                .put_snapshot(&veil_core::Snapshot {
-                    parents: vec![parent],
-                    change_id: veil_core::ChangeId::random(),
-                    tree,
-                    description: veil_core::object::Text::default(),
-                    author: "t".into(),
-                    timestamp: veil_core::now_millis() + i,
-                    predecessors: vec![],
-                    conflicts: vec![],
-                    embargo: None,
-                    agent: None,
-                    abandoned: None,
-                    attempts: vec![],
-                    signature: None,
-                })
-                .unwrap();
-        }
-        tx.add_head(parent).unwrap();
+        let parent = arrive(&mut tx, old);
         let mut described = (*tx.repo().snapshot(&other).unwrap()).clone();
         described.description = veil_core::object::Text::Plain("other, again".into());
         let other = tx.rewrite(other, described).unwrap();
@@ -168,30 +173,7 @@ fn a_head_left_under_another_by_an_operation_without_rewrites_is_dropped_by_the_
     let old = change_on(&mut repo, root, "old.txt");
     let other = change_on(&mut repo, root, "other.txt");
     let mut tx = repo.transaction("arrive").unwrap();
-    let tree = tx.repo().store().empty_tree().unwrap();
-    let mut parent = old;
-    for i in 0..2i64 {
-        parent = tx
-            .repo()
-            .store()
-            .put_snapshot(&veil_core::Snapshot {
-                parents: vec![parent],
-                change_id: veil_core::ChangeId::random(),
-                tree,
-                description: veil_core::object::Text::default(),
-                author: "t".into(),
-                timestamp: veil_core::now_millis() + i,
-                predecessors: vec![],
-                conflicts: vec![],
-                embargo: None,
-                agent: None,
-                abandoned: None,
-                attempts: vec![],
-                signature: None,
-            })
-            .unwrap();
-    }
-    tx.add_head(parent).unwrap();
+    let parent = arrive(&mut tx, old);
     tx.commit().unwrap();
     assert_eq!(heads(&repo), HashSet::from([old, other, parent]), "nothing was rewritten: the old head stays");
 

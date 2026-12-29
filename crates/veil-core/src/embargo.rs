@@ -26,14 +26,8 @@ pub struct NormalizeOptions<'a> {
 /// What [`normalize_tree`] did.
 #[derive(Debug, Default, Clone)]
 pub struct NormalizeReport {
-    /// Sealed files whose audience the merge did not change, with the reason.
+    /// Files whose audience was preserved or whose sealing could not be checked, with the reason.
     pub kept_sealed: Vec<(VPath, String)>,
-}
-
-/// Re-derive the sealing of secret files after merging. See the module documentation for the rules.
-pub fn normalize_tree(store: &ObjectStore, tree: &ObjectId, opts: &NormalizeOptions, report: &mut NormalizeReport) -> Result<ObjectId> {
-    let dest = Some(opts.dest_tree);
-    normalize_dir(store, tree, dest, &VPath::root(), opts, report)
 }
 
 fn desired_visibility(policy: &Policy, path: &VPath) -> Option<Visibility> {
@@ -75,34 +69,25 @@ fn normalize_frame(store: &ObjectStore, tree: &ObjectId, dest: Option<ObjectId>,
     })
 }
 
-fn normalize_dir(
-    store: &ObjectStore,
-    tree: &ObjectId,
-    dest: Option<ObjectId>,
-    dir: &VPath,
-    opts: &NormalizeOptions,
-    report: &mut NormalizeReport,
-) -> Result<ObjectId> {
-    let mut stack = vec![normalize_frame(store, tree, dest, dir.clone())?];
+/// Re-derive secret file sealing after a merge. Preserve the destination's
+/// existing audience and never automatically publish or move a sealed secret.
+pub fn normalize_tree(store: &ObjectStore, tree: &ObjectId, opts: &NormalizeOptions, report: &mut NormalizeReport) -> Result<ObjectId> {
+    let mut stack = vec![normalize_frame(store, tree, Some(opts.dest_tree), VPath::root())?];
     let mut done: Option<ObjectId> = None;
     loop {
         let depth = stack.len();
         let f = stack.last_mut().expect("never empty here");
         if let Some(id) = done.take() {
             let e = f.t.entries[f.next - 1].clone();
-            let emptied = id != e.id && store.tree(&id)?.is_empty();
-            let ne = if emptied { None } else { Some(TreeEntry { id, ..e.clone() }) };
-            settle(f, &e, ne);
+            if id != e.id {
+                store.tree(&id)?; // Surface a failed read of a newly written child.
+                f.changed = true;
+            }
+            f.out.insert(TreeEntry { id, ..e });
         }
         let Some(e) = f.t.entries.get(f.next).cloned() else {
             let fin = stack.pop().expect("checked");
-            let id = if !fin.changed {
-                fin.id
-            } else if fin.out.is_empty() {
-                store.empty_tree()?
-            } else {
-                store.put_tree(&fin.out)?
-            };
+            let id = if fin.changed { store.put_tree(&fin.out)? } else { fin.id };
             if stack.is_empty() {
                 return Ok(id);
             }
@@ -120,26 +105,17 @@ fn normalize_dir(
                 let sub_dest = de.filter(|x| x.kind == EntryKind::Dir).map(|x| x.id);
                 match normalize_frame(store, &e.id, sub_dest, path) {
                     Ok(child) => stack.push(child),
-                    Err(err) if crate::tree::refused_tree(store, &err) => settle(f, &e, Some(e.clone())),
+                    Err(err) if crate::tree::refused_tree(store, &err) => f.out.insert(e),
                     Err(err) => return Err(err),
                 }
             }
             EntryKind::File | EntryKind::Symlink => {
                 let ne = normalize_file(store, &e, de.as_ref(), &path, opts, report)?;
-                settle(f, &e, ne);
+                f.changed |= ne != e;
+                f.out.insert(ne);
             }
-            EntryKind::Conflict => settle(f, &e, Some(e.clone())),
+            EntryKind::Conflict => f.out.insert(e),
         }
-    }
-}
-
-fn settle(f: &mut NormalizeFrame, e: &TreeEntry, ne: Option<TreeEntry>) {
-    match ne {
-        Some(ne) => {
-            f.changed |= ne != *e;
-            f.out.insert(ne);
-        }
-        None => f.changed = true,
     }
 }
 
@@ -154,7 +130,7 @@ fn normalize_file(
     path: &VPath,
     opts: &NormalizeOptions,
     report: &mut NormalizeReport,
-) -> Result<Option<TreeEntry>> {
+) -> Result<TreeEntry> {
     let path = path.clone();
     let unchanged_from_dest = de.is_some_and(|x| x.same_content(e));
     let desired = desired_visibility(opts.policy, &path);
@@ -163,7 +139,7 @@ fn normalize_file(
             || de.is_some_and(|d| d.kind.holds_blob() && matches!(d.visibility, Visibility::Cloaked { .. })));
     let acts = desired.as_ref().is_some_and(|w| *w != e.visibility) || involves_seal;
     if !acts {
-        return Ok(Some(e.clone()));
+        return Ok(e.clone());
     }
     let checked_e;
     let e = match verify_sealing(store, e)? {
@@ -176,7 +152,12 @@ fn normalize_file(
             };
             &checked_e
         }
-        Sealing::Unverifiable => return Ok(Some(e.clone())),
+        Sealing::Unverifiable => {
+            if e.visibility.is_public() && matches!(desired, Some(Visibility::Cloaked { .. })) {
+                report.kept_sealed.push((path, "could not be sealed because its content is unavailable or unverifiable".into()));
+            }
+            return Ok(e.clone());
+        }
     };
     let checked_d;
     let de = match de {
@@ -197,12 +178,12 @@ fn normalize_file(
                         d.visibility.label()
                     ),
                 ));
-                return Ok(Some(d.clone()));
+                return Ok(d.clone());
             }
         },
         d => d,
     };
-    let mut ne = Some(e.clone());
+    let mut ne = e.clone();
     let dest_sealed = de.filter(|d| d.kind.holds_blob() && matches!(d.visibility, Visibility::Cloaked { .. }));
     match (&e.visibility, desired) {
         (v, _) if !unchanged_from_dest && dest_sealed.is_some_and(|d| d.visibility != *v) => {
@@ -239,21 +220,24 @@ fn normalize_file(
                     v.label()
                 ),
             };
-            ne = Some(resealed.unwrap_or_else(|| d.clone()));
+            ne = resealed.unwrap_or_else(|| d.clone());
             report.kept_sealed.push((path.clone(), why));
         }
         (_, None) => {}
         (v, Some(want)) if *v == want => {}
         (Visibility::Public, Some(want)) => {
-            if let Ok(data) = store.read_entry(e) {
-                if let Ok(id) = store.store_file(&data, &want) {
-                    ne = Some(TreeEntry {
-                        id,
-                        visibility: want,
-                        ..e.clone()
-                    });
+            let data = match store.read_entry(e) {
+                Ok(data) => data,
+                Err(err) if err.is_unreadable() => {
+                    report.kept_sealed.push((path, "could not be sealed because its content is unavailable".into()));
+                    return Ok(ne);
                 }
-            }
+                Err(err) => return Err(err),
+            };
+            // A public blob we can read must be sealed before the merge can
+            // commit it. This also propagates a missing destination key.
+            ne.id = store.store_file(&data, &want)?;
+            ne.visibility = want;
         }
         (Visibility::Cloaked { scope: have }, Some(Visibility::Cloaked { scope: want })) => {
             if !unchanged_from_dest {
@@ -338,19 +322,12 @@ pub fn active_embargoes(repo: &crate::repo::Repo) -> Result<Vec<String>> {
             ids.insert(r.id);
         }
     }
-    for name in repo.view().tags.keys() {
+    let local = repo.view().tags.keys().map(String::as_str);
+    let remote = repo.view().remote_tags.keys().filter_map(|key| key.split_once('/').map(|(_, name)| name));
+    for name in local.chain(remote) {
         if let Some(id) = embargo_id_of_branch(name) {
             if !repo.keys().embargo_released(id) && !withdrawn.iter().any(|w| w == id) {
                 ids.insert(id.to_string());
-            }
-        }
-    }
-    for key in repo.view().remote_tags.keys() {
-        if let Some((_, name)) = key.split_once('/') {
-            if let Some(id) = embargo_id_of_branch(name) {
-                if !repo.keys().embargo_released(id) && !withdrawn.iter().any(|w| w == id) {
-                    ids.insert(id.to_string());
-                }
             }
         }
     }
@@ -448,16 +425,8 @@ pub fn follow(
             main_tip = cand;
         }
     }
-    let rec = tx.repo().keys().load_embargo(id)?.unwrap_or(crate::keychain::EmbargoRecord {
-        format: crate::keychain::EMBARGO_FORMAT,
-        id: id.to_string(),
-        scope: "team".to_string(),
-        until: None,
-        released_at: None,
-        created: merge_snap.timestamp,
-        state: None,
-        reason: None,
-    });
+    let (scope, until) = tx.repo().keys().load_embargo(id)?
+        .map_or_else(|| ("team".to_string(), None), |r| (r.scope, r.until));
 
     tx.view.tags.insert(branch.clone(), Tag { target: tip, annotation: None });
     if let Some(lm) = local_main {
@@ -544,11 +513,69 @@ pub fn follow(
     tx.commit()?;
     Ok(FollowResult {
         id: id.to_string(),
-        scope: rec.scope,
-        until: rec.until,
+        scope,
+        until,
         tip: new_tip,
         wc,
         rebased,
         conflicts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{keychain::Keychain, vault::tests::FaultBackend, Identity};
+
+    fn setup() -> (Arc<FaultBackend>, Arc<Keychain>, ObjectStore) {
+        let fs = Arc::new(FaultBackend::default());
+        let keys = Arc::new(Keychain::new(fs.clone(), Some(Identity::generate("alice")), "r".into()));
+        let store = ObjectStore::new(fs.clone(), VPath::new(".veil/objects").unwrap(), keys.clone());
+        (fs, keys, store)
+    }
+
+    fn public_tree(store: &ObjectStore, id: ObjectId) -> ObjectId {
+        let mut tree = Tree::default();
+        tree.insert(TreeEntry {
+            kind: EntryKind::File,
+            size: 5,
+            ..TreeEntry::dir(".env", id)
+        });
+        store.put_tree(&tree).unwrap()
+    }
+
+    #[test]
+    fn normalization_propagates_a_missing_key_and_a_failed_sealed_write() {
+        let (fs, keys, store) = setup();
+        let tree = public_tree(&store, store.store_file(b"value", &Visibility::Public).unwrap());
+        let opts = NormalizeOptions {
+            policy: &Policy::parse(".env cloak team\n"),
+            dest_policy: &Policy::parse(".env public!\n"),
+            dest_tree: store.empty_tree().unwrap(),
+        };
+        let normalize = || normalize_tree(&store, &tree, &opts, &mut NormalizeReport::default());
+        assert!(matches!(normalize(), Err(VeilError::Redacted { .. })));
+        keys.create_scope("team").unwrap();
+        *fs.fail_write.lock().unwrap() = Some(".veil/objects/".into());
+        assert!(matches!(normalize(), Err(VeilError::Io { .. })));
+        let result = store.tree(&normalize().unwrap()).unwrap();
+        let entry = result.get(".env").unwrap();
+        assert_eq!(entry.visibility, Visibility::Cloaked { scope: "team".into() });
+        assert_eq!(store.read_entry(entry).unwrap(), b"value");
+    }
+
+    #[test]
+    fn normalization_preserves_an_unavailable_blob_and_reports_it() {
+        let (_, _, store) = setup();
+        let tree = public_tree(&store, crate::object::Object::blob_id(b"value"));
+        let opts = NormalizeOptions {
+            policy: &Policy::parse(".env cloak team\n"),
+            dest_policy: &Policy::parse(".env public!\n"),
+            dest_tree: store.empty_tree().unwrap(),
+        };
+        let mut report = NormalizeReport::default();
+        assert_eq!(normalize_tree(&store, &tree, &opts, &mut report).unwrap(), tree);
+        assert_eq!(report.kept_sealed.len(), 1);
+        assert_eq!(report.kept_sealed[0].0.as_str(), ".env");
+    }
 }

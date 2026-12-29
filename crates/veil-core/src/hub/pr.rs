@@ -1,4 +1,4 @@
-//! PR reviews (`docs/HUB.md` §13.24): what a reviewer's device signs.
+//! What a reviewer's device signs for a pull request.
 
 /// The verdicts a review may give.
 pub const VERDICTS: &[&str] = &["approve", "request-changes"];
@@ -25,6 +25,8 @@ mod tests {
     #[test]
     fn review_messages_are_unambiguous() {
         let a = review_message("p", "pr-0000000a", "ab", "approve");
+        assert_eq!(a, b"p\0pr-0000000a\0ab\0approve\0");
+        assert_ne!(a, review_message("p", "pr-0000000a", "cd", "approve"));
         let b = review_message("p", "pr-0000000a", "ab", "request-changes");
         let c = review_message("p", "pr-0000000b", "ab", "approve");
         let d = review_message("p\0pr-0000000a", "", "ab", "approve");

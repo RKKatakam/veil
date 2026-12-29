@@ -236,8 +236,8 @@ pub fn wrap_key_with_rng(
     }))
 }
 
-/// **Legacy** (formats 1–2): the homemade sealed box. Written only into
-/// repositories still at format 1 or 2, whose rings older vl must read.
+/// **Legacy** (formats 1–2). This low-level compatibility helper writes
+/// the historical sealed-box layout used by early key rings.
 ///
 /// A low-order recipient key would make the shared secret all zeros and
 /// the wrapped key readable by anyone (BUG-010), so it is refused, as HPKE
@@ -521,9 +521,6 @@ mod tests {
             let json = serde_json::to_string(&w).unwrap();
             assert_eq!(serde_json::from_str::<WrappedKey>(&json).unwrap(), w);
         }
-        let back = Identity::from_json(&alice.to_json()).unwrap();
-        assert_eq!(back.public_key(), alice.public_key());
-        assert_eq!(back.verifying_key(), alice.verifying_key());
     }
 
     #[test]

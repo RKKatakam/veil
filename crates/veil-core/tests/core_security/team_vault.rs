@@ -3,30 +3,28 @@ use crate::adversarial_support;
 
 use std::sync::Arc;
 
-use adversarial_support::backend_contains;
+use adversarial_support::{backend_contains, new_repo, p};
 use veil_core::{
     fsck, remote,
     team_vault::TEAM_VAULT_DIR,
-    Identity, MemoryBackend, Repo, StorageBackend, VPath,
+    Identity, MemoryBackend, Repo, StorageBackend, VeilError,
 };
 
 struct Peer {
     repo: Repo,
     fs: Arc<MemoryBackend>,
-    _id: Identity,
 }
 
 fn peer(name: &str) -> Peer {
-    let fs = Arc::new(MemoryBackend::new());
-    let id = Identity::generate(name);
-    let repo = Repo::init(fs.clone(), Some(id.clone()), name).unwrap();
-    Peer { repo, fs, _id: id }
+    let (repo, fs, _) = new_repo(name);
+    Peer { repo, fs }
 }
 
 fn clone_as(id: Identity, fs: Arc<MemoryBackend>, remote: &Arc<MemoryBackend>) -> Peer {
-    let mut repo = Repo::init_for_clone(fs.clone(), Some(id.clone()), &id.name).unwrap();
+    let name = id.name.clone();
+    let mut repo = Repo::init_for_clone(fs.clone(), Some(id), &name).unwrap();
     remote::pull(&mut repo, "origin", remote.clone()).unwrap();
-    Peer { repo, fs, _id: id }
+    Peer { repo, fs }
 }
 
 fn push(p: &mut Peer, remote: &Arc<MemoryBackend>) -> remote::SyncReport {
@@ -46,7 +44,7 @@ fn get(p: &Peer, name: &str) -> Option<String> {
 }
 
 fn record_files(fs: &dyn StorageBackend, scope: &str) -> Vec<String> {
-    let dir = VPath::new(&format!("{TEAM_VAULT_DIR}/{scope}")).unwrap();
+    let dir = p(&format!("{TEAM_VAULT_DIR}/{scope}"));
     if !fs.exists(&dir).unwrap() {
         return vec![];
     }
@@ -93,7 +91,7 @@ fn set_get_list_rm_round_trip_and_names_are_sealed() {
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     alice
         .fs
-        .write(&VPath::new(&format!("{TEAM_VAULT_DIR}/team/{}.json", "b".repeat(64))).unwrap(), b"{}")
+        .write(&p(&format!("{TEAM_VAULT_DIR}/team/{}.json", "b".repeat(64))), b"{}")
         .unwrap();
     let report = fsck::fsck_repo(&alice.repo).unwrap();
     assert!(report.is_ok());
@@ -105,12 +103,19 @@ fn names_and_values_are_validated() {
     let alice = peer("alice");
     let k = alice.repo.keys();
     for bad in ["", "1ABC", "A=B", "A B", "\u{1b}[31m", "Ä", &"A".repeat(200)] {
-        assert!(k.team_secret_write("team", bad, Some("v")).is_err(), "{bad:?} accepted");
+        let err = k.team_secret_write("team", bad, Some("v")).unwrap_err();
+        assert!(matches!(&err, VeilError::Repo(m) if m.contains("invalid secret name")), "{bad:?}: {err}");
     }
-    assert!(k.team_secret_write("team", "A", Some("nul\0byte")).is_err());
-    assert!(k.team_secret_write("team", "A", Some(&"x".repeat(70_000))).is_err());
-    assert!(k.team_secret_write("nosuchscope", "A", Some("v")).is_err());
-    assert!(k.team_secret_write("../x", "A", Some("v")).is_err());
+    for (value, reason) in [("nul\0byte", "NUL byte"), (&"x".repeat(70_000), "at most")] {
+        let err = k.team_secret_write("team", "A", Some(value)).unwrap_err();
+        assert!(matches!(&err, VeilError::Repo(m) if m.contains(reason)), "{err}");
+    }
+    let absent = k.team_secret_write("nosuchscope", "A", Some("v")).unwrap_err();
+    assert!(matches!(&absent, VeilError::NotFound(m) if m.contains("nosuchscope")), "{absent}");
+    let invalid = k.team_secret_write("../x", "A", Some("v")).unwrap_err();
+    assert!(matches!(&invalid, VeilError::Policy(m) if m.contains("invalid scope name")), "{invalid}");
+    set(&alice, "A", "v");
+    assert_eq!(get(&alice, "A").as_deref(), Some("v"));
 }
 
 #[test]
@@ -120,7 +125,7 @@ fn padding_hides_value_length() {
     set(&alice, "B", &"y".repeat(60));
     let sizes: Vec<u64> = record_files(&*alice.fs, "team")
         .iter()
-        .map(|f| alice.fs.read(&VPath::new(&format!("{TEAM_VAULT_DIR}/team/{f}")).unwrap()).unwrap().len() as u64)
+        .map(|f| alice.fs.read(&p(&format!("{TEAM_VAULT_DIR}/team/{f}"))).unwrap().len() as u64)
         .collect();
     assert_eq!(sizes[0], sizes[1], "a 1-byte and a 60-byte secret give different record sizes");
 }
@@ -134,11 +139,17 @@ fn entries_sync_through_a_team_remote_both_ways() {
     assert_eq!(get(&bob, "API_TOKEN").as_deref(), Some("tok-from-alice"));
     set(&bob, "API_TOKEN", "tok-from-bob");
     set(&bob, "OTHER", "o");
-    bob.repo.keys().team_secret_write("team", "OTHER", None).unwrap();
+    push(&mut bob, &remote);
+    pull(&mut alice, &remote);
+    assert_eq!(get(&alice, "OTHER").as_deref(), Some("o"));
+    let deletion = bob.repo.keys().team_secret_write("team", "OTHER", None).unwrap();
     push(&mut bob, &remote);
     pull(&mut alice, &remote);
     assert_eq!(get(&alice, "API_TOKEN").as_deref(), Some("tok-from-bob"));
     assert_eq!(get(&alice, "OTHER"), None);
+    let received = alice.repo.keys().team_vault("team").unwrap();
+    assert_eq!(received.entries["OTHER"].record, deletion.record);
+    assert!(received.entries["OTHER"].value.is_none());
     for needle in ["API_TOKEN", "tok-from-alice", "tok-from-bob", "OTHER"] {
         assert!(backend_contains(&*remote, needle.as_bytes()).is_empty(), "{needle} on the team remote");
     }

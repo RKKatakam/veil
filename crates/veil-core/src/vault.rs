@@ -84,7 +84,11 @@ impl Repo {
 
     /// The vault's content (empty if there is none yet). Fails with an explanation if the vault was sealed by another identity.
     pub fn vault_load(&self) -> Result<VaultData> {
-        match self.vault_read(&self.local_key()?)? {
+        self.vault_load_with_key(&self.local_key()?)
+    }
+
+    fn vault_load_with_key(&self, key: &Key) -> Result<VaultData> {
+        match self.vault_read(key)? {
             Stored::Absent => Ok(VaultData::default()),
             Stored::Open(v) => Ok(v),
             Stored::Unreadable => Err(unreadable()),
@@ -109,11 +113,7 @@ impl Repo {
     pub fn vault_update<T>(&self, f: impl FnOnce(&mut VaultData) -> Result<T>) -> Result<T> {
         let _lock = RepoLock::acquire_reentrant(self.backend.clone())?;
         let key = self.local_key()?;
-        let before = match self.vault_read(&key)? {
-            Stored::Absent => VaultData::default(),
-            Stored::Open(v) => v,
-            Stored::Unreadable => return Err(unreadable()),
-        };
+        let before = self.vault_load_with_key(&key)?;
         let mut vault = before.clone();
         let out = f(&mut vault)?;
         if vault != before {
@@ -136,7 +136,7 @@ impl Repo {
         Ok(true)
     }
 
-    /// Back up local-only files reported by a snapshot into the vault, so they can be injected into virtual workspaces (`vl ws exec
+    /// Back up the paths in [`BuildReport::local_only`] for optional injection into virtual workspaces with `vl ws exec --with-isolated`. Removed files stay available for recovery only.
     pub fn capture_local_files(&self, fs: &dyn StorageBackend, report: &BuildReport) -> Result<bool> {
         if self.identity().is_none() {
             return Ok(false);
@@ -165,19 +165,10 @@ impl Repo {
         let now = crate::now_millis();
         let apply = |vault: &mut VaultData| {
             let before = vault.clone();
-            let dropped: Vec<(String, String)> = std::mem::take(&mut vault.files)
-                .into_iter()
-                .filter_map(|(p, c)| {
-                    if keep.contains(p.as_str()) {
-                        vault.files.insert(p, c);
-                        None
-                    } else {
-                        Some((p, c))
-                    }
-                })
-                .collect();
-            for (p, content) in dropped {
-                if gone.contains(&p) {
+            for (p, content) in std::mem::take(&mut vault.files) {
+                if keep.contains(p.as_str()) {
+                    vault.files.insert(p, content);
+                } else if gone.contains(&p) {
                     vault.removed.insert(p, RemovedFile { content, removed_at: now });
                 }
             }
@@ -207,13 +198,79 @@ impl Repo {
         let Some(hexdata) = vault.files.get(key).or_else(|| vault.removed.get(key).map(|r| &r.content)) else {
             return Ok(false);
         };
+        let exists = || VeilError::AlreadyExists(format!(
+            "{key} exists in the working copy; move it away first (the backup never overwrites)"
+        ));
         if fs.metadata(path)?.is_some() || crate::checkout::behind_special(fs, path)? {
-            return Err(VeilError::AlreadyExists(format!(
-                "{key} exists in the working copy; move it away first (the backup never overwrites)"
-            )));
+            return Err(exists());
         }
         let data = hex::decode(hexdata).map_err(|e| VeilError::Corrupt(VAULT_PATH.into(), e.to_string()))?;
-        fs.write_secret(path, &data, false)?;
+        if !fs.create_new_secret(path, &data)? {
+            return Err(exists());
+        }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::{vfs::{DirEntry, Metadata}, MemoryBackend};
+
+    /// One-shot storage faults for recovering a file, merging a ring and sealing a merge.
+    #[derive(Debug, Default)]
+    pub(crate) struct FaultBackend {
+        inner: MemoryBackend,
+        pub(crate) fail_read: Mutex<Option<VPath>>,
+        pub(crate) fail_write: Mutex<Option<String>>,
+        race: bool,
+    }
+
+    impl StorageBackend for FaultBackend {
+        fn kind(&self) -> &'static str { self.inner.kind() }
+        fn read(&self, path: &VPath) -> Result<Vec<u8>> {
+            let mut fault = self.fail_read.lock().unwrap();
+            if fault.as_ref() == Some(path) {
+                *fault = None;
+                return Err(VeilError::Io { path: path.to_string(), source: std::io::Error::other("read failed") });
+            }
+            self.inner.read(path)
+        }
+        fn write(&self, path: &VPath, data: &[u8]) -> Result<()> {
+            let mut fault = self.fail_write.lock().unwrap();
+            if fault.as_deref().is_some_and(|prefix| path.as_str().starts_with(prefix)) {
+                *fault = None;
+                return Err(VeilError::Io { path: path.to_string(), source: std::io::Error::other("write failed") });
+            }
+            self.inner.write(path, data)
+        }
+        fn create_new_secret(&self, path: &VPath, data: &[u8]) -> Result<bool> {
+            if self.race {
+                assert!(self.inner.create_new(path, b"editor")?);
+            }
+            self.inner.create_new_secret(path, data)
+        }
+        fn create_new(&self, path: &VPath, data: &[u8]) -> Result<bool> { self.inner.create_new(path, data) }
+        fn remove_file(&self, path: &VPath) -> Result<()> { self.inner.remove_file(path) }
+        fn remove_dir_all(&self, path: &VPath) -> Result<()> { self.inner.remove_dir_all(path) }
+        fn create_dir_all(&self, path: &VPath) -> Result<()> { self.inner.create_dir_all(path) }
+        fn list_dir(&self, path: &VPath) -> Result<Vec<DirEntry>> { self.inner.list_dir(path) }
+        fn metadata(&self, path: &VPath) -> Result<Option<Metadata>> { self.inner.metadata(path) }
+        fn set_executable(&self, path: &VPath, executable: bool) -> Result<()> { self.inner.set_executable(path, executable) }
+    }
+
+    #[test]
+    fn recovery_preserves_a_file_created_after_lookup() {
+        let repo = Repo::init(Arc::new(MemoryBackend::new()), Some(Identity::generate("alice")), "alice").unwrap();
+        let path = VPath::new(".env").unwrap();
+        repo.vault_update(|v| {
+            v.files.insert(path.to_string(), hex::encode(b"backup"));
+            Ok(())
+        }).unwrap();
+        let fs = FaultBackend { race: true, ..Default::default() };
+        assert!(matches!(repo.vault_recover_file(&fs, &path), Err(VeilError::AlreadyExists(_))));
+        assert_eq!(fs.read(&path).unwrap(), b"editor");
     }
 }

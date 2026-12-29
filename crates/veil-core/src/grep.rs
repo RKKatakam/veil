@@ -110,7 +110,7 @@ pub struct Grep {
 }
 
 fn under(paths: &[VPath], p: &VPath) -> bool {
-    paths.is_empty() || paths.iter().any(|f| f.is_root() || p == f || p.starts_with(f))
+    paths.is_empty() || paths.iter().any(|f| p.starts_with(f))
 }
 
 enum One {

@@ -1,5 +1,4 @@
-//! Access lines of `.veilpolicy` and a viewer's decisions
-//! (`docs/VISIBILITY.md`; `docs/HUB.md` §5).
+//! Access lines of `.veilpolicy` and a viewer's decisions (`docs/VISIBILITY.md`).
 //!
 //! ```text
 //! src/          public
@@ -22,7 +21,7 @@
 //! * Other lines of the file (`cloak`, `isolate`, `ignore`, …) are about
 //!   the device and grant nothing on the server.
 
-use crate::policy::{has_glob_syntax, split_fields, valid_principal_name};
+use crate::policy::{has_glob_syntax, is_access_line, split_fields};
 
 /// One access line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,11 +87,7 @@ impl AccessPolicy {
                 continue;
             }
             let grants = &fields[1..];
-            let is_access = grants
-                .iter()
-                .all(|f| f == "public" || f == "public!" || valid_principal_name(f))
-                && !(grants.len() > 1 && grants.iter().any(|f| f == "public!"));
-            if !is_access {
+            if !is_access_line(&fields) && !matches!(grants, [g] if g == "public" || g == "public!") {
                 continue;
             }
             match normalize_access_path(&fields[0]) {
@@ -126,9 +121,7 @@ impl AccessPolicy {
             return !self.rules.is_empty();
         }
         let dir = crate::vpath::nfc(dir);
-        self.rules
-            .iter()
-            .any(|r| r.path.len() > dir.len() && r.path.starts_with(&*dir) && r.path.as_bytes()[dir.len()] == b'/')
+        self.rules.iter().any(|r| r.path.len() > dir.len() && covers(&dir, &r.path))
     }
 
     /// Every name the rules mention, once each.
@@ -175,7 +168,9 @@ impl<'a> View<'a> {
 
     /// This view, narrowed to `only` (an agent session's `--only`); `None` leaves it as it is.
     pub fn narrowed(mut self, only: Option<&[String]>) -> View<'a> {
-        self.only = only.map(|o| o.to_vec());
+        if let Some(paths) = only {
+            self.only = Some(paths.to_vec());
+        }
         self
     }
 
@@ -250,22 +245,17 @@ impl<'a> View<'a> {
 
     /// Does this viewer see `path` or anything below it?
     pub fn sees_under(&self, path: &str) -> bool {
-        if self.admin || self.read(path) {
+        if self.read(path) {
             return true;
         }
         let path = crate::vpath::nfc(path);
         if path.is_empty() {
             return self.sees_anything();
         }
-        self.policy.rules.iter().any(|r| {
-            r.path.len() > path.len()
-                && r.path.starts_with(&*path)
-                && r.path.as_bytes()[path.len()] == b'/'
-                && self.read(&r.path)
-        })
+        self.policy.rules.iter().any(|r| r.path.len() > path.len() && covers(&path, &r.path) && self.read(&r.path))
     }
 
-    /// A key that is equal for two viewers exactly when they read the same paths: projections are cached under it. A narrowing does not change it: an agent session's history is its person's projection. Server-side only: it hashes every rule's path, hidden ones included, so a client holding it could confirm guesses of hidden folder names (BUG-1080).
+    /// Viewers with equal keys can share a cached projection. Shadowed rules can give different keys to viewers who read the same paths. A narrowing does not change the key, so an agent session's history is its person's projection. Server-side only, as it hashes every rule's path, hidden ones included, so a client holding it could confirm guesses of hidden folder names (BUG-1080).
     pub fn key(&self) -> String {
         if self.admin {
             return "admin".into();
@@ -337,9 +327,27 @@ docs/*.md      public
     }
 
     #[test]
+    fn no_new_narrowing_preserves_the_previous_one() {
+        let p = AccessPolicy::parse(POLICY);
+        let view = View::admin(&p).narrowed(Some(&["src".into()])).narrowed(None);
+        assert!(view.write("src/x"));
+        assert!(!view.write("docs/x"));
+        assert!(!View::admin(&p).narrowed(Some(&[])).narrowed(None).writes_anything());
+    }
+
+    #[test]
+    fn public_grants_allow_named_writers_only_with_plain_public() {
+        let p = AccessPolicy::parse("a public\nb public!\nc public devs\nd public! devs\ne devs public!\n");
+        assert_eq!(p.rules.len(), 3);
+        assert!(p.rules.iter().all(|r| r.public));
+        assert!(p.rules[0].names.is_empty() && p.rules[1].names.is_empty());
+        assert_eq!(p.rules[2].names, ["devs"]);
+    }
+
+    #[test]
     fn hostile_paths_grant_nothing() {
         let p = AccessPolicy::parse("../x public\n/ public\n./a public\na//b public\nok/ public\n");
-        assert_eq!(p.rules.len(), 1);
+        assert_eq!(p.rules, [AccessRule { path: "ok".into(), public: true, names: vec![], line: 5 }]);
         assert_eq!(p.warnings.len(), 4);
     }
 }

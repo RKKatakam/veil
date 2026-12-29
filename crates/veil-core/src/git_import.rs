@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    commands::validate_tag_name,
+    commands::{truncate_utf8, validate_tag_name},
     crypto::{domains::GIT_CHANGE_ID, random_bytes},
     error::{Result, VeilError},
     id::{ChangeId, ObjectId},
@@ -76,7 +76,7 @@ pub struct GitImportState {
     /// Veil tag name used for each Git ref (records disambiguations such as `tags/<name>` when a branch and tag share a name).
     #[serde(default)]
     pub tag_names: BTreeMap<String, String>,
-    /// BLAKE3 hex digest of the effective import policy + available key scopes used to validate `policy_commits`.
+    /// BLAKE3 hex digest of the effective import policy, scanner revision and available key scopes used to validate `policy_commits`.
     #[serde(default)]
     pub policy_hash: String,
     /// Git commit OIDs whose Veil snapshots were converted under the current `policy_hash` without missing-key skips (safe for O(changed-files) subtree reuse).
@@ -89,7 +89,8 @@ pub struct GitImportState {
 pub struct GitImportReport {
     /// New Git commits imported as Veil snapshots in this run.
     pub commits_imported: usize,
-    /// Previously imported Git commits reused from the local commit map.
+    /// Distinct local mappings reused by the revision walk, including selected
+    /// tips and parents where the walk stopped. Excludes unvisited ancestors.
     pub commits_reused: usize,
     /// Veil branch tags created or moved: `(veil_name, target, moved_backwards)`.
     pub branches_updated: Vec<(String, ObjectId, bool)>,
@@ -161,21 +162,18 @@ fn create_private_temp_dir(prefix: &str) -> Result<TempDirGuard> {
     Err(VeilError::repo("could not create a temporary directory for Git import"))
 }
 
+fn url_credentials(source: &str) -> Option<(&str, &str, &str, &str)> {
+    let (scheme, rest) = source.split_at(source.find("://")? + 3);
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (userinfo, host) = authority.rsplit_once('@')?;
+    Some((scheme, userinfo, host, tail))
+}
+
 /// Strip embedded password/token credentials from a Git URL so secrets never enter output, errors, the operation log, or `.veil/local/git-import.json`.
 pub fn redact_git_url(source: &str) -> String {
-    let Some(scheme_end) = source.find("://") else {
+    let Some((scheme, userinfo, host, tail)) = url_credentials(source) else {
         return source.to_string();
     };
-    let rest = &source[scheme_end + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let Some(at) = authority.rfind('@') else {
-        return source.to_string();
-    };
-    let userinfo = &authority[..at];
-    let host = &authority[at + 1..];
-    let tail = &rest[authority_end..];
-    let scheme = &source[..scheme_end + 3];
     match userinfo.find(':') {
         Some(colon) => format!("{scheme}{}:<redacted>@{host}{tail}", &userinfo[..colon]),
         None => format!("{scheme}<redacted>@{host}{tail}"),
@@ -184,10 +182,7 @@ pub fn redact_git_url(source: &str) -> String {
 
 /// Derive a default destination directory name from a Git path or URL (e.g. `https://github.com/org/app.git` → `app`, `/tmp/my-repo/` → `my-repo`).
 pub fn default_dest_name(source: &str) -> Option<String> {
-    let trimmed = source.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
+    let trimmed = source.trim();
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim_end_matches(['/', '\\']);
     let leaf = without_query.rsplit(['/', '\\', ':']).next()?;
     let name = leaf
@@ -243,16 +238,9 @@ fn map_git_spawn_err(err: std::io::Error) -> VeilError {
 
 fn extract_url_secrets(raw_source: &str) -> Vec<&str> {
     let mut secrets = Vec::new();
-    let Some(scheme_end) = raw_source.find("://") else {
+    let Some((_, userinfo, _, _)) = url_credentials(raw_source) else {
         return secrets;
     };
-    let rest = &raw_source[scheme_end + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let Some(at) = authority.rfind('@') else {
-        return secrets;
-    };
-    let userinfo = &authority[..at];
     if !userinfo.is_empty() {
         if let Some(colon) = userinfo.find(':') {
             let pass = &userinfo[colon + 1..];
@@ -271,9 +259,7 @@ fn scrub_stderr(stderr: &[u8], raw_source: &str, redacted: &str) -> String {
         text = text.replace(raw_source, redacted);
     }
     for secret in extract_url_secrets(raw_source) {
-        if !secret.is_empty() {
-            text = text.replace(secret, "<redacted>");
-        }
+        text = text.replace(secret, "<redacted>");
     }
     // Also redact any normalized scheme://userinfo@host URLs echoed by Git/libcurl.
     let mut out = String::with_capacity(text.len());
@@ -310,12 +296,12 @@ pub fn open_git_source(source: &str) -> Result<GitSource> {
     let redacted = redact_git_url(trimmed);
     let local = Path::new(trimmed);
 
-    if local.exists() {
-        if local.is_dir() {
-            let abs = local.canonicalize().map_err(|e| VeilError::Io {
-                path: local.display().to_string(),
-                source: e,
-            })?;
+    let bundle = if local.exists() {
+        let abs = local.canonicalize().map_err(|e| VeilError::Io {
+            path: local.display().to_string(),
+            source: e,
+        })?;
+        if abs.is_dir() {
             let out = git_local_cmd()
                 .arg("-C")
                 .arg(&abs)
@@ -338,48 +324,32 @@ pub fn open_git_source(source: &str) -> Result<GitSource> {
                 redacted: canonical_source,
             });
         }
-        let abs = local.canonicalize().map_err(|e| VeilError::Io {
-            path: local.display().to_string(),
-            source: e,
-        })?;
-        let tmp = create_private_temp_dir("veil-git-import")?;
-        let out = git_cmd()
-            .args(["clone", "--bare", "--quiet", "--"])
-            .arg(&abs)
-            .arg(&tmp.0)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(map_git_spawn_err)?;
-        if !out.status.success() {
-            let err = scrub_stderr(&out.stderr, trimmed, &redacted);
-            return Err(VeilError::repo(format!("failed to read Git bundle '{}': {err}", abs.display())));
+        Some(abs)
+    } else {
+        if trimmed.starts_with('-') {
+            return Err(VeilError::repo(format!("invalid Git source '{redacted}'")));
         }
-        let canonical_source = abs.display().to_string();
-        return Ok(GitSource {
-            git_dir: tmp.0.clone(),
-            _temp_dir: Some(tmp),
-            redacted: canonical_source,
-        });
-    }
-
-    if trimmed.starts_with('-') {
-        return Err(VeilError::repo(format!("invalid Git source '{redacted}'")));
-    }
+        None
+    };
     let tmp = create_private_temp_dir("veil-git-import")?;
     let out = git_cmd()
-        .args(["clone", "--bare", "--quiet", "--", trimmed])
+        .args(["clone", "--bare", "--quiet", "--"])
+        .arg(bundle.as_deref().unwrap_or(local))
         .arg(&tmp.0)
         .stdin(Stdio::null())
         .output()
         .map_err(map_git_spawn_err)?;
     if !out.status.success() {
         let err = scrub_stderr(&out.stderr, trimmed, &redacted);
-        return Err(VeilError::repo(format!("failed to fetch Git repository '{redacted}': {err}")));
+        return Err(VeilError::repo(match bundle {
+            Some(abs) => format!("failed to read Git bundle '{}': {err}", abs.display()),
+            None => format!("failed to fetch Git repository '{redacted}': {err}"),
+        }));
     }
     Ok(GitSource {
         git_dir: tmp.0.clone(),
         _temp_dir: Some(tmp),
-        redacted,
+        redacted: bundle.map(|abs| abs.display().to_string()).unwrap_or(redacted),
     })
 }
 
@@ -509,29 +479,7 @@ fn check_existing_commits(git_dir: &Path, oids: &[String]) -> Result<HashSet<Str
     if oids.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut child = git_local_cmd()
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(map_git_spawn_err)?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let out = std::thread::scope(|s| {
-        let writer = s.spawn(move || {
-            for oid in oids {
-                if writeln!(stdin, "{oid}").is_err() {
-                    break;
-                }
-            }
-            drop(stdin);
-        });
-        let out = child.wait_with_output().map_err(map_git_spawn_err);
-        let _ = writer.join();
-        out
-    })?;
+    let (out, _) = git_with_oids(git_dir, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], oids, &[])?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(VeilError::repo(format!("`git cat-file --batch-check` failed: {err}")));
@@ -546,14 +494,17 @@ fn check_existing_commits(git_dir: &Path, oids: &[String]) -> Result<HashSet<Str
     Ok(present)
 }
 
-fn rev_list_topo(git_dir: &Path, include: &[String], exclude: &[String]) -> Result<Vec<(String, Vec<String>)>> {
-    if include.is_empty() {
-        return Ok(Vec::new());
-    }
+// Drain stdout and stderr while feeding Git so neither end can fill a pipe.
+fn git_with_oids(
+    git_dir: &Path,
+    args: &[&str],
+    include: &[String],
+    exclude: &[String],
+) -> Result<(std::process::Output, std::io::Result<()>)> {
     let mut child = git_local_cmd()
         .arg("--git-dir")
         .arg(git_dir)
-        .args(["rev-list", "--parents", "--topo-order", "--reverse", "--stdin"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -571,15 +522,24 @@ fn rev_list_topo(git_dir: &Path, include: &[String], exclude: &[String]) -> Resu
             Ok(())
         });
         let out = child.wait_with_output().map_err(map_git_spawn_err);
-        let write_res = writer.join().ok();
+        let write_res = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("Git input writer panicked")));
         (out, write_res)
     });
-    let out = out?;
+    Ok((out?, write_res))
+}
+
+fn rev_list_topo(git_dir: &Path, include: &[String], exclude: &[String]) -> Result<Vec<(String, Vec<String>)>> {
+    if include.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (out, write_res) = git_with_oids(
+        git_dir, &["rev-list", "--parents", "--topo-order", "--reverse", "--stdin"], include, exclude,
+    )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(VeilError::repo(format!("`git rev-list` failed: {err}")));
     }
-    if let Some(Err(e)) = write_res {
+    if let Err(e) = write_res {
         return Err(VeilError::Io { path: "git rev-list".into(), source: e });
     }
     let commits = String::from_utf8_lossy(&out.stdout)
@@ -689,12 +649,8 @@ impl CatFileBatch {
             )));
         }
         let mut buf = vec![0u8; size];
-        if let Err(e) = stdout.read_exact(&mut buf) {
-            self.poisoned = true;
-            return Err(VeilError::Io { path: "git cat-file".into(), source: e });
-        }
         let mut lf = [0u8; 1];
-        if let Err(e) = stdout.read_exact(&mut lf) {
+        if let Err(e) = stdout.read_exact(&mut buf).and_then(|()| stdout.read_exact(&mut lf)) {
             self.poisoned = true;
             return Err(VeilError::Io { path: "git cat-file".into(), source: e });
         }
@@ -862,17 +818,6 @@ fn parse_git_tree(raw: &[u8], hash_bytes: usize) -> Result<Vec<GitTreeEntry>> {
     Ok(entries)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
-}
-
 fn sanitize_tagger(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     truncate_utf8(cleaned.trim(), MAX_TAGGER)
@@ -889,19 +834,17 @@ struct TreeConverter<'a> {
     tree_cache: HashMap<(String, String), (Option<ObjectId>, bool)>,
     /// `(git_blob_oid, path_str, executable, is_symlink)` → `(Veil TreeEntry or None, had_redacted)`.
     leaf_cache: HashMap<LeafCacheKey, (Option<TreeEntry>, bool)>,
-    /// Set to `true` if any leaf in the current commit failed with `VeilError::Redacted` (missing cloak key).
-    commit_had_redacted: bool,
     report: &'a mut GitImportReport,
 }
 
 impl<'a> TreeConverter<'a> {
-    fn convert_root(&mut self, git_tree_oid: &str, parent_hint: Option<(&str, ObjectId)>) -> Result<ObjectId> {
+    fn convert_root(&mut self, git_tree_oid: &str, parent_hint: Option<(&str, ObjectId)>) -> Result<(ObjectId, bool)> {
         let (res, had_redacted) = self.convert_dir(git_tree_oid, &VPath::root(), 0, parent_hint)?;
-        self.commit_had_redacted |= had_redacted;
-        match res {
-            Some(id) => Ok(id),
-            None => self.store.empty_tree(),
-        }
+        let tree = match res {
+            Some(id) => id,
+            None => self.store.empty_tree()?,
+        };
+        Ok((tree, had_redacted))
     }
 
     fn convert_dir(
@@ -1031,14 +974,7 @@ impl<'a> TreeConverter<'a> {
                     let (sub_res, sub_redacted) = self.convert_dir(&ge.oid, &path, depth + 1, sub_hint)?;
                     dir_redacted |= sub_redacted;
                     if let Some(sub_id) = sub_res {
-                        out_entries.push(TreeEntry {
-                            name: name.to_string(),
-                            kind: EntryKind::Dir,
-                            id: sub_id,
-                            size: 0,
-                            executable: false,
-                            visibility: Visibility::Public,
-                        });
+                        out_entries.push(TreeEntry::dir(name, sub_id));
                     }
                 }
                 0o160000 => {
@@ -1120,13 +1056,17 @@ impl<'a> TreeConverter<'a> {
             self.leaf_cache.clear();
         }
 
+        let cache = |entry: Option<TreeEntry>, had_redacted| {
+            self.leaf_cache.insert(leaf_key, (entry.clone(), had_redacted));
+            Ok((entry, had_redacted))
+        };
+
         if is_symlink && path_str == POLICY_FILE {
             self.report
                 .skipped
                 .entry(path_str)
                 .or_insert_with(|| "`.veilpolicy` symlink refused".into());
-            self.leaf_cache.insert(leaf_key, (None, false));
-            return Ok((None, false));
+            return cache(None, false);
         }
 
         let class = if is_symlink {
@@ -1141,8 +1081,7 @@ impl<'a> TreeConverter<'a> {
                     .skipped
                     .entry(path_str)
                     .or_insert_with(|| "ignored by policy".into());
-                self.leaf_cache.insert(leaf_key, (None, false));
-                return Ok((None, false));
+                return cache(None, false);
             }
             Tier::Isolated => {
                 let why = class
@@ -1151,8 +1090,7 @@ impl<'a> TreeConverter<'a> {
                     .map(|r| format!("isolated ({r})"))
                     .unwrap_or_else(|| "isolated by policy".into());
                 self.report.isolated.entry(path_str).or_insert(why);
-                self.leaf_cache.insert(leaf_key, (None, false));
-                return Ok((None, false));
+                return cache(None, false);
             }
             Tier::Cloaked(scope) => {
                 if validate_scope_name(scope).is_err() {
@@ -1160,8 +1098,7 @@ impl<'a> TreeConverter<'a> {
                         .skipped
                         .entry(path_str)
                         .or_insert_with(|| format!("invalid cloak scope '{scope}'"));
-                    self.leaf_cache.insert(leaf_key, (None, false));
-                    return Ok((None, false));
+                    return cache(None, false);
                 }
                 Visibility::Cloaked { scope: scope.clone() }
             }
@@ -1182,8 +1119,7 @@ impl<'a> TreeConverter<'a> {
                     .skipped
                     .entry(path_str)
                     .or_insert_with(|| format!("unrepresentable symlink target ({why})"));
-                self.leaf_cache.insert(leaf_key, (None, false));
-                return Ok((None, false));
+                return cache(None, false);
             }
         }
 
@@ -1194,8 +1130,7 @@ impl<'a> TreeConverter<'a> {
                     .quarantined
                     .entry(path_str)
                     .or_insert_with(|| (first.rule.to_string(), first.excerpt.clone()));
-                self.leaf_cache.insert(leaf_key, (None, false));
-                return Ok((None, false));
+                return cache(None, false);
             }
         }
 
@@ -1206,8 +1141,7 @@ impl<'a> TreeConverter<'a> {
                     .skipped
                     .entry(path_str)
                     .or_insert_with(|| format!("no key for scope '{scope}'"));
-                self.leaf_cache.insert(leaf_key, (None, true));
-                return Ok((None, true));
+                return cache(None, true);
             }
             Err(e) => return Err(e),
         };
@@ -1224,8 +1158,7 @@ impl<'a> TreeConverter<'a> {
             executable: !is_symlink && executable,
             visibility: desired,
         };
-        self.leaf_cache.insert(leaf_key, (Some(entry.clone()), false));
-        Ok((Some(entry), false))
+        cache(Some(entry), false)
     }
 }
 
@@ -1235,6 +1168,8 @@ fn import_policy(repo: &Repo) -> Result<(Policy, String)> {
         None => SYNCED_SECRETS_POLICY.to_string(),
     };
     let mut h = blake3::Hasher::new();
+    h.update(b"veil git import policy\0");
+    h.update(&secrets::RULES_VERSION.to_le_bytes());
     h.update(text.as_bytes());
     h.update(b"\0scopes\0");
     if let Ok(rings) = repo.keys().rings() {
@@ -1255,28 +1190,34 @@ fn import_policy(repo: &Repo) -> Result<(Policy, String)> {
 
 /// One-way import of a Git repository (`git_dir`) into `repo`.
 pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> Result<GitImportReport> {
+    import_git_with_refs(repo, git_dir, opts).map(|(report, _)| report)
+}
+
+/// Like [`import_git`], also returning all Veil tag names selected for this
+/// import, including unchanged branches and disambiguated Git tags.
+/// A detached HEAD creates no tag and therefore contributes no name.
+pub fn import_git_with_refs(
+    repo: &mut Repo,
+    git_dir: &Path,
+    opts: &GitImportOptions,
+) -> Result<(GitImportReport, Vec<String>)> {
     let mut report = GitImportReport::default();
+    let mut selected = Vec::new();
     let (policy, policy_hash) = import_policy(repo)?;
 
     let all_refs = list_refs(git_dir)?;
     let (head_branch, head_commit) = read_head(git_dir)?;
 
-    let all_branch_names: HashSet<String> = all_refs
-        .iter()
-        .filter(|r| !r.is_tag)
-        .map(|b| b.short_name.clone())
-        .collect();
-    let mut branches: Vec<GitRef> = all_refs.iter().filter(|r| !r.is_tag).cloned().collect();
-    let all_tags: Vec<GitRef> = all_refs.iter().filter(|r| r.is_tag).cloned().collect();
+    let (mut branches, all_tags): (Vec<_>, Vec<_>) = all_refs.into_iter().partition(|r| !r.is_tag);
+    let all_branch_names: BTreeSet<_> = branches.iter().map(|b| b.short_name.clone()).collect();
 
     if !opts.branches.is_empty() {
-        let available: BTreeSet<&str> = branches.iter().map(|b| b.short_name.as_str()).collect();
         for want in &opts.branches {
-            if !available.contains(want.as_str()) {
-                let avail_list = if available.is_empty() {
+            if !all_branch_names.contains(want) {
+                let avail_list = if all_branch_names.is_empty() {
                     "(none)".to_string()
                 } else {
-                    available.iter().copied().collect::<Vec<_>>().join(", ")
+                    all_branch_names.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
                 };
                 return Err(VeilError::NotFound(format!(
                     "Git branch '{want}' (available branches: {avail_list})"
@@ -1287,19 +1228,10 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
         branches.retain(|b| wanted.contains(b.short_name.as_str()));
     }
 
-    let mut state = load_state(repo)?.unwrap_or_else(|| GitImportState {
-        version: GIT_IMPORT_STATE_VERSION,
-        source: String::new(),
-        commits: BTreeMap::new(),
-        refs: BTreeMap::new(),
-        tag_names: BTreeMap::new(),
-        policy_hash: String::new(),
-        policy_commits: BTreeSet::new(),
-    });
+    let mut state = load_state(repo)?.unwrap_or_default();
     state.commits.retain(|_, veil_id| repo.store().has(veil_id));
     if state.policy_hash != policy_hash {
         state.policy_commits.clear();
-        state.policy_hash = policy_hash.clone();
     } else {
         state.policy_commits.retain(|oid| state.commits.contains_key(oid));
     }
@@ -1372,9 +1304,17 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
         }
     }
 
+    // An incremental walk omits previously imported tips and may stop at
+    // mapped parents. Count those boundaries once, without walking their history.
+    report.commits_reused = tip_oids
+        .iter()
+        .chain(commit_order.iter().flat_map(|(oid, parents)| std::iter::once(oid).chain(parents)))
+        .filter(|oid| state.commits.contains_key(*oid))
+        .collect::<HashSet<_>>()
+        .len();
+
     let hash_bytes = tip_oids
         .first()
-        .or_else(|| commit_order.first().map(|(oid, _)| oid))
         .map(|oid| oid.len() / 2)
         .filter(|&n| n == 20 || n == 32)
         .unwrap_or(20);
@@ -1401,13 +1341,11 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
             policy: &policy,
             tree_cache: HashMap::new(),
             leaf_cache: HashMap::new(),
-            commit_had_redacted: false,
             report: &mut report,
         };
 
         for (oid, eff_parents) in &commit_order {
             if state.commits.contains_key(oid) {
-                conv.report.commits_reused += 1;
                 continue;
             }
             let (kind, raw) = conv.cat.read_object(oid)?;
@@ -1419,39 +1357,33 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
             }
             let gc = parse_git_commit(&raw)?;
 
-            // Reuse unchanged subtrees/leaves only from a mapped parent converted under the exact same policy + key-scope set.
-            let parent_hint: Option<(String, ObjectId)> = if let Some(p_oid) = eff_parents.first() {
-                if let Some(&veil_p) = state.commits.get(p_oid) {
-                    if state.policy_commits.contains(p_oid) {
-                        let p_git_tree = if let Some(t) = commit_trees.get(p_oid) {
-                            Some(t.clone())
-                        } else {
-                            match conv.cat.read_object(p_oid) {
-                                Ok((GitObjKind::Commit, p_raw)) => {
-                                    let t = parse_git_commit(&p_raw)?.tree;
-                                    commit_trees.insert(p_oid.clone(), t.clone());
-                                    Some(t)
-                                }
-                                Ok(_) | Err(VeilError::NotFound(_)) => None,
-                                Err(e) => return Err(e),
-                            }
-                        };
-                        match p_git_tree {
-                            Some(gt) => store.snapshot(&veil_p).ok().map(|s| (gt, s.tree)),
-                            None => None,
-                        }
-                    } else {
-                        None
-                    }
+            let mapped_parent = eff_parents
+                .first()
+                .filter(|oid| state.policy_commits.contains(*oid))
+                .and_then(|oid| state.commits.get(oid).map(|id| (oid, id)));
+            let parent_hint = if let Some((p_oid, veil_p)) = mapped_parent {
+                let p_git_tree = if let Some(t) = commit_trees.get(p_oid) {
+                    Some(t.clone())
                 } else {
-                    None
+                    match conv.cat.read_object(p_oid) {
+                        Ok((GitObjKind::Commit, p_raw)) => {
+                            let t = parse_git_commit(&p_raw)?.tree;
+                            commit_trees.insert(p_oid.clone(), t.clone());
+                            Some(t)
+                        }
+                        Ok(_) | Err(VeilError::NotFound(_)) => None,
+                        Err(e) => return Err(e),
+                    }
+                };
+                match p_git_tree {
+                    Some(gt) => store.snapshot(veil_p).ok().map(|s| (gt, s.tree)),
+                    None => None,
                 }
             } else {
                 None
             };
 
-            conv.commit_had_redacted = false;
-            let tree_id = conv.convert_root(
+            let (tree_id, had_redacted) = conv.convert_root(
                 &gc.tree,
                 parent_hint.as_ref().map(|(gt, vt)| (gt.as_str(), *vt)),
             )?;
@@ -1492,14 +1424,14 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
             };
             let snap_id = store.put_snapshot(&snap)?;
             state.commits.insert(oid.clone(), snap_id);
-            if !conv.commit_had_redacted {
+            if !had_redacted {
                 state.policy_commits.insert(oid.clone());
             }
             conv.report.commits_imported += 1;
         }
     }
 
-    let mut used_names: HashSet<String> = all_branch_names.clone();
+    let mut used_names = all_branch_names.clone();
     for (full_ref, mapped) in &state.tag_names {
         if full_ref.starts_with("refs/heads/") {
             used_names.insert(mapped.clone());
@@ -1517,7 +1449,7 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
                 .push(format!("skipped branch '{}': {e}", b.short_name));
             continue;
         }
-        used_names.insert(b.short_name.clone());
+        selected.push(b.short_name.clone());
         imported_branches.push((b.short_name.as_str(), target));
         let desired_tag = Tag::new(target);
         if tx.view.tags.get(&b.short_name) != Some(&desired_tag) {
@@ -1561,14 +1493,7 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
             let (target_git_oid, is_annotated) = match (t.obj_type.as_str(), t.peeled_type.as_str()) {
                 ("commit", _) => (t.oid.as_str(), false),
                 ("tag", "commit") if !t.peeled_oid.is_empty() => (t.peeled_oid.as_str(), true),
-                ("tag", other) => {
-                    report.warnings.push(format!(
-                        "skipped tag '{}': points to a Git {other}, not a commit",
-                        t.short_name
-                    ));
-                    continue;
-                }
-                (other, _) => {
+                ("tag", other) | (other, _) => {
                     report.warnings.push(format!(
                         "skipped tag '{}': points to a Git {other}, not a commit",
                         t.short_name
@@ -1617,21 +1542,9 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
                         &sanitize_tagger(&gto.tagger),
                         gto.timestamp_ms,
                     );
-                    match atag.validate() {
-                        Ok(()) => {
-                            let atag_id = tx.repo().store().put_atag(&atag)?;
-                            Tag {
-                                target,
-                                annotation: Some(atag_id),
-                            }
-                        }
-                        Err(e) => {
-                            report.warnings.push(format!(
-                                "annotated tag '{}' metadata invalid ({e}); imported as plain tag",
-                                t.short_name
-                            ));
-                            Tag::new(target)
-                        }
+                    Tag {
+                        target,
+                        annotation: Some(tx.repo().store().put_atag(&atag)?),
                     }
                 } else {
                     Tag::new(target)
@@ -1648,12 +1561,9 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
             }
             tx.add_head(target)?;
             state.refs.insert(t.full_name.clone(), target_git_oid.to_string());
+            selected.push(veil_name.clone());
             state.tag_names.insert(t.full_name.clone(), veil_name);
         }
-    }
-
-    if report.commits_imported == 0 && !tip_oids.is_empty() {
-        report.commits_reused = state.commits.len();
     }
 
     tx.drop_ancestor_heads()?;
@@ -1664,7 +1574,7 @@ pub fn import_git(repo: &mut Repo, git_dir: &Path, opts: &GitImportOptions) -> R
     state.policy_hash = policy_hash;
     save_state(repo, &state)?;
 
-    Ok(report)
+    Ok((report, selected))
 }
 
 /// Collect every tracked file and symlink path in `tree_id` (used to ensure translated `.gitignore` rules never hide already-tracked files).
@@ -1704,25 +1614,7 @@ fn trim_gitignore_trailing_spaces(line: &str) -> &str {
 }
 
 fn escape_for_veilpolicy(pat: &str) -> String {
-    let field_escaped = crate::policy::escape_field(pat);
-    let mut out = String::with_capacity(field_escaped.len());
-    let mut chars = field_escaped.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                out.push('\\');
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            '"' | '\'' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
+    crate::policy::escape_field_with(pat, &['"', '\''])
 }
 
 /// Translate root `.gitignore` lines into safe `.veilpolicy` `ignore` lines.
@@ -1735,20 +1627,12 @@ pub fn translate_gitignore(gitignore: &str, tracked_paths: &HashSet<String>) -> 
         .iter()
         .filter_map(|p| VPath::new(p).ok())
         .collect();
-    let mut tracked_dirs: Vec<VPath> = Vec::new();
-    let mut dir_seen: HashSet<String> = HashSet::new();
-    for vp in &tracked_vpaths {
-        let mut cur = vp.parent();
-        while let Some(d) = cur {
-            if d.is_root() {
-                break;
-            }
-            if dir_seen.insert(d.as_str().to_string()) {
-                tracked_dirs.push(d.clone());
-            }
-            cur = d.parent();
-        }
-    }
+    let tracked_dirs: Vec<_> = tracked_vpaths
+        .iter()
+        .flat_map(VPath::ancestors)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
 
     let gitignore = gitignore.strip_prefix('\u{feff}').unwrap_or(gitignore);
     for raw_line in gitignore.lines() {
@@ -1802,6 +1686,45 @@ pub fn translate_gitignore(gitignore: &str, tracked_paths: &HashSet<String>) -> 
 mod tests {
     use super::*;
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn selected_names_include_unchanged_aliases_but_reuse_excludes_unselected_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = git_cmd()
+                .current_dir(temp.path())
+                .env("GIT_DIR", temp.path().join(".git"))
+                .env("GIT_WORK_TREE", temp.path())
+                .args(["-c", "user.name=Importer", "-c", "user.email=import@example.org"])
+                .args(["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "main"]);
+        git(&["tag", "main"]);
+        git(&["checkout", "--orphan", "other"]);
+        git(&["commit", "--allow-empty", "-m", "other"]);
+
+        let dir = temp.path().join(".git");
+        let mut repo = Repo::init(std::sync::Arc::new(crate::MemoryBackend::new()), None, "user").unwrap();
+        let opts = GitImportOptions::default();
+        assert_eq!(import_git(&mut repo, &dir, &opts).unwrap().commits_imported, 2);
+
+        let (report, names) = import_git_with_refs(&mut repo, &dir, &opts).unwrap();
+        assert_eq!(names, ["main", "other", "tags/main"]);
+        assert!(report.branches_updated.is_empty() && report.tags_updated.is_empty());
+        assert_eq!(report.commits_reused, 2);
+
+        let filtered = GitImportOptions { branches: vec!["main".into()], import_tags: false, ..opts };
+        let (report, names) = import_git_with_refs(&mut repo, &dir, &filtered).unwrap();
+        assert_eq!(names, ["main"]);
+        assert_eq!(report.commits_reused, 1);
+        assert_eq!(load_state(&repo).unwrap().unwrap().commits.len(), 2);
+    }
+
     #[test]
     fn redacts_urls_with_credentials() {
         assert_eq!(
@@ -1817,6 +1740,11 @@ mod tests {
             "https://github.com/org/repo.git"
         );
         assert_eq!(redact_git_url("/tmp/my-repo"), "/tmp/my-repo");
+        let raw = "https://user:to@ken@host/x?part=@tail";
+        let redacted = redact_git_url(raw);
+        assert_eq!(redacted, "https://user:<redacted>@host/x?part=@tail");
+        let message = scrub_stderr(format!("{raw} failed for to@ken").as_bytes(), raw, &redacted);
+        assert!(!message.contains("to@ken"));
     }
 
     #[test]
@@ -1826,6 +1754,13 @@ mod tests {
         assert_eq!(default_dest_name("/home/user/projects/demo/").as_deref(), Some("demo"));
         assert_eq!(default_dest_name("/tmp/backup.bundle").as_deref(), Some("backup"));
         assert_eq!(default_dest_name(".."), None);
+    }
+
+    #[test]
+    fn gitignore_escapes_bare_quotes_but_preserves_existing_pairs() {
+        assert_eq!(escape_for_veilpolicy(r#"a b#c"'"#), r#"a\ b\#c\"\'"#);
+        assert_eq!(escape_for_veilpolicy(r#"a\ b\#c\"\'"#), r#"a\ b\#c\"\'"#);
+        assert_eq!(escape_for_veilpolicy(r#"a\\'b"#), r#"a\\\'b"#);
     }
 
     #[test]

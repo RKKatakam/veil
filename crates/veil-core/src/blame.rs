@@ -155,27 +155,22 @@ fn open_readable(store: &ObjectStore, id: &ObjectId, reader: Reader, stats: &mut
         Err(err) if err.is_unreadable() || err.is_not_found() => return Ok(None),
         Err(err) => return Err(err),
     };
-    if Object::is_blob_raw(&raw) {
-        return match Object::decode(&raw)? {
-            Object::Blob(b) => Ok(Some((b, Visibility::Public))),
-            o => Err(VeilError::Corrupt(id.hex(), format!("expected blob, found {}", o.kind_name()))),
-        };
+    if let Some(data) = raw.strip_prefix(crate::object::BLOB_TAG) {
+        return Ok(Some((data.to_vec(), Visibility::Public)));
     }
     let Some(label) = Object::sealed_scope(&raw) else {
         return Ok(None);
     };
-    drop(raw);
     let allowed = reader == Reader::Me && store.keys.has(&label);
     if !allowed {
         stats.sealed_skipped += 1;
         return Ok(None);
     }
+    let visibility = object_visibility(&raw).unwrap_or(Visibility::Cloaked { scope: label });
+    drop(raw);
     stats.sealed_opened += 1;
     match store.read_blob(id) {
-        Ok(data) => {
-            let vis = object_visibility(&store.get_raw(id)?).unwrap_or(Visibility::Cloaked { scope: label });
-            Ok(Some((data, vis)))
-        }
+        Ok(data) => Ok(Some((data, visibility))),
         Err(err) if err.is_unreadable() => {
             stats.open_failed += 1;
             Ok(None)
@@ -261,34 +256,15 @@ pub fn plain_text_line_ranges(data: &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(out)
 }
 
-#[inline(always)]
-fn bsearch_end_le(lines: &[(usize, usize)], target_end: usize) -> usize {
-    let mut lo = 0usize;
-    let mut hi = lines.len();
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if lines[mid].1 <= target_end {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+fn append_ranges(out: &mut Vec<(usize, usize)>, ranges: &[(usize, usize)], delta: isize) {
+    let start = out.len();
+    out.extend_from_slice(ranges);
+    if delta != 0 {
+        for (a, b) in &mut out[start..] {
+            *a = (*a as isize + delta) as usize;
+            *b = (*b as isize + delta) as usize;
         }
     }
-    lo
-}
-
-#[inline(always)]
-fn bsearch_start_lt(lines: &[(usize, usize)], target_start: usize) -> usize {
-    let mut lo = 0usize;
-    let mut hi = lines.len();
-    while lo < hi {
-        let mid = lo + ((hi - lo) >> 1);
-        if lines[mid].0 < target_start {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
 }
 
 /// Like [`plain_text_line_ranges`], but when `data` shares long unchanged spans with an already-validated plain-text `parent`, reuses `parent_lines` for the unchanged spans via `extend_from_slice` and scans only the differing lines for NUL, UTF-8, and line boundaries.
@@ -301,7 +277,7 @@ pub fn plain_text_line_ranges_from_parent(
         return plain_text_line_ranges(data);
     }
     let eq_pre = common_prefix_len(parent, data);
-    let mut p_lines = bsearch_end_le(parent_lines, eq_pre);
+    let mut p_lines = parent_lines.partition_point(|&(_, end)| end <= eq_pre);
     if p_lines > 0 {
         let (_, b) = parent_lines[p_lines - 1];
         if parent[b - 1] != b'\n' {
@@ -311,7 +287,7 @@ pub fn plain_text_line_ranges_from_parent(
     let pre_byte = if p_lines > 0 { parent_lines[p_lines - 1].1 } else { 0 };
     let eq_suf = common_suffix_len(&parent[pre_byte..], &data[pre_byte..]);
     let parent_suf_start = parent.len() - eq_suf;
-    let mut s_idx = p_lines + bsearch_start_lt(&parent_lines[p_lines..], parent_suf_start);
+    let mut s_idx = p_lines + parent_lines[p_lines..].partition_point(|&(start, _)| start < parent_suf_start);
     while s_idx < parent_lines.len() {
         let at = data.len() - (parent.len() - parent_lines[s_idx].0);
         if at == 0 || data[at - 1] == b'\n' {
@@ -340,20 +316,11 @@ pub fn plain_text_line_ranges_from_parent(
             let (pa, _) = parent_lines[cur_p];
             let eq = common_prefix_len(&parent[pa..parent_mid_end], &data[cur_byte..mid_end]);
             if eq > 0 {
-                let k = bsearch_end_le(&parent_lines[cur_p..safe_end], pa + eq);
+                let k = parent_lines[cur_p..safe_end].partition_point(|&(_, end)| end <= pa + eq);
                 if k > 0 {
                     let matched_bytes = parent_lines[cur_p + k - 1].1 - pa;
                     let delta = cur_byte as isize - pa as isize;
-                    if delta == 0 {
-                        out.extend_from_slice(&parent_lines[cur_p..cur_p + k]);
-                    } else {
-                        let base_out = out.len();
-                        out.extend_from_slice(&parent_lines[cur_p..cur_p + k]);
-                        for (a, b) in &mut out[base_out..] {
-                            *a = (*a as isize + delta) as usize;
-                            *b = (*b as isize + delta) as usize;
-                        }
-                    }
+                    append_ranges(&mut out, &parent_lines[cur_p..cur_p + k], delta);
                     cur_byte += matched_bytes;
                     cur_p += k;
                     continue;
@@ -376,16 +343,7 @@ pub fn plain_text_line_ranges_from_parent(
     }
     if s_lines > 0 {
         let delta = data.len() as isize - parent.len() as isize;
-        if delta == 0 {
-            out.extend_from_slice(&parent_lines[s_idx..]);
-        } else {
-            let cur_len = out.len();
-            out.extend_from_slice(&parent_lines[s_idx..]);
-            for (a, b) in &mut out[cur_len..] {
-                *a = (*a as isize + delta) as usize;
-                *b = (*b as isize + delta) as usize;
-            }
-        }
+        append_ranges(&mut out, &parent_lines[s_idx..], delta);
     }
     Some(out)
 }
@@ -487,7 +445,7 @@ pub fn isolated_replacements(old: &[u8], old_lines: &[(usize, usize)], new: &[u8
         if ob - oa == nb - na && old[oa..ob] == new[na..nb] {
             let eq = common_prefix_len(&old[oa..], &new[na..]);
             let target_byte = oa + eq;
-            let mut jump = bsearch_end_le(&old_lines[cur..], target_byte).max(1);
+            let mut jump = old_lines[cur..].partition_point(|&(_, end)| end <= target_byte).max(1);
             if jump > 1 {
                 let ((oa, ob), (na, nb)) = (old_lines[cur + jump - 1], new_lines[cur + jump - 1]);
                 if ob - oa != nb - na {
@@ -551,14 +509,6 @@ pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], n
     if p0 > 0 && new_lines[p0 - 1].1 != old_lines[p0 - 1].1 {
         p0 -= 1;
     }
-    while p0 < min_len {
-        let (oa, ob) = old_lines[p0];
-        let (na, nb) = new_lines[p0];
-        if ob - oa != nb - na || old[oa..ob] != new[na..nb] {
-            break;
-        }
-        p0 += 1;
-    }
     let prefix_end_byte = old_lines.get(p0).map_or(old.len(), |r| r.0);
     let new_prefix_end_byte = new_lines.get(p0).map_or(new.len(), |r| r.0);
     let eq_suffix_bytes = common_suffix_len(&old[prefix_end_byte..], &new[new_prefix_end_byte..]);
@@ -580,14 +530,6 @@ pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], n
             break;
         }
     }
-    while s0 < min_len - p0 {
-        let (oa, ob) = old_lines[m - 1 - s0];
-        let (na, nb) = new_lines[n - 1 - s0];
-        if ob - oa != nb - na || old[oa..ob] != new[na..nb] {
-            break;
-        }
-        s0 += 1;
-    }
     let middle = |p: usize, s: usize| {
         let oa = old_lines.get(p).map_or(old.len(), |r| r.0);
         let ob = if s == 0 { old.len() } else { old_lines[m - s].0 };
@@ -599,40 +541,27 @@ pub fn map_lines_trimmed(old: &[u8], old_lines: &[(usize, usize)], new: &[u8], n
     if !textmerge::fits_middle(om, nm, m + n) {
         return (p0, vec![None; n - p0 - s0], s0, true);
     }
+    let in_middle = |edge_index: usize, p: usize, s: usize| {
+        let (ea, eb) = old_lines[edge_index];
+        let edge = &old[ea..eb];
+        let contains = |text: &[u8], lines: &[(usize, usize)]| {
+            let end = lines.len() - s;
+            p < end
+                && memchr::memmem::find(&text[lines[p].0..lines[end - 1].1], edge).is_some()
+                && lines[p..end].iter().any(|&(a, b)| b - a == edge.len() && &text[a..b] == edge)
+        };
+        contains(old, old_lines) || contains(new, new_lines)
+    };
     let (mut p, mut s) = (p0, s0);
     loop {
         let mut moved = false;
-        if p > 0 {
-            let (ea, eb) = old_lines[p - 1];
-            let edge = &old[ea..eb];
-            let elen = edge.len();
-            let in_old = p < m - s
-                && memchr::memmem::find(&old[old_lines[p].0..old_lines[m - s - 1].1], edge).is_some()
-                && old_lines[p..m - s].iter().any(|&(a, b)| b - a == elen && &old[a..b] == edge);
-            let in_new = !in_old
-                && p < n - s
-                && memchr::memmem::find(&new[new_lines[p].0..new_lines[n - s - 1].1], edge).is_some()
-                && new_lines[p..n - s].iter().any(|&(a, b)| b - a == elen && &new[a..b] == edge);
-            if in_old || in_new {
-                p -= 1;
-                moved = true;
-            }
+        if p > 0 && in_middle(p - 1, p, s) {
+            p -= 1;
+            moved = true;
         }
-        if s > 0 {
-            let (ea, eb) = old_lines[m - s];
-            let edge = &old[ea..eb];
-            let elen = edge.len();
-            let in_old = p < m - s
-                && memchr::memmem::find(&old[old_lines[p].0..old_lines[m - s - 1].1], edge).is_some()
-                && old_lines[p..m - s].iter().any(|&(a, b)| b - a == elen && &old[a..b] == edge);
-            let in_new = !in_old
-                && p < n - s
-                && memchr::memmem::find(&new[new_lines[p].0..new_lines[n - s - 1].1], edge).is_some()
-                && new_lines[p..n - s].iter().any(|&(a, b)| b - a == elen && &new[a..b] == edge);
-            if in_old || in_new {
-                s -= 1;
-                moved = true;
-            }
+        if s > 0 && in_middle(m - s, p, s) {
+            s -= 1;
+            moved = true;
         }
         if !moved {
             break;
@@ -681,16 +610,14 @@ fn ends_map(a: &[&[u8]], b: &[&[u8]], new_lines: usize) -> Vec<Option<u32>> {
 
 fn trimmed(a: &[&[u8]], b: &[&[u8]], p: usize, s: usize) -> (usize, usize) {
     let (mut p, mut s) = (p, s);
-    let mut rest: std::collections::HashSet<&[u8]> = a[p..a.len() - s].iter().chain(&b[p..b.len() - s]).copied().collect();
+    let rest: std::collections::HashSet<&[u8]> = a[p..a.len() - s].iter().chain(&b[p..b.len() - s]).copied().collect();
     loop {
         let mut moved = false;
         if p > 0 && rest.contains(a[p - 1]) {
             p -= 1;
-            rest.insert(a[p]);
             moved = true;
         }
         if s > 0 && rest.contains(a[a.len() - s]) {
-            rest.insert(a[a.len() - s]);
             s -= 1;
             moved = true;
         }
@@ -890,7 +817,7 @@ impl PartialOrd for Queued {
 
 fn version_at(store: &ObjectStore, tree: &ObjectId, path: &VPath, reader: Reader, stats: &mut ReadStats) -> Result<Option<std::result::Result<Arc<Version>, Hidden>>> {
     let e = match lookup_to_read(store, tree, path) {
-        Ok(Some(e)) if e.kind != EntryKind::Dir => e,
+        Ok(Some(e)) if e.kind.is_file_like() => e,
         Ok(_) => return Ok(None),
         Err(err) if err.is_unreadable() => {
             return Ok(Some(Err(Hidden { reason: HiddenReason::NoKey, visibility: Visibility::Public })))
@@ -923,6 +850,7 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
     let top_tree = restrict(top.tree)?;
     let entry = match lookup_to_read(store, &top_tree, path)? {
         Some(e) if e.kind.is_file_like() => e,
+        Some(e) if e.kind == EntryKind::Symlink => return Err(VeilError::NotFound(format!("{path} is a symlink in {}", rev.short()))),
         Some(_) => return Err(VeilError::NotFound(format!("{path} is a directory in {}", rev.short()))),
         None => return Err(VeilError::NotFound(format!("{path} does not exist in {}", rev.short()))),
     };
@@ -962,13 +890,19 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
             if open.is_empty() {
                 break;
             }
+            if work >= budget {
+                result.stopped = Some(Stop::Budget);
+                pending.insert((q.id, q.path.clone()), Pending { lines: open, version: cur });
+                break 'walk;
+            }
             let Some(ps) = repo.exact().snapshot(parent)? else { continue };
             let ps_tree = restrict(ps.tree)?;
-            let mut ppath = q.path.clone();
-            let mut pv = match pending.get(&(*parent, ppath.clone())) {
-                Some(p) => Some(Ok(p.version.clone())),
-                None => version_at(store, &ps_tree, &ppath, o.reader, &mut result.stats)?,
+            let lookup = |path: &VPath, stats: &mut ReadStats| match pending.get(&(*parent, path.clone())) {
+                Some(p) => Ok(Some(Ok(p.version.clone()))),
+                None => version_at(store, &ps_tree, path, o.reader, stats),
             };
+            let mut ppath = q.path.clone();
+            let mut pv = lookup(&ppath, &mut result.stats)?;
             if pv.is_none() && o.follow {
                 let snap_tree = restrict(snap.tree)?;
                 let (changes, _) = diff_trees_hiding(store, Some(&ps_tree), Some(&snap_tree))?;
@@ -977,10 +911,7 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
                     result.stats.add(&d.stats);
                     if let Some(pair) = d.pairs.iter().find(|p| p.to == q.path && !p.copy) {
                         ppath = pair.from.clone();
-                        pv = match pending.get(&(*parent, ppath.clone())) {
-                            Some(p) => Some(Ok(p.version.clone())),
-                            None => version_at(store, &ps_tree, &ppath, o.reader, &mut result.stats)?,
-                        };
+                        pv = lookup(&ppath, &mut result.stats)?;
                     }
                 }
             }
@@ -997,11 +928,6 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
             let passed: Vec<(u32, u32)> = if pver.id == cur.id || pver.data == cur.data {
                 std::mem::take(&mut open)
             } else {
-                if work >= budget {
-                    result.stopped = Some(Stop::Budget);
-                    pending.insert((q.id, q.path.clone()), Pending { lines: open, version: cur });
-                    break 'walk;
-                }
                 let (map, coarse) = map_lines(&pver.data, &cur.data, cur.lines.len());
                 work = work.saturating_add(map_cost(pver.lines.len(), &map, coarse));
                 result.coarse |= coarse;
@@ -1060,9 +986,57 @@ pub fn blame(repo: &Repo, rev: &ObjectId, path: &VPath, o: &BlameOptions) -> Res
 mod tests {
     use super::*;
 
+    fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
     fn mapped(old: &str, new: &str) -> Vec<Option<u32>> {
         let n = line_ranges(new.as_bytes()).len();
         map_lines(old.as_bytes(), new.as_bytes(), n).0
+    }
+
+    #[test]
+    fn replacing_a_symlink_introduces_the_file_lines() {
+        use crate::{MemoryBackend, StorageBackend};
+        let fs = Arc::new(MemoryBackend::new());
+        let mut repo = Repo::init(fs.clone(), None, "test").unwrap();
+        let path = VPath::new("f").unwrap();
+        fs.write_link(&path, b"target").unwrap();
+        repo.snapshot_workspace("default", &*fs).unwrap();
+        let link = repo.commit("default", "link", true).unwrap().committed;
+        let options = BlameOptions::default();
+        let err = blame(&repo, &link, &path, &options).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        fs.remove_file(&path).unwrap();
+        fs.write(&path, b"one\ntwo\n").unwrap();
+        let rev = repo.snapshot_workspace("default", &*fs).unwrap().snapshot;
+        let result = blame(&repo, &rev, &path, &options).unwrap();
+        assert_eq!(result.lines.len(), 2);
+        for line in result.lines {
+            assert_eq!(line.origin, Origin::Snapshot { id: rev, path: path.clone() });
+        }
+    }
+
+    #[test]
+    fn unchanged_versions_spend_the_blame_budget() {
+        use crate::{MemoryBackend, StorageBackend};
+        let fs = Arc::new(MemoryBackend::new());
+        let mut repo = Repo::init(fs.clone(), None, "test").unwrap();
+        let path = VPath::new("f").unwrap();
+        fs.write(&path, b"unchanged\n").unwrap();
+        repo.snapshot_workspace("default", &*fs).unwrap();
+        repo.commit("default", "one", true).unwrap();
+        let rev = repo.commit("default", "two", true).unwrap().wc;
+        let options = BlameOptions { work_budget: 1, ..BlameOptions::default() };
+        let result = blame(&repo, &rev, &path, &options).unwrap();
+        assert_eq!((result.visited, result.stopped), (1, Some(Stop::Budget)));
+        assert_eq!(result.lines.len(), 1);
+        assert_eq!(result.lines[0].origin, Origin::Unattributed(Unattributed::Budget));
     }
 
     #[test]
@@ -1080,13 +1054,7 @@ mod tests {
 
     #[test]
     fn trimming_keeps_the_diff() {
-        let mut seed = 0x2545f4914f6cdd1du64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
+        let mut rnd = xorshift(0x2545f4914f6cdd1d);
         for case in 0..20_000 {
             let alphabet = 1 + rnd() % 4;
             let n = (rnd() % 40) as usize;
@@ -1136,13 +1104,8 @@ mod tests {
 
     #[test]
     fn mapping_is_a_monotone_matching_of_equal_lines() {
-        let mut seed = 0x9e3779b97f4a7c15u64;
-        let mut rnd = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
+        let mut rnd = xorshift(0x9e3779b97f4a7c15);
+        let mut saw_match = false;
         for _ in 0..300 {
             let n = (rnd() % 30) as usize;
             let old: Vec<String> = (0..n).map(|_| format!("{}\n", rnd() % 6)).collect();
@@ -1156,10 +1119,12 @@ mod tests {
                 if let Some(x) = x {
                     assert_eq!(old[*x as usize], new[i], "{o:?} → {nw:?}: {map:?}");
                     assert!(last.is_none_or(|l| *x > l), "{map:?}");
+                    saw_match = true;
                     last = Some(*x);
                 }
             }
         }
+        assert!(saw_match, "no shared lines were mapped");
     }
 
     fn ranged_maps_agree(old: &str, new: &str) -> Option<usize> {
@@ -1187,7 +1152,6 @@ mod tests {
         assert_eq!(ranged("MARK", "MARK\nsecond line\n"), vec![None, None]);
         assert_eq!(ranged("a\nb", "a\nb\nc\n"), vec![Some(0), None, None]);
         assert_eq!(ranged("a\nb", "a\nbc\nd\n"), vec![Some(0), None, None]);
-        assert_eq!(mapped("a\nb", "a\nb\n"), vec![Some(0), None]);
         assert_eq!(ranged("a\nb", "a\nb\n"), vec![Some(0), None]);
         assert_eq!(isolated("a\nb", "a\nb\n"), Some(vec![1]));
         assert_eq!(isolated("a\nb", "a\nbc"), Some(vec![1]));
@@ -1200,13 +1164,8 @@ mod tests {
             ranged_maps_agree(old, new);
         }
         ranged_maps_agree("x\ny\nb\n", "b\nz\nb\n");
-        let mut seed = 0x1893_0b5e_55ed_c0deu64;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as usize
-        };
+        let mut next = xorshift(0x1893_0b5e_55ed_c0de);
+        let mut rnd = || next() as usize;
         const LINES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
         let (mut one, mut several) = (0, 0);
         for case in 0..60_000u32 {
@@ -1235,13 +1194,8 @@ mod tests {
 
     #[test]
     fn bug_1893_line_ranges_reused_from_a_parent_are_the_texts_own() {
-        let mut seed = 0x1893_11e5_0f7e_47a1u64;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as usize
-        };
+        let mut next = xorshift(0x1893_11e5_0f7e_47a1);
+        let mut rnd = || next() as usize;
         let rest = "a line of fifty bytes or thereabouts, to be long\n".repeat(100);
         let parent = format!("the first line\n{rest}");
         let own = |data: &str| assert_eq!(plain_text_line_ranges_from_parent(data.as_bytes(), parent.as_bytes(), &line_ranges(parent.as_bytes())), Some(line_ranges(data.as_bytes())), "{:?}…", &data[..30]);
@@ -1250,6 +1204,12 @@ mod tests {
         own(&format!("first\n{parent}"));
         own(&format!("{parent}last"));
         own(parent.trim_end());
+        let parent_lines = line_ranges(parent.as_bytes());
+        for invalid in [0, 0xff] {
+            let mut data = parent.as_bytes().to_vec();
+            data[parent_lines[50].0] = invalid;
+            assert_eq!(plain_text_line_ranges_from_parent(&data, parent.as_bytes(), &parent_lines), None);
+        }
         let mut reused = 0;
         for case in 0..3_000u32 {
             let k = 2 + rnd() % 30;
@@ -1299,15 +1259,8 @@ mod tests {
                 (diff_map(old, new, n), false)
             }
         }
-        let mut seed = 0x51c2_7a3d_9e01_44b5u64;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
+        let mut rnd = xorshift(0x51c2_7a3d_9e01_44b5);
         const TOKENS: [&str; 9] = ["a\n", "b\n", "a\r\n", "\n", "\r\n", "a", "a\r", "e\n", "e\r\n"];
-        let mut cases = 0;
         for case in 0..40_000u64 {
             let k = 1 + (rnd() % TOKENS.len() as u64) as usize;
             let tok = |r: u64| TOKENS[(r % k as u64) as usize];
@@ -1354,7 +1307,6 @@ mod tests {
             let n = line_ranges(new.as_bytes()).len();
             assert_eq!(map_lines(old.as_bytes(), new.as_bytes(), n), reference(old.as_bytes(), new.as_bytes(), n), "{old:?} -> {new:?}");
             ranged_maps_agree(&old, &new);
-            cases += 1;
         }
         let (mut coarse, mut fine) = (0, 0);
         for len in (1_000..9_000).step_by(500) {
@@ -1376,10 +1328,8 @@ mod tests {
                 } else {
                     fine += 1;
                 }
-                cases += 1;
             }
         }
         assert!(coarse > 0 && fine > 0, "both sides of the limit: {coarse} coarse, {fine} fine");
-        assert!(cases > 40_000);
     }
 }

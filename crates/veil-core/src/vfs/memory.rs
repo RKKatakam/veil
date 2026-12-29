@@ -187,6 +187,9 @@ impl StorageBackend for MemoryBackend {
     }
 
     fn create_new(&self, path: &VPath, data: &[u8]) -> Result<bool> {
+        if path.is_root() {
+            return Err(VeilError::InvalidPath("cannot write to the root".into()));
+        }
         let mut nodes = self.nodes.write().unwrap();
         if nodes.contains_key(path) {
             return Ok(false);
@@ -263,7 +266,6 @@ impl StorageBackend for MemoryBackend {
                 },
             });
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
@@ -329,6 +331,31 @@ mod tests {
 
     fn p(s: &str) -> VPath {
         VPath::new(s).unwrap()
+    }
+
+    #[test]
+    fn creates_cannot_replace_the_root() {
+        let m = MemoryBackend::new();
+        let root = VPath::root();
+        assert!(m.create_new(&root, b"x").is_err());
+        assert!(m.create_new_secret(&root, b"x").is_err());
+        assert!(m.create_new_unsynced(&root, b"x").is_err());
+        assert!(m.files().is_empty());
+    }
+
+    #[test]
+    fn same_path_rename_preserves_file_and_secret_write_resets_mode() {
+        let m = MemoryBackend::new();
+        let path = p("x");
+        assert!(m.rename_unsynced(&path, &path).unwrap_err().is_not_found());
+        m.write_secret(&path, b"x", true).unwrap();
+        let meta = m.metadata(&path).unwrap();
+        assert!(meta.as_ref().unwrap().executable);
+        m.rename_unsynced(&path, &path).unwrap();
+        assert_eq!(m.metadata(&path).unwrap(), meta);
+        assert_eq!(m.read(&path).unwrap(), b"x");
+        m.write_secret_staged(&path, b"y", false).unwrap();
+        assert!(!m.metadata(&path).unwrap().unwrap().executable);
     }
 
     #[test]

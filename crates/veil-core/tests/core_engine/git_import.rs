@@ -41,6 +41,11 @@ fn init_git_repo(dir: &Path) {
     git(dir, &["config", "user.email", "alice@example.com"]);
 }
 
+fn destination(path: &Path, id: &Identity) -> Repo {
+    std::fs::create_dir_all(path).unwrap();
+    Repo::init(Arc::new(DiskBackend::new(path)), Some(id.clone()), &id.name).unwrap()
+}
+
 fn assert_fsck_clean(root: &Path, id: &Identity) {
     let report = fsck(Arc::new(DiskBackend::new(root)), Some(id.clone())).unwrap();
     let bad: Vec<_> = report
@@ -97,10 +102,8 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     git(&git_dir, &["tag", "-a", "feature/a", "-m", "colliding tag"]);
     git(&git_dir, &["checkout", "main"]);
 
-    std::fs::create_dir_all(&veil_dir).unwrap();
     let id = Identity::generate("alice");
-    let fs = Arc::new(DiskBackend::new(&veil_dir));
-    let mut repo = Repo::init(fs, Some(id.clone()), "alice").unwrap();
+    let mut repo = destination(&veil_dir, &id);
 
     let src = open_git_source(git_dir.to_str().unwrap()).unwrap();
     let report = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
@@ -136,6 +139,12 @@ fn imports_dag_merges_executables_symlinks_sorting_and_tags() {
     let merge_snap = repo.snapshot(&empty_snap.parents[0]).unwrap();
     assert_eq!(merge_snap.description.as_str(), "merge feature/a");
     assert_eq!(merge_snap.parents.len(), 2);
+    assert_eq!(merge_snap.parents[1], repo.view().tags["feature/a"].target);
+    assert_eq!(repo.view().tags["tags/feature/a"].target, repo.view().tags["docs-site"].target);
+    for (path, bytes) in [("feat.txt", "feature content\n"), ("main.txt", "main content\n")] {
+        let entry = lookup(repo.store(), &merge_snap.tree, &VPath::new(path).unwrap()).unwrap().unwrap();
+        assert_eq!(repo.store().read_entry(&entry).unwrap(), bytes.as_bytes());
+    }
     assert_eq!(empty_snap.tree, merge_snap.tree);
 
     let docs_tip = repo.view().tags["docs-site"].target;
@@ -183,10 +192,8 @@ fn enforces_secret_protection_and_ignores_untrusted_git_veilpolicy() {
     git(&git_dir, &["add", "."]);
     git(&git_dir, &["commit", "-m", "commit with secrets"]);
 
-    std::fs::create_dir_all(&veil_dir).unwrap();
     let id = Identity::generate("alice");
-    let fs = Arc::new(DiskBackend::new(&veil_dir));
-    let mut repo = Repo::init(fs, Some(id.clone()), "alice").unwrap();
+    let mut repo = destination(&veil_dir, &id);
 
     let src = open_git_source(git_dir.to_str().unwrap()).unwrap();
     let report = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
@@ -249,10 +256,8 @@ fn skips_submodules_and_reserved_veil_entries() {
     git(&git_dir, &["add", "-A"]);
     git(&git_dir, &["commit", "-m", "with submodule and .veil"]);
 
-    std::fs::create_dir_all(&veil_dir).unwrap();
     let id = Identity::generate("alice");
-    let fs = Arc::new(DiskBackend::new(&veil_dir));
-    let mut repo = Repo::init(fs, Some(id.clone()), "alice").unwrap();
+    let mut repo = destination(&veil_dir, &id);
 
     let src = open_git_source(git_dir.to_str().unwrap()).unwrap();
     let report = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
@@ -284,10 +289,8 @@ fn repeatable_one_way_pull_preserves_dag_continuity_and_is_idempotent() {
     git(&git_dir, &["add", "."]);
     git(&git_dir, &["commit", "-m", "c2"]);
 
-    std::fs::create_dir_all(&veil_dir).unwrap();
     let id = Identity::generate("alice");
-    let fs = Arc::new(DiskBackend::new(&veil_dir));
-    let mut repo = Repo::init(fs, Some(id.clone()), "alice").unwrap();
+    let mut repo = destination(&veil_dir, &id);
 
     let src = open_git_source(git_dir.to_str().unwrap()).unwrap();
     let r1 = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
@@ -347,9 +350,8 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     git(&git_dir, &["add", "."]);
     git(&git_dir, &["commit", "-m", "old tip"]);
 
-    std::fs::create_dir_all(&veil_dir).unwrap();
     let id = Identity::generate("alice");
-    let mut repo = Repo::init(Arc::new(DiskBackend::new(&veil_dir)), Some(id.clone()), "alice").unwrap();
+    let mut repo = destination(&veil_dir, &id);
     let src = open_git_source(&format!("file://{}", git_dir.display())).unwrap();
     let r1 = import_git(&mut repo, src.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(r1.commits_imported, 2);
@@ -368,6 +370,20 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     assert_eq!(repo.snapshot(&new_tip).unwrap().description.as_str(), "new tip");
     assert_fsck_clean(&veil_dir, &id);
 
+    git(&git_dir, &["checkout", "--detach"]);
+    git(&git_dir, &["branch", "-D", "main"]);
+    let oid = git(&git_dir, &["rev-parse", "HEAD"]);
+    let detached_dir = tmp.path().join("detached-veil");
+    let mut detached = destination(&detached_dir, &id);
+    let src = open_git_source(git_dir.to_str().unwrap()).unwrap();
+    let report = import_git(&mut detached, src.git_dir(), &GitImportOptions::default()).unwrap();
+    let target = load_state(&detached).unwrap().unwrap().commits[&oid];
+    assert_eq!(report.default_branch, Some(("HEAD".into(), target)));
+    assert!(report.branches_updated.is_empty());
+    assert!(detached.view().heads.contains(&target));
+    assert_eq!(detached.snapshot(&target).unwrap().description.as_str(), "new tip");
+    assert_fsck_clean(&detached_dir, &id);
+
     let sha256_git = tmp.path().join("sha256-git");
     std::fs::create_dir_all(&sha256_git).unwrap();
     git(&sha256_git, &["init", "--object-format=sha256", "-b", "main"]);
@@ -378,8 +394,7 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     git(&sha256_git, &["commit", "-m", "sha256 commit"]);
 
     let sha256_veil = tmp.path().join("sha256-veil");
-    std::fs::create_dir_all(&sha256_veil).unwrap();
-    let mut srepo = Repo::init(Arc::new(DiskBackend::new(&sha256_veil)), Some(id.clone()), "alice").unwrap();
+    let mut srepo = destination(&sha256_veil, &id);
     let ssrc = open_git_source(sha256_git.to_str().unwrap()).unwrap();
     let sr = import_git(&mut srepo, ssrc.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(sr.commits_imported, 1);
@@ -392,8 +407,7 @@ fn handles_force_pushed_branch_sha256_detached_head_empty_repo_and_file_url() {
     let empty_git = tmp.path().join("empty-git");
     init_git_repo(&empty_git);
     let empty_veil = tmp.path().join("empty-veil");
-    std::fs::create_dir_all(&empty_veil).unwrap();
-    let mut erepo = Repo::init(Arc::new(DiskBackend::new(&empty_veil)), Some(id.clone()), "alice").unwrap();
+    let mut erepo = destination(&empty_veil, &id);
     let esrc = open_git_source(empty_git.to_str().unwrap()).unwrap();
     let er = import_git(&mut erepo, esrc.git_dir(), &GitImportOptions::default()).unwrap();
     assert_eq!(er.commits_imported, 0);

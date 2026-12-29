@@ -86,16 +86,12 @@ pub struct GcReport {
     pub debris_removed: usize,
 }
 
-/// One pack a gc task writes, streamed ([`PackWriter`], BUG-800), so its size never bounds memory. One pack per task, whatever its size: split packs would only be merged again by the next geometric merge.
+/// One pack a gc task writes, streamed ([`PackWriter`], BUG-800), so its size never bounds memory. Each task writes at most one pack and fails before publication if it would exceed the index limit.
 pub(crate) struct GcPacks<'a> {
     level: i32,
     backend: &'a dyn StorageBackend,
     dir: VPath,
     current: Option<PackWriter<'a>>,
-    /// Every object in a pack written (or being written) by this gc.
-    packed: HashSet<ObjectId>,
-    names: Vec<String>,
-    stats: PackStats,
 }
 
 impl<'a> GcPacks<'a> {
@@ -105,18 +101,10 @@ impl<'a> GcPacks<'a> {
             backend,
             dir,
             current: None,
-            packed: HashSet::new(),
-            names: Vec::new(),
-            stats: PackStats::default(),
         }
     }
 
     pub(crate) fn contains(&self, id: &ObjectId) -> bool {
-        self.packed.contains(id)
-    }
-
-    /// Is `id` in the pack being built (so it can be a delta base)?
-    pub(crate) fn current_has(&self, id: &ObjectId) -> bool {
         self.current.as_ref().is_some_and(|b| b.contains(id))
     }
 
@@ -128,38 +116,21 @@ impl<'a> GcPacks<'a> {
     }
 
     pub(crate) fn add(&mut self, id: ObjectId, raw: &[u8], base: Option<(&ObjectId, &[u8])>) -> Result<()> {
-        self.writer()?.add(id, raw, base)?;
-        self.packed.insert(id);
-        Ok(())
+        self.writer()?.add(id, raw, base)
     }
 
     /// Add an entry as another pack stored it ([`PackWriter::add_entry`]); false (nothing added) if it is a delta whose base is not in the pack being written.
     pub(crate) fn add_entry(&mut self, id: ObjectId, e: &crate::pack::Entry) -> Result<bool> {
-        if !self.writer()?.add_entry(id, e)? {
-            return Ok(false);
-        }
-        self.packed.insert(id);
-        Ok(true)
+        self.writer()?.add_entry(id, e)
     }
 
-    fn close(&mut self) -> Result<()> {
-        if let Some(b) = self.current.take() {
-            if let Some((name, s)) = b.finish(self.backend, &self.dir)? {
-                self.names.push(name);
-                self.stats.objects += s.objects;
-                self.stats.stored += s.stored;
-                self.stats.compressed += s.compressed;
-                self.stats.deltas += s.deltas;
-                self.stats.raw_bytes += s.raw_bytes;
-                self.stats.pack_bytes += s.pack_bytes;
+    pub(crate) fn finish(self) -> Result<(Vec<String>, PackStats)> {
+        if let Some(writer) = self.current {
+            if let Some((name, stats)) = writer.finish(self.backend, &self.dir)? {
+                return Ok((vec![name], stats));
             }
         }
-        Ok(())
-    }
-
-    pub(crate) fn finish(mut self) -> Result<(Vec<String>, PackStats)> {
-        self.close()?;
-        Ok((self.names, self.stats))
+        Ok(Default::default())
     }
 }
 
@@ -167,7 +138,7 @@ fn pending_path(gc_dir: &VPath) -> VPath {
     gc_dir.join("pending")
 }
 
-/// The pending list: unreachable objects and when gc first saw them unreachable. A missing or damaged file reads as empty, which is safe: it only restarts the grace period.
+/// The pending list: unreachable objects and when gc first saw them unreachable. Missing means empty. Damage returns an error so callers can safely restart the grace period with an empty list.
 pub(crate) fn read_pending(backend: &dyn StorageBackend, gc_dir: &VPath) -> Result<HashMap<ObjectId, i64>> {
     let raw = match backend.read(&pending_path(gc_dir)) {
         Ok(r) => r,
@@ -179,7 +150,8 @@ pub(crate) fn read_pending(backend: &dyn StorageBackend, gc_dir: &VPath) -> Resu
         return Err(damaged());
     }
     let n = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    if raw.len() != 12 + n * 40 + 32 || blake3::hash(&raw[..raw.len() - 32]).as_bytes() != &raw[raw.len() - 32..] {
+    let expected = n.checked_mul(40).and_then(|n| n.checked_add(12 + 32));
+    if expected != Some(raw.len()) || blake3::hash(&raw[..raw.len() - 32]).as_bytes() != &raw[raw.len() - 32..] {
         return Err(damaged());
     }
     Ok((0..n)
@@ -225,35 +197,13 @@ fn op_path(id: &ObjectId) -> VPath {
     VPath::new(".veil/ops").unwrap().join(&id.hex())
 }
 
-fn checkout_roots(backend: &dyn StorageBackend) -> (Vec<ObjectId>, Vec<ObjectId>) {
-    let Some(raw) = VPath::new(crate::working_copy::CHECKOUT_STATE_PATH)
-        .ok()
-        .and_then(|p| backend.read_opt(&p).ok().flatten())
-    else {
-        return (Vec::new(), Vec::new());
+fn checkout_roots(backend: &dyn StorageBackend) -> Result<(Vec<ObjectId>, Vec<ObjectId>)> {
+    let Some(state) = crate::working_copy::CheckoutState::load(backend)? else {
+        return Ok(Default::default());
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return (Vec::new(), Vec::new());
-    };
-    let id = |v: Option<&serde_json::Value>| v.and_then(|s| s.as_str()).and_then(|s| ObjectId::from_hex(s).ok());
-    let snaps: Vec<ObjectId> = [id(v.get("snapshot")), id(v.get("pending").and_then(|p| p.get("snapshot")))]
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut trees = Vec::new();
-    if let Some(m) = v.get("materialised") {
-        if let Some(vid) = id(m.get("view")) {
-            trees.push(vid);
-        }
-        if let Some(left) = m.get("left").and_then(|l| l.as_object()) {
-            for val in left.values() {
-                if let Some(tid) = id(Some(val)) {
-                    trees.push(tid);
-                }
-            }
-        }
-    }
-    (snaps, trees)
+    let mut snaps = vec![state.snapshot];
+    snaps.extend(state.pending.map(|pending| pending.snapshot));
+    Ok((snaps, state.materialised.tree_refs()))
 }
 
 /// A pack is rewritten to drop its deletable garbage once that is more than this share of its bytes (a quarter), or with any share when the grace period is zero (`--prune-now` deletes at once) or the pack is at most [`REWRITE_SMALL`] bytes.
@@ -366,6 +316,10 @@ struct Mark<'a> {
     /// The snapshot whose tree is being marked.
     walking: Option<ObjectId>,
     reach: Reach<'a>,
+    // Marking a leaf does not establish that we walked it as a tree or
+    // snapshot. Only successful reads can suppress stronger references.
+    snapshots: Reach<'a>,
+    trees: Reach<'a>,
     incomplete: Vec<String>,
 }
 
@@ -373,16 +327,17 @@ impl Mark<'_> {
     fn snapshots(&mut self, roots: impl IntoIterator<Item = ObjectId>) {
         let mut stack: Vec<(ObjectId, bool)> = roots.into_iter().map(|id| (id, false)).collect();
         while let Some((id, withheld)) = stack.pop() {
-            if !self.reach.insert(id) {
+            if !self.reach.insert(id) && self.snapshots.contains(&id) {
                 continue;
             }
             match self.store.snapshot(&id) {
                 Ok(s) => {
+                    self.snapshots.insert(id);
                     let embargoed = s.embargo.as_deref().is_some_and(|e| !self.store.keys.embargo_released(e));
                     stack.extend(s.parents.iter().enumerate().map(|(i, p)| (*p, embargoed && i > 0)));
                     stack.extend(s.attempts.iter().map(|a| (*a, false)));
                     self.walking = Some(id);
-                    self.tree(s.tree, String::new());
+                    self.tree(s.tree, false);
                     self.walking = None;
                 }
                 Err(VeilError::Missing(_)) if withheld || self.server.as_ref().is_some_and(|h| h.contains(&id)) => {}
@@ -398,22 +353,17 @@ impl Mark<'_> {
         }
     }
 
-    fn tree(&mut self, root: ObjectId, root_path: String) {
-        self.tree_with(root, root_path, false);
-    }
-
-    fn checkout_tree(&mut self, root: ObjectId) {
-        self.tree_with(root, String::new(), self.server.is_some());
-    }
-
-    fn tree_with(&mut self, root: ObjectId, root_path: String, partial_missing_ok: bool) {
-        let mut stack = vec![(root, root_path)];
+    fn tree(&mut self, root: ObjectId, partial_missing_ok: bool) {
+        let mut stack = vec![(root, String::new())];
         while let Some((id, path)) = stack.pop() {
-            if !self.reach.insert(id) {
+            if !self.reach.insert(id) && self.trees.contains(&id) {
                 continue;
             }
             let t = match self.store.tree_object(&id) {
-                Ok(t) => t,
+                Ok(t) => {
+                    self.trees.insert(id);
+                    t
+                }
                 Err(VeilError::Missing(_)) if partial_missing_ok || self.servers(&id, &path) => continue,
                 Err(e) => {
                     self.incomplete.push(format!("tree {} at '{path}': {e}", id.short()));
@@ -437,9 +387,7 @@ impl Mark<'_> {
     }
 
     fn atag(&mut self, id: ObjectId) -> Option<ObjectId> {
-        if !self.reach.insert(id) {
-            return None;
-        }
+        self.reach.insert(id);
         match self.store.get(&id) {
             Ok(Object::Atag(a)) => Some(a.target),
             Ok(other) => {
@@ -455,9 +403,7 @@ impl Mark<'_> {
     }
 
     fn conflict(&mut self, id: ObjectId, path: &str, partial_missing_ok: bool) {
-        if !self.reach.insert(id) {
-            return;
-        }
+        self.reach.insert(id);
         match self.store.conflict(&id) {
             Ok(c) => {
                 for t in c.referenced_ids() {
@@ -470,7 +416,7 @@ impl Mark<'_> {
     }
 
     fn any(&mut self, id: ObjectId) {
-        if self.reach.contains(&id) {
+        if self.snapshots.contains(&id) || self.trees.contains(&id) {
             return;
         }
         let raw = match self.store.read_raw(&id) {
@@ -483,7 +429,7 @@ impl Mark<'_> {
         };
         match Object::decode(&raw) {
             Ok(Object::Snapshot(_)) => self.snapshots([id]),
-            Ok(Object::Tree(_)) => self.tree(id, String::new()),
+            Ok(Object::Tree(_)) => self.tree(id, false),
             Ok(Object::Conflict(_)) => self.conflict(id, "", false),
             Ok(Object::Atag(_)) => {
                 if let Some(t) = self.atag(id) {
@@ -494,7 +440,7 @@ impl Mark<'_> {
                 self.reach.insert(id);
             }
             Ok(Object::Sealed(_)) => match self.store.open(&id) {
-                Ok(Object::Tree(_)) => self.tree(id, String::new()),
+                Ok(Object::Tree(_)) => self.tree(id, false),
                 Ok(Object::Blob(_)) => {
                     self.reach.insert(id);
                 }
@@ -585,8 +531,8 @@ fn run_here(repo: &mut Repo, opts: &GcOptions, prune: bool, loose_age: Duration)
 /// The packs a run wrote, with their totals.
 #[derive(Default)]
 pub(crate) struct Written {
-    names: Vec<String>,
-    stats: PackStats,
+    pub(crate) names: Vec<String>,
+    pub(crate) stats: PackStats,
 }
 
 impl Written {
@@ -632,9 +578,6 @@ pub(crate) fn copy_entry(
         }
     }
     for (oid, e) in chain.into_iter().rev() {
-        if out.contains(&oid) {
-            continue;
-        }
         if !out.add_entry(oid, &e)? {
             let raw = pack
                 .get(backend, &oid, bases)?
@@ -698,23 +641,25 @@ fn prune_store(
     let mut pruned_ops: Vec<ObjectId> = op_ids.iter().filter(|id| !retained.contains(id)).copied().collect();
 
     roots.extend(opts.extra_roots.iter().copied());
-    let (co_snaps, co_trees) = checkout_roots(&*backend);
+    let (co_snaps, co_trees) = checkout_roots(&*backend)?;
     roots.extend(co_snaps);
+    let remote = repo.config.partial.as_ref().map_or("", |p| p.remote.as_str());
     let server = store.is_partial().then(|| {
-        let remote = repo.config.partial.as_ref().map_or(String::new(), |p| p.remote.clone());
-        let mut tips: Vec<ObjectId> = crate::promisor::own_tips(&repo.view.remote_tags, &remote).collect();
+        let mut tips: Vec<ObjectId> = crate::promisor::own_tips(&repo.view.remote_tags, remote).collect();
         for id in &retained {
             if let Ok(Some(op)) = repo.ops.try_get(id) {
-                tips.extend(crate::promisor::own_tips(&op.view.remote_tags, &remote));
+                tips.extend(crate::promisor::own_tips(&op.view.remote_tags, remote));
             }
         }
-        store.server_history(&tips)
+        store.server_provenance(&tips)
     });
     let mut mark = Mark {
         server,
         walking: None,
         store,
         reach: Reach::new(&inv),
+        snapshots: Reach::new(&inv),
+        trees: Reach::new(&inv),
         incomplete,
     };
     annotations.sort();
@@ -726,7 +671,7 @@ fn prune_store(
     roots.dedup();
     mark.snapshots(roots);
     for t in co_trees {
-        mark.checkout_tree(t);
+        mark.tree(t, mark.server.is_some());
     }
     for m in &markers {
         mark.any(*m);
@@ -736,6 +681,9 @@ fn prune_store(
     let old_pending = read_pending(&*backend, &store.gc_dir()).unwrap_or_default();
     let grace = opts.grace.as_millis() as i64;
     let may_delete = report.incomplete.is_empty();
+    if !may_delete {
+        pruned_ops.clear();
+    }
     let mut delete: HashSet<ObjectId> = HashSet::new();
     let mut pending: HashMap<ObjectId, i64> = HashMap::new();
     for pos in 0..inv.len {
@@ -748,7 +696,7 @@ fn prune_store(
         }
         let id = inv.id_at(pos);
         let first_seen = old_pending.get(&id).copied().unwrap_or(now).min(now);
-        if may_delete && now - first_seen >= grace {
+        if may_delete && now.saturating_sub(first_seen) >= grace {
             delete.insert(id);
         } else {
             pending.insert(id, first_seen);
@@ -820,6 +768,7 @@ fn prune_store(
             pruned_ops.retain(|id| !retained2.contains(id));
             let mut roots2: Vec<ObjectId> = Vec::new();
             let mut annotations2 = Vec::new();
+            let mut new_tips = Vec::new();
             let mut unmarked: Vec<ObjectId> = op_ids2
                 .iter()
                 .chain(&heads2)
@@ -842,16 +791,22 @@ fn prune_store(
                 if let Some(op) = op {
                     roots2.extend(op.view.refs());
                     annotations2.extend(op.view.annotations());
+                    if mark.server.is_some() {
+                        new_tips.extend(crate::promisor::own_tips(&op.view.remote_tags, remote));
+                    }
                 }
             }
-            let (co_snaps2, co_trees2) = checkout_roots(&*backend);
+            if let Some(server) = &mut mark.server {
+                server.extend(store.server_provenance(&new_tips));
+            }
+            let (co_snaps2, co_trees2) = checkout_roots(&*backend)?;
             roots2.extend(co_snaps2);
             for a in annotations2 {
                 roots2.extend(mark.atag(a));
             }
             mark.snapshots(roots2);
             for t in co_trees2 {
-                mark.checkout_tree(t);
+                mark.tree(t, mark.server.is_some());
             }
             for m in list_hex_files(&*backend, &store.gc_dir().join("keep"))? {
                 mark.any(m);
@@ -867,11 +822,11 @@ fn prune_store(
         }
         None => {}
     }
-    let in_kept_pack = |id: &ObjectId| inv.packs.iter().any(|p| p.contains(id) && !dropped.iter().any(|d| d.name() == p.name()));
+    // If a rewrite omitted an object the fence rescued, keep its original
+    // pack. Another index entry or loose filename alone cannot prove that
+    // the rescued bytes will still be readable.
+    dropped.retain(|p| !kept_back.iter().any(|id| p.contains(id)));
     for id in &kept_back {
-        if inv.loose.binary_search(id).is_err() && !in_kept_pack(id) {
-            backend.write(&store.loose_path(id), &store.read_raw(id)?)?;
-        }
         if !mark.reach.contains(id) {
             pending.insert(*id, old_pending.get(id).copied().unwrap_or(now).min(now));
         }
@@ -906,7 +861,7 @@ fn prune_store(
         backend.remove_file(&pack_file(&store.pack_dir(), p.name()))?;
     }
     for id in &delete {
-        if in_kept_pack(id) {
+        if inv.packs.iter().any(|p| p.contains(id) && !dropped.iter().any(|d| d.name() == p.name())) {
             pending.insert(*id, old_pending.get(id).copied().unwrap_or(now).min(now));
         } else {
             report.deleted += 1;
@@ -922,4 +877,99 @@ fn prune_store(
         crate::maintenance::record_prune(store, now)?;
     }
     Ok(pending.into_keys().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{object::{Snapshot, Tree, TreeEntry}, vfs::MemoryBackend, working_copy::CheckoutState};
+
+    fn repo() -> Repo {
+        Repo::init(Arc::new(MemoryBackend::new()), None, "test").unwrap()
+    }
+
+    #[test]
+    fn incomplete_walk_keeps_expired_operations() {
+        let mut repo = repo();
+        let old = repo.op_id();
+        for i in 1..=2 {
+            let mut tx = repo.transaction(format!("step {i}")).unwrap();
+            tx.record_always();
+            tx.commit().unwrap().unwrap();
+        }
+        let missing = ObjectId::hash(b"absent tree");
+        let extra = repo.store.put_snapshot(&Snapshot::root(missing)).unwrap();
+        let opts = GcOptions {
+            keep_ops: Some(Duration::ZERO),
+            grace: Duration::ZERO,
+            extra_roots: vec![extra],
+            now: Some(i64::MAX),
+            ..Default::default()
+        };
+        let report = gc(&mut repo, &opts).unwrap();
+        assert!(!report.incomplete.is_empty());
+        assert_eq!((report.ops_pruned, report.deleted), (0, 0));
+        assert!(repo.ops.try_get(&old).unwrap().is_some());
+        assert!(!crate::oplog::pruned_ops(&*repo.backend).unwrap().contains(&old));
+    }
+
+    #[test]
+    fn deferred_prune_keeps_packed_garbage_until_the_fence_is_available() {
+        let mut repo = repo();
+        let id = repo.store.put(&Object::Blob(b"pending".to_vec())).unwrap();
+        gc(&mut repo, &GcOptions::default()).unwrap();
+        assert!(!repo.backend.exists(&repo.store.loose_path(&id)).unwrap());
+        let active = crate::maintenance::Registration::enter(repo.store()).unwrap();
+        let opts = GcOptions { grace: Duration::ZERO, ..Default::default() };
+        let report = gc(&mut repo, &opts).unwrap();
+        assert!(report.deferred.is_some());
+        assert_eq!(report.deleted, 0);
+        assert_eq!(repo.store.read_raw(&id).unwrap(), Object::Blob(b"pending".to_vec()).encode());
+        drop(active);
+        gc(&mut repo, &opts).unwrap();
+        assert!(matches!(repo.store.read_raw(&id), Err(VeilError::Missing(_))));
+    }
+
+    #[test]
+    fn damaged_checkout_journal_stops_pruning() {
+        let mut repo = repo();
+        let id = repo.store.put(&Object::Blob(b"kept".to_vec())).unwrap();
+        repo.backend.write(&CheckoutState::path(), b"{").unwrap();
+        let opts = GcOptions { grace: Duration::ZERO, ..Default::default() };
+        assert!(matches!(gc(&mut repo, &opts), Err(VeilError::Corrupt(..))));
+        assert_eq!(repo.store.read_blob(&id).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn a_leaf_cannot_hide_a_directory_with_the_same_id() {
+        let mut repo = repo();
+        let id = repo.store.put(&Object::Blob(b"only child".to_vec())).unwrap();
+        let file = |id| TreeEntry { kind: EntryKind::File, ..TreeEntry::dir("file", id) };
+        let subtree = repo.store.put_tree(&Tree { entries: vec![file(id)] }).unwrap();
+        let root = Tree { entries: vec![TreeEntry::dir("dir", subtree), file(subtree)] };
+        let tree = repo.store.put_tree(&root).unwrap();
+        let snap = repo.store.put_snapshot(&Snapshot::root(tree)).unwrap();
+        let opts = GcOptions { grace: Duration::ZERO, extra_roots: vec![snap], ..Default::default() };
+        gc(&mut repo, &opts).unwrap();
+        assert_eq!(repo.store.read_blob(&id).unwrap(), b"only child");
+    }
+
+    #[test]
+    fn withheld_parent_does_not_suppress_a_required_reference() {
+        let mut repo = repo();
+        let tree = repo.store.empty_tree().unwrap();
+        let missing = ObjectId::hash(b"missing parent");
+        let mut s = Snapshot::root(tree);
+        s.parents = vec![missing];
+        let required = repo.store.put_snapshot(&s).unwrap();
+        s.parents = vec![repo.root_id(), missing];
+        s.embargo = Some("unreleased".into());
+        let withheld = repo.store.put_snapshot(&s).unwrap();
+        let mut tip = Snapshot::root(tree);
+        tip.parents = vec![required, withheld]; // LIFO checks the embargo first.
+        let tip = repo.store.put_snapshot(&tip).unwrap();
+        let opts = GcOptions { grace: Duration::ZERO, extra_roots: vec![tip], ..Default::default() };
+        let report = gc(&mut repo, &opts).unwrap();
+        assert!(report.incomplete.iter().any(|why| why.contains(&missing.short())));
+    }
 }

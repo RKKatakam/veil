@@ -1,4 +1,4 @@
-//! Portable Web Worker secret decryption helpers (`docs/HUB.md` §13.40; `docs/design/server/phase-4-agent-scale.md` §4.12, milestone S26).
+//! Portable Web Worker helpers for opening sealed browser devices and secret files.
 
 use std::collections::BTreeMap;
 
@@ -67,6 +67,10 @@ pub fn verify_sealed_browser_device(
     sealed_identity_hex: &str,
 ) -> Result<BrowserDevicePublic> {
     let id = unseal_identity_in_worker(credential_id, prf_output, sealed_identity_hex)?;
+    browser_device_public(&id)
+}
+
+pub(super) fn browser_device_public(id: &Identity) -> Result<BrowserDevicePublic> {
     let public_identity = id.public_id();
     let parsed = parse_public_identity(&public_identity)?;
     let fingerprint = device_fingerprint(&parsed)
@@ -197,29 +201,16 @@ pub fn open_secret_in_worker(
         }
     };
     let size = plain.len();
-    if plain.contains(&0) || size > MAX_WEB_DIFF_BYTES {
-        return Ok(OpenedBrowserSecret {
-            scope: scope.to_string(),
-            key_id: want_kid.to_string(),
-            binary: true,
-            size,
-            text: None,
-        });
-    }
-    match std::str::from_utf8(&plain) {
-        Ok(s) => Ok(OpenedBrowserSecret {
-            scope: scope.to_string(),
-            key_id: want_kid.to_string(),
-            binary: false,
-            size,
-            text: Some(s.to_owned()),
-        }),
-        Err(_) => Ok(OpenedBrowserSecret {
-            scope: scope.to_string(),
-            key_id: want_kid.to_string(),
-            binary: true,
-            size,
-            text: None,
-        }),
-    }
+    let text = if size <= MAX_WEB_DIFF_BYTES && !plain.contains(&0) {
+        std::str::from_utf8(&plain).ok().map(str::to_owned)
+    } else {
+        None
+    };
+    Ok(OpenedBrowserSecret {
+        scope: scope.to_string(),
+        key_id: want_kid.to_string(),
+        binary: text.is_none(),
+        size,
+        text,
+    })
 }

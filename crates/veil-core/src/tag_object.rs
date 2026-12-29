@@ -71,7 +71,7 @@ pub struct Atag {
     /// The snapshot the tag points at.
     pub target: ObjectId,
     pub kind: AtagKind,
-    /// Sealed under the tag's scope for a cloaked tag.
+    /// Plain text, visible with the tag.
     pub message: Text,
     pub tagger: String,
     /// Milliseconds since the Unix epoch.
@@ -109,7 +109,7 @@ impl AtagVerification {
     /// Short human description ("unverified (name mismatch)", …).
     pub fn describe(&self) -> String {
         match self {
-            AtagVerification::Signed { signer, .. } => format!("signed by {}", &signer[..signer.len().min(16)]),
+            AtagVerification::Signed { signer, .. } => format!("signed by {signer:.16}"),
             AtagVerification::Unsigned => "unsigned".into(),
             AtagVerification::BadSignature => "unverified (bad signature)".into(),
             AtagVerification::NameMismatch { .. } => "unverified (name mismatch)".into(),
@@ -162,9 +162,6 @@ impl Atag {
 
     /// Id of this atag's encoding without `signature`: the signed value.
     pub fn unsigned_id(&self) -> ObjectId {
-        if self.signature.is_none() {
-            return ObjectId::hash(&Object::Atag(self.clone()).encode());
-        }
         let mut a = self.clone();
         a.signature = None;
         ObjectId::hash(&Object::Atag(a).encode())
@@ -209,6 +206,13 @@ mod tests {
 
     fn sample() -> Atag {
         Atag::annotated("v1.0", ObjectId([7; 32]), Text::Plain("Release 1.0\n".into()), "alice", 1_700_000_000_000)
+    }
+
+    #[test]
+    fn signer_description_truncates_on_a_character_boundary() {
+        let describe = |s: &str| AtagVerification::Signed { signer: s.into(), key: String::new() }.describe();
+        assert_eq!(describe("0123456789abcdefabc"), "signed by 0123456789abcdef");
+        assert_eq!(describe("0123456789abcdeéx"), "signed by 0123456789abcdeé");
     }
 
     #[test]

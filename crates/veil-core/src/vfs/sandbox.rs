@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::{
-    disk::{file_metadata, temp_name},
+    disk::{create_temp, file_metadata},
     DirEntry, DirListing, Metadata, NameFolding, StatClock, StorageBackend,
 };
 use crate::{error::Result, id::ObjectId, object::Object, statcache::StatCache, vpath::VPath};
@@ -107,7 +107,9 @@ impl SandboxFs {
             Err(why) => Err(refuse(why.to_string())),
         }
     }
-    /// A sandbox rooted at `root`. With `sources`, checkout clones files from them where it can; with `log_writes`, every write is remembered for [`SandboxFs::take_written`].
+    /// A sandbox rooted at `root`. With `sources`, checkout clones files from
+    /// them where it can. With `log_writes`, it logs regular and secret writes
+    /// and clones for [`SandboxFs::take_written`].
     pub fn new(root: impl Into<PathBuf>, sources: Option<CloneSources>, log_writes: bool) -> SandboxFs {
         SandboxFs {
             disk: DiskBackend::new(root),
@@ -142,7 +144,9 @@ impl SandboxFs {
         }
     }
 
-    /// Everything written since the sandbox was created, and stop remembering further writes.
+    /// Drain the latest regular writes and clones once for stat-cache vouching,
+    /// then stop logging. Exclusive creates are not logged. Link writes and
+    /// removals forget affected entries. Later calls return an empty map.
     pub fn take_written(&self) -> HashMap<VPath, WrittenFile> {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
     }
@@ -151,6 +155,20 @@ impl SandboxFs {
         if let Some(log) = self.log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             f(log)
         }
+    }
+
+    fn log_write(&self, path: &VPath, data: &[u8]) -> Result<()> {
+        if self.log.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            let written = WrittenFile {
+                content: Object::blob_id(data),
+                sealed: None,
+                meta: self.disk.metadata(path)?,
+            };
+            self.logged(|log| {
+                log.insert(path.clone(), written);
+            });
+        }
+        Ok(())
     }
 
     fn try_clone(&self, path: &VPath, id: &ObjectId) -> Result<bool> {
@@ -165,19 +183,15 @@ impl SandboxFs {
             Ok(false)
         }
         #[cfg(unix)]
-        self.try_clone_beneath(path, candidates, id)
+        self.try_clone_beneath(path, src, candidates)
     }
 
     #[cfg(unix)]
-    fn try_clone_beneath(&self, path: &VPath, candidates: &[VPath], id: &ObjectId) -> Result<bool> {
-        let Some(src) = &self.sources else { return Ok(false) };
+    fn try_clone_beneath(&self, path: &VPath, src: &CloneSources, candidates: &[VPath]) -> Result<bool> {
         let mut dir: Option<super::beneath::Dir> = None;
         for cand in candidates {
             let Some(meta) = src.fs.metadata(cand)? else { continue };
             let Some(rec) = src.cache.trusted(cand, &meta) else { continue };
-            if rec.content != *id && rec.sealed.as_ref().filter(|(l, _)| !l.starts_with(':')).map(|s| &s.1) != Some(id) {
-                continue;
-            }
             if rec.eol.as_ref().is_some_and(|f| f.recorded.is_some()) {
                 continue;
             }
@@ -192,15 +206,14 @@ impl SandboxFs {
                 }
             }
             let d = dir.as_ref().expect("opened above");
-            let tmp = temp_name(path);
-            match clone_file_at(&file, d, &tmp) {
-                Ok(true) => {}
-                Ok(false) => {
+            let tmp = match create_temp(|| super::disk::temp_name(path), |tmp| clone_file_at(&file, d, tmp)) {
+                Ok((tmp, true)) => tmp,
+                Ok((_, false)) => {
                     self.reflink.store(REFLINK_UNSUPPORTED, Ordering::Relaxed);
                     return Ok(false);
                 }
                 Err(_) => return Ok(false),
-            }
+            };
             if !unchanged(&file, &meta) || d.rename(&tmp, path.file_name()).is_err() {
                 let _ = d.unlink(&tmp, false);
                 continue;
@@ -259,44 +272,12 @@ impl StorageBackend for SandboxFs {
 
     fn write(&self, path: &VPath, data: &[u8]) -> Result<()> {
         self.disk.write_unsynced(path, data)?;
-        if self.log.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            let written = WrittenFile {
-                content: Object::blob_id(data),
-                sealed: None,
-                meta: self.disk.metadata(path)?,
-            };
-            self.logged(|log| {
-                log.insert(path.clone(), written);
-            });
-        }
-        Ok(())
+        self.log_write(path, data)
     }
 
     fn write_secret(&self, path: &VPath, data: &[u8], executable: bool) -> Result<()> {
         self.disk.write_secret_unsynced(path, data, executable)?;
-        if self.log.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            let written = WrittenFile {
-                content: Object::blob_id(data),
-                sealed: None,
-                meta: self.disk.metadata(path)?,
-            };
-            self.logged(|log| {
-                log.insert(path.clone(), written);
-            });
-        }
-        Ok(())
-    }
-
-    fn write_unsynced(&self, path: &VPath, data: &[u8]) -> Result<()> {
-        self.write(path, data)
-    }
-
-    fn write_secret_unsynced(&self, path: &VPath, data: &[u8], executable: bool) -> Result<()> {
-        self.write_secret(path, data, executable)
-    }
-
-    fn sync_barrier(&self) -> Result<()> {
-        Ok(())
+        self.log_write(path, data)
     }
 
     fn create_new(&self, path: &VPath, data: &[u8]) -> Result<bool> {
@@ -400,25 +381,30 @@ fn unchanged(f: &fs::File, meta: &Metadata) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn clone_into(src: &fs::File, out: fs::File, unlink: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: both file descriptors stay open throughout the ioctl.
+    if unsafe { libc::ioctl(out.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    drop(out);
+    let _ = unlink();
+    if cannot_clone(&e) {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+
 /// Make `dst`, which must not exist, a copy-on-write clone of the open regular file `src`: the two share their data blocks until either is written. `Ok(false)` when the filesystem cannot clone (ext4, tmpfs, `src` and `dst` on different filesystems); nothing is left at `dst` then. The clone is created `0600`.
 pub fn clone_file(src: &fs::File, dst: &Path) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+        use std::os::unix::fs::OpenOptionsExt;
         let out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
-        // SAFETY: both descriptors stay open for the duration of the call;
-        let r = unsafe { libc::ioctl(out.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
-        if r == 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        drop(out);
-        let _ = fs::remove_file(dst);
-        if cannot_clone(&e) {
-            Ok(false)
-        } else {
-            Err(e)
-        }
+        clone_into(src, out, || fs::remove_file(dst))
     }
     #[cfg(target_os = "macos")]
     {
@@ -426,7 +412,7 @@ pub fn clone_file(src: &fs::File, dst: &Path) -> io::Result<bool> {
         const CLONE_NOFOLLOW: u32 = 0x0001;
         const CLONE_NOOWNERCOPY: u32 = 0x0002;
         let c = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(io::Error::other)?;
-        // SAFETY: `src` is open and `c` is a NUL-terminated path for the
+        // SAFETY: `src` stays open and the NUL-terminated path `c` stays valid throughout the call.
         let r = unsafe { libc::fclonefileat(src.as_raw_fd(), libc::AT_FDCWD, c.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) };
         if r == 0 {
             if let Err(e) = fs::set_permissions(dst, fs::Permissions::from_mode(0o600)) {
@@ -453,21 +439,8 @@ pub fn clone_file(src: &fs::File, dst: &Path) -> io::Result<bool> {
 fn clone_file_at(src: &fs::File, dir: &super::beneath::Dir, name: &str) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::io::AsRawFd;
         let out = dir.open_file(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
-        // SAFETY: both descriptors stay open for the duration of the call.
-        let r = unsafe { libc::ioctl(out.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
-        if r == 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        drop(out);
-        let _ = dir.unlink(name, false);
-        if cannot_clone(&e) {
-            Ok(false)
-        } else {
-            Err(e)
-        }
+        clone_into(src, out, || dir.unlink(name, false))
     }
     #[cfg(target_os = "macos")]
     {
@@ -475,7 +448,7 @@ fn clone_file_at(src: &fs::File, dir: &super::beneath::Dir, name: &str) -> io::R
         const CLONE_NOFOLLOW: u32 = 0x0001;
         const CLONE_NOOWNERCOPY: u32 = 0x0002;
         let c = std::ffi::CString::new(name).map_err(io::Error::other)?;
-        // SAFETY: `src` and `dir` are open and `c` is a NUL-terminated name
+        // SAFETY: both descriptors and the NUL-terminated name `c` remain valid throughout the call.
         let r = unsafe { libc::fclonefileat(src.as_raw_fd(), dir.raw(), c.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) };
         if r == 0 {
             let res = dir
@@ -510,14 +483,21 @@ fn cannot_clone(e: &io::Error) -> bool {
 
 /// Can files in directory `dir` be cloned (see [`clone_file`])? Creates and removes two small files there.
 pub fn reflink_supported(dir: &Path) -> io::Result<bool> {
-    let tag = hex::encode(crate::crypto::random_bytes::<4>());
-    let a = dir.join(format!(".veil-reflink-probe-{tag}-a"));
-    let b = dir.join(format!(".veil-reflink-probe-{tag}-b"));
-    fs::write(&a, b"probe")?;
-    let res = fs::File::open(&a).and_then(|f| clone_file(&f, &b));
-    let _ = fs::remove_file(&a);
-    let _ = fs::remove_file(&b);
-    res
+    use std::io::Write;
+    let name = |suffix| dir.join(format!(".veil-reflink-probe-{}-{suffix}", hex::encode(crate::crypto::random_bytes::<4>())));
+    let (a, mut file) = create_temp(|| name('a'), |p| fs::OpenOptions::new().write(true).create_new(true).open(p))?;
+    let result = (|| {
+        file.write_all(b"probe")?;
+        drop(file);
+        let src = fs::File::open(&a)?;
+        let (b, cloned) = create_temp(|| name('b'), |p| clone_file(&src, p))?;
+        if cloned {
+            let _ = fs::remove_file(b);
+        }
+        Ok(cloned)
+    })();
+    let _ = fs::remove_file(a);
+    result
 }
 
 /// An exclusive advisory lock (`flock`) on a lock file, released when dropped or when the process dies, however it dies.
@@ -686,19 +666,73 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // Probe the volume independently of both clone implementations under test.
+    fn native_clone_supported(source: &Path, destination: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        let rc = {
+            use std::os::unix::io::AsRawFd;
+            let src = fs::File::open(source).unwrap();
+            let dst = fs::File::create_new(destination).unwrap();
+            // SAFETY: the two open files outlive the ioctl.
+            let rc = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+            let err = io::Error::last_os_error();
+            assert!(rc == 0 || cannot_clone(&err), "{err}");
+            rc
+        };
+        #[cfg(target_os = "macos")]
+        let rc = {
+            use std::os::unix::ffi::OsStrExt;
+            let src = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+            let dst = std::ffi::CString::new(destination.as_os_str().as_bytes()).unwrap();
+            // SAFETY: both NUL-terminated paths remain valid for the call.
+            let rc = unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) };
+            let err = io::Error::last_os_error();
+            assert!(rc == 0 || cannot_clone(&err), "{err}");
+            rc
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            rc == 0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (source, destination);
+            false
+        }
+    }
+
     #[test]
     fn clones_share_content_or_report_unsupported() {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         fs::create_dir_all(&base).unwrap();
         let dir = tempfile::tempdir_in(&base).unwrap();
-        if !reflink_supported(dir.path()).unwrap() {
-            eprintln!("skipped: {} cannot clone files (no reflink support)", dir.path().display());
-            return;
-        }
         let a = dir.path().join("a");
         fs::write(&a, b"hello clone").unwrap();
+        let supported = native_clone_supported(&a, &dir.path().join("probe"));
+        assert_eq!(reflink_supported(dir.path()).unwrap(), supported);
+        let src = fs::File::open(&a).unwrap();
         let b = dir.path().join("b");
-        assert!(clone_file(&fs::File::open(&a).unwrap(), &b).unwrap());
+        assert_eq!(clone_file(&src, &b).unwrap(), supported);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = super::super::beneath::Dir::root(dir.path()).unwrap();
+            let c = dir.path().join("c");
+            assert_eq!(clone_file_at(&src, &parent, "c").unwrap(), supported);
+            if supported {
+                assert_eq!(fs::read(&c).unwrap(), b"hello clone");
+                assert_eq!(fs::metadata(&c).unwrap().permissions().mode() & 0o777, 0o600);
+                assert!(clone_file_at(&src, &parent, "c").is_err());
+                fs::write(&c, b"changed").unwrap();
+                assert_eq!(fs::read(&a).unwrap(), b"hello clone");
+            } else {
+                assert!(!c.exists());
+            }
+        }
+        if !supported {
+            assert!(!b.exists());
+            return;
+        }
         assert_eq!(fs::read(&b).unwrap(), b"hello clone");
         fs::write(&b, b"changed").unwrap();
         assert_eq!(fs::read(&a).unwrap(), b"hello clone");
@@ -711,7 +745,9 @@ mod tests {
         let a = dir.path().join("a");
         fs::write(&a, b"x").unwrap();
         let b = dir.path().join("b");
-        match clone_file(&fs::File::open(&a).unwrap(), &b).unwrap() {
+        let cloned = clone_file(&fs::File::open(&a).unwrap(), &b).unwrap();
+        assert_eq!(cloned, native_clone_supported(&a, &dir.path().join("probe")));
+        match cloned {
             true => assert_eq!(fs::read(&b).unwrap(), b"x"),
             false => assert!(!b.exists(), "a failed clone left a file"),
         }

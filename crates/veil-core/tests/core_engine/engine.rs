@@ -1,33 +1,5 @@
-
-use std::sync::Arc;
-
-use veil_core::{
-    revset::resolve,
-    tree::{lookup, walk_files},
-    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
-};
-
-const WS: &str = "default";
-
-fn p(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
-
-fn new_repo(name: &str) -> (Repo, Arc<MemoryBackend>, Identity) {
-    let fs = Arc::new(MemoryBackend::new());
-    let id = Identity::generate(name);
-    let repo = Repo::init(fs.clone(), Some(id.clone()), name).unwrap();
-    (repo, fs, id)
-}
-
-fn snap(repo: &mut Repo, fs: &MemoryBackend) -> ObjectId {
-    repo.snapshot_workspace(WS, fs).unwrap().snapshot
-}
-
-fn file_entry(repo: &Repo, rev: &ObjectId, path: &str) -> Option<veil_core::TreeEntry> {
-    let tree = repo.snapshot(rev).unwrap().tree;
-    lookup(repo.store(), &tree, &p(path)).unwrap()
-}
+use crate::adversarial_support::{file_entry, new_repo, p, snap, WS};
+use veil_core::{revset::resolve, tree::walk_files, StorageBackend};
 
 #[test]
 fn automatic_snapshots_and_stable_change_ids() {
@@ -36,13 +8,13 @@ fn automatic_snapshots_and_stable_change_ids() {
     let change = repo.snapshot(&wc0).unwrap().change_id;
 
     fs.write(&p("src/main.rs"), b"fn main() {}\n").unwrap();
-    let wc1 = snap(&mut repo, &fs);
+    let wc1 = snap(&mut repo, &*fs);
     assert_ne!(wc0, wc1, "editing a file records a new snapshot");
     assert_eq!(repo.snapshot(&wc1).unwrap().change_id, change, "same logical change");
     assert_eq!(repo.snapshot(&wc1).unwrap().predecessors, vec![wc0]);
 
     let op = repo.op_id();
-    assert_eq!(snap(&mut repo, &fs), wc1);
+    assert_eq!(snap(&mut repo, &*fs), wc1);
     assert_eq!(repo.op_id(), op);
 
     let (committed, wc2) = repo.commit_working_copy(WS, "initial").unwrap();
@@ -55,10 +27,10 @@ fn automatic_snapshots_and_stable_change_ids() {
 fn rewriting_a_parent_rebases_descendants() {
     let (mut repo, fs, _) = new_repo("alice");
     fs.write(&p("a.txt"), b"one\n").unwrap();
-    snap(&mut repo, &fs);
+    snap(&mut repo, &*fs);
     let (first, _) = repo.commit_working_copy(WS, "first").unwrap();
     fs.write(&p("b.txt"), b"two\n").unwrap();
-    snap(&mut repo, &fs);
+    snap(&mut repo, &*fs);
     let (second, _) = repo.commit_working_copy(WS, "second").unwrap();
 
     let new_first = repo.describe(first, "first, reworded").unwrap();
@@ -74,7 +46,7 @@ fn rewriting_a_parent_rebases_descendants() {
 fn undo_restores_previous_view() {
     let (mut repo, fs, _) = new_repo("alice");
     fs.write(&p("a.txt"), b"x").unwrap();
-    snap(&mut repo, &fs);
+    snap(&mut repo, &*fs);
     let before = repo.view().clone();
     repo.commit_working_copy(WS, "msg").unwrap();
     assert_ne!(repo.view(), &before);

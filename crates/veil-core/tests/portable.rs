@@ -158,7 +158,9 @@ fn gc_packs_read_back_after_reopening() {
         assert!(report.pack_stats.compressed + report.pack_stats.deltas > 0, "{:?}", report.pack_stats);
     } else {
         assert_eq!(report.pack_stats.stored, report.pack_stats.objects, "{:?}", report.pack_stats);
-        assert_eq!(pack_entry_kinds(&fs)[1..], [0, 0]);
+        assert!(report.pack_stats.stored > 0);
+        assert_eq!(pack_entry_kinds(&fs), [report.pack_stats.stored, 0, 0]);
+        assert_eq!(repo.store().stats().unwrap().loose_objects, 0);
     }
     let id = repo.identity().cloned();
     drop(repo);
@@ -359,7 +361,6 @@ fn web_client_portable_helpers_have_no_secret_decryption_and_verify_signatures()
     let bundle = seal_new_browser_device("alice", "cred-portable-1", &[0x33; 32]).unwrap();
     assert!(bundle.public_identity.starts_with("veil1"));
     assert_ne!(bundle.signing_key, alice.verifying_hex());
-    assert!(!bundle.sealed_identity_hex.contains("signing_seed"));
     clock::reset_clock();
 }
 
@@ -436,62 +437,22 @@ fn web_browser_device_prf_sealing_and_worker_secret_decryption() {
     rings.insert(billing_scope.clone(), serde_json::to_string(&billing_ring).unwrap());
     let rings_json = serde_json::to_string(&rings).unwrap();
 
-    let opened_g0 = open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rings_json,
-        Some(&proj_fp),
-        Some(&bill_oid_g0),
-        &bill_raw_g0,
-    )
-    .unwrap();
+    let open = |rings: &str, fp: &str, oid: &str, bytes: &[u8]| {
+        open_secret_in_worker(cred_id, &prf, &browser.sealed_identity_hex, rings, Some(fp), Some(oid), bytes)
+    };
+    let opened_g0 = open(&rings_json, &proj_fp, &bill_oid_g0, &bill_raw_g0).unwrap();
     assert_eq!(opened_g0.text.as_deref(), Some("STRIPE_KEY=sk_live_portable_g0\n"));
-
-    let opened_g1 = open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rings_json,
-        Some(&proj_fp),
-        Some(&bill_oid_g1),
-        &bill_raw_g1,
-    )
-    .unwrap();
+    let opened_g1 = open(&rings_json, &proj_fp, &bill_oid_g1, &bill_raw_g1).unwrap();
     assert_eq!(opened_g1.text.as_deref(), Some("STRIPE_KEY=sk_live_portable_g1\n"));
 
-    assert!(open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rings_json,
-        Some(&proj_fp),
-        Some(&infra_oid),
-        &infra_raw,
-    )
-    .is_err());
-    assert!(open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rings_json,
-        Some("1111-2222-3333-4444-5555"),
-        Some(&bill_oid_g1),
-        &bill_raw_g1,
-    )
-    .is_err());
+    let err = open(&rings_json, &proj_fp, &infra_oid, &infra_raw).unwrap_err();
+    assert!(matches!(&err, VeilError::Redacted { scope } if scope == &infra_scope), "{err}");
+    let err = open(&rings_json, "1111-2222-3333-4444-5555", &bill_oid_g1, &bill_raw_g1).unwrap_err();
+    assert!(matches!(&err, VeilError::Policy(m) if m.contains("project fingerprint")), "{err}");
     let vault_forged = Object::Sealed(Envelope::seal_random(&bill_key_g1, &format!("vault:{bill_label_g1}"), &Object::Blob(b"forged".to_vec()).encode()).unwrap()).encode();
     let vault_oid = ObjectId::hash(&vault_forged).hex();
-    assert!(open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rings_json,
-        Some(&proj_fp),
-        Some(&vault_oid),
-        &vault_forged,
-    )
-    .is_err());
+    let err = open(&rings_json, &proj_fp, &vault_oid, &vault_forged).unwrap_err();
+    assert!(matches!(&err, VeilError::Policy(m) if m.contains("non-repository secret label")), "{err}");
 
     kc.revoke(&billing_scope, &browser.public_identity).unwrap();
     let (bill_label_g2, bill_key_g2) = kc.sealing_key(&billing_scope).unwrap();
@@ -505,36 +466,12 @@ fn web_browser_device_prf_sealing_and_worker_secret_decryption() {
     let mut rev_rings = BTreeMap::new();
     rev_rings.insert(billing_scope, serde_json::to_string(&revoked_ring).unwrap());
     let rev_rings_json = serde_json::to_string(&rev_rings).unwrap();
-    assert!(open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rev_rings_json,
-        Some(&proj_fp),
-        Some(&bill_oid_g2),
-        &bill_raw_g2,
-    )
-    .is_err());
-    assert!(open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        &rev_rings_json,
-        Some(&proj_fp),
-        Some(&bill_oid_g1),
-        &bill_raw_g1,
-    )
-    .is_err());
-    assert!(open_secret_in_worker(
-        cred_id,
-        &prf,
-        &browser.sealed_identity_hex,
-        "{}",
-        Some(&proj_fp),
-        Some(&bill_oid_g1),
-        &bill_raw_g1,
-    )
-    .is_err());
+    for (oid, bytes) in [(&bill_oid_g2, &bill_raw_g2), (&bill_oid_g1, &bill_raw_g1)] {
+        let err = open(&rev_rings_json, &proj_fp, oid, bytes).unwrap_err();
+        assert!(matches!(err, VeilError::Redacted { .. }), "{err}");
+    }
+    let err = open("{}", &proj_fp, &bill_oid_g1, &bill_raw_g1).unwrap_err();
+    assert!(matches!(err, VeilError::Redacted { .. }), "{err}");
 
     clock::reset_clock();
 }

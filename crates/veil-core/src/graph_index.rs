@@ -1,12 +1,12 @@
 //! The history index: each snapshot's **generation**, kept as a
 //! device-local cache so that graph queries stop at the part of the
-//! history they need instead of reading all of it
-//! (`docs/design/scale/3-history-index.md`).
+//! history they need instead of reading all of it.
 //!
 //! The generation is a *corrected commit date* (Git's generation v2): the
 //! larger of the snapshot's own timestamp (milliseconds, clamped to 0 ..=
 //! [`MAX_STAMP`]) and 1 plus the largest generation of its parents present
-//! in the store ([`generation`], the server's arithmetic too). Along
+//! in the store ([`generation`]). At a thin-clone boundary a higher
+//! generation supplied by the server takes precedence. Along
 //! every parent edge it strictly decreases, so a walk looking for `a` below
 //! `b` can stop at every snapshot whose generation is below `a`'s: none of
 //! that snapshot's ancestors can be `a`. That is the only property the walks
@@ -23,15 +23,15 @@
 //! **What the index trusts.** Walks read every snapshot they visit from the
 //! store, and take its parents from the object, never from the index. The
 //! index supplies only generations (to stop early), change ids (to find
-//! candidates for a change-id prefix, confirmed against the store) and one
-//! flag (`embargo` set, to find embargoed merges without walking). Its bytes
-//! are a function of plaintext snapshot fields alone, so they say nothing a
-//! reader without keys could not compute from the store.
+//! candidates for a change-id prefix, confirmed against the store) and
+//! flags for an embargo here, an embargo anywhere on this line, and a
+//! missing parent anywhere on this line. Generations computed without a
+//! needed boundary value stay in memory as lower bounds for inexact walks.
 //!
 //! **A parent that arrives later.** A parent that is not in the store (the
 //! withheld fix of an unreleased embargo on a public clone, or history not
-//! pulled yet) is not part of the graph, and the child's generation ignores
-//! it. If that parent arrives later, it may have a larger generation than
+//! pulled yet) does not contribute to the locally computed generation.
+//! If that parent arrives later, it may have a larger generation than
 //! its indexed child, which would break the property above. Every layer
 //! therefore lists the parents that were missing when its entries were
 //! computed, and the index is dropped and rebuilt as soon as one of them is
@@ -337,13 +337,12 @@ impl GraphIndex {
 
     fn list(&self) -> (Vec<File>, u64) {
         let Ok(entries) = self.backend.list_dir(&dir()) else { return (Vec::new(), 0) };
-        let mut out: Vec<File> = entries.into_iter().filter_map(|e| File::parse(&e.name)).collect();
-        out.sort();
+        let out: Vec<File> = entries.into_iter().filter_map(|e| File::parse(&e.name)).collect();
         let epoch = out.iter().map(File::epoch).max().unwrap_or(0);
         (out, epoch)
     }
 
-    fn read_chain(&self, files: &[File], epoch: u64, from: u64) -> Option<Vec<Layer>> {
+    fn read_chain(&self, files: &[File], epoch: u64, from: u64) -> Option<(Vec<Layer>, u64)> {
         let mut out = Vec::new();
         let mut next = from;
         loop {
@@ -357,14 +356,15 @@ impl GraphIndex {
             let Some((hi, name)) = best else { break };
             let data = self.backend.read_opt(&dir().join(name)).ok()??;
             out.push(Layer::parse(name.clone(), next, hi, data)?);
-            next = hi + 1;
+            next = hi.checked_add(1)?;
         }
-        Some(out)
+        Some((out, next))
     }
 
     fn discard_files(&self) -> u64 {
         let (files, epoch) = self.list();
-        let next = epoch + 1;
+        // An exhausted epoch cannot invalidate old layers safely. Stay in memory.
+        let Some(next) = epoch.checked_add(1) else { return u64::MAX };
         let _ = self.backend.create_dir_all(&dir());
         let created = self.backend.create_new(&dir().join(&marker_name(next)), b"").is_ok();
         if created {
@@ -389,10 +389,14 @@ impl GraphIndex {
         }
         for attempt in 0..2 {
             let (files, epoch) = self.list();
+            if epoch == u64::MAX {
+                st.reset(epoch);
+                return;
+            }
             match self.read_chain(&files, epoch, 0) {
-                Some(layers) => {
+                Some((layers, end)) => {
                     st.epoch = epoch;
-                    st.end = layers.last().map_or(0, |l| l.hi + 1);
+                    st.end = end;
                     for l in &layers {
                         for i in 0..l.missing {
                             st.missing.insert(l.missing_parent(i));
@@ -455,23 +459,25 @@ impl GraphIndex {
     }
 
     fn persist_locked(&self, st: &mut State) {
-        if !self.persist || st.fresh.is_empty() {
+        if !self.persist || st.epoch == u64::MAX || st.fresh.is_empty() {
             return;
         }
         if self.backend.create_dir_all(&dir()).is_err() {
             return;
         }
         for _ in 0..4 {
-            let mut fresh: Vec<ObjectId> =
-                st.fresh.iter().copied().filter(|id| !st.partial.contains(id) && !st.layers.iter().any(|l| l.find(id).is_some())).collect();
-            fresh.sort();
-            fresh.dedup();
-            if fresh.is_empty() {
+            let mut entries: Vec<_> = st.fresh
+                .iter()
+                .copied()
+                .filter(|id| !st.partial.contains(id) && !st.layers.iter().any(|l| l.find(id).is_some()))
+                .map(|id| (id, st.mem[&id]))
+                .collect();
+            if entries.is_empty() {
                 st.fresh.clear();
                 st.fresh_missing.clear();
                 return;
             }
-            let mut entries: Vec<(ObjectId, Entry)> = fresh.iter().map(|id| (*id, st.mem[id])).collect();
+            let Some(end) = st.end.checked_add(1) else { return };
             let mut missing: Vec<ObjectId> = st.fresh_missing.iter().copied().collect();
             missing.sort();
             let data = Layer::encode(&mut entries, &missing);
@@ -482,7 +488,7 @@ impl GraphIndex {
                 Ok(true) => {
                     let Some(layer) = Layer::parse(name, lo, hi, data) else { return };
                     st.layers.push(layer);
-                    st.end = hi + 1;
+                    st.end = end;
                     st.fresh.clear();
                     st.fresh_missing.clear();
                     self.compact(st);
@@ -494,13 +500,13 @@ impl GraphIndex {
                         return;
                     }
                     match self.read_chain(&files, epoch, st.end) {
-                        Some(more) if !more.is_empty() => {
+                        Some((more, end)) if !more.is_empty() => {
                             for l in &more {
                                 for i in 0..l.missing {
                                     st.missing.insert(l.missing_parent(i));
                                 }
                             }
-                            st.end = more.last().unwrap().hi + 1;
+                            st.end = end;
                             st.layers.extend(more);
                         }
                         _ => return,
@@ -780,9 +786,7 @@ impl GraphIndex {
             let mut out = HashSet::new();
             while live > 0 {
                 let Some((_, id)) = heap.pop() else { break };
-                if !queued.remove(&id) {
-                    continue;
-                }
+                queued.remove(&id);
                 let f = flags[&id];
                 if f & EXC == 0 {
                     live -= 1;
@@ -847,7 +851,8 @@ impl GraphIndex {
         })
     }
 
-    /// Indexed snapshots reachable from `roots`, after indexing everything reachable from them: each with its entry. For change-id lookups and embargo flags; the caller confirms what it uses against the store.
+    /// Index the history of `roots`, then return matching candidates from the entire index,
+    /// including other histories. Callers confirm objects and any required reachability.
     pub fn entries_matching(
         &self,
         repo: &Repo,
@@ -878,11 +883,11 @@ impl GraphIndex {
         })
     }
 
-    /// Snapshots reachable from `roots`, newest first by generation (the corrected commit date: strictly greater than every parent's, so children always come before their parents), ties by id: the same order as the server's `q/log` (`docs/design/server/phase-3-server-history.md` §11), produced lazily.
+    /// Snapshots reachable from `roots`, newest first by generation (the corrected commit date: strictly greater than every parent's, so children always come before their parents), ties by id: the same order as the server's `q/log`, produced lazily.
     pub fn topo_iter<'r>(&'r self, repo: &'r Repo, roots: impl IntoIterator<Item = ObjectId>) -> TopoIter<'r> {
-        let mut pending: Vec<ObjectId> = roots.into_iter().collect();
+        let mut queued = HashSet::new();
+        let mut pending: Vec<ObjectId> = roots.into_iter().filter(|id| queued.insert(*id)).collect();
         pending.reverse();
-        let queued: HashSet<ObjectId> = pending.iter().copied().collect();
         TopoIter {
             index: self,
             repo,
@@ -933,11 +938,8 @@ impl Walker<'_> {
                             boundary_gens.insert(x, g);
                             got_boundary_gen = true;
                         }
-                        Ok(None) => {
-                            partial_now.insert(x);
-                        }
                         Err(e) if exact => return Err(e),
-                        Err(_) => {
+                        Ok(None) | Err(_) => {
                             partial_now.insert(x);
                         }
                     }
@@ -1060,5 +1062,35 @@ impl Iterator for TopoIter<'_> {
                 Some(Err(e))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::MemoryBackend;
+
+    #[test]
+    fn topo_yields_repeated_roots_once() {
+        let repo = Repo::init(Arc::new(MemoryBackend::new()), None, "test").unwrap();
+        let id = repo.root_id();
+        assert_eq!(repo.held().topo_children_first([id, id]).unwrap(), [id]);
+    }
+
+    #[test]
+    fn exhausted_slots_and_epochs_fall_back_to_the_store() {
+        let fs = Arc::new(MemoryBackend::new());
+        let repo = Repo::init(fs.clone(), None, "test").unwrap();
+        let index = GraphIndex::new(fs.clone(), true);
+        let data = Layer::encode(&mut Vec::new(), &[]);
+        fs.write(&dir().join(&layer_name(0, 0, u64::MAX)), &data).unwrap();
+        assert_eq!(index.generation(&repo, &repo.root_id()).unwrap(), Some(0));
+        assert!(index.lock().layers.is_empty());
+        fs.write(&dir().join(&marker_name(u64::MAX)), b"").unwrap();
+        index.discard();
+        assert_eq!(index.generation(&repo, &repo.root_id()).unwrap(), Some(0));
+        index.persist(&repo);
+        assert!(index.lock().layers.is_empty());
+        assert!(!fs.exists(&dir().join(&layer_name(u64::MAX, 0, 0))).unwrap());
     }
 }

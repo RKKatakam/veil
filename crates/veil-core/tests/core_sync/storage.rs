@@ -1,45 +1,26 @@
 
+use crate::adversarial_support::{file_entry, new_repo, p, read_at, snap, WS};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
     time::Duration,
 };
 
 use veil_core::{
     cache::LruCache,
+    commands::TagSpec,
+    crypto::{Envelope, Suite},
     gc::{gc, GcOptions},
     object::Object,
-    pack::{Pack, PackBuilder},
-    tree::lookup, EntryKind, Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
+    oplog::Operation,
+    pack::{EntryKind as PackKind, Pack, PackBuilder},
+    EntryKind, MemoryBackend, ObjectId, Repo, StorageBackend, VeilError,
 };
-
-const WS: &str = "default";
-fn p(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
-
-fn new_repo() -> (Repo, Arc<MemoryBackend>, Identity) {
-    let fs = Arc::new(MemoryBackend::new());
-    let id = Identity::generate("alice");
-    let repo = Repo::init(fs.clone(), Some(id.clone()), "alice").unwrap();
-    (repo, fs, id)
-}
-
-fn snap(repo: &mut Repo, fs: &MemoryBackend) -> ObjectId {
-    repo.snapshot_workspace(WS, fs).unwrap().snapshot
-}
 
 fn now_gc() -> GcOptions {
     GcOptions {
         grace: Duration::ZERO,
         ..GcOptions::default()
     }
-}
-
-fn read_file(repo: &Repo, rev: &ObjectId, path: &str) -> Option<Vec<u8>> {
-    let tree = repo.snapshot(rev).unwrap().tree;
-    let e = lookup(repo.store(), &tree, &p(path)).unwrap()?;
-    Some(repo.store().read_entry(&e).unwrap())
 }
 
 fn all_raw(repo: &Repo) -> HashMap<ObjectId, Vec<u8>> {
@@ -52,13 +33,12 @@ fn all_raw(repo: &Repo) -> HashMap<ObjectId, Vec<u8>> {
         .collect()
 }
 
-fn assert_history_intact(repo: &Repo) {
+fn assert_history_intact(repo: &Repo, expected: &[(ObjectId, Operation)]) {
+    assert_eq!(repo.op_log(usize::MAX).unwrap(), expected);
     let store = repo.store();
     let mut seen = HashSet::new();
-    let mut snaps: Vec<ObjectId> = Vec::new();
-    for (_, op) in repo.op_log(usize::MAX).unwrap() {
-        snaps.extend(op.view.refs());
-    }
+    let mut snaps: Vec<_> = expected.iter().flat_map(|(_, op)| op.view.refs()).collect();
+    assert!(!snaps.is_empty());
     let mut trees = Vec::new();
     while let Some(id) = snaps.pop() {
         if !seen.insert(id) {
@@ -114,16 +94,32 @@ fn history(repo: &mut Repo, fs: &MemoryBackend, files: usize, snapshots: usize) 
 
 #[test]
 fn pack_round_trip_every_object_kind() {
-    let (mut repo, fs, _) = new_repo();
+    let (mut repo, fs, _) = new_repo("alice");
     history(&mut repo, &fs, 12, 6);
     fs.write(&p(".veilpolicy"), b"secret/ cloak team\n").unwrap();
     fs.write(&p("secret/.env.plan"), b"the plan\n").unwrap();
-    let wc = snap(&mut repo, &fs);
+    let wc = snap(&mut repo, &*fs);
+    let side = |repo: &mut Repo, text: &str| {
+        let ws = repo.ephemeral_workspace(wc).unwrap();
+        ws.write("src/m0/f0.txt", text).unwrap();
+        repo.commit_ephemeral(&ws, text).unwrap().0
+    };
+    let ours = side(&mut repo, "ours\n");
+    let theirs = side(&mut repo, "theirs\n");
+    let merge = repo.merge(WS, ours, vec![theirs], "unresolved", None).unwrap();
+    assert_eq!(merge.conflicts, ["src/m0/f0.txt"]);
+    let spec = TagSpec { annotate: Some("release notes".into()), ..TagSpec::default() };
+    let annotation = repo.set_tag_with("v1", ours, &spec).unwrap().annotation.unwrap();
+
+    let retained = repo.op_log(usize::MAX).unwrap();
+    assert!(retained.iter().any(|(_, op)| op.view.annotations().contains(&annotation)));
     let before = all_raw(&repo);
-    assert!(before.values().any(|r| Object::sealed_scope(r).is_some()));
+    let kinds: HashSet<_> = before.values().map(|r| Object::decode(r).unwrap().kind_name()).collect();
+    assert_eq!(kinds, HashSet::from(["blob", "tree", "snapshot", "sealed", "conflict", "atag"]));
 
     let r = gc(&mut repo, &now_gc()).unwrap();
     assert_eq!(r.deleted, 0, "nothing is garbage while every op is retained");
+    #[cfg(feature = "zstd")]
     assert!(r.pack_stats.deltas > 0, "successive versions are delta-compressed");
     assert!(r.pack_stats.stored > 0, "sealed objects are stored uncompressed");
     let stats = repo.store().stats().unwrap();
@@ -134,44 +130,54 @@ fn pack_round_trip_every_object_kind() {
         assert_eq!(&reopened.store().get_raw(id).unwrap(), raw, "{}", id.short());
         assert!(reopened.store().has(id));
     }
-    assert_eq!(read_file(&repo, &wc, "secret/.env.plan").unwrap(), b"the plan\n");
+    assert_eq!(read_at(&repo, &wc, "secret/.env.plan"), b"the plan\n");
     assert!(repo.store().verify_packs().unwrap().is_empty());
-    assert_history_intact(&repo);
+    assert_eq!(reopened.store().atag(&annotation).unwrap().target, ours);
+    assert_history_intact(&reopened, &retained);
 }
 
 #[test]
 fn pack_builder_stores_incompressible_and_sealed_objects_raw() {
     let fs = MemoryBackend::new();
     let dir = p("objects/pack");
-    let noise: Vec<u8> = (0..4096u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
+    let noise = (0..128u32).flat_map(|i| ObjectId::hash(&i.to_le_bytes()).0).collect();
     let blob = Object::Blob(noise).encode();
-    let id = ObjectId::hash(&blob);
-    let mut pb = PackBuilder::new(3).unwrap();
-    pb.add(id, &blob, None).unwrap();
-    assert!(pb.add(ObjectId([1; 32]), &blob, None).is_err(), "ids are verified");
-    let (name, stats) = pb.finish(&fs, &dir).unwrap().unwrap();
-    assert_eq!(stats.stored + stats.compressed, 1);
-    let pack = Pack::open(&fs, &dir, &name).unwrap();
-    assert_eq!(pack.get(&fs, &id, &LruCache::new(1 << 20)).unwrap().unwrap(), blob);
+    // Compressible dummy ciphertext makes skipping the sealed-object check observable.
+    let sealed = Object::Sealed(Envelope {
+        scope: "team".into(),
+        suite: Suite::XChaCha20Poly1305 { nonce: [0; 24] },
+        ciphertext: vec![0; 4096],
+    }).encode();
+    for raw in [&blob, &sealed] {
+        let id = ObjectId::hash(raw);
+        let mut pb = PackBuilder::new(3).unwrap();
+        pb.add(id, raw, None).unwrap();
+        let (name, stats) = pb.finish(&fs, &dir).unwrap().unwrap();
+        assert_eq!((stats.stored, stats.compressed, stats.deltas), (1, 0, 0));
+        let pack = Pack::open(&fs, &dir, &name).unwrap();
+        assert_eq!(fs.read_range(pack.path(), 12, 1).unwrap(), [PackKind::Stored as u8]);
+        assert_eq!(&pack.get(&fs, &id, &LruCache::new(1 << 20)).unwrap().unwrap(), raw);
+    }
+    let wrong = ObjectId([1; 32]);
+    let err = PackBuilder::new(3).unwrap().add(wrong, &blob, None).unwrap_err();
+    assert!(matches!(&err, VeilError::Corrupt(id, why) if id == &wrong.hex() && why.contains("hash mismatch while packing")), "{err}");
     assert!(PackBuilder::new(3).unwrap().finish(&fs, &dir).unwrap().is_none());
 }
 
 #[test]
 fn mixed_loose_and_packed_store() {
-    let (mut repo, fs, _) = new_repo();
+    let (mut repo, fs, _) = new_repo("alice");
     history(&mut repo, &fs, 8, 4);
     gc(&mut repo, &now_gc()).unwrap();
     let packed_wc = repo.workspace_wc(WS).unwrap();
 
     fs.write(&p("src/new.txt"), b"fresh\n").unwrap();
-    let wc = snap(&mut repo, &fs);
+    let wc = snap(&mut repo, &*fs);
     let stats = repo.store().stats().unwrap();
     assert!(stats.loose_objects > 0 && stats.packs == 1);
-    assert_eq!(read_file(&repo, &wc, "src/new.txt").unwrap(), b"fresh\n");
+    assert_eq!(read_at(&repo, &wc, "src/new.txt"), b"fresh\n");
     assert!(
-        read_file(&repo, &wc, "src/m0/f0.txt").is_some(),
+        read_at(&repo, &wc, "src/m0/f0.txt").starts_with(b"file 0 line 0 rev 1\n"),
         "packed content still reads"
     );
     assert!(repo.store().has(&packed_wc));
@@ -204,18 +210,31 @@ fn mixed_loose_and_packed_store() {
 
 #[test]
 fn other_process_survives_a_repack() {
-    let (mut repo, fs, id) = new_repo();
+    let (mut repo, fs, id) = new_repo("alice");
     history(&mut repo, &fs, 6, 4);
     gc(&mut repo, &now_gc()).unwrap();
+    let wc = repo.workspace_wc(WS).unwrap();
+    let cold = file_entry(&repo, &wc, "src/m2/f2.txt").unwrap().id;
+    let expected = repo.store().get_raw(&cold).unwrap();
     let other = Repo::open(fs.clone(), Some(id), "alice").unwrap();
-    let wc = other.workspace_wc(WS).unwrap();
-    assert!(read_file(&other, &wc, "src/m1/f1.txt").is_some());
-    fs.write(&p("src/later.txt"), b"later\n").unwrap();
-    snap(&mut repo, &fs);
-    gc(&mut repo, &now_gc()).unwrap();
-    other.snapshot(&repo.workspace_wc(WS).unwrap()).unwrap();
-    assert!(
-        read_file(&other, &wc, "src/m2/f2.txt").is_some(),
-        "re-scans packs after they vanish"
-    );
+    assert!(read_at(&other, &wc, "src/m1/f1.txt").starts_with(b"file 1 line 0 rev 0\n"));
+    let packs = other.store().packs().unwrap();
+    assert_eq!(packs.len(), 1);
+    let old = &packs[0];
+    assert!(old.contains(&cold));
+
+    // A similarly sized second pack forces a geometric merge.
+    let data: Vec<u8> = (0..old.disk_size().div_ceil(32)).flat_map(|i| ObjectId::hash(&i.to_le_bytes()).0).collect();
+    fs.write(&p("src/later.bin"), &data).unwrap();
+    let new_wc = snap(&mut repo, &*fs);
+    assert_ne!(new_wc, wc);
+    let report = gc(&mut repo, &now_gc()).unwrap();
+    assert_eq!(report.merged, 2, "{report:?}");
+    assert!(!fs.exists(old.path()).unwrap() && !fs.exists(old.index_path()).unwrap());
+
+    // A lookup of a new object could refresh the reader before it hits the missing pack.
+    assert_eq!(other.store().get_raw(&cold).unwrap(), expected);
+    let refreshed = other.store().packs().unwrap();
+    assert!(refreshed.iter().any(|p| p.name() != old.name() && p.contains(&cold)));
+    assert_eq!(read_at(&other, &new_wc, "src/later.bin"), data);
 }

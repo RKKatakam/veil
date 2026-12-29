@@ -20,22 +20,3 @@ pub fn acquire_counting_wait(fs: &Arc<dyn StorageBackend>, opts: &LockOptions) -
     let r = RepoLock::acquire_in(fs.clone(), opts, &ctx);
     (r, clock.now() - start)
 }
-
-pub fn in_own_process(test: &str) -> bool {
-    const CHILD: &str = "VEIL_TEST_IN_OWN_PROCESS";
-    if std::env::var_os(CHILD).is_some() {
-        return true;
-    }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains("1 passed"),
-        "{test} in its own process:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    false
-}

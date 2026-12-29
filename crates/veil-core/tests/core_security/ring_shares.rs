@@ -103,30 +103,36 @@ fn shares_without_a_proof_from_outside_the_server_are_refused() {
     let mal = Identity::generate("alice");
     let bob = Identity::generate("bob");
     let other = Identity::generate("alice");
-    let cases: Vec<(&str, &Identity, MemberGrant, ShareProof)> = vec![
-        ("its own vouch", &alice, member(&mal, "alice", g, Role::Member), vouch(&mal, &mal)),
-        ("alice's vouch moved from another device", &alice, member(&mal, "alice", g, Role::Member), {
-            let ShareProof::Vouch { by, signature } = vouch(&alice, &other) else { unreachable!() };
-            ShareProof::Vouch { by, signature }
-        }),
-        ("a vouch by someone not in the ring", &alice, member(&mal, "alice", g, Role::Member), vouch(&bob, &mal)),
-        ("a vouch by another person (the admin)", &alice, member(&mal, "alice", g, Role::Member), vouch(&admin, &mal)),
-        ("a vouch for alice used for a device named bob", &alice, member(&mal, "bob", g, Role::Member), vouch(&alice, &mal)),
-        ("signed by an outsider", &mal, member(&mal, "alice", g, Role::Member), vouch(&alice, &mal)),
-        ("as an admin", &alice, member(&mal, "alice", g, Role::Admin), vouch(&alice, &mal)),
-        ("at an old generation", &alice, member(&mal, "alice", g + 1, Role::Member), vouch(&alice, &mal)),
-        ("a join under no invite", &alice, member(&mal, "alice", g, Role::Member), joined(&InviteKey::generate(), "alice", &mal)),
-        ("the device signs its join itself", &alice, member(&mal, "alice", g, Role::Member), ShareProof::Invite {
+    let grant = || member(&mal, "alice", g, Role::Member);
+    let valid = appended(&r, &alice, RingOp::Share { member: grant(), proof: vouch(&alice, &mal) });
+    assert!(valid.verify().unwrap().members.contains_key(&mal.public_hex()));
+
+    let wrong_person = "vouch is not by a current device of the same person";
+    let no_invite = "invite is not in this ring";
+    let cases = [
+        ("its own vouch", &alice, grant(), vouch(&mal, &mal), wrong_person),
+        ("alice's vouch moved from another device", &alice, grant(), vouch(&alice, &other), "vouch does not verify"),
+        ("a vouch by someone not in the ring", &alice, grant(), vouch(&bob, &mal), wrong_person),
+        ("a vouch by the admin", &alice, grant(), vouch(&admin, &mal), wrong_person),
+        ("wrong name", &alice, member(&mal, "bob", g, Role::Member), vouch(&alice, &mal), wrong_person),
+        ("signed by an outsider", &mal, grant(), vouch(&alice, &mal), "signer is not a member"),
+        ("as an admin", &alice, member(&mal, "alice", g, Role::Admin), vouch(&alice, &mal), "never an admin"),
+        ("future generation", &alice, member(&mal, "alice", g + 1, Role::Member), vouch(&alice, &mal), "wrong generation"),
+        ("a join under no invite", &alice, grant(), joined(&InviteKey::generate(), "alice", &mal), no_invite),
+        ("the device signs its join itself", &alice, grant(), ShareProof::Invite {
             key: mal.verifying_hex(),
             signature: mal.sign(SIG_CONTEXT_HUB_INVITE, &join_message("alice", &pid(&mal)).unwrap()),
-        }),
+        }, no_invite),
     ];
-    for (what, signer, m, proof) in cases {
+    for (what, signer, m, proof, reason) in cases {
         let bad = appended(&r, signer, RingOp::Share { member: m, proof });
-        assert!(bad.verify().is_err(), "accepted a share: {what}");
+        let err = bad.verify().unwrap_err();
+        assert!(err.contains(reason), "{what}: {err}");
         assert!(matches!(a.keys().merge_ring(&bad).unwrap(), veil_core::keychain::RingMerge::Rejected(_)), "{what}");
     }
     let mut unbound = member(&mal, "alice", g, Role::Member);
     unbound.binding = None;
-    assert!(appended(&r, &alice, RingOp::Share { member: unbound, proof: vouch(&alice, &mal) }).verify().is_err());
+    let bad = appended(&r, &alice, RingOp::Share { member: unbound, proof: vouch(&alice, &mal) });
+    let err = bad.verify().unwrap_err();
+    assert!(err.contains("signing key and binding"), "{err}");
 }

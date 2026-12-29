@@ -1,11 +1,11 @@
 
 use crate::adversarial_support;
 
-use std::path::{Path, PathBuf};
+use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
 
 use adversarial_support::*;
 use veil_core::{
-    vfs::NodeKind, DiskBackend, MemoryBackend, StorageBackend, VPath,
+    vfs::NodeKind, DiskBackend, EntryKind, MemoryBackend, ObjectId, Repo, StorageBackend, TreeEntry, VPath, VeilError,
 };
 
 struct Disk {
@@ -73,7 +73,10 @@ fn no_write_or_removal_goes_through_a_symlinked_directory() {
     }
     fs.remove_file(&p("vendor/keep")).unwrap();
     fs.remove_dir_all(&p("vendor/keep")).unwrap();
-    assert!(fs.set_executable(&p("vendor/keep"), true).is_err());
+    let mode = || std::fs::metadata(d.outside.join("keep")).unwrap().permissions().mode();
+    let before = mode();
+    assert!(matches!(fs.set_executable(&p("vendor/keep"), true), Err(VeilError::NotFound(_))));
+    assert_eq!(mode(), before);
     assert!(fs.read(&p("vendor/keep")).unwrap_err().is_not_found());
     d.assert_outside_untouched();
     assert_eq!(fs.metadata(&p("vendor")).unwrap().unwrap().kind, NodeKind::Symlink);
@@ -82,7 +85,7 @@ fn no_write_or_removal_goes_through_a_symlinked_directory() {
     let listed = fs.list_dir(&VPath::root()).unwrap();
     assert_eq!(listed.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(), vec![("vendor", NodeKind::Symlink)]);
     fs.remove_dir_all(&p("vendor")).unwrap();
-    assert!(!d.is_link("vendor"));
+    assert_eq!(std::fs::symlink_metadata(d.root.join("vendor")).unwrap_err().kind(), ErrorKind::NotFound);
     d.assert_outside_untouched();
 }
 
@@ -97,7 +100,7 @@ fn a_write_at_a_link_replaces_the_link_itself() {
     d.fs.write_link(&p("cfg"), b"../elsewhere").unwrap();
     assert_eq!(d.target("cfg"), PathBuf::from("../elsewhere"));
     d.write("dir/f", "x");
-    assert!(d.fs.write_link(&p("dir"), b"x").is_err());
+    assert!(matches!(d.fs.write_link(&p("dir"), b"x"), Err(VeilError::InvalidPath(_))));
     assert_eq!(std::fs::read(d.root.join("dir/f")).unwrap(), b"x");
 }
 
@@ -105,11 +108,66 @@ fn a_write_at_a_link_replaces_the_link_itself() {
 fn hostile_link_targets_are_refused_before_anything_is_written() {
     let d = disk();
     let long = vec![b'a'; 4096];
+    let memory = MemoryBackend::new();
     for (target, why) in [(&b""[..], "empty"), (b"a\0b", "NUL"), (&long[..], "4096 bytes"), (b"\xff\xfe", "UTF-8")] {
-        let e = d.fs.write_link(&p("l"), target).unwrap_err();
-        assert!(e.to_string().contains(why), "{e}");
-        let m = MemoryBackend::new();
-        assert!(m.write_link(&p("l"), target).is_err());
+        for fs in [&d.fs as &dyn StorageBackend, &memory] {
+            let err = fs.write_link(&p("l"), target).unwrap_err();
+            assert!(matches!(&err, VeilError::InvalidPath(m) if m.contains(why)), "{err}");
+            assert!(fs.metadata(&p("l")).unwrap().is_none());
+        }
+        assert_eq!(std::fs::symlink_metadata(d.root.join("l")).unwrap_err().kind(), ErrorKind::NotFound);
     }
-    assert!(!d.root.join("l").exists() && !d.is_link("l"));
+}
+
+// The three minimized checkout cases formerly kept as orphaned proptest seeds.
+fn link_tree(repo: &Repo, name: &str, target: &str) -> ObjectId {
+    let e = TreeEntry {
+        kind: EntryKind::Symlink,
+        size: target.len() as u64,
+        ..file(name, blob(repo, target.as_bytes()))
+    };
+    raw_tree(repo, vec![e])
+}
+
+#[test]
+fn checkout_leaves_an_unrelated_outside_link_alone() {
+    let d = disk();
+    d.link("c", &d.outside);
+    // The original generator skipped c/a/a because c is a link.
+    let (repo, _, _) = new_repo("alice");
+    let tree = raw_tree(&repo, vec![TreeEntry { size: 2, ..file("a", blob(&repo, b"0\n")) }]);
+    repo.checkout_tree(&d.fs, None, &tree).unwrap();
+    assert_eq!(d.fs.read(&p("a")).unwrap(), b"0\n");
+    assert_eq!(d.target("c"), d.outside);
+    d.assert_outside_untouched();
+}
+
+#[test]
+fn repeating_a_checkout_preserves_the_existing_local_link() {
+    let d = disk();
+    d.link("c", "..");
+    let (repo, _, _) = new_repo("alice");
+    let tree = link_tree(&repo, "c", ".");
+    for from in [None, Some(&tree)] {
+        repo.checkout_tree(&d.fs, from, &tree).unwrap();
+        assert_eq!(d.target("c"), Path::new(".."));
+        d.assert_outside_untouched();
+    }
+}
+
+#[test]
+fn checkout_swaps_a_directory_and_a_self_referential_link() {
+    let d = disk();
+    let (repo, _, _) = new_repo("alice");
+    let child = raw_tree(&repo, vec![TreeEntry { size: 2, ..file("a", blob(&repo, b"0\n")) }]);
+    let dir = raw_tree(&repo, vec![TreeEntry::dir("a", child)]);
+    let link = link_tree(&repo, "a", "a");
+    repo.checkout_tree(&d.fs, None, &dir).unwrap();
+    assert_eq!(d.fs.read(&p("a/a")).unwrap(), b"0\n");
+    repo.checkout_tree(&d.fs, Some(&dir), &link).unwrap();
+    assert_eq!(d.target("a"), Path::new("a"));
+    d.assert_outside_untouched();
+    repo.checkout_tree(&d.fs, Some(&link), &dir).unwrap();
+    assert_eq!(d.fs.read(&p("a/a")).unwrap(), b"0\n");
+    d.assert_outside_untouched();
 }

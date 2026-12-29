@@ -12,9 +12,7 @@ use veil_core::{
 };
 
 fn repo() -> Repo {
-    let (r, _, _) = new_repo("alice");
-    r.keys().create_scope("ops").unwrap();
-    r
+    new_repo("alice").0
 }
 
 fn fe(r: &Repo, data: &str, vis: &Visibility) -> TreeEntry {

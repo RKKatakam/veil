@@ -149,10 +149,7 @@ impl<'a> Prefetch<'a> {
 
     /// The listing of `dir` (whose tree in the parent snapshot is `tree`), from a worker or made now.
     pub(crate) fn list(&self, dir: &VPath, tree: Option<&Tree>) -> Result<Listed> {
-        let depth = match dir.is_root() {
-            true => 0,
-            false => dir.as_str().split('/').count(),
-        };
+        let depth = dir.components().count();
         let mut st = self.lock();
         loop {
             match st.slots.insert(dir.clone(), Slot::Taken) {

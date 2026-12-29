@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The portable engine: veil-core without an operating system or the zstd C
-# library, as it runs in a browser (docs/ARCHITECTURE.md, "Builds without
-# an operating system"). CI runs this in the `wasm` job of
+# library, as it runs in a browser (see the feature table in
+# crates/veil-core/src/lib.rs). CI runs this in the `wasm` job of
 # .github/workflows/ci.yml; run it locally before changing anything in
 # veil-core that could reach for the OS (std::fs, std::process, threads,
 # clocks, libc).
@@ -44,8 +44,9 @@ export_dir=$(mktemp -d)
 trap 'rm -rf "$export_dir"' EXIT
 VEIL_PORTABLE_EXPORT="$export_dir" cargo test $LOCKED -q -p veil-core --no-default-features --features wasm \
     --test portable a_repository_for_native_vl
-cargo build $LOCKED -q -p vl
-vl="$PWD/target/debug/vl"
+target_dir=${CARGO_TARGET_DIR:-target}
+cargo build $LOCKED -q -p vl --target-dir "$target_dir"
+vl="$(cd "$target_dir/debug" && pwd)/vl"
 (
     cd "$export_dir/repo"
     export VEIL_HOME="$export_dir/home"
@@ -73,7 +74,7 @@ step "the example on $TARGET under node"
 cargo run $LOCKED -q -p veil-core --no-default-features --features wasm --example web_secret_worker -- --fixture >"$export_dir/worker_fixture.json"
 # A separate target directory: the RUSTFLAGS would otherwise invalidate
 # the main build's cache.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/wasm-smoke"
+export CARGO_TARGET_DIR="$target_dir/wasm-smoke"
 RUSTFLAGS='--cfg getrandom_backend="custom"' \
     cargo build $LOCKED -p veil-core --release --target "$TARGET" \
     --no-default-features --features ruzstd --example wasm_smoke --example web_wasm --example web_secret_worker
