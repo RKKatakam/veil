@@ -3,9 +3,9 @@
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,23 +16,29 @@ use veil_core::{
     Identity, ObjectId,
 };
 
-pub struct Args {
-    pub vl: PathBuf,
-    pub server: crate::server::ServerArgs,
-    pub dir: PathBuf,
-    pub sizes: Vec<usize>,
-    pub runs: usize,
-}
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[v.len() / 2]
-}
+use crate::openscion::{median, Args};
 
 fn credentials(home: &Path) -> Result<(String, Identity)> {
     let hub: serde_json::Value = serde_json::from_slice(&std::fs::read(home.join("hub.json"))?)?;
     let token = hub["servers"].as_object().and_then(|s| s.values().next()).and_then(|e| e["token"].as_str()).ok_or_else(|| anyhow!("no session"))?.to_string();
     Ok((token, Identity::from_json(&std::fs::read_to_string(home.join("identity.json"))?)?))
+}
+
+fn read_until(s: &mut UnixStream, mut dest: &mut [u8], deadline: Instant) -> Result<()> {
+    while !dest.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("daemon response timed out");
+        }
+        s.set_read_timeout(Some(left))?;
+        match s.read(dest) {
+            Ok(0) => bail!("daemon closed an incomplete response"),
+            Ok(n) => dest = &mut dest[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn via_daemon(socket: &Path, authority: &str, project: &str, batch: &BatchRequest) -> Result<Vec<(ObjectId, Vec<u8>)>> {
@@ -42,13 +48,24 @@ fn via_daemon(socket: &Path, authority: &str, project: &str, batch: &BatchReques
     let mut msg = vec![b'Q'];
     msg.extend_from_slice(&(body.len() as u32).to_be_bytes());
     msg.extend_from_slice(&body);
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
     s.write_all(&msg)?;
+    read_response(&mut s)
+}
+
+fn read_response(s: &mut UnixStream) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+    // Progress frames alone cannot keep a stalled daemon alive.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut out = Vec::new();
     loop {
         let mut head = [0u8; 5];
-        s.read_exact(&mut head)?;
-        let mut payload = vec![0u8; u32::from_be_bytes(head[1..].try_into()?) as usize];
-        s.read_exact(&mut payload)?;
+        read_until(s, &mut head, deadline)?;
+        let len = u32::from_be_bytes(head[1..].try_into()?) as usize;
+        if len > (16 << 20) + 32 || (head[0] == b'O' && len < 32) {
+            bail!("invalid daemon frame length {len}");
+        }
+        let mut payload = vec![0u8; len];
+        read_until(s, &mut payload, deadline)?;
         match head[0] {
             b'A' | b'P' => {}
             b'O' => out.push((ObjectId(payload[..32].try_into()?), payload[32..].to_vec())),
@@ -111,16 +128,11 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
     };
     let server = crate::server::Server::start(&a.server, &a.dir.join("server"), 32)?;
     let hub = format!("veil://{}", server.authority);
-    let tag = server.pid();
-    run(vl(&a.dir).args(["login", &hub, "--name", &format!("bench{tag}"), "--ca"]).arg(&server.cert))?;
+    let tag = crate::run::run_name("bench");
+    run(vl(&a.dir).args(["login", &hub, "--name", &tag, "--ca"]).arg(&server.cert))?;
     let (token, id) = credentials(&home)?;
     let pem = std::fs::read_to_string(&server.cert)?;
-    let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(pem.as_bytes())
-        .filter_map(|i| match i {
-            Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-            _ => None,
-        })
-        .collect();
+    let certs = crate::server::certificates(&pem);
     let agent = ureq::Agent::config_builder()
         .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::Rustls).root_certs(ureq::tls::RootCerts::Specific(std::sync::Arc::new(certs))).build())
         .timeout_global(Some(std::time::Duration::from_secs(120)))
@@ -152,22 +164,21 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             ready_ms.push(("no daemon", t.elapsed().as_secs_f64() * 1000.0));
             clone_ms.push(("no daemon", clone("off")?));
         }
-        for _ in 0..a.runs {
+        let reset = || -> Result<()> {
             run(vl(&a.dir).args(["daemon", "stop"]))?;
             let store = home.join("daemon/store");
             if store.starts_with(&a.dir) && store.exists() {
                 std::fs::remove_dir_all(&store)?;
             }
             run(vl(&a.dir).args(["daemon", "start"]))?;
+            Ok(())
+        };
+        for _ in 0..a.runs {
+            reset()?;
             clone_ms.push(("cold daemon", clone("cold")?));
         }
         for _ in 0..a.runs {
-            run(vl(&a.dir).args(["daemon", "stop"]))?;
-            let store = home.join("daemon/store");
-            if store.starts_with(&a.dir) && store.exists() {
-                std::fs::remove_dir_all(&store)?;
-            }
-            run(vl(&a.dir).args(["daemon", "start"]))?;
+            reset()?;
             let t = Instant::now();
             ready(&agent, &server.authority, &name, &token, &id, Some(&socket))?;
             ready_ms.push(("cold daemon", t.elapsed().as_secs_f64() * 1000.0));
@@ -185,9 +196,6 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         for (case, all) in [("workspace ready (tips, grant, root and top-level trees)", &ready_ms), ("thin clone (every tree and file)", &clone_ms)] {
             for mode in ["no daemon", "cold daemon", "warm daemon"] {
                 let v: Vec<f64> = all.iter().filter(|(m, _)| *m == mode).map(|(_, t)| *t).collect();
-                if v.is_empty() {
-                    continue;
-                }
                 let target = (case.starts_with("workspace") && mode == "warm daemon").then_some(300.0);
                 cases.push(json!({ "files": files, "case": case, "mode": mode, "ms": median(v), "target_ms": target, "runs": a.runs }));
             }
@@ -217,4 +225,22 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_bad_daemon_lengths_before_reading_the_payload() {
+        for size in [31u32, u32::MAX] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(b"O").unwrap();
+            writer.write_all(&size.to_be_bytes()).unwrap();
+            drop(writer);
+            assert!(read_response(&mut reader).unwrap_err().to_string().contains("frame length"));
+        }
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        assert!(read_until(&mut reader, &mut [0], Instant::now()).unwrap_err().to_string().contains("timed out"));
+    }
 }

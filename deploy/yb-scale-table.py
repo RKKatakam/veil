@@ -14,7 +14,7 @@ YB_COMPARE_DIR is set during bench.sh, or standalone after both runs):
         [--min-ratio 1.6] --compare RESULTS_3NODE RESULTS_6NODE
 
 Pass criteria (docs/design/server/yugabyte-scaling.md §5 + owner decisions):
-  - `yb-scale` (multi-project, 60-100 projects):
+  - `yb-scale` (multi-project, 60 projects per driver by default):
       branches, landing, pull, api, land must each scale >= 1.6x (3 -> 6 nodes)
       with 0 errors.
   - `yb-onerepo` (single-repo many-branch):
@@ -23,13 +23,14 @@ Pass criteria (docs/design/server/yugabyte-scaling.md §5 + owner decisions):
       separate informational table and does not fail the 3 -> 6 ratio check.
 """
 import argparse
-import datetime
 import json
 import math
 import pathlib
 import re
 import sys
 from collections import defaultdict
+
+from bench_stats import f as fmt_num, machine_samples, parse_kv
 
 MULTI_CURVES = [
     ("branches", "pushes/s"),
@@ -48,72 +49,23 @@ ONEREPO_SEPARATE = [
 ]
 
 
-def parse_kv(path):
-    out = {}
-    try:
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
-    except OSError:
-        pass
-    return out
-
-
-def samples(path, containers):
-    """[(unix seconds, cores)] of named containers, summed per sample."""
-    out = []
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return out
-    for line in lines:
-        ts, _, rest = line.partition(" ")
-        try:
-            t = (
-                datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
-                .replace(tzinfo=datetime.timezone.utc)
-                .timestamp()
-            )
-        except ValueError:
-            continue
-        cores, seen = 0.0, False
-        for item in rest.split(";"):
-            m = re.match(r"\s*(\S+) cpu=([0-9.]+)%", item)
-            if m and m.group(1) in containers:
-                cores += float(m.group(2)) / 100.0
-                seen = True
-        if seen:
-            out.append((t, cores))
-    return out
-
-
 def node_cpu_shares(db_logs, start, end):
     """Mean CPU cores per DB node in [start, end], returning (total_cores, [pct, ...]) or (None, [])."""
-    if not db_logs:
-        return None, []
     per_node = []
     for s in db_logs:
         if end > start:
             vals = [c for t, c in s if start <= t <= end]
         else:
             vals = [c for _, c in s]
-        per_node.append(sum(vals) / len(vals) if vals else None)
-    if not any(v is not None for v in per_node):
+        if not vals:
+            return None, []
+        per_node.append(sum(vals) / len(vals))
+    if not per_node:
         return None, []
-    vals = [v or 0.0 for v in per_node]
-    total = sum(vals)
+    total = sum(per_node)
     if total <= 0.0:
-        return 0.0, [0.0 for _ in vals]
-    return total, [100.0 * v / total for v in vals]
-
-
-def fmt_num(v, digits=1):
-    if v is None or (isinstance(v, float) and math.isnan(v)):
-        return "–"
-    return f"{v:,.{digits}f}"
+        return 0.0, [0.0 for _ in per_node]
+    return total, [100.0 * v / total for v in per_node]
 
 
 def fmt_shares(shares):
@@ -133,14 +85,25 @@ def detect_gate(d):
     return "yb-scale"
 
 
-def load_run(d, gate):
+def load_run(d, gate, comparing=False):
     prefix = "yb-onerepo" if gate == "yb-onerepo" else "yb-scale"
     pattern = re.compile(rf"^{re.escape(prefix)}-([a-z0-9_]+)(?:@(\d+))?\.json$")
-    db_logs = [samples(p, {"yb", "pg"}) for p in sorted(d.glob("db*-docker-stats.log"))]
+    topo = parse_kv(d / "topology.env")
+    meta = parse_kv(d / "run.txt")
+    nodes = max(1, int(topo["YB_NODES"])) if "YB_NODES" in topo else None
+    db_logs = machine_samples(d, "db", {"yb", "pg"}, nodes)
+    expected = None
+    if gate == "yb-onerepo":
+        expected = {1}
+    elif comparing or "DRIVERS" in topo:
+        n = int(topo.get("DRIVERS", "0"))
+        if n <= 0:
+            raise ValueError(f"{d}: missing driver count in topology.env")
+        expected = set(range(1, n + 1))
     agg = defaultdict(
         lambda: {
             "ops_per_s": 0.0,
-            "ops": 0.0,
+            "workload": {},
             "branch_merges": 0.0,
             "merges_per_s": 0.0,
             "p50": [],
@@ -158,41 +121,46 @@ def load_run(d, gate):
         if not m:
             continue
         curve = m.group(1)
-        try:
-            runs = json.loads(f.read_text())["runs"]
-        except (OSError, ValueError, KeyError):
-            continue
+        driver = int(m.group(2) or 1)
+        runs = json.loads(f.read_text())["runs"]
+        if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):
+            raise ValueError(f"{f}: need exactly one workload point per driver")
+        r = runs[0]
         a = agg[curve]
+        if (driver in a["workload"] or type(r.get("errors")) is not int or r["errors"] < 0
+                or type(r.get("ops_per_s")) not in (int, float) or not math.isfinite(r["ops_per_s"]) or r["ops_per_s"] < 0
+                or r.get("mode") != ("branches" if curve == "merge" else curve)
+                or any(type(r.get(k)) is not int or r[k] <= 0 for k in ("clients", "projects"))):
+            raise ValueError(f"{f}: invalid or duplicate driver result")
+        a["workload"][driver] = tuple(r.get(k) for k in ("mode", "projects", "clients", "rate", "people", "merge_every", "object_layout"))
         a["drivers"] += 1
-        for r in runs:
-            ops_s = float(r.get("ops_per_s") or 0.0)
-            ops = float(r.get("ops") or 0.0)
-            merges = float(r.get("branch_merges") or 0.0)
-            a["ops_per_s"] += ops_s
-            a["ops"] += ops
-            a["branch_merges"] += merges
-            ws = (r.get("window_start_unix_ms") or 0) / 1000.0
-            we = (r.get("window_end_unix_ms") or 0) / 1000.0
-            dur = we - ws if we > ws else (ops / ops_s if ops > 0 and ops_s > 0 else 0.0)
-            if dur > 0 and merges > 0:
-                a["merges_per_s"] += merges / dur
-            if ws > 0:
-                a["starts"].append(ws)
-            if we > 0:
-                a["ends"].append(we)
-            a["clients"] += int(r.get("clients") or 0)
-            a["projects"] += int(r.get("projects") or 0)
-            a["errors"] += int(r.get("errors") or 0)
-            for k in ("p50", "p99"):
-                v = r.get(f"{k}_ms")
-                if isinstance(v, (int, float)):
-                    a[k].append(float(v))
-    for a in agg.values():
+        ops_s = float(r.get("ops_per_s") or 0.0)
+        ops = float(r.get("ops") or 0.0)
+        merges = float(r.get("branch_merges") or 0.0)
+        a["ops_per_s"] += ops_s
+        a["branch_merges"] += merges
+        ws = (r.get("window_start_unix_ms") or 0) / 1000.0
+        we = (r.get("window_end_unix_ms") or 0) / 1000.0
+        dur = we - ws if we > ws else (ops / ops_s if ops > 0 and ops_s > 0 else 0.0)
+        if dur > 0 and merges > 0:
+            a["merges_per_s"] += merges / dur
+        if ws > 0:
+            a["starts"].append(ws)
+        if we > 0:
+            a["ends"].append(we)
+        a["clients"] += int(r.get("clients") or 0)
+        a["projects"] += int(r.get("projects") or 0)
+        a["errors"] += int(r.get("errors") or 0)
+        for k in ("p50", "p99"):
+            v = r.get(f"{k}_ms")
+            if isinstance(v, (int, float)):
+                a[k].append(float(v))
+    for curve, a in agg.items():
+        if expected is not None and a["workload"].keys() != expected:
+            raise ValueError(f"{d}: incomplete driver set for {curve}")
         start = min(a["starts"]) if a["starts"] else 0.0
         end = max(a["ends"]) if a["ends"] else 0.0
         a["db_cores"], a["node_shares"] = node_cpu_shares(db_logs, start, end)
-    topo = parse_kv(d / "topology.env")
-    meta = parse_kv(d / "run.txt")
     return agg, topo, meta
 
 
@@ -270,9 +238,12 @@ def print_compare_table(title, curves, agg_a, agg_b, lab_a, lab_b, min_ratio, ch
         p99_b = max(b["p99"]) if b["p99"] else float("nan")
         errs = a["errors"] + b["errors"]
         if check_ratio:
-            ok = (not math.isnan(ratio)) and ratio >= min_ratio and errs == 0
+            compatible = a["workload"] == b["workload"]
+            if not compatible:
+                failures.append(f"{curve}: driver workloads differ")
+            ok = compatible and math.isfinite(ratio) and ratio >= min_ratio and errs == 0
             status = "PASS" if ok else "FAIL"
-            if math.isnan(ratio) or ratio < min_ratio:
+            if not math.isfinite(ratio) or ratio < min_ratio:
                 failures.append(f"{curve}: ratio {ratio:.2f}x < {min_ratio:.2f}x")
             if errs > 0:
                 failures.append(f"{curve}: {a['errors']} baseline / {b['errors']} candidate errors")
@@ -302,38 +273,38 @@ def main():
     ap.add_argument("results", help="results directory (candidate run when --compare is set)")
     args = ap.parse_args()
 
+    if not math.isfinite(args.min_ratio) or args.min_ratio <= 0:
+        ap.error("min-ratio must be finite and positive")
     cand_dir = pathlib.Path(args.results)
     gate = args.gate or detect_gate(cand_dir)
 
     if args.compare:
         base_dir = pathlib.Path(args.compare)
-        agg_a, topo_a, _ = load_run(base_dir, gate)
-        agg_b, topo_b, _ = load_run(cand_dir, gate)
+        agg_a, topo_a, meta_a = load_run(base_dir, gate, comparing=True)
+        agg_b, topo_b, meta_b = load_run(cand_dir, gate, comparing=True)
         lab_a = label_of(topo_a, base_dir.name)
         lab_b = label_of(topo_b, cand_dir.name)
         failures = []
-        if gate == "yb-scale":
-            failures += print_compare_table(
-                f"YugabyteDB multi-project scaling ({lab_a} vs {lab_b}, target >= {args.min_ratio:.2f}×)",
-                MULTI_CURVES,
-                agg_a,
-                agg_b,
-                lab_a,
-                lab_b,
-                args.min_ratio,
-                check_ratio=True,
-            )
-        else:
-            failures += print_compare_table(
-                f"YugabyteDB single-repo many-branch scaling ({lab_a} vs {lab_b}, target >= {args.min_ratio:.2f}×)",
-                ONEREPO_REQUIRED,
-                agg_a,
-                agg_b,
-                lab_a,
-                lab_b,
-                args.min_ratio,
-                check_ratio=True,
-            )
+        if (topo_a.get("YB_NODES"), topo_b.get("YB_NODES")) != ("3", "6"):
+            failures.append("comparison requires a three-node baseline and a six-node candidate")
+        if any(meta.get("result_valid", "").startswith("no") for meta in (meta_a, meta_b)):
+            failures.append("run explicitly marked invalid")
+        multi = gate == "yb-scale"
+        prefix = "YB_SCALE_" if multi else "YB_ONEREPO_"
+        settings = {k for k in meta_a.keys() | meta_b.keys() if k.startswith(prefix) and not k.startswith("YB_ONEREPO_MERGE_")}
+        for k in sorted(settings | {"WARMUP", "args", "object_layout"}):
+            if meta_a.get(k) != meta_b.get(k):
+                failures.append(f"{k} differs across runs")
+        for k in ("YB_LAYOUT", "YB_TABLETS", "HUBS", "SIZE_HUB", "SIZE_DB", "SIZE_DRIVER"):
+            if topo_a.get(k) != topo_b.get(k):
+                failures.append(f"{k} differs across runs")
+        title = "multi-project" if multi else "single-repo many-branch"
+        failures += print_compare_table(
+            f"YugabyteDB {title} scaling ({lab_a} vs {lab_b}, target >= {args.min_ratio:.2f}×)",
+            MULTI_CURVES if multi else ONEREPO_REQUIRED, agg_a, agg_b, lab_a, lab_b,
+            args.min_ratio, check_ratio=True,
+        )
+        if not multi:
             print_compare_table(
                 "Single-repo merges onto `main` (reported separately; serialized on one branch tip)",
                 ONEREPO_SEPARATE,
@@ -354,6 +325,8 @@ def main():
         return 0
 
     agg, topo, _ = load_run(cand_dir, gate)
+    if not any(k in agg for k, _ in (MULTI_CURVES if gate == "yb-scale" else ONEREPO_REQUIRED)):
+        raise ValueError(f"{cand_dir}: no {gate} results")
     lab = label_of(topo, cand_dir.name)
     if gate == "yb-scale":
         print_single_table(f"YugabyteDB multi-project scaling ({lab})", MULTI_CURVES, agg)
@@ -366,4 +339,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        print(f"**Verdict: FAIL**\n- Invalid benchmark evidence: {exc}")
+        sys.exit(1)

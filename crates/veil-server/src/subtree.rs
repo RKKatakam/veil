@@ -16,6 +16,7 @@ use veil_core::{
 
 use crate::{
     auth::Caller,
+    derive::changes::join,
     error::{Error, Result},
     perm::{Project, Viewer},
     query::Ask,
@@ -34,7 +35,7 @@ pub struct SubtreeParams {
 pub async fn subtree(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, headers: HeaderMap, Query(q): Query<SubtreeParams>) -> Result<Response> {
     caller.not_web()?;
     let ask = Ask::open(&hub, &p, &caller).await?;
-    let path = ask.file_path(q.path.as_deref())?;
+    let path = ask.dir_path(q.path.as_deref())?;
     let snapshot = ObjectId::from_hex(&q.snapshot).map_err(|_| Error::bad_request("snapshot: an object id in hex"))?;
     let wants = wants(&hub, &ask.project, &ask.viewer, &caller.epochs, snapshot, path).await?;
     let encoded = crate::api::reads_encoded(&headers);
@@ -81,7 +82,7 @@ pub async fn wants(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, epochs: &
         while let Some((dir, t)) = queue.pop_front() {
             for e in t.entries.iter().filter(|e| e.kind == EntryKind::Dir) {
                 let p = join(&dir, &e.name);
-                if !view.within_narrowing(&p) && !view.toward_narrowing(&p) {
+                if !view.toward_narrowing(&p) {
                     continue;
                 }
                 if out.len() >= MAX_SUBTREE {
@@ -96,11 +97,4 @@ pub async fn wants(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, epochs: &
         Ok(out)
     })
     .await
-}
-
-fn join(dir: &str, name: &str) -> String {
-    match dir.is_empty() {
-        true => name.to_string(),
-        false => format!("{dir}/{name}"),
-    }
 }

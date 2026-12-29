@@ -1,7 +1,5 @@
 
-use crate::adversarial_support;
-
-use adversarial_support::*;
+use crate::adversarial_support::*;
 
 fn project_with_vault(env: &Env, name: &str) -> std::path::PathBuf {
     let proj = env.project("alice", name, &[("a.txt", "a\n")]);
@@ -39,11 +37,15 @@ fn replacing_the_identity_keeps_vaults_recoverable() {
     assert!(!out.status.success() && text(&out).contains("recover-vault"), "{}", text(&out));
     write(&other, ".env", "X=2\n");
     env.ok("alice", &other, &["status"]);
-    assert!(!env.vl("alice", &other, &["secret", "set", "NEW", "v"]).status.success());
+    let denied = env.vl("alice", &other, &["secret", "set", "NEW", "v"]);
+    assert_eq!(denied.status.code(), Some(1), "{}", text(&denied));
+    assert!(text(&denied).contains("it was sealed by") && text(&denied).contains("recover-vault"), "{}", text(&denied));
 
     let out = env.ok("alice", &other, &["identity", "recover-vault"]);
     assert!(out.contains("Re-keyed"), "{out}");
     assert_eq!(env.stdout("alice", &other, &["secret", "get", "TOKEN"]).trim(), "t-other");
+    let list = json_ok(&env, "alice", &other, &["secret", "list", "--json"]);
+    assert_eq!(list["secrets"], serde_json::json!([{"name": "TOKEN"}]));
     env.ok("alice", &other, &["status"]);
     let out = env.ok("alice", &other, &["identity", "recover-vault"]);
     assert!(out.contains("nothing to do"), "{out}");

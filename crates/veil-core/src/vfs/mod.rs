@@ -185,6 +185,22 @@ pub struct DirListing {
     pub stats: Vec<Option<Metadata>>,
 }
 
+impl DirListing {
+    /// The unique spelling of the policy in a folding root directory.
+    pub(crate) fn policy_path(&self, folding: NameFolding) -> std::result::Result<Option<VPath>, String> {
+        let mut found = None;
+        for name in self.entries.iter().map(|e| &e.name).chain(&self.special) {
+            if crate::policy::is_policy_name(name, folding) {
+                if found.is_some_and(|prev| prev != name) {
+                    return Err("multiple entries fold to .veilpolicy".into());
+                }
+                found = Some(name);
+            }
+        }
+        found.map(|name| VPath::new(name)).transpose().map_err(|e| e.to_string())
+    }
+}
+
 const TEMP_MARKER: &str = ".vltmp";
 
 /// Is `name` a temp file left behind by an interrupted [`DiskBackend`] write? Such leftovers are crash debris, never content: the builder skips them.
@@ -213,10 +229,7 @@ pub trait StorageBackend: Send + Sync + std::fmt::Debug {
 
     fn write_secret(&self, path: &VPath, data: &[u8], executable: bool) -> Result<()> {
         self.write(path, data)?;
-        if executable {
-            self.set_executable(path, true)?;
-        }
-        Ok(())
+        self.set_executable(path, executable)
     }
 
     fn write_unsynced(&self, path: &VPath, data: &[u8]) -> Result<()> {
@@ -243,6 +256,9 @@ pub trait StorageBackend: Send + Sync + std::fmt::Debug {
 
     fn rename_unsynced(&self, from: &VPath, to: &VPath) -> Result<()> {
         let data = self.read(from)?;
+        if from == to {
+            return Ok(());
+        }
         self.write_unsynced(to, &data)?;
         self.remove_file(from)
     }

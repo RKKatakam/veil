@@ -107,19 +107,22 @@ fn past_its_limits_a_client_is_refused_and_told_when_naming_nothing() {
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
 
     let t = Instant::now();
-    let mut looked_up = 0;
+    let mut unauthorized = 0;
     let mut limited = 0;
-    for _ in 0..100 {
+    for i in 0..100 {
         let fake = hex::encode(veil_core::crypto::random_bytes::<32>());
         let r = api.get(Some(&fake), &tips(&pa));
+        if i == 0 {
+            assert_eq!(r.status, 401, "the first invalid token must reach authentication");
+        }
         match r.status {
-            401 => looked_up += 1,
+            401 => unauthorized += 1,
             429 => limited += 1,
             s => panic!("{s}: {}", String::from_utf8_lossy(&r.body)),
         }
     }
     let most = 20 + (20.0 * t.elapsed().as_secs_f64()).ceil() as usize;
-    assert!(limited > 0 && looked_up <= most, "{looked_up} lookups (at most {most}), {limited} refused");
+    assert!(limited > 0 && unauthorized <= most, "{unauthorized} unauthorized replies (at most {most}), {limited} refused");
     assert!((0..50).any(|_| challenge(&api).status == 429));
     assert_eq!(api.get(Some(&b), &tips(&pb)).status, 200);
 }
@@ -180,6 +183,7 @@ fn a_flooded_project_does_not_starve_a_quiet_one() {
     let (served, busy, most) = (served.load(Relaxed), busy.load(Relaxed), most.load(Relaxed));
     eprintln!("quiet project's p99: {base:?} alone, {flooded:?} beside the flood ({served} served, {busy} busy, at most {most} of A's running)");
     assert!(served > 0, "the flood was served too");
+    assert!(most > 0, "the sampler never observed the flooded project");
     assert!(most <= 12, "A ran {most} requests at once: more than three quarters of the 16 connections");
     assert!(flooded <= (base * 20).max(Duration::from_millis(300)), "the quiet project's p99 went from {base:?} to {flooded:?}");
 }

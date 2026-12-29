@@ -3,7 +3,7 @@
 # in $FAKE_GCLOUD_LOG and keeps a made-up project in $FAKE_GCLOUD_DIR
 # (instances with their state, disks, firewall rules, networks, subnets,
 # preemption operations). It never talks to Google Cloud. Not for real use.
-#   instances: name zone status natIP privIP
+#   instances: name zone status natIP privIP [veil-run]; disks: name zone [veil-run]
 set -euo pipefail
 D=${FAKE_GCLOUD_DIR:?}
 echo "gcloud $*" >> "${FAKE_GCLOUD_LOG:?}"
@@ -12,7 +12,9 @@ echo "cred=${CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE:-none} prompts=${CLOUDSDK_CO
 [ "${FAKE_GCLOUD_FAIL:-0}" = 1 ] && { echo "fake-gcloud: simulated API failure" >&2; exit 1; }
 # $D/lists-broken (made by the test's fake ssh during a gate): the listings fail.
 if [ -f "$D/lists-broken" ]; then
-    case "$*" in "compute operations list"*|"compute instances list"*) echo "fake-gcloud: simulated API failure" >&2; exit 1 ;; esac
+    case "$* $(cat "$D/lists-broken")" in
+        "compute operations list"*" operations"|"compute instances list"*" instances") echo "fake-gcloud: simulated API failure" >&2; exit 1 ;;
+    esac
 fi
 touch "$D/instances" "$D/disks" "$D/fw" "$D/nets" "$D/subnets" "$D/ops"
 args=("$@")
@@ -28,13 +30,24 @@ drop() { # file, names...: remove lines whose first field is one of the names
     local f=$1; shift
     awk -v n=" $* " 'index(n, " " $1 " ") == 0' "$D/$f" > "$D/$f.tmp"; mv "$D/$f.tmp" "$D/$f"
 }
+owned() { # file, field containing the veil-run label
+    local filter label re=""
+    filter=$(flag --filter)
+    label=${filter#labels.veil-run=}; label=${label%% *}
+    if [[ "$filter" == *" OR "* ]]; then
+        [[ "$filter" == *" OR (NOT labels.veil-run:* AND name~'"*"')" ]] || exit 64
+        re=${filter#*~\'}; re=${re%\'\)}
+    fi
+    awk -v label="$label" -v field="$2" -v re="$re" \
+        '$field == label || ($field == "" && re != "" && $1 ~ re)' "$D/$1"
+}
 case "$*" in
     "auth list"*) [ -n "${FAKE_GCLOUD_ACCOUNT-operator-account}" ] && echo "${FAKE_GCLOUD_ACCOUNT-operator-account}"; true ;;
     "auth print-access-token"*) echo "fake-access-token-not-for-argv" ;;
     "projects describe"*) echo ACTIVE ;;
     "billing projects describe"*) echo "${FAKE_BILLING:-True}" ;;
     "services list"*) echo compute.googleapis.com ;;
-    "resource-manager org-policies describe"*) echo "${FAKE_OSLOGIN_ENFORCED:-}" ;;
+    "resource-manager org-policies describe"*) [ "${FAKE_OSLOGIN_ERROR:-0}" = 0 ] || exit 1; echo "${FAKE_OSLOGIN_ENFORCED-False}" ;;
     "compute machine-types list"*) t=$(flag --filter); t=${t#name=}; [ "$t" = "${FAKE_NO_TYPE:-}" ] || echo "$t" ;;
     "compute regions describe"*) cat "${FAKE_REGION_JSON:?}" ;;
     "compute project-info describe"*) cat "${FAKE_PROJECT_JSON:?}" ;;
@@ -51,9 +64,10 @@ case "$*" in
         n=$(($(wc -l < "$D/instances") + 1))
         if [ -n "${FAKE_MAX_INSTANCES:-}" ] && [ "$n" -gt "$FAKE_MAX_INSTANCES" ]; then echo "fake-gcloud: quota exceeded" >&2; exit 1; fi
         name=$(names 3 | head -1); zone=$(flag --zone)
-        echo "$name $zone RUNNING 203.0.113.$n 10.42.0.$n" >> "$D/instances"
-        echo "$name $zone" >> "$D/disks"
-        d=$(flag --create-disk || true); [ -n "$d" ] && { d=${d#name=}; echo "${d%%,*} $zone" >> "$D/disks"; }
+        labels=$(flag --labels); owner=${labels#veil-run=}
+        echo "$name $zone RUNNING 203.0.113.$n 10.42.0.$n ${owner%%,*}" >> "$D/instances"
+        echo "$name $zone ${owner%%,*}" >> "$D/disks"
+        d=$(flag --create-disk || true); [ -n "$d" ] && { d=${d#name=}; echo "${d%%,*} $zone ${owner%%,*}" >> "$D/disks"; }
         echo "$name" ;;
     "compute instances start"*)
         for name in $(names 3); do
@@ -63,17 +77,25 @@ case "$*" in
     "compute instances list"*)
         f=$(flag --format)
         case "$f" in
-            *natIP*) awk '{nat = ($3 == "RUNNING") ? $4 : ""; print $1 "," nat "," $5 "," $3}' "$D/instances" ;;
-            "csv[no-heading](name,status)") awk '{print $1 "," $3}' "$D/instances" ;;
-            *) awk '{print $1, $2, $3}' "$D/instances" ;;
+            *natIP*)
+                case ${FAKE_REFRESH:-ok} in
+                    fail) exit 1 ;;
+                    missing) owned instances 6 | awk '$1 != "veil-kit-driver2"' ;;
+                    *) owned instances 6 ;;
+                esac | awk '{nat = ($3 == "RUNNING") ? $4 : ""; if ($1 == "veil-kit-driver2") {
+                    if (ENVIRON["FAKE_REFRESH"] == "no-ip") nat=""
+                    if (ENVIRON["FAKE_REFRESH"] == "down") $3="TERMINATED"
+                } print $1 "," nat "," $5 "," $3}' ;;
+            "csv[no-heading](name,status)") owned instances 6 | awk '{print $1 "," $3}' ;;
+            *) owned instances 6 | awk '{print $1, $2, $3}' ;;
         esac ;;
     "compute instances delete"*)
         drop instances $(names 3)
-        # --delete-disks=all: the boot disk; a data disk made with auto-delete=yes goes with its VM anyway.
-        [[ " $* " == *" --delete-disks=all "* ]] && drop disks $(names 3)
-        drop disks $(for n in $(names 3); do echo "$n-data"; done); true ;;
+        if [[ " $* " != *" --keep-disks=all "* ]]; then
+            for n in $(names 3); do drop disks "$n" "$n-data"; done
+        fi ;;
     "compute disks add-labels"*) ;;
-    "compute disks list"*) cat "$D/disks" ;;
+    "compute disks list"*) owned disks 3 | awk '{print $1, $2}' ;;
     "compute disks delete"*) drop disks $(names 3) ;;
     "compute operations list"*) cat "$D/ops" ;;
     "compute addresses list"*) [ -n "${FAKE_ADDRESSES:-}" ] && echo "$FAKE_ADDRESSES us-central1"; true ;;

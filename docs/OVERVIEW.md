@@ -19,7 +19,7 @@ Veil is a new version control system built around a **central server**, the **Ve
 7. **Personal private keys** (`id_rsa`) never leave the machine they're on.
 
 Also:
-- **Hidden changes (embargoes):** a fix goes to chosen groups now, and becomes public later.
+- **Hidden changes (embargoes).** The Hub shows the fix to authorized groups and admins before release. Ordinary folder access applies when it lands.
 - **PRs** are visible only to people who can see every file they touch. Hidden PRs don't exist for anyone else.
 - **Agents** see what their person sees, using the same secrets. Nobody makes new API keys for agents.
 
@@ -78,7 +78,7 @@ The owner adopted the four synthetic workloads published by OpenScion, an indepe
 - **Built: the client engine.**
   - snapshots and change ids, undo, workspaces and agent sandboxes;
   - blame, bisect, cherry-pick;
-  - a lock-free op log (64 agents at once, no waits);
+  - concurrent operation recording with serialized publication of merges across [operation heads](FORMAT.md#1-versioning-model)
   - a history index;
   - streaming storage, safe gc, secret scanning, embargoes.
 - **Built (milestone S1, 2026-11-06): the server and the permission model, together** (`docs/HUB.md` §13). The server, the database (PostgreSQL, YugabyteDB), object storage (S3), sign-in, groups, admins, folder access, public, secrets encrypted on the device, and `vl` pushing, pulling and cloning (one directory too) through the server, with each person receiving only what they may see.
@@ -89,14 +89,14 @@ The owner adopted the four synthetic workloads published by OpenScion, an indepe
     - the computer's own tools (`/usr`, `/bin`, `/lib`, toolchains) are visible **read-only and live**;
     - the sandbox appears **at the project's real path**, starting in the same sub-folder, so directories and absolute paths behave as in the real project, while every write goes to the sandbox;
     - `HOME` and `/tmp` are private; `~/.ssh`, personal keys and other projects are hidden;
-    - toolchains and the agent's own configuration (`~/.cargo`, `~/.claude`) are writable through a layer of the workspace's own, so downloads and sessions persist for that workspace, and the real folders are never changed;
+    - eligible toolchains and agent configuration (`~/.cargo`, `~/.claude`) use private writable layers when available. A persistent workspace keeps these writes between runs. The fallback is read-only.
     - the agent sees only its own processes;
     - **CPU, memory, process and time limits** apply.
   - **Network:** on by default, because agents need their model's API; `--no-network` for runs that shouldn't call out.
   - **macOS:** Apple's sandbox profiles; weaker, and documented as such.
   - **Optional `--container IMAGE`** (Docker or Podman) for a fully separate environment, with the sandbox mounted at the same path.
   - **Tests prove** an agent can't read `~/.ssh` or write outside its sandbox.
-- **Now: a simplification pass.** Remove what the server makes unnecessary. **Part 1 is done** (2026-11-06): SFTP and path remotes and the offline-era text are gone, and `vl` syncs only through the server. **Part 2 is done** (2026-11-07): only secret files are encrypted. Encrypted descriptions, tags, embargoes, folders and lines of work are gone, and repository format 8 marks it (formats 1 to 5 are no longer read; `vl upgrade` brings 6 and 7 to 8 when they hold none of that). Next: old jargon.
+- **Repository compatibility.** `vl` syncs through the Hub and creates repositories at format 10. It opens formats 8–10. Format 8 retired encrypted descriptions, tags, embargoes, folders and lines of work. [`vl upgrade`](FORMAT.md#5-migrations-vl-upgrade) can bring formats 6 and 7 to 10 after checking for those retired encodings. Formats 1–5 require an older client first.
 - **Built (milestone S17, 2026-11-07): the landing service** (`docs/HUB.md` §13.19). `vl land`, and `vl push` to a protected branch, submit a change; the server lands non-overlapping changes in batches with one move of the branch, without anyone pulling first, and answers `conflict` for one whose paths moved. Protected branches (`.veilrules`, admins only) move only this way.
 - **Then: the server's features, in stages.**
   - fetch on demand;
@@ -108,4 +108,4 @@ The owner adopted the four synthetic workloads published by OpenScion, an indepe
 
 - **Bidirectional Git interop.** One-way Git → Veil import (`vl import git`) is supported to transfer projects over; no export, bidirectional sync, colocation, submodules or Git-format patches.
 - **Offline use, or plain-file remotes** (SFTP, shared drives).
-- **Encrypting code.** Only secrets (`.env`, keys) are encrypted. Embargoed changes are protected by the server's permissions and made public at their deadline.
+- **Encrypting code.** Only secrets are encrypted. The Hub enforces [embargo permissions](VISIBILITY.md#hidden-changes-embargoes) and attempts release at the deadline, subject to branch protections.

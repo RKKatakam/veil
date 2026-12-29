@@ -36,10 +36,6 @@ fn documented_args(cmd: &Command, global: bool) -> Vec<&Arg> {
         .collect()
 }
 
-fn full_name(path: &[&str]) -> String {
-    path.join(" ")
-}
-
 fn usage(cmd: &Command) -> String {
     let mut cmd = cmd.clone();
     let u = cmd.render_usage().to_string();
@@ -72,6 +68,7 @@ fn arg_signature(a: &Arg) -> String {
             .map(|v| v.iter().map(|n| n.to_string()).collect::<Vec<_>>())
             .unwrap_or_else(|| vec![a.get_id().as_str().to_ascii_uppercase()]);
         let v = names.iter().map(|n| format!("<{n}>")).collect::<Vec<_>>().join(" ");
+        let v = if a.is_require_equals_set() { format!("={v}") } else { v };
         let optional = a.get_num_args().is_some_and(|r| r.min_values() == 0);
         if optional {
             format!("[{v}]")
@@ -96,7 +93,9 @@ fn arg_signature(a: &Arg) -> String {
     }
     let mut sig = names.join(", ");
     if takes_value {
-        sig.push(' ');
+        if !a.is_require_equals_set() {
+            sig.push(' ');
+        }
         sig.push_str(&value());
     }
     sig
@@ -172,7 +171,7 @@ fn arg_table(out: &mut String, title: &str, args: &[&Arg]) {
 
 fn render_command(out: &mut String, cmd: &Command, path: &[&str], level: usize) {
     let hashes = "#".repeat(level);
-    let _ = writeln!(out, "{hashes} `{}`\n", full_name(path));
+    let _ = writeln!(out, "{hashes} `{}`\n", path.join(" "));
     let a = about(cmd);
     if !a.is_empty() {
         let _ = writeln!(out, "{a}\n");
@@ -195,7 +194,8 @@ fn render_command(out: &mut String, cmd: &Command, path: &[&str], level: usize) 
         for s in &subs {
             let mut p = path.to_vec();
             p.push(s.get_name());
-            let _ = writeln!(out, "* [`{}`](#{}): {}", full_name(&p), anchor(&full_name(&p)), text(s.get_about()));
+            let name = p.join(" ");
+            let _ = writeln!(out, "* [`{name}`](#{}): {}", anchor(&name), text(s.get_about()));
         }
         out.push('\n');
         for s in &subs {
@@ -272,15 +272,14 @@ fn reference_is_up_to_date() {
             }
         }
     }
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".md") && !pages.contains_key(&name) && !HAND_WRITTEN.contains(&name.as_str()) {
-                if bless {
-                    std::fs::remove_file(e.path()).unwrap();
-                } else {
-                    problems.push(format!("{} documents no command any more", e.path().display()));
-                }
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let e = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".md") && !pages.contains_key(&name) && !HAND_WRITTEN.contains(&name.as_str()) {
+            if bless {
+                std::fs::remove_file(e.path()).unwrap();
+            } else {
+                problems.push(format!("{} documents no command any more", e.path().display()));
             }
         }
     }
@@ -344,19 +343,21 @@ fn vl_invocations(line: &str) -> Vec<Vec<String>> {
         }
         seg.clear();
     };
-    let mut skipping = false;
+    let mut skip_target = false;
     for w in shell_words(line) {
         let w = w.trim_start_matches("$(").to_string();
         if matches!(w.as_str(), "|" | "||" | "&&" | ";" | "(" | ")") {
             flush(&mut seg);
-            skipping = false;
+            skip_target = false;
             continue;
         }
-        if skipping {
+        if skip_target {
+            skip_target = false;
             continue;
         }
-        if w.starts_with('>') || w.starts_with("2>") || w == "<" || w.starts_with("<<") {
-            skipping = true;
+        let redirect = w.trim_start_matches(|c: char| c.is_ascii_digit());
+        if redirect.starts_with(['>', '<']) {
+            skip_target = matches!(redirect, ">" | ">>" | ">&" | ">|" | "<" | "<<" | "<<<" | "<&" | "<>");
             continue;
         }
         let w = w.trim_end_matches(')').to_string();
@@ -429,8 +430,7 @@ fn guide_commands_parse() {
     let dir = docs_dir().join("guide");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .flatten()
-        .map(|e| e.path())
+        .map(|entry| entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display())).path())
         .filter(|p| p.extension().is_some_and(|x| x == "md"))
         .collect();
     files.sort();
@@ -449,6 +449,28 @@ fn guide_commands_parse() {
     eprintln!("checked {checked} vl commands in the guide");
     assert!(checked > 50, "only {checked} commands found in the guide; is the parser broken?");
     assert!(bad.is_empty(), "the guide uses commands `vl` does not accept:\n  {}", bad.join("\n  "));
+}
+
+#[test]
+fn optional_rename_threshold_requires_equals() {
+    let cli = built_cli();
+    for name in ["diff", "show"] {
+        let command = cli.find_subcommand(name).unwrap();
+        let arg = command.get_arguments().find(|a| a.get_long() == Some("find-renames")).unwrap();
+        assert_eq!(arg_signature(arg), "-M, --find-renames[=<N>]");
+        Cli::try_parse_from(["vl", name, "--find-renames=80"]).unwrap();
+    }
+}
+
+#[test]
+fn redirects_leave_trailing_flags_to_check() {
+    for redirect in ["> out", ">>out", "2> err", "2>&1", "< in"] {
+        let commands = guide_commands(&format!("```sh\nvl status {redirect} --nonsense\n```"));
+        assert_eq!(commands.len(), 1);
+        let (_, args, strict) = &commands[0];
+        assert_eq!(args, &["vl", "status", "--nonsense"]);
+        assert!(check_invocation(args, *strict).is_err());
+    }
 }
 
 #[test]

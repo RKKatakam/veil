@@ -1,19 +1,11 @@
-//! Branch rules: the `.veilrules` file at the project root
-//! (`docs/design/server/phase-4-agent-scale.md` §4.6, §4.9; product
-//! decision 7). S17 reads one rule:
+//! Branch protection, automatic reverts, merged-branch deletion and required
+//! checks in the project root's `.veilrules`. Check definitions specify paths
+//! and bisect parallelism. The review parser handles the review tables.
 //!
-//! ```toml
-//! [branches.main]
-//! protected = true
-//! ```
-//!
-//! A protected branch is moved only by the landing service (and by an
-//! admin's `vl push --force`). The file is tracked like any other, and only
-//! admins change it, on any branch (`sync::complete`), so the default
-//! branch's current `.veilrules` is the accepted one. Other tables
-//! (`[review]`, `[checks]`, later milestones') are left for them; an unknown
-//! key under `[branches.NAME]` is refused, so a misspelt `protected` never
-//! leaves a branch open silently.
+//! Only the landing service and an administrator's forced push may move a
+//! protected branch. Only administrators may edit the file. The default
+//! branch's current version governs the project. Reject unknown keys in
+//! branch and check definitions so a typo cannot silently remove protection.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,6 +33,11 @@ impl Rules {
     /// Does `branch` allow automatic revert of a confirmed culprit? True when `branch` is protected and `auto_revert` is not set to `false` (product decision 11).
     pub fn allows_auto_revert(&self, branch: &str) -> bool {
         self.protected.contains(branch) && !self.no_auto_revert.contains(branch)
+    }
+
+    pub(crate) fn allows_bisect(&self, branch: &str, check: &str) -> bool {
+        self.allows_auto_revert(branch)
+            && self.required_checks.get(branch).is_some_and(|checks| checks.iter().any(|name| name == check))
     }
 
     /// Should landing a PR delete its merged source branch (`[branches] delete_merged`, default `true`)?
@@ -73,15 +70,13 @@ impl Rules {
                             Some(false) => {}
                             None => return Err(format!("{RULES_FILE}: `branches.{name}.protected` is true or false")),
                         },
-                        "auto_revert" | "revert" => match value.as_bool() {
-                            Some(true) => {
-                                out.no_auto_revert.remove(name);
-                            }
-                            Some(false) => {
+                        "auto_revert" | "revert" => {
+                            let enabled = value.as_bool().ok_or_else(|| format!("{RULES_FILE}: `branches.{name}.{key}` is true or false"))?;
+                            // Validate both spellings, but the documented name takes precedence.
+                            if !enabled && (key == "auto_revert" || rules.get("auto_revert").is_none()) {
                                 out.no_auto_revert.insert(name.to_string());
                             }
-                            None => return Err(format!("{RULES_FILE}: `branches.{name}.{key}` is true or false")),
-                        },
+                        }
                         "required_checks" => {
                             let arr = value
                                 .as_array()
@@ -171,21 +166,46 @@ mod tests {
         assert_eq!(r.checks["ci/test"], vec!["Cargo.lock", "src/api"]);
         assert_eq!(r.check_parallel["ci/test"], 3);
         assert_eq!(Rules::parse("").unwrap(), Rules::default());
-        assert!(Rules::parse("[branches.main]\nprotcted = true\n").unwrap_err().contains("unknown rule"));
-        assert!(Rules::parse("[branches.main]\nprotected = \"yes\"\n").is_err());
-        assert!(Rules::parse("[branches.main]\nauto_revert = \"yes\"\n").is_err());
-        assert!(Rules::parse("[branches.main]\nrequired_checks = [\"bad name\"]\n").is_err());
-        assert!(Rules::parse("[checks.test]\npaths = [\"..\"]\n").is_err());
-        assert!(Rules::parse("[checks.test]\nparallel = 0\n").is_err());
-        assert!(Rules::parse("[checks.test]\nunknown = 1\n").is_err());
-        assert!(Rules::parse("[branches]\nmain = 1\n").is_err());
-        assert!(Rules::parse("[branches]\ndelete_merged = \"no\"\n").is_err());
+        for (config, expected) in [
+            ("[branches.main]\nprotcted = true", "unknown rule `branches.main.protcted`"),
+            ("[branches.main]\nprotected = \"yes\"", "`branches.main.protected` is true or false"),
+            ("[branches.main]\nauto_revert = \"yes\"", "`branches.main.auto_revert` is true or false"),
+            ("[branches.main]\nrequired_checks = [\"bad name\"]", "`branches.main.required_checks`:"),
+            ("[checks.test]\npaths = [\"..\"]", "`checks.test.paths`:"),
+            ("[checks.test]\nparallel = 0", "`checks.test.parallel` must be an integer between 1 and 8"),
+            ("[checks.test]\nparallel = 9", "`checks.test.parallel` must be an integer between 1 and 8"),
+            ("[checks.test]\nunknown = 1", "unknown rule `checks.test.unknown`"),
+            ("[branches]\nmain = 1", "`branches.main` must be a table"),
+            ("[branches]\ndelete_merged = \"no\"", "`branches.delete_merged` is true or false"),
+            ("[branches.\"a b\"]\nprotected = true", "\"a b\" is not a branch name"),
+        ] {
+            let err = Rules::parse(config).unwrap_err();
+            assert!(err.contains(expected), "{config} returned {err}");
+        }
+        for n in [1, 8] {
+            let r = Rules::parse(&format!("[checks.test]\nparallel = {n}")).unwrap();
+            assert_eq!(r.check_parallel["test"], n);
+        }
         assert!(Rules::parse("").unwrap().delete_merged());
         assert!(!Rules::parse("[branches]\ndelete_merged = false\n[branches.main]\nprotected = true\n").unwrap().delete_merged());
         assert!(Rules::parse("[branches]\ndelete_merged = true\n").unwrap().delete_merged());
-        assert!(Rules::parse("[branches.\"a b\"]\nprotected = true\n").is_err());
-        assert!(Rules::parse("[branches.main\n").is_err());
+        assert!(Rules::parse("[branches.main\n").unwrap_err().contains("not valid TOML"));
         let inline = Rules::parse("branches = { main = { protected = true } }\n").unwrap();
         assert!(inline.protected.contains("main"));
+    }
+
+    #[test]
+    fn canonical_revert_rule_wins_in_both_orders() {
+        for enabled in [true, false] {
+            let canonical = format!("auto_revert = {enabled}");
+            let alias = format!("revert = {}", !enabled);
+            for config in [format!("{canonical}\n{alias}"), format!("{alias}\n{canonical}"), canonical] {
+                let r = Rules::parse(&format!("[branches.main]\nprotected = true\nrequired_checks = [\"build\"]\n{config}")).unwrap();
+                assert_eq!(r.allows_bisect("main", "build"), enabled);
+                assert!(!r.allows_bisect("main", "other"));
+            }
+            let r = Rules::parse(&format!("[branches.main]\nprotected = true\n{alias}")).unwrap();
+            assert_eq!(r.allows_auto_revert("main"), !enabled);
+        }
     }
 }

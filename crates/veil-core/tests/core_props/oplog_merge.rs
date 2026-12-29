@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use proptest::prelude::*;
 use veil_core::{
     oplog::{merge_views, revert_views, shared_base, Introduced, Tag, View, WorkspaceState, OP_HEADS_DIR},
-    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
+    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath, VeilError,
 };
 
 fn id(n: u8) -> ObjectId {
@@ -123,17 +123,14 @@ fn release_tag_never_torn() {
     let (a, b) = (release(1, 11), release(2, 12));
     let mut ordinary = View::default();
     ordinary.tags.insert("v1".into(), Tag::new(id(3)));
-    for sides in [[&a, &b], [&b, &a], [&a, &ordinary], [&ordinary, &a]] {
+    for (sides, expected) in [([&a, &b], &a), ([&b, &a], &b), ([&a, &ordinary], &a), ([&ordinary, &a], &a)] {
         let m = merge_views(&base, &sides, &mut no_descent).view;
-        let t = &m.tags["v1"];
-        let pair = (t.target, t.annotation);
-        assert!(pair == (id(1), Some(id(11))) || pair == (id(2), Some(id(12))), "torn release tag: {t:?}");
+        assert_eq!(m.tags["v1"], expected.tags["v1"]);
     }
     let mut moved = a.clone();
     moved.tags.insert("v1".into(), Tag::new(id(4)));
     let m = merge_views(&a, &[&a, &moved], &mut no_descent).view;
-    let t = &m.tags["v1"];
-    assert!(t.annotation.is_none() || t.target == id(1), "{t:?}");
+    assert_eq!(m.tags["v1"], Tag::new(id(4)));
 }
 
 #[derive(Clone, Debug)]
@@ -150,7 +147,14 @@ fn run_tag(repo: &mut Repo, c: &TagCmd, target: ObjectId) {
     match c {
         TagCmd::Set(t) => repo.set_tag(&format!("t{t}"), target, true).unwrap(),
         TagCmd::Delete(t) => {
-            let _ = repo.delete_tag(&format!("t{t}"));
+            let name = format!("t{t}");
+            if repo.view().tags.contains_key(&name) {
+                repo.delete_tag(&name).unwrap();
+            } else {
+                let err = repo.delete_tag(&name).unwrap_err();
+                assert!(matches!(&err, VeilError::NotFound(m) if m.contains(&name)), "{err}");
+            }
+            assert!(!repo.view().tags.contains_key(&name));
         }
     }
 }
@@ -199,7 +203,7 @@ proptest! {
             let got = r.view().tags.get(n).map(|t| t.target);
             let (b0, a1, b1) = (base.get(n), va.get(n), vb.get(n));
             match (a1 != b0, b1 != b0) {
-                (true, true) if a1 != b1 => {
+                (true, true) if a1.is_some() && b1.is_some() && a1 != b1 => {
                     prop_assert!(got.as_ref() == a1 || got.as_ref() == b1, "tag {}: {:?} is neither side's", n, got.map(|g| g.short()));
                 }
                 _ => prop_assert_eq!(got, model(b0.copied(), a1.copied(), b1.copied()), "tag {}", n),

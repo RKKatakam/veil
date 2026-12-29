@@ -67,11 +67,11 @@ pub fn search(ctx: &mut Ctx, a: &SearchArgs) -> Result<ExitCode> {
             Err((code, message)) => bail!("{} (server: {})", message, safe(&code)),
         }
     };
-    let results = v["results"].as_array().cloned().unwrap_or_default();
+    let results = v["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     if a.out.json {
         crate::api::emit_json(&v)?;
     } else {
-        for r in &results {
+        for r in results {
             let path = safe(r["path"].as_str().unwrap_or(""));
             if a.path {
                 let gone = if r["at_rev"].as_bool() == Some(true) { String::new() } else { dim("  (not at this revision)") };
@@ -86,9 +86,15 @@ pub fn search(ctx: &mut Ctx, a: &SearchArgs) -> Result<ExitCode> {
         if v["behind"].as_bool() == Some(true) {
             eprintln!("{}", dim("The index is still catching up with the branch tip: these results are from an earlier snapshot."));
         }
-        if results.is_empty() {
+        if v["complete"] == false {
+            if results.is_empty() {
+                eprintln!("Search incomplete. No matches found in the files checked.");
+            } else {
+                eprintln!("{}", dim(&format!("Search incomplete. {} files matched so far, showing {}.", v["files"], results.len())));
+            }
+        } else if results.is_empty() {
             eprintln!("Nothing found.");
-        } else if v["truncated"].as_bool() == Some(true) || v["complete"].as_bool() == Some(false) {
+        } else if v["truncated"] == true {
             eprintln!("{}", dim(&format!("{} files matched; showing the best {}.", v["files"], results.len())));
         }
     }

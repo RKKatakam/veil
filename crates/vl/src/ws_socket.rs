@@ -1,18 +1,15 @@
-//! The workspace socket: a `vl` inside a `vl ws exec` sandbox talks to the `vl` outside (milestone S8; `docs/design/server/phase-2-thin-clients.md` §4.6).
+//! Commands from a sandboxed `vl` run through a workspace-scoped Unix socket served by `vl ws exec`.
 
 use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
+    sync::{mpsc, Arc, Mutex},
     thread::JoinHandle,
     time::Duration,
 };
@@ -24,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cli::{Cli, Cmd},
     ctx::Ctx,
+    daemon::proto::{read_head, read_payload, write_msg as frame},
     render::safe,
 };
 
@@ -84,8 +82,7 @@ fn names_other_workspace(spec: &str, ws: &str) -> bool {
                 return false;
             }
         }
-        let start = spec[..i].rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))).map_or(0, |j| j + 1);
-        let name = &spec[start..i];
+        let name = spec[..i].rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))).next().unwrap_or_default();
         !name.is_empty() && name != ws
     })
 }
@@ -264,12 +261,9 @@ pub fn client_main(socket: &std::ffi::OsStr, args: Vec<OsString>) -> ExitCode {
         let mut out = std::io::stdout().lock();
         let mut err = std::io::stderr().lock();
         loop {
-            let mut head = [0u8; 5];
-            stream.read_exact(&mut head).context("the workspace socket closed the connection")?;
-            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-            let mut body = vec![0; len];
-            stream.read_exact(&mut body)?;
-            match head[0] {
+            let (tag, len) = read_head(&mut stream, u32::MAX as usize).context("the workspace socket closed the connection")?;
+            let body = read_payload(&mut stream, len)?;
+            match tag {
                 b'o' => out.write_all(&body)?,
                 b'e' => err.write_all(&body)?,
                 b'x' if len == 4 => return Ok(i32::from_be_bytes([body[0], body[1], body[2], body[3]]).clamp(0, 255) as u8),
@@ -307,25 +301,75 @@ impl Around for Mounted {
 
 const PREFIX: &str = "veil-ws-";
 
+// A shared runtime directory may contain unrelated lookalikes. Never follow
+// directory links or recursively delete anything, even on normal shutdown.
+fn cleanup(dir: &Path) -> std::io::Result<()> {
+    use std::fs;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let private = |m: &fs::Metadata| m.is_dir() && m.uid() == uid && m.mode() & 0o777 == 0o700;
+    let bin = dir.join("bin");
+    if !private(&fs::symlink_metadata(dir)?) || !private(&fs::symlink_metadata(&bin)?) {
+        return Ok(());
+    }
+    let sock = dir.join("sock");
+    let m = fs::symlink_metadata(&sock)?;
+    if !m.file_type().is_socket() || m.uid() != uid || m.mode() & 0o777 != 0o600 {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name != "bin" && name != "sock" {
+            return Ok(());
+        }
+    }
+    let mut linked = false;
+    for entry in fs::read_dir(&bin)? {
+        let entry = entry?;
+        let m = entry.metadata()?;
+        if entry.file_name() != "vl" || !m.is_symlink() || m.uid() != uid {
+            return Ok(());
+        }
+        linked = true;
+    }
+    fs::remove_file(sock)?;
+    if linked {
+        fs::remove_file(bin.join("vl"))?;
+    }
+    fs::remove_dir(bin)?;
+    fs::remove_dir(dir)
+}
+
 fn sweep(base: &Path) {
     let Ok(rd) = std::fs::read_dir(base) else { return };
     for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(pid) = name.strip_prefix(PREFIX).and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else {
+        let name = e.file_name();
+        let Some((pid, nonce)) = name.to_str().and_then(|n| n.strip_prefix(PREFIX)).and_then(|n| n.split_once('-')) else {
             continue;
         };
-        let ours = e.path().join("sock").exists() || e.path().join("bin").exists();
-        if ours && veil_core::lock::process_alive(pid) == Some(false) {
-            let _ = veil_core::vfs::remove_tree(&e.path());
+        if pid.starts_with('0') || !pid.bytes().all(|c| c.is_ascii_digit())
+            || nonce.len() != 12 || !nonce.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<i32>() else { continue };
+        if veil_core::lock::process_alive(pid as u32) == Some(false) {
+            let _ = cleanup(&e.path());
         }
     }
+}
+
+#[derive(Default)]
+struct Service {
+    stopping: bool,
+    active: Option<UnixStream>,
 }
 
 /// A running socket server; stopped when dropped.
 pub struct Server {
     path: PathBuf,
     dir: PathBuf,
-    stop: Arc<AtomicBool>,
+    service: Arc<Mutex<Service>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -350,7 +394,7 @@ impl Server {
             std::process::id(),
             hex::encode(veil_core::crypto::random_bytes::<6>())
         ));
-        veil_core::vfs::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let bin = dir.join("bin");
         veil_core::vfs::private_dir(&bin)?;
         if let Ok(exe) = std::env::current_exe() {
@@ -359,7 +403,7 @@ impl Server {
         let path = dir.join("sock");
         let listener = UnixListener::bind(&path).with_context(|| format!("creating the workspace socket {}", path.display()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let service = Arc::new(Mutex::new(Service::default()));
         let ctx = Served {
             root: root.to_path_buf(),
             ws: ws.to_string(),
@@ -367,22 +411,34 @@ impl Server {
             only,
             around,
         };
-        let s = stop.clone();
+        let s = service.clone();
         let thread = std::thread::Builder::new()
             .name("veil-ws-socket".into())
             .spawn(move || {
                 for conn in listener.incoming() {
-                    if s.load(Ordering::SeqCst) {
+                    {
+                        let mut state = s.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.stopping {
+                            break;
+                        }
+                        let Ok(conn) = &conn else { continue };
+                        if !same_user(conn) {
+                            continue;
+                        }
+                        let Ok(handle) = conn.try_clone() else { continue };
+                        state.active = Some(handle);
+                    }
+                    if let Ok(conn) = conn {
+                        let _ = ctx.serve(conn);
+                    }
+                    let mut state = s.lock().unwrap_or_else(|e| e.into_inner());
+                    state.active = None;
+                    if state.stopping {
                         break;
                     }
-                    let Ok(conn) = conn else { continue };
-                    if !same_user(&conn) {
-                        continue;
-                    }
-                    let _ = ctx.serve(conn);
                 }
             })?;
-        Ok(Server { path, dir, stop, thread: Some(thread) })
+        Ok(Server { path, dir, service, thread: Some(thread) })
     }
 
     /// The socket, outside the sandbox.
@@ -403,32 +459,26 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.path);
+        let mut state = self.service.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopping = true;
+        let active = state.active.take();
+        drop(state);
+        if let Some(conn) = active {
+            // Interrupt a blocked request read or response write before joining.
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+        } else {
+            let _ = UnixStream::connect(&self.path);
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = std::fs::remove_file(&self.path);
-        let _ = veil_core::vfs::remove_tree(&self.dir);
+        let _ = cleanup(&self.dir);
     }
 }
 
 fn same_user(conn: &UnixStream) -> bool {
-    use std::os::fd::AsRawFd;
-    let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: 0 };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: getsockopt fills `cred`, of the size given.
-    let r = unsafe {
-        libc::getsockopt(
-            conn.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut cred as *mut libc::ucred as *mut libc::c_void,
-            &mut len,
-        )
-    };
     // SAFETY: getuid has no preconditions.
-    r == 0 && cred.uid == unsafe { libc::getuid() }
+    crate::serve::peer_uid(conn).ok() == Some(unsafe { libc::getuid() })
 }
 
 struct Served {
@@ -439,19 +489,12 @@ struct Served {
     around: Box<dyn Around>,
 }
 
-fn frame(conn: &mut UnixStream, tag: u8, body: &[u8]) -> std::io::Result<()> {
-    let mut head = [tag, 0, 0, 0, 0];
-    head[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    conn.write_all(&head)?;
-    conn.write_all(body)
-}
-
 impl Served {
     fn serve(&self, mut conn: UnixStream) -> Result<()> {
         conn.set_read_timeout(Some(Duration::from_secs(30)))?;
         let mut line = Vec::new();
         BufReader::new(&conn).take(MAX_REQUEST as u64 + 1).read_until(b'\n', &mut line)?;
-        conn.set_read_timeout(None)?;
+        conn.set_write_timeout(Some(Duration::from_secs(60)))?;
         let refuse = |conn: &mut UnixStream, msg: String, code: i32| -> Result<()> {
             frame(conn, b'e', format!("error: {}\n", safe(&msg)).as_bytes())?;
             frame(conn, b'x', &code.to_be_bytes())?;
@@ -512,7 +555,7 @@ impl Served {
             .stderr(Stdio::piped());
         crate::agent::apply_to_command(&mut cmd)?;
         let mut child = cmd.spawn().context("running the command")?;
-        let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
+        let (tx, rx) = mpsc::sync_channel::<(u8, Vec<u8>)>(8);
         let mut readers = Vec::new();
         for (tag, pipe) in [(b'o', child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)), (b'e', child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>))] {
             let Some(mut pipe) = pipe else { continue };
@@ -582,4 +625,107 @@ pub fn open(root: &Path, ws: &str, cli: &Cli) -> Result<Ctx> {
     check_paths(&ctx, cli)?;
     check_description(&ctx, root, ws, cli)?;
     Ok(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn stopping_interrupts_output_to_a_stalled_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut writer, _reader) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let chunk = [0; 8192];
+        loop {
+            match writer.write(&chunk) {
+                Ok(n) => assert_ne!(n, 0),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        writer.set_nonblocking(false).unwrap();
+        writer.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let active = Some(writer.try_clone().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(writer.write_all(&chunk).unwrap_err().kind()).unwrap();
+        });
+        drop(Server {
+            path: tmp.path().join("sock"),
+            dir: tmp.path().into(),
+            service: Arc::new(Mutex::new(Service { stopping: false, active })),
+            thread: Some(thread),
+        });
+        use std::io::ErrorKind;
+        assert!(matches!(rx.recv().unwrap(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected));
+    }
+
+    #[test]
+    fn revision_boundaries_are_utf8_safe() {
+        assert!(!names_other_workspace("—@", "ws"));
+        assert!(!names_other_workspace("—ws@", "ws"));
+        assert!(names_other_workspace("—other@", "ws"));
+    }
+
+    fn socket_dir(base: &Path, pid: u32, suffix: &str) -> PathBuf {
+        let dir = base.join(format!("{PREFIX}{pid}-{suffix}"));
+        veil_core::vfs::private_dir(&dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink("/no/such/vl", dir.join("bin/vl")).unwrap();
+        let sock = dir.join("sock");
+        UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(sock, fs::Permissions::from_mode(0o600)).unwrap();
+        dir
+    }
+
+    fn reaped_pid() -> u32 {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn sweep_only_removes_stale_workspace_sockets() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let pid = reaped_pid();
+        let backup = tmp.path().join(format!("{PREFIX}{pid}-backup"));
+        fs::create_dir_all(backup.join("bin")).unwrap();
+        fs::write(backup.join("data"), b"keep").unwrap();
+        let wrong_name = socket_dir(tmp.path(), pid, "0123456789ag");
+        let running = socket_dir(tmp.path(), std::process::id(), "0123456789ab");
+        let stale = socket_dir(tmp.path(), pid, "0123456789ab");
+        sweep(tmp.path());
+        assert!(!stale.exists());
+        assert!(running.join("sock").exists());
+        assert!(wrong_name.join("sock").exists());
+        assert_eq!(fs::read(backup.join("data")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn sweep_preserves_unexpected_entries_and_never_follows_links() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let pid = reaped_pid();
+        let extra = socket_dir(tmp.path(), pid, "123456789abc");
+        fs::write(extra.join("bin/data"), b"keep").unwrap();
+        let public = socket_dir(tmp.path(), pid, "123456789aba");
+        fs::set_permissions(&public, fs::Permissions::from_mode(0o755)).unwrap();
+        let regular = socket_dir(tmp.path(), pid, "123456789abd");
+        fs::remove_file(regular.join("sock")).unwrap();
+        fs::write(regular.join("sock"), b"keep").unwrap();
+        let other = socket_dir(tmp.path(), pid, "outside");
+        std::os::unix::fs::symlink(&other, tmp.path().join(format!("{PREFIX}{pid}-123456789abe"))).unwrap();
+        let indirect = socket_dir(tmp.path(), pid, "123456789abf");
+        fs::remove_file(indirect.join("bin/vl")).unwrap();
+        fs::remove_dir(indirect.join("bin")).unwrap();
+        std::os::unix::fs::symlink(other.join("bin"), indirect.join("bin")).unwrap();
+        sweep(tmp.path());
+        assert_eq!(fs::read(extra.join("bin/data")).unwrap(), b"keep");
+        assert!(public.join("sock").exists());
+        assert_eq!(fs::read(regular.join("sock")).unwrap(), b"keep");
+        assert!(other.join("sock").exists());
+        assert!(other.join("bin/vl").is_symlink());
+        assert!(indirect.join("sock").exists());
+    }
 }

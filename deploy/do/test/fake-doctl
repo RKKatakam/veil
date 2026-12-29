@@ -5,6 +5,10 @@
 set -euo pipefail
 echo "doctl $*" >> "${FAKE_DOCTL_LOG:?}"
 [ "${FAKE_DOCTL_FAIL:-0}" = 1 ] && { echo "fake-doctl: simulated API failure" >&2; exit 1; }
+state=${FAKE_DOCTL_STATE:-created}
+if [ -n "${FAKE_DOCTL_STATE_FILE:-}" ] && [ -f "$FAKE_DOCTL_STATE_FILE" ]; then
+    state=$(cat "$FAKE_DOCTL_STATE_FILE")
+fi
 case "$*" in
     "compute ssh-key import"*)       echo 4242 ;;
     "compute firewall create"*)      echo fw-0001 ;;
@@ -16,23 +20,27 @@ case "$*" in
         echo $((1000 + n)) ;;
     "compute droplet get"*)          echo active ;;
     "compute droplet list --tag-name"*"--format ID,Name,PublicIPv4,PrivateIPv4"*)
-        state=${FAKE_DOCTL_STATE:-created}
+        [ "${FAKE_ADDRESSES_FAIL:-0}" = 0 ] || exit 1
         if [ "$state" = created ]; then
             i=0
             for name in $FAKE_DROPLETS; do i=$((i+1)); echo "$((1000+i)) $name 203.0.113.$i 10.10.0.$i"; done
         fi ;;
-    "compute droplet list --tag-name"*)  [ "${FAKE_DOCTL_STATE:-created}" = created ] && for name in $FAKE_DROPLETS; do echo 1; done; true ;;
+    "compute droplet list --tag-name"*)  [ "$state" = created ] && for name in $FAKE_DROPLETS; do echo 1; done; true ;;
     "compute droplet delete"*)       echo "deleted" >&2; [ -n "${FAKE_DOCTL_STATE_FILE:-}" ] && echo destroyed > "$FAKE_DOCTL_STATE_FILE"; true ;;
-    "compute firewall list --format Name"*) [ "${FAKE_DOCTL_STATE:-created}" = created ] && echo "${FAKE_NAME:-veil-test}"; true ;;
-    "compute firewall list"*)        [ "${FAKE_DOCTL_STATE:-created}" = created ] && echo "fw-0001 ${FAKE_NAME:-veil-test}"; true ;;
-    "compute ssh-key list --format Name"*)  [ "${FAKE_DOCTL_STATE:-created}" = created ] && echo "${FAKE_NAME:-veil-test}"; true ;;
-    "compute ssh-key list"*)         [ "${FAKE_DOCTL_STATE:-created}" = created ] && echo "4242 ${FAKE_NAME:-veil-test}"; true ;;
+    "compute firewall list --format Name"*) [ "$state" = created ] && echo "${FAKE_NAME:-veil-test}"; true ;;
+    "compute firewall list"*)        [ "$state" = created ] && echo "fw-0001 ${FAKE_NAME:-veil-test}"; true ;;
+    "compute ssh-key list --format Name"*)  [ "$state" = created ] && echo "${FAKE_NAME:-veil-test}"; true ;;
+    "compute ssh-key list"*)         [ "$state" = created ] && echo "4242 ${FAKE_NAME:-veil-test}"; true ;;
     "compute volume create"*)        echo vol-0001 ;;
     "compute volume list --format ID,Name"*)
         i=0; for v in ${FAKE_VOLUMES:-}; do i=$((i+1)); echo "vol-000$i $v"; done ;;
     "compute volume list"*)          [ -n "${FAKE_VOLUMES:-}" ] && printf '%s\n' $FAKE_VOLUMES; true ;;
     "compute reserved-ip list"*)     [ -n "${FAKE_RESERVED_IPS:-}" ] && printf '%s\n' "$FAKE_RESERVED_IPS"; true ;;
     "compute load-balancer list"*)   [ -n "${FAKE_LBS:-}" ] && printf '%s\n' "$FAKE_LBS"; true ;;
-    "compute size list"*)            printf 'c-16 0.5\nc-8 0.25\n' ;;
-    *) ;;  # tag create/delete, firewall delete, ssh-key delete, snapshot list: nothing
+    "compute size list --format Slug,PriceHourly --no-header")
+        printf 'c-16 0.6\nc-8 0.3\nc-4 0.2\ns-4vcpu-8gb 0.07\n'
+        if [ "${FAKE_MISSING_SIZE:-0}" = 0 ]; then echo 'c2-16vcpu-32gb 0.7'; fi ;;
+    "compute tag create "*|"compute tag delete "*" --force"|"compute firewall delete "*" --force"|\
+    "compute ssh-key delete "*" --force"|"compute volume delete "*" --force"|"compute snapshot list --format Name --no-header") ;;
+    *) echo "fake-doctl: unexpected command: $*" >&2; exit 64 ;;
 esac

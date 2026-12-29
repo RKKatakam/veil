@@ -7,15 +7,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
-use veil_core::hub::web::html_escape;
+pub use veil_core::hub::web::html_escape as esc;
 
 use crate::auth::SESSION_COOKIE;
 
 pub const CSP_HEADER: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types veil";
-
-pub fn esc(s: &str) -> String {
-    html_escape(s)
-}
 
 /// Percent-encode a single URL component (query value or path segment).
 pub fn url_part(s: &str) -> String {
@@ -166,7 +162,7 @@ pub fn error_page(status: StatusCode, code: &str, clear_cookie: bool) -> Respons
         (StatusCode::FORBIDDEN, "web_session" | "sealed_file") => (
             "Forbidden — Veil",
             "Requires vl on a trusted device",
-            "Secret files and device key operations are never exposed to the browser; open with vl.",
+            "This action requires vl. Only projects that enable browser secrets allow local decryption in a confirmed browser.",
         ),
         (StatusCode::FORBIDDEN, _) => (
             "Forbidden — Veil",
@@ -244,9 +240,10 @@ pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_tot
         return "<p class=\"muted\">No visible file changes.</p>".to_string();
     }
     let up = url_part(project);
-    let rev_q = rev.map(|r| format!("?rev={}", url_part(r))).unwrap_or_default();
+    let rev_q = rev.map(|r| format!("?rev={}", url_part(r)));
     let mut out = String::new();
     let mut rendered_lines = 0usize;
+    let mut omitted = false;
 
     for f in files {
         let path = f["path"].as_str().unwrap_or("");
@@ -257,7 +254,7 @@ pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_tot
         let is_sealed = old_sealed || new_sealed || hidden_sealed;
 
         out.push_str("<div class=\"card\"><div class=\"card-header\"><span class=\"mono\">");
-        if status != "deleted" {
+        if let Some(rev_q) = rev_q.as_ref().filter(|_| status != "deleted") {
             let _ = write!(
                 out,
                 "<a href=\"/p/{up}/file/{}{rev_q}\">{}</a>",
@@ -275,19 +272,21 @@ pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_tot
         out.push_str("</span></div><div class=\"card-body\">");
 
         if is_sealed {
-            out.push_str("<p class=\"muted\">Sealed secret file — open with <code>vl</code>. Secret bytes never reach the browser.</p>");
+            out.push_str("<p class=\"muted\">Sealed secret file — open with <code>vl</code> or, if enabled, in a confirmed browser. Diffs omit secret contents.</p>");
         } else if f["content"]["binary"].as_bool() == Some(true) {
             out.push_str("<p class=\"muted\">Binary or non-plain-text object — open file to inspect metadata.</p>");
         } else if f["content"]["too_large"].as_bool() == Some(true) || f["content"]["omitted"].as_bool() == Some(true) {
             out.push_str("<p class=\"muted\">Diff omitted due to size bound — view the file directly.</p>");
         } else if let Some(hunks) = f["content"]["hunks"].as_array() {
-            if rendered_lines >= max_total_lines {
-                out.push_str("<p class=\"muted\">Remaining diff hunks omitted for page size bound.</p>");
-            } else if hunks.is_empty() {
+            if hunks.is_empty() {
                 out.push_str("<p class=\"muted\">Empty or mode-only change.</p>");
             } else {
                 out.push_str("<table class=\"code-table mono\"><tbody>");
-                for h in hunks {
+                'hunks: for h in hunks {
+                    if rendered_lines >= max_total_lines {
+                        omitted = true;
+                        break;
+                    }
                     let os = h["old_start"].as_u64().unwrap_or(0);
                     let ol = h["old_lines"].as_u64().unwrap_or(0);
                     let ns = h["new_start"].as_u64().unwrap_or(0);
@@ -299,8 +298,8 @@ pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_tot
                     if let Some(lines) = h["lines"].as_array() {
                         for l in lines {
                             if rendered_lines >= max_total_lines {
-                                out.push_str("<tr><td class=\"ln\">…</td><td class=\"muted\">Diff truncated at page bound.</td></tr>");
-                                break;
+                                omitted = true;
+                                break 'hunks;
                             }
                             let text = l.as_str().unwrap_or("");
                             let row_cls = if text.starts_with('+') {
@@ -314,9 +313,6 @@ pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_tot
                             rendered_lines += 1;
                         }
                     }
-                    if rendered_lines >= max_total_lines {
-                        break;
-                    }
                 }
                 out.push_str("</tbody></table>");
             }
@@ -324,8 +320,29 @@ pub fn render_diff_files(diff: &Value, project: &str, rev: Option<&str>, max_tot
         out.push_str("</div></div>");
     }
 
-    if diff["truncated"].as_bool() == Some(true) || diff["content_truncated"].as_bool() == Some(true) {
+    if omitted {
+        out.push_str("<p class=\"muted\">Diff truncated at page bound.</p>");
+    } else if diff["truncated"].as_bool() == Some(true) || diff["content_truncated"].as_bool() == Some(true) {
         out.push_str("<p class=\"muted\">Diff list truncated to stay within page bounds.</p>");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn diff_bound_warns_only_for_omitted_content() {
+        let mut diff = json!({"files":[{"path":"a b", "content":{"hunks":[{"lines":["+one"]}]}}]});
+        let exact = render_diff_files(&diff, "project", Some("head"), 1);
+        assert!(exact.contains("/file/a%20b?rev=head"));
+        assert!(!exact.contains("truncated"));
+        diff["files"][0]["content"]["hunks"].as_array_mut().unwrap().push(json!({"lines":["+two"]}));
+        let cut = render_diff_files(&diff, "project", None, 1);
+        assert!(!cut.contains("/file/"));
+        assert!(!cut.contains("+two"));
+        assert_eq!(cut.matches("Diff truncated").count(), 1);
+    }
 }

@@ -9,22 +9,13 @@ use veil_core::{
     statcache::StatCache,
     tree::lookup,
     vfs::{DirEntry, Metadata, StatClock},
-    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, TreeEntry, VPath,
+    MemoryBackend, ObjectId, Repo, StorageBackend, TreeEntry, VPath,
 };
 
-const WS: &str = "default";
-
-fn p(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
+use crate::adversarial_support::{new_repo, p, WS};
 
 fn repo_with<B: StorageBackend + 'static>(wc: B) -> (Repo, Arc<B>) {
-    let repo = Repo::init(
-        Arc::new(MemoryBackend::new()),
-        Some(Identity::generate("alice")),
-        "alice",
-    )
-    .unwrap();
+    let repo = new_repo("alice").0;
     (repo, Arc::new(wc))
 }
 

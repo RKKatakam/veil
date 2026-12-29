@@ -1,6 +1,6 @@
 
 use serde_json::json;
-use veil_core::{hub::wire::read_frames, ObjectId};
+use veil_core::{hub::wire::Tips, ObjectId};
 
 use crate::support::*;
 
@@ -10,23 +10,24 @@ fn crawl(api: &Api, token: Option<&str>, project: &str, real: &[(String, ObjectI
         out.push((what, r.body));
     };
     let tips = api.get(token, &format!("/v1/projects/{project}/tips"));
-    let tips_json = tips.json();
+    assert_eq!(tips.status, 200, "{tips:?}");
+    let parsed: Tips = serde_json::from_slice(&tips.body).unwrap();
+    let main = parsed.branches["main"];
     keep("tips".into(), tips);
-    let tip_ids: Vec<String> = tips_json["branches"]
-        .as_object()
-        .map(|m| m.values().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
+    let tip_ids: Vec<_> = parsed.branches.values().copied().collect();
     let h = api.post_json(token, &format!("/v1/projects/{project}/history"), &json!({"tips": tip_ids, "stop": []}));
-    let mut viewer_snaps: Vec<ObjectId> = Vec::new();
-    if h.status == 200 {
-        for (id, raw) in read_frames(&h.body).unwrap() {
-            viewer_snaps.push(id);
-            if let Ok(veil_core::object::Object::Snapshot(s)) = veil_core::object::Object::decode(raw) {
-                viewer_snaps.push(s.tree);
-            }
-        }
+    let frames = h.snapshot_frames();
+    assert!(frames.iter().any(|(id, _)| *id == main), "missing projected main");
+    let mut viewer_snaps = Vec::new();
+    for (id, snapshot) in frames {
+        viewer_snaps.extend([id, snapshot.tree]);
     }
     keep("history of my tips".into(), h);
+    let (path, id) = real.iter().find(|(p, _)| p == "src/lib.rs").unwrap();
+    let public = api.post_json(token, &format!("/v1/projects/{project}/fetch"),
+        &json!({"snapshot": main.hex(), "objects": [{"path": path, "id": id.hex()}]}));
+    assert_eq!(public.frames(), vec![(*id, veil_core::object::Object::Blob(PUBLIC_MARK.as_bytes().to_vec()).encode())]);
+    keep("public file under my tip".into(), public);
     for s in snaps {
         let r = api.post_json(token, &format!("/v1/projects/{project}/history"), &json!({"tips": [s.hex()], "stop": []}));
         keep(format!("history of real {}", s.short()), r);
@@ -54,7 +55,7 @@ fn crawl(api: &Api, token: Option<&str>, project: &str, real: &[(String, ObjectI
     out
 }
 
-fn through_vl(hub: &TestHub, who: &Person, project: &str, only: &[&str]) -> Vec<(String, Vec<u8>)> {
+fn through_vl(hub: &TestHub, who: &Person, project: &str, allowed: &[&str]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let dir = who.dir("clone");
     who.ok(who.home.path(), &["clone", &hub.url(project), dir.to_str().unwrap()]);
@@ -64,15 +65,28 @@ fn through_vl(hub: &TestHub, who: &Person, project: &str, only: &[&str]) -> Vec<
         out.push((format!("vl {args:?}"), [o.stdout, o.stderr].concat()));
     }
     out.extend(everything_in(&dir));
-    for (i, o) in only.iter().enumerate() {
+    let nested = format!("src/{NESTED_DIR}");
+    for (i, (folder, file, marker)) in [
+        (BILL_DIR, "acme/invoice.txt", BILL_MARK),
+        (PERSON_DIR, "notes.txt", PERSON_MARK),
+        (nested.as_str(), "key.txt", NESTED_MARK),
+    ].into_iter().enumerate() {
         let d = who.dir(&format!("only{i}"));
-        let r = who.run(who.home.path(), &["clone", &hub.url(project), d.to_str().unwrap(), "--only", o]);
-        assert_eq!(r.status.success(), d.exists());
-        let said = String::from_utf8_lossy(&[r.stdout, r.stderr].concat()).replace(o, "<asked>");
-        out.push((format!("clone --only {o}"), said.into_bytes()));
-        if d.exists() {
+        let url = hub.url(project);
+        let args = ["clone", &url, d.to_str().unwrap(), "--only", folder];
+        let said = if allowed.contains(&marker) {
+            let said = who.ok(who.home.path(), &args);
+            let contents = std::fs::read_to_string(d.join(folder).join(file)).unwrap();
+            assert!(contents.contains(marker), "{} lacks {file}", who.name);
             out.extend(everything_in(&d));
-        }
+            said
+        } else {
+            let said = who.fails(who.home.path(), &args);
+            assert!(said.contains(&format!("no directory '{folder}' that you can see")), "{said}");
+            assert!(!d.try_exists().unwrap(), "refused clone left a destination");
+            said
+        };
+        out.push((format!("clone --only {folder}"), said.replace(folder, "<asked>").into_bytes()));
     }
     out
 }
@@ -84,9 +98,6 @@ fn no_viewer_receives_bytes_or_names_of_a_folder_they_cannot_see() {
     let real = real_paths(&p.dir);
     let snaps = real_snapshots(&p.dir);
     let api = hub.api();
-    let only = [BILL_DIR, PERSON_DIR, &format!("src/{NESTED_DIR}") as &str, ""];
-    let only: Vec<&str> = only.into_iter().filter(|o| !o.is_empty()).collect();
-
     let anyone = hub.anyone();
     let cases: Vec<(&Person, Option<String>, Vec<&str>)> = vec![
         (&anyone, None, vec![]),
@@ -97,7 +108,7 @@ fn no_viewer_receives_bytes_or_names_of_a_folder_they_cannot_see() {
     ];
     for (who, token, allowed) in &cases {
         let forbidden: Vec<&str> = restricted_markers().into_iter().filter(|m| !allowed.contains(m)).collect();
-        let mut got = through_vl(&hub, who, &p.name, &only);
+        let mut got = through_vl(&hub, who, &p.name, allowed);
         got.extend(crawl(&api, token.as_deref(), &p.name, &real, &snaps));
         assert_no_marker(&got, &forbidden, &who.name);
         let clone = everything_in(&who.dir("clone"));
@@ -109,10 +120,7 @@ fn no_viewer_receives_bytes_or_names_of_a_folder_they_cannot_see() {
     let env = std::fs::read_to_string(p.fin.dir("clone").join(BILL_DIR).join(".env")).unwrap();
     assert!(env.contains(ENV_MARK), "{env}");
     let hubref = hub.hub();
-    let project_id: i64 = hub
-        .rt
-        .block_on(sqlx::query_scalar("SELECT id FROM projects WHERE name = $1").bind(&p.name).fetch_one(&hubref.db))
-        .unwrap();
+    let project_id = project_id(&hub, &p.name);
     let admin_objects = everything_in(&p.dir);
     let repo = veil_core::Repo::open(std::sync::Arc::new(veil_core::DiskBackend::new(&p.dir)), None, "test").unwrap();
     let mut on_server = Vec::new();
@@ -136,7 +144,8 @@ fn anyone_on_earth_sees_public_folders_only_and_private_projects_not_at_all() {
     let mut files: Vec<String> = Vec::new();
     let mut stack = vec![dir.clone()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
             if e.file_name() == ".veil" {
                 continue;
             }
@@ -155,18 +164,17 @@ fn anyone_on_earth_sees_public_folders_only_and_private_projects_not_at_all() {
     assert_eq!(api.get(None, &format!("/v1/projects/{}/rings", p.name)).status, 401);
     assert_eq!(api.post_json(None, &format!("/v1/projects/{}/groups/x", p.name), &json!({})).status, 401);
     let admin = hub.person("solo");
-    let d = admin.dir("solo");
-    std::fs::create_dir_all(&d).unwrap();
-    admin.ok(&d, &["init"]);
-    write_files(&d, &[("plan.txt", ROOT_MARK)]);
     let name = unique("private");
-    admin.ok(&d, &["remote", "add", "origin", &hub.url(&name)]);
-    admin.commit_main(&d, "x");
-    admin.ok(&d, &["push"]);
-    assert!(api.tips(None, &name).is_none());
+    admin.push_project(&hub, &name, "plan.txt", ROOT_MARK, "x");
     let stranger = hub.person("stranger");
-    assert!(api.tips(Some(&stranger.token()), &name).is_none());
+    for token in [None, Some(stranger.token())] {
+        let r = api.get(token.as_deref(), &format!("/v1/projects/{name}/tips"));
+        assert_eq!(r.status, 404, "{r:?}");
+        assert_eq!(r.json()["code"], "not_found");
+        assert_no_marker(&[("private project tips".into(), r.body)], &[ROOT_MARK], "outsider");
+    }
     let out = anyone.fails(anyone.home.path(), &["clone", &hub.url(&name), anyone.dir("p").to_str().unwrap()]);
+    assert!(out.contains(&format!("no project '{name}' that you can see")), "{out}");
     assert!(!out.contains(ROOT_MARK), "{out}");
 }
 
@@ -186,7 +194,7 @@ fn removing_someone_from_a_group_stops_serving_at_once() {
             &json!({"snapshot": tip.hex(), "objects": [{"path": path, "id": id.hex()}]}),
         )
     };
-    assert_eq!(fetch(&token).status, 200, "a member reads the file");
+    assert_eq!(fetch(&token).frames(), vec![(id, veil_core::object::Object::Blob(format!("{BILL_MARK}\nsecond").into_bytes()).encode())]);
     p.admin.ok(&p.dir, &["group", "remove", "finance", &p.fin.name]);
     let r = fetch(&token);
     assert_eq!(r.status, 404, "the next request is refused");
@@ -215,6 +223,8 @@ fn fetch_across_snapshots_checks_each_want_in_its_own_snapshot() {
     assert_eq!(fetch(json!([{"path": "src/across.txt", "id": id.hex()}])).status, 404);
     let real = real_paths(&p.dir);
     let admin_tip = api.tips(Some(&p.admin.token()), &p.name).unwrap().branches["main"];
+    assert!(real.iter().any(|(path, _)| path == ROOT_FILE));
+    assert!(real.iter().any(|(path, _)| path == BILL_DIR));
     for (path, oid) in real.iter().filter(|(q, _)| q.starts_with(BILL_DIR) || q.starts_with(ROOT_FILE)) {
         for snap in [before, after, admin_tip] {
             let r = fetch(json!([{"path": "src/across.txt", "id": id.hex(), "snapshot": after.hex()}, {"path": path, "id": oid.hex(), "snapshot": snap.hex()}]));

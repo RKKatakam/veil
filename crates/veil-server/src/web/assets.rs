@@ -153,8 +153,95 @@ input[type="text"], input[type="search"], textarea, select {
 textarea { width: 100%; min-height: 4.5rem; }
 "#;
 
+// Inline these helpers into each independent closure. The project controller
+// loads before app.js, and each worker keeps its own imports and network policy.
+macro_rules! browser_device_js {
+    () => { r#"
+  function b64urlDecode(s) {
+    var pad = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (pad.length % 4) pad += '=';
+    var bin = atob(pad);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function b64urlEncode(bytes) {
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function deviceStore(mode, operation) {
+    return new Promise(function (resolve, reject) {
+      if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
+      var req = indexedDB.open('veil_web_devices', 1);
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains('devices')) {
+          db.createObjectStore('devices', { keyPath: 'credential_id' });
+        }
+      };
+      req.onerror = function () { reject(new Error('Cannot open browser device store')); };
+      req.onsuccess = function () {
+        var db = req.result;
+        try {
+          var tx = db.transaction('devices', mode);
+          var request = operation(tx.objectStore('devices'));
+          tx.oncomplete = function () { resolve(request.result); };
+          tx.onabort = function () { reject(new Error('Browser device transaction failed')); };
+        } catch (err) {
+          reject(err);
+        } finally {
+          db.close();
+        }
+      };
+    });
+  }
+"# };
+}
+pub(super) use browser_device_js;
+
+macro_rules! worker_memory_js {
+    () => { r#"
+    var memory = null;
+    var imports = {
+      env: {
+        veil_now_ms: function () { return Date.now(); },
+        veil_random_fill: function (ptr, len) {
+          for (var off = 0; off < len; off += 65536) {
+            var n = Math.min(65536, len - off);
+            crypto.getRandomValues(new Uint8Array(memory.buffer, ptr + off, n));
+          }
+          return 0;
+        }
+      }
+    };
+    var alloc, free;
+    function putBytes(bytes) {
+      if (!bytes.length) return [0, 0];
+      var ptr = alloc(bytes.length);
+      new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+      return [ptr, bytes.length];
+    }
+
+    function putStr(s) {
+      return putBytes(new TextEncoder().encode(s || ''));
+    }
+
+    function zeroAndFree(pair) {
+      if (pair[1] > 0) {
+        new Uint8Array(memory.buffer, pair[0], pair[1]).fill(0);
+        free(pair[0], pair[1]);
+      }
+    }
+
+"# };
+}
+pub(super) use worker_memory_js;
+
 /// Strict-CSP & Trusted-Types-compliant client script:
-pub const APP_JS: &str = r#"'use strict';
+pub const APP_JS: &str = concat!(r#"'use strict';
 (function () {
   var ttPolicy = null;
   if (window.trustedTypes && window.trustedTypes.createPolicy) {
@@ -186,63 +273,49 @@ pub const APP_JS: &str = r#"'use strict';
     });
   }
 
-  // "Sign out" ends the session only: the browser device's sealed key stays
-  // in IndexedDB for the next sign-in. Removing a browser ("Your devices")
-  // deletes the sealed key this browser holds for that passkey, if any.
+  // "Sign out" leaves the sealed key in place. Only a confirmed device
+  // removal deletes it, and navigation waits for the IndexedDB commit.
   var removeForms = document.querySelectorAll('form.veil-remove-browser');
   for (var ri = 0; ri < removeForms.length; ri++) {
-    removeForms[ri].addEventListener('submit', function (ev) {
-      var cred = ev.currentTarget.getAttribute('data-credential') || '';
-      if (!cred || !window.indexedDB) return;
+    removeForms[ri].addEventListener('submit', async function (ev) {
+      var form = ev.currentTarget;
+      var cred = form.getAttribute('data-credential');
+      if (!cred || !window.indexedDB || !window.fetch || !window.URLSearchParams || !window.FormData) return;
+      var fields = new URLSearchParams(new FormData(form));
+      ev.preventDefault();
+      var button = form.querySelector('button');
+      if (button.disabled) return;
+      button.disabled = true;
+      var result;
       try {
-        var open = indexedDB.open('veil_web_devices', 1);
-        open.onupgradeneeded = function () {
-          if (!open.result.objectStoreNames.contains('devices')) {
-            open.result.createObjectStore('devices', { keyPath: 'credential_id' });
-          }
-        };
-        open.onsuccess = function () {
-          try {
-            open.result.transaction('devices', 'readwrite').objectStore('devices').delete(cred);
-          } catch (_) {}
-        };
-      } catch (_) {}
+        var response = await fetch(form.action, {
+          method: 'POST', headers: { 'accept': 'application/json' }, body: fields, redirect: 'error'
+        });
+        result = await response.json();
+        if (!response.ok || result.removed !== fields.get('fingerprint')) throw new Error();
+      } catch (_) {
+        button.disabled = false;
+        window.alert('Removal could not be confirmed. Reload your devices and try again.');
+        return;
+      }
+      try {
+        await deviceStore('readwrite', function (store) { return store.delete(cred); });
+      } catch (_) {
+        window.alert('Browser removed. Clear site data to erase the local encrypted key.');
+      }
+      window.location.assign(result.signed_out ? '/login' : '/devices');
     });
   }
-
-  function b64urlDecode(s) {
-    var pad = s.replace(/-/g, '+').replace(/_/g, '/');
-    while (pad.length % 4) pad += '=';
-    var bin = atob(pad);
-    var out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  function b64urlEncode(bytes) {
-    var bin = '';
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
+"#, browser_device_js!(), r#"
   function saveSealedDevice(rec) {
-    return new Promise(function (resolve, reject) {
-      if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
-      var req = indexedDB.open('veil_web_devices', 1);
-      req.onupgradeneeded = function () {
-        var db = req.result;
-        if (!db.objectStoreNames.contains('devices')) {
-          db.createObjectStore('devices', { keyPath: 'credential_id' });
-        }
-      };
-      req.onerror = function () { reject(new Error('Cannot open browser device store')); };
-      req.onsuccess = function () {
-        var db = req.result;
-        var tx = db.transaction('devices', 'readwrite');
-        tx.objectStore('devices').put(rec);
-        tx.oncomplete = function () { resolve(); };
-        tx.onerror = function () { reject(new Error('Cannot store encrypted browser device')); };
-      };
+    return deviceStore('readwrite', function (store) { return store.put(rec); });
+  }
+
+  function postJson(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'accept': 'application/json' },
+      body: JSON.stringify(body)
     });
   }
 
@@ -277,11 +350,7 @@ pub const APP_JS: &str = r#"'use strict';
       }
       if (statusEl) statusEl.textContent = 'Starting passkey registration…';
       var beginData = null;
-      fetch('/web/passkey/register/begin', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'accept': 'application/json' },
-        body: JSON.stringify({ code: code })
-      }).then(function (r) {
+      postJson('/web/passkey/register/begin', { code: code }).then(function (r) {
         return r.json().then(function (j) {
           if (!r.ok) throw new Error(j.message || 'Enrollment code rejected');
           beginData = j;
@@ -356,18 +425,14 @@ pub const APP_JS: &str = r#"'use strict';
           });
         });
       }).then(function (step) {
-        return fetch('/web/passkey/register/finish', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'accept': 'application/json' },
-          body: JSON.stringify({
-            code: code,
-            credential_id: step.credId,
-            client_data_json: b64urlEncode(new Uint8Array(step.resp.clientDataJSON)),
-            attestation_object: b64urlEncode(new Uint8Array(step.resp.attestationObject)),
-            prf_supported: step.prfSupported,
-            prf_salt: beginData.prf_salt,
-            public_identity: step.publicIdentity
-          })
+        return postJson('/web/passkey/register/finish', {
+          code: code,
+          credential_id: step.credId,
+          client_data_json: b64urlEncode(new Uint8Array(step.resp.clientDataJSON)),
+          attestation_object: b64urlEncode(new Uint8Array(step.resp.attestationObject)),
+          prf_supported: step.prfSupported,
+          prf_salt: beginData.prf_salt,
+          public_identity: step.publicIdentity
         });
       }).then(function (r) {
         return r.json().then(function (j) {
@@ -386,25 +451,38 @@ pub const APP_JS: &str = r#"'use strict';
 
   var loginForm = document.getElementById('veil-passkey-login-form');
   if (loginForm) {
+    var personEl = document.getElementById('veil-passkey-person');
+    var older = document.getElementById('veil-older-passkeys');
+    var nextCredential = null;
+    var loginPending = false;
+    if (personEl && older) personEl.addEventListener('input', function () {
+      nextCredential = null;
+      older.hidden = true;
+    });
     loginForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var statusEl = document.getElementById('veil-login-status');
-      var personEl = document.getElementById('veil-passkey-person');
+      if (loginPending) return;
       var person = personEl ? personEl.value.trim() : '';
       if (!window.PublicKeyCredential || !navigator.credentials) {
         if (statusEl) statusEl.textContent = 'WebAuthn passkeys are not supported in this browser.';
         return;
       }
-      fetch('/web/passkey/login/begin', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'accept': 'application/json' },
-        body: JSON.stringify(person ? { person: person } : {})
-      }).then(function (r) {
+      var request = person ? { person: person } : {};
+      if (older && ev.submitter === older && nextCredential) request.before_credential = nextCredential;
+      if (older) older.hidden = true;
+      loginPending = true;
+      postJson('/web/passkey/login/begin', request).then(function (r) {
         return r.json().then(function (j) {
           if (!r.ok) throw new Error(j.message || 'Cannot start passkey sign-in');
           var allow = (j.allow_credentials || []).map(function (c) {
             return { type: 'public-key', id: b64urlDecode(c.id) };
           });
+          if (person && !allow.length) throw new Error('Cannot start passkey sign-in');
+          if (older && personEl && personEl.value.trim() === person) {
+            nextCredential = j.next;
+            older.hidden = !nextCredential;
+          }
           return navigator.credentials.get({
             publicKey: {
               challenge: b64urlDecode(j.challenge),
@@ -416,15 +494,11 @@ pub const APP_JS: &str = r#"'use strict';
         });
       }).then(function (assertion) {
         var resp = assertion.response;
-        return fetch('/web/passkey/login/finish', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'accept': 'application/json' },
-          body: JSON.stringify({
-            credential_id: b64urlEncode(new Uint8Array(assertion.rawId)),
-            client_data_json: b64urlEncode(new Uint8Array(resp.clientDataJSON)),
-            authenticator_data: b64urlEncode(new Uint8Array(resp.authenticatorData)),
-            signature: b64urlEncode(new Uint8Array(resp.signature))
-          })
+        return postJson('/web/passkey/login/finish', {
+          credential_id: b64urlEncode(new Uint8Array(assertion.rawId)),
+          client_data_json: b64urlEncode(new Uint8Array(resp.clientDataJSON)),
+          authenticator_data: b64urlEncode(new Uint8Array(resp.authenticatorData)),
+          signature: b64urlEncode(new Uint8Array(resp.signature))
         });
       }).then(function (r) {
         return r.json().then(function (j) {
@@ -432,14 +506,15 @@ pub const APP_JS: &str = r#"'use strict';
           window.location.assign('/');
         });
       }).catch(function (err) {
+        loginPending = false;
         if (statusEl) statusEl.textContent = String(err.message || err);
       });
     });
   }
 })();
-"#;
+"#);
 
-const ENROLL_WORKER_JS: &str = r#"'use strict';
+const ENROLL_WORKER_JS: &str = concat!(r#"'use strict';
 (function () {
   var rawFetch = self.fetch.bind(self);
   self.fetch = function (url) {
@@ -449,40 +524,10 @@ const ENROLL_WORKER_JS: &str = r#"'use strict';
     return rawFetch(url, { method: 'GET', credentials: 'same-origin' });
   };
 
-  function putBytes(ex, mem, bytes) {
-    if (!bytes.length) return [0, 0];
-    var ptr = ex.veil_web_alloc(bytes.length);
-    new Uint8Array(mem.buffer, ptr, bytes.length).set(bytes);
-    return [ptr, bytes.length];
-  }
-
-  function putStr(ex, mem, s) {
-    return putBytes(ex, mem, new TextEncoder().encode(s || ''));
-  }
-
-  function zeroAndFree(ex, mem, pair) {
-    if (pair[1] > 0) {
-      new Uint8Array(mem.buffer, pair[0], pair[1]).fill(0);
-      ex.veil_web_free(pair[0], pair[1]);
-    }
-  }
-
   self.onmessage = function (ev) {
     var msg = ev.data || {};
     var prfBytes = new Uint8Array(msg.prf_output || new ArrayBuffer(0));
-    var memory = null;
-    var imports = {
-      env: {
-        veil_now_ms: function () { return Date.now(); },
-        veil_random_fill: function (ptr, len) {
-          for (var off = 0; off < len; off += 65536) {
-            var n = Math.min(65536, len - off);
-            crypto.getRandomValues(new Uint8Array(memory.buffer, ptr + off, n));
-          }
-          return 0;
-        }
-      }
-    };
+"#, worker_memory_js!(), r#"
     self.fetch('/static/veil_web.wasm')
       .then(function (r) {
         if (!r.ok) throw new Error('WASM engine unavailable');
@@ -492,9 +537,11 @@ const ENROLL_WORKER_JS: &str = r#"'use strict';
       .then(function (inst) {
         memory = inst.instance.exports.memory;
         var ex = inst.instance.exports;
-        var aPerson = putStr(ex, memory, msg.person || '');
-        var aCred = putStr(ex, memory, msg.credential_id || '');
-        var aPrf = putBytes(ex, memory, prfBytes);
+        alloc = ex.veil_web_alloc;
+        free = ex.veil_web_free;
+        var aPerson = putStr(msg.person || '');
+        var aCred = putStr(msg.credential_id || '');
+        var aPrf = putBytes(prfBytes);
         prfBytes.fill(0);
         var rc = ex.veil_web_seal_new_device(
           aPerson[0], aPerson[1],
@@ -504,9 +551,9 @@ const ENROLL_WORKER_JS: &str = r#"'use strict';
         var outPtr = ex.veil_web_out_ptr();
         var outLen = ex.veil_web_out_len();
         var outTxt = new TextDecoder().decode(new Uint8Array(memory.buffer, outPtr, outLen));
-        zeroAndFree(ex, memory, aPerson);
-        zeroAndFree(ex, memory, aCred);
-        zeroAndFree(ex, memory, aPrf);
+        zeroAndFree(aPerson);
+        zeroAndFree(aCred);
+        zeroAndFree(aPrf);
         if (rc !== 0) throw new Error(outTxt);
         self.postMessage({ ok: true, bundle: JSON.parse(outTxt) });
       })
@@ -516,60 +563,58 @@ const ENROLL_WORKER_JS: &str = r#"'use strict';
       });
   };
 })();
-"#;
+"#);
+
+fn asset_response(mime: &'static str, body: impl IntoResponse) -> Response {
+    ([(header::CONTENT_TYPE, mime)], body).into_response()
+}
+
+pub(super) async fn wasm_asset(override_path: Option<std::ffi::OsString>, file: &str, missing: &'static str) -> Result<Response> {
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let example = std::path::Path::new("wasm32-unknown-unknown/release/examples").join(file);
+    let candidates = [
+        override_path.map(std::path::PathBuf::from),
+        Some(target.join("wasm-smoke").join(&example)),
+        Some(target.join(example)),
+    ];
+    for path in candidates.into_iter().flatten() {
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            return Ok(asset_response("application/wasm", bytes));
+        }
+    }
+    Err(Error::not_found(missing))
+}
 
 pub async fn static_route(Path(asset): Path<String>) -> Result<Response> {
-    match asset.as_str() {
-        "app.css" => Ok((
-            [
-                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-                (header::CACHE_CONTROL, "public, max-age=300"),
-            ],
-            APP_CSS,
-        )
-            .into_response()),
-        "app.js" => Ok((
-            [
-                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                (header::CACHE_CONTROL, "public, max-age=300"),
-            ],
-            APP_JS,
-        )
-            .into_response()),
-        "enroll-worker.js" => Ok((
-            [
-                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                (header::CACHE_CONTROL, "public, max-age=300"),
-            ],
-            ENROLL_WORKER_JS,
-        )
-            .into_response()),
-        "veil_web.wasm" => {
-            let candidates = [
-                std::env::var_os("VEIL_WEB_WASM_PATH").map(std::path::PathBuf::from),
-                Some(std::path::PathBuf::from(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../target/wasm-smoke/wasm32-unknown-unknown/release/examples/web_wasm.wasm"
-                ))),
-                Some(std::path::PathBuf::from(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../target/wasm32-unknown-unknown/release/examples/web_wasm.wasm"
-                ))),
-            ];
-            for cand in candidates.into_iter().flatten() {
-                if let Ok(bytes) = tokio::fs::read(&cand).await {
-                    return Ok((
-                        [
-                            (header::CONTENT_TYPE, "application/wasm"),
-                            (header::CACHE_CONTROL, "public, max-age=300"),
-                        ],
-                        bytes,
-                    )
-                        .into_response());
-                }
-            }
-            Err(Error::not_found("asset not found"))
-        }
-        _ => Err(Error::not_found("asset not found")),
+    const JS: &str = "text/javascript; charset=utf-8";
+    let mut response = match asset.as_str() {
+        "app.css" => asset_response("text/css; charset=utf-8", APP_CSS),
+        "app.js" => asset_response(JS, APP_JS),
+        "enroll-worker.js" => asset_response(JS, ENROLL_WORKER_JS),
+        "veil_web.wasm" => wasm_asset(std::env::var_os("VEIL_WEB_WASM_PATH"), "web_wasm.wasm", "asset not found").await?,
+        _ => return Err(Error::not_found("asset not found")),
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("public, max-age=300"));
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wasm_override_and_absent_build_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.wasm");
+        let name = "veil_missing_test_artifact.wasm";
+        let missing = wasm_asset(Some(path.clone().into_os_string()), name, "missing").await;
+        assert!(matches!(missing, Err(Error::Api { status: axum::http::StatusCode::NOT_FOUND, .. })));
+        let bytes = b"\0asm\x01\0\0\0";
+        std::fs::write(&path, bytes).unwrap();
+        let asset = wasm_asset(Some(path.into_os_string()), name, "missing").await.unwrap();
+        assert_eq!(asset.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert!(!asset.headers().contains_key(header::CACHE_CONTROL));
+        let body = axum::body::to_bytes(asset.into_body(), bytes.len()).await.unwrap();
+        assert_eq!(&body[..], bytes);
     }
 }

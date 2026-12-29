@@ -5,8 +5,8 @@ pub const AES_SIV_SUBKEY: &str = "veil 2026 sealed-object aes-siv-cmac-512 v1";
 
 /// **Legacy (formats 1–2).** BLAKE3 `derive_key` context for the key of the
 /// keyed-BLAKE3 hash that chose the XChaCha20-Poly1305 nonce of a
-/// deterministic envelope. Still written by format-1/2 repositories (so
-/// older vl can read them) and never by format 3.
+/// deterministic envelope. Retained for the historical format-1/2 layout
+/// in the low-level compatibility writer.
 pub const LEGACY_SIV_NONCE: &str = "veil 2026 siv-nonce v1";
 
 /// HPKE (RFC 9180) `info` for wrapping a scope key to a member. Format 3+. The scope travels as HPKE associated data (see [`WRAP_LABEL_PREFIX`]).
@@ -14,8 +14,8 @@ pub const HPKE_KEY_WRAP_INFO: &str = "veil 2026 key-wrap hpke v1";
 
 /// **Legacy (formats 1–2).** BLAKE3 `derive_key` context of the homemade
 /// sealed box (ephemeral X25519 → BLAKE3 KDF over `shared ‖ eph_pk ‖
-/// recipient_pk` → XChaCha20-Poly1305). Still read; written only by
-/// format-1/2 repositories.
+/// recipient_pk` → XChaCha20-Poly1305). Legacy readers and the low-level
+/// compatibility writer retain this historical layout.
 pub const LEGACY_KEY_WRAP: &str = "veil 2026 key-wrap v1";
 
 /// **Legacy identities only.** BLAKE3 `derive_key` context deriving the

@@ -26,6 +26,7 @@ changes may not outnumber the failed submits without a ticket).
 """
 import json
 import pathlib
+import re
 import sys
 
 PAUSE_TARGET_MS = 2000  # phase-4-agent-scale.md §7: at most 2 s of stall
@@ -67,12 +68,14 @@ def answers(d):
         except ValueError:
             bad += 1
             continue
-        if "failed" in v:
+        if not isinstance(v, dict):
+            bad += 1
+        elif isinstance(v.get("failed"), str) and v["failed"]:
             if v.get("ticket"):
                 failed_tickets.add(str(v["ticket"]))
             else:
                 failed_blind += 1
-        elif v.get("change"):
+        elif v.get("change") and v.get("ticket") and isinstance(v.get("landed"), list) and v["landed"]:
             # `landed` holds snapshot ids as the caller sees them (its
             # projection), not the ids on `main`: the ticket is compared.
             told.setdefault(change_hex(v["change"]), []).append(str(v.get("ticket") or ""))
@@ -90,16 +93,17 @@ def main_line(d):
     out = []
     for line in path.read_text().splitlines():
         f = line.split("|")
-        if len(f) == 4 and f[0].isdigit():
-            out.append((f[1], change_hex(f[2]), [t for t in f[3].split(",") if t]))
+        if len(f) != 4 or f[0] != str(len(out)) or not f[1]:
+            return None
+        if out and not out[-1][1]:  # Only the virtual root may be absent from the graph.
+            return None
+        out.append((f[1], change_hex(f[2]), f[3].split(",") if f[3] else []))
     return out
 
 
 def num(d, k):
-    try:
-        return int(float(d.get(k, "")))
-    except ValueError:
-        return None
+    v = d.get(k, "")
+    return int(v) if re.fullmatch(r"[0-9]+", v) else None
 
 
 def main():
@@ -111,8 +115,9 @@ def main():
     tool = {}
     try:
         runs = json.loads((d / "failover.json").read_text())["runs"]
-        tool = runs[0] if runs else {}
-    except (OSError, ValueError, KeyError):
+        if isinstance(runs, list) and len(runs) == 1 and isinstance(runs[0], dict):
+            tool = runs[0]
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     rows, ok = [], True
 
@@ -126,11 +131,21 @@ def main():
     if not chk:
         print("failover: no failover-check.txt in", d, file=sys.stderr)
         return 1
+    ops, errors = tool.get("ops"), tool.get("errors")
+    measured = type(ops) in (int, float) and ops > 0 and ops % 1 == 0 and type(errors) is int and errors >= 0
+    row("benchmark result", f"{ops} operations, {errors} errors", measured,
+        "one measured run in failover.json")
+    t0, stop, stopped = (num(run, k) for k in ("t0_us", "stop_us", "stopped_by_us"))
+    row("stop confirmed", f"{stop} to {stopped}", None not in (t0, stop, stopped) and 0 < t0 <= stop <= stopped
+        and run.get("how") in ("stop", "kill") and (num(run, "holder_server") or 0) > 0,
+        "database clock before load, before stop and after shutdown")
+    row("unfinished after settling", after.get("unfinished_after_settling", "?"),
+        num(after, "unfinished_after_settling") == 0, "all tickets must settle")
     holder = run.get("holder_server", "?")
     before, after_l = run.get("lease_before", ""), after.get("lease_after", "")
-    hb = before.split(" epoch ")[0] if before else ""
-    ha = after_l.split(" epoch ")[0] if after_l else ""
-    row("lease holder before / after", f"`{before or '–'}` / `{after_l or '–'}`", bool(hb) and bool(ha) and hb != ha,
+    hb = re.fullmatch(r"([^\s;]+) epoch ([0-9]+)", before)
+    ha = re.fullmatch(r"([^\s;]+) epoch ([0-9]+)", after_l)
+    row("lease holder before / after", f"`{before or '–'}` / `{after_l or '–'}`", bool(hb and ha and hb[1] != ha[1] and int(ha[2]) > int(hb[2])),
         f"server {holder} held it and was stopped ({run.get('how', '?')}); another server must hold it after")
     row("tip of `main` derived", after.get("tip_derived", "?"), after.get("tip_derived") == "t",
         "the history checks below walk the derived graph")
@@ -148,7 +163,12 @@ def main():
     landed = num(chk, "tickets_landed")
     changes = num(chk, "landed_changes")
     main_n, setup = num(chk, "main_snapshots"), num(chk, "setup_snapshots")
-    row("tickets landed / their changes", f"{landed} / {changes}", None, "accepted tickets that landed, and the changes they carried")
+    tickets = num(chk, "tickets")
+    counts = [num(chk, k) for k in ("tickets_landed", "tickets_conflict", "tickets_rejected", "unfinished")]
+    row("complete ticket counts", tickets, num(chk, "projects") == 1 and None not in counts and tickets == sum(counts),
+        "one project and every ticket accounted for")
+    row("tickets landed / their changes", f"{landed} / {changes}", landed is not None and landed == changes, "accepted tickets that landed, and the changes they carried")
+    row("history counts present", f"{main_n} / {setup}", None not in (main_n, setup, changes), "main and setup snapshots")
     if None not in (main_n, setup, changes):
         row("snapshots on `main` = set-up + changes landed", f"{main_n} = {setup} + {main_n - setup}", main_n - setup == changes,
             "every landed change once on `main`, nothing else")
@@ -160,10 +180,17 @@ def main():
         ans is not None and bool(line), "failover.landings.jsonl (the tool) and failover-line.txt (the database)")
     if ans is not None and line:
         told, failed_tickets, failed_blind, bad = ans
+        row("complete first-parent line", len(line),
+            len(line) == main_n == len({snap for snap, _, _ in line})
+            and sum(bool(tickets) for _, _, tickets in line) == changes
+            and all(len(tickets) <= 1 and all(tickets) for _, _, tickets in line),
+            "one contiguous row per snapshot and one row per landed change")
         on_main = {}
         for snap, change, tickets in line:
             on_main.setdefault(change, []).append((snap, tickets))
         n_told = sum(len(v) for v in told.values())
+        row("measured successes covered by the log", n_told, measured and ops <= n_told,
+            "the log also contains warm-up landings")
         row("answers `landed` / failed submits (with a ticket, without)",
             f"{n_told} / {len(failed_tickets) + failed_blind} ({len(failed_tickets)}, {failed_blind})", None,
             "from the start of the run, warm-up included")
@@ -186,10 +213,13 @@ def main():
         row("landed, no agent told: explained by a failed submit's ticket / left ≤ failed submits without a ticket",
             f"{len(untold)}: {by_ticket} / {blind} ≤ {failed_blind}", blind <= failed_blind,
             "a submit that got no answer (a broken connection, a timeout) may have landed one change; nothing else lands untold")
-    t_ops, t_err = tool.get("ops"), tool.get("errors")
-    if t_ops is not None and landed is not None:
-        row("the tool's landings (measured window) ≤ the database's", f"{int(t_ops)} ≤ {landed}", int(t_ops) <= landed,
-            f"the difference is the warm-up's landings and answers lost with the stopped server; the tool saw {t_err} errors")
+    if measured and landed is not None:
+        row("the tool's landings (measured window) ≤ the database's", f"{ops} ≤ {landed}", ops <= landed,
+            f"the difference includes warm-up and lost answers, with {errors} errors")
+    at_shutdown = num(run, "landed_at_shutdown")
+    row("progress after confirmed shutdown", f"{at_shutdown} to {landed}",
+        at_shutdown is not None and landed is not None and landed > at_shutdown,
+        "exclude requests drained by the stopped server")
     first = num(chk, "first_landing_after_stop_ms")
     gap = num(chk, "longest_gap_after_stop_ms")
     normal = num(chk, "longest_gap_before_stop_ms")
@@ -197,8 +227,9 @@ def main():
     # Failing over means landing again: with no landing after the stop
     # there is no pause to measure, and the lease moving proves nothing.
     row("landings before / after the stop", f"{chk.get('landings_before_stop', '–')} / {chk.get('landings_after_stop', '–')}",
-        after_n is not None and after_n > 0, "another server must land after the stop")
-    row("first landing after the stop", "–" if first is None else f"{first} ms", None, "from the stop command on the database's clock")
+        after_n is not None and after_n > 0 and (num(chk, "landings_before_stop") or 0) > 0
+        and after_n + num(chk, "landings_before_stop") == landed, "every landing timed relative to the stop command")
+    row("first landing after the stop", "–" if first is None else f"{first} ms", first is not None and first <= PAUSE_TARGET_MS, "from the stop command on the database's clock")
     row("longest pause in landings after the stop", "–" if gap is None else f"{gap} ms", gap is not None and gap <= PAUSE_TARGET_MS,
         f"target at most {PAUSE_TARGET_MS} ms (phase 4 §7); the longest in the 30 s before: {normal} ms")
     print("| Check | Value | | What it shows |")

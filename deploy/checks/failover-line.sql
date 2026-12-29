@@ -5,7 +5,8 @@
 -- tickets whose change became this snapshot (comma-separated; empty for a
 -- set-up snapshot). failover-verdict.py compares it with the benchmark's
 -- per-change log (failover.landings.jsonl): every change an agent was told
--- landed must be on this line exactly once, as the snapshot it was told.
+-- landed must be on this line exactly once, under its ticket.
+-- The snapshots in the response are projected for the caller.
 -- :T0 is the run's start on the database's clock (µs); the run has one project.
 WITH RECURSIVE
 p AS (SELECT DISTINCT project_id FROM landing_queue WHERE created_at >= :T0),

@@ -1,4 +1,4 @@
-//! Content merges and conflict reports for the landing service (milestone S18; `docs/HUB.md` §13.30; `docs/design/server/phase-4-agent-scale.md` §4.3, §5).
+//! Content merges and visibility-filtered conflict reports for the landing service.
 
 use bytes::Bytes;
 use veil_core::{
@@ -9,13 +9,12 @@ use veil_core::{
         project::Change,
     },
     object::{EntryKind, Object, TreeEntry, Visibility},
-    policy::POLICY_FILE,
     secrets::looks_binary,
     vpath::VPath,
     ChangeId, ObjectId,
 };
 
-use super::{edits, rules::RULES_FILE};
+use super::edits;
 use crate::{
     error::Result,
     sync::{self, Source},
@@ -210,9 +209,6 @@ fn collect_landed_since(
     tip: ObjectId,
     overlapping: &[Change],
 ) -> Result<Vec<ObjectId>> {
-    if base == tip {
-        return Ok(Vec::new());
-    }
     let root = sync::root_snapshot_id();
     let mut chain = Vec::new();
     let mut cur = tip;
@@ -242,39 +238,30 @@ fn collect_landed_since(
     Ok(out)
 }
 
-fn can_merge_entries(
+fn merge_attribute(
     attrs: &Attrs<'_>,
     path: &str,
     be: Option<&TreeEntry>,
     oe: &TreeEntry,
     te: &TreeEntry,
-) -> bool {
+) -> Option<MergeAttr> {
     if oe.kind != EntryKind::File || te.kind != EntryKind::File {
-        return false;
+        return None;
     }
     if oe.visibility != Visibility::Public || te.visibility != Visibility::Public {
-        return false;
+        return None;
     }
     if oe.size > MAX_MERGE_FILE_BYTES || te.size > MAX_MERGE_FILE_BYTES {
-        return false;
+        return None;
     }
     if let Some(b) = be {
         if b.kind != EntryKind::File || b.visibility != Visibility::Public || b.size > MAX_MERGE_FILE_BYTES {
-            return false;
+            return None;
         }
     }
-    let Ok(vp) = VPath::new(path) else { return false };
+    let vp = VPath::new(path).ok()?;
     let how = attrs.for_path(&vp).merge;
-    if how == MergeAttr::Binary {
-        return false;
-    }
-    if oe.id == te.id {
-        return true;
-    }
-    if how == MergeAttr::Union {
-        return true;
-    }
-    be.is_some()
+    (how != MergeAttr::Binary && (oe.id == te.id || how == MergeAttr::Union || be.is_some())).then_some(how)
 }
 
 /// A change merged onto a tip by [`merge_onto`].
@@ -301,8 +288,6 @@ pub(super) fn merge_onto(
     }
     if set.iter().any(|c| {
         veil_core::hub::agent::decides_access(&c.path)
-            || c.path == POLICY_FILE
-            || c.path == RULES_FILE
             || !view.read(&c.path)
             || !view.write(&c.path)
     }) {
@@ -352,11 +337,7 @@ fn merge_entry_bytes(
     oe: &TreeEntry,
     te: &TreeEntry,
 ) -> Result<Option<MergedEntry>> {
-    if !can_merge_entries(attrs, path, be, oe, te) {
-        return Ok(None);
-    }
-    let Ok(vp) = VPath::new(path) else { return Ok(None) };
-    let how = attrs.for_path(&vp).merge;
+    let Some(how) = merge_attribute(attrs, path, be, oe, te) else { return Ok(None) };
     let read_blob = |e: &TreeEntry| -> Result<Option<Vec<u8>>> {
         Ok(match Object::decode(&src.raw(&e.id)?)? {
             Object::Blob(b) if b.len() as u64 <= MAX_MERGE_FILE_BYTES => Some(b),

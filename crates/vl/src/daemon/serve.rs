@@ -1,4 +1,4 @@
-//! The daemon's process (`vl daemon run`, `docs/HUB.md` §13.29).
+//! The daemon process (`vl daemon run`) serves objects, maintains grants and watches working copies.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -16,6 +16,7 @@ use serde_json::json;
 use veil_core::{
     hub::grant::{request_signed, BatchRequest, ChainSource, Chains, Grant, GrantKey},
     hub::wire::MAX_WANTS,
+    now_millis as now,
     object::{Object, Tree},
     ObjectId, VeilError,
 };
@@ -35,7 +36,7 @@ const MAX_BACKOFF_MS: i64 = 300_000;
 const REPLAY_WANTS: usize = 256;
 const REPLAY_MARGIN_MS: i64 = 30_000;
 const MAX_CONFIRMS: usize = 1024;
-const MAX_FOLLOWS: usize = 64;
+pub(super) const MAX_FOLLOWS: usize = 64;
 const FOLLOW_KEEP_MS: i64 = 7 * 24 * 3600 * 1000;
 const IDLE_MS: i64 = 3600 * 1000;
 /// Most connections served at once; the next ones wait in the listener's queue.
@@ -202,12 +203,17 @@ pub struct Stats {
     pub peer_refused: AtomicU64,
 }
 
+struct Follow {
+    used: i64,
+    saved: Option<i64>,
+}
+
 pub struct Daemon {
     paths: Paths,
     store: Arc<Store>,
     upstreams: Mutex<HashMap<String, Arc<Upstream>>>,
     confirms: Mutex<HashMap<EpochKey, Confirm>>,
-    follows: Mutex<BTreeMap<(String, String), i64>>,
+    follows: Mutex<BTreeMap<(String, String), Follow>>,
     watcher: super::watch::Watcher,
     requests: Budget,
     trees: Budget,
@@ -223,8 +229,14 @@ pub struct Daemon {
     had_identity: bool,
 }
 
-fn now() -> i64 {
-    veil_core::now_millis()
+fn probe_request(req: &BatchRequest, skip: Vec<ObjectId>) -> BatchRequest {
+    BatchRequest {
+        grant: req.grant.clone(),
+        ts: req.ts,
+        signature: req.signature.clone(),
+        wants: req.wants.clone(),
+        skip,
+    }
 }
 
 fn upstream_agent(authority: &str) -> Result<ureq::Agent> {
@@ -286,7 +298,7 @@ impl Daemon {
             .and_then(|b| serde_json::from_slice::<Vec<(String, String, i64)>>(&b).ok())
             .unwrap_or_default()
             .into_iter()
-            .map(|(a, p, t)| ((a, p), t))
+            .map(|(a, p, t)| ((a, p), Follow { used: t, saved: Some(t) }))
             .collect();
         Daemon {
             paths,
@@ -294,7 +306,7 @@ impl Daemon {
             upstreams: Mutex::new(HashMap::new()),
             confirms: Mutex::new(HashMap::new()),
             follows: Mutex::new(follows),
-            watcher: super::watch::Watcher::new(),
+            watcher: super::watch::Watcher::default(),
             requests: Budget::new(REQUESTS),
             trees: Budget::new(TREES),
             answers: Budget::new(ANSWERS),
@@ -361,13 +373,7 @@ impl Daemon {
         let c = cs.entry(k.clone()).or_default();
         c.used = now();
         if req.wants.len() <= REPLAY_WANTS && c.replay.as_ref().is_none_or(|r| r.ts <= req.ts) {
-            c.replay = Some(BatchRequest {
-                grant: req.grant.clone(),
-                ts: req.ts,
-                signature: req.signature.clone(),
-                wants: req.wants.clone(),
-                skip: req.wants.iter().map(|w| w.id).collect(),
-            });
+            c.replay = Some(probe_request(req, req.wants.iter().map(|w| w.id).collect()));
             c.replay_expires = expires;
         }
     }
@@ -400,14 +406,16 @@ impl Daemon {
             return;
         }
         let t = now();
-        let stale = f.get(&k).is_none_or(|old| t - old > 3_600_000);
-        f.insert(k, t);
-        if fresh || stale {
-            let list: Vec<(&String, &String, &i64)> = f.iter().map(|((a, p), t)| (a, p, t)).collect();
+        let entry = f.entry(k).or_insert(Follow { used: t, saved: None });
+        entry.used = t;
+        if entry.saved.is_none_or(|old| t.saturating_sub(old) >= 3_600_000) {
+            let list: Vec<_> = f.iter().map(|((a, p), entry)| (a, p, entry.used)).collect();
             if let Ok(b) = serde_json::to_vec(&list) {
                 let tmp = self.paths.state.join(format!("follow.json.tmp{}", std::process::id()));
-                if std::fs::write(&tmp, b).is_ok() {
-                    let _ = std::fs::rename(&tmp, self.paths.state.join("follow.json"));
+                if std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, self.paths.state.join("follow.json"))).is_ok() {
+                    for entry in f.values_mut() {
+                        entry.saved = Some(entry.used);
+                    }
                 }
             }
         }
@@ -453,7 +461,7 @@ impl Daemon {
     }
 
     fn connection(&self, mut s: UnixStream) -> Result<()> {
-        if super::peer_uid(&s) != Some(super::my_uid()) {
+        if crate::serve::peer_uid(&s).ok() != Some(super::my_uid()) {
             self.stats.peer_refused.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -629,15 +637,7 @@ impl Daemon {
                     c.replay
                         .clone()
                         .filter(|r| r.ts.abs_diff(t) as i64 <= veil_core::hub::grant::REQUEST_SKEW_MS - REPLAY_MARGIN_MS)
-                        .or_else(|| {
-                            (!req.wants.is_empty()).then(|| BatchRequest {
-                                grant: req.grant.clone(),
-                                ts: req.ts,
-                                signature: req.signature.clone(),
-                                wants: req.wants.clone(),
-                                skip: ids.to_vec(),
-                            })
-                        })
+                        .or_else(|| (!req.wants.is_empty()).then(|| probe_request(req, ids.to_vec())))
                 })
             };
             if let Some(r) = probe.filter(|_| req.wants.iter().any(|w| self.store.size(&store::key(&up.authority, project, &w.id)).is_some())) {
@@ -741,8 +741,7 @@ impl Daemon {
         loop {
             let tick = Instant::now();
             if self.gone() {
-                self.stop.store(true, Ordering::SeqCst);
-                let _ = UnixStream::connect(&self.paths.socket);
+                self.stop_now();
                 if let Some(mut c) = follower.take() {
                     let _ = c.kill();
                     let _ = c.wait();
@@ -799,7 +798,7 @@ impl Daemon {
         {
             let mut f = self.follows.lock().unwrap_or_else(|e| e.into_inner());
             let t = now();
-            f.retain(|_, used| t - *used <= FOLLOW_KEEP_MS);
+            f.retain(|_, entry| t.saturating_sub(entry.used) <= FOLLOW_KEEP_MS);
             if f.is_empty() {
                 return;
             }
@@ -853,4 +852,28 @@ impl Out {
         w.flush()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn follow_persists_frequent_access_even_without_an_idle_hour() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().to_path_buf();
+    let paths = Paths {
+        run: state.clone(),
+        socket: state.join("sock"),
+        store: state.join("store"),
+        off: state.join("off"),
+        home: None,
+        state,
+    };
+    let store = Store::open(&paths.store, 10_000).unwrap();
+    let daemon = Daemon::new(paths, store);
+    let key = ("host".to_string(), "project".to_string());
+    let t = now();
+    daemon.follows.lock().unwrap().insert(key, Follow { used: t - 1_800_000, saved: Some(t - 3_600_000) });
+    daemon.follow("host", "project");
+    let saved: Vec<(String, String, i64)> = serde_json::from_slice(&std::fs::read(tmp.path().join("follow.json")).unwrap()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].2 >= t);
 }

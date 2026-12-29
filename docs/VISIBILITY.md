@@ -14,34 +14,55 @@
 
 That's all. Nobody sees anything they weren't given, and making something public is always a deliberate step.
 
+### Publish a policy
+
+Start in a new project directory with the [local Hub](../README.md#quick-start)
+running. This example assumes the account `alice` and project `acme` are
+available. If you already pushed `main` to `origin`, skip the first block.
+
+```sh
+vl init
+vl login veil://127.0.0.1:8443 --name alice --ca ~/veil-hub/self-signed-cert.pem
+vl remote add origin veil://127.0.0.1:8443/acme
+vl commit -m "Initial project"
+vl tag set main -r @-
+vl push                               # creates the private project with you as admin
 ```
-vl init                               # you are the admin; everything is private
+
+Create the group on the Hub. Granting access to a path edits the local
+`.veilpolicy`. Commit and push it on the default branch before asking
+the Hub which rule applies.
+
+```sh
 vl group create finance
-vl group add finance alice bob
-vl group manager finance carol        # carol may add people to finance
-vl admin add dave                     # dave is an admin too
-vl access billing/ finance            # finance can see billing/
-vl access src/ public                 # everyone on Earth can see src/
-vl access billing/                    # show who can see billing/, and why
+vl access src/ public
+vl access src/billing/ finance
+vl commit -m "Restrict billing and publish the rest of src"
+vl push
+vl access src/billing/
 ```
 
-The rules live in the project's `.veilpolicy`, like any other file, with the most specific rule winning:
+**The last matching access line wins.** Put broad rules first and
+exceptions below them. The two lines above produce this order in
+`.veilpolicy`.
 
-```
+```text
 src/          public
-docs/         public
-billing/      finance
-infra/        ops carol
+src/billing/  finance
 ```
+
+Only admins and `finance` can read `src/billing/`. Reversing the lines
+would make that folder public too.
+
+On a Hub that Bob can reach and whose certificate he trusts, run
+`vl invite bob --to finance` and send him the one-time link privately.
+Bob runs `vl join -` and pastes the link. The loopback address above
+works only on the Hub machine.
 
 ## Two things Veil does automatically
 
-- **Secrets are encrypted.**
-  - `.env`, `.env.*`, API keys and similar files are stored **encrypted**, and decrypted only on the devices of people who have access to them.
-  - **They follow the same permissions as any file.** If finance can see `billing/`, finance can open `billing/.env`.
-  - The server, and anyone who breaks into it, sees only ciphertext.
-  - Everything else is stored as normal files, so it costs nothing extra for agents, and the server can merge, search and blame it.
-- **Personal private keys never leave your machine.** `id_rsa`, `id_ed25519` and private `*.pem` keys stay on the device they're on: never uploaded, never given to anyone. Whoever holds a copy can impersonate you.
+- **Shared secrets are encrypted.** The default policy seals dotenv files and Terraform state on your device. For example, a confirmed device with the `finance` folder key can open `src/billing/.env`. The server sees only the ciphertext of the file.
+- **Personal SSH keys stay on your machine.** Veil always isolates `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519`. Other credentials such as `*.pem`, `*.key` and `.netrc` are isolated by default.
 
 The secret scanner also stops anything that looks like a password or token from being committed in an ordinary file.
 
@@ -70,15 +91,22 @@ The secret scanner also stops anything that looks like a password or token from 
 
 Some changes must reach some people now, and the public later. A security fix is the typical case.
 
-```
-vl merge fix --into main --embargo-for security distro-partners --until 2026-12-01
+```sh
+vl merge fix --into main --embargo-for security distro-partners --until +7d
+vl push
 ```
 
-- The groups named get the fix right away: code, message and history. Everyone else, the public included, sees nothing of it until it's released.
-- Anything built on top of it stays hidden too.
-- `vl embargo release`, or the deadline, makes it public.
-- Releasing it lands it on its branch. If that branch is protected, it needs its approval like any other change: until someone in its groups approves it, the release waits, it stays hidden, and its groups see that it's waiting. Once approved, it lands and is public.
-- **Embargoes are permissions, not encryption** (owner, 2026-11-06). An embargoed change is plain text on the server, visible only to the groups and people named. **The server makes it public at the deadline,** or when someone with the right runs `vl embargo release`. Outside partners (e.g. distro maintainers) get accounts and are named like anyone else.
+The push sends the fix to the Hub **before release**. The Hub stores the
+code and message in plain text on a hidden branch. Project admins and
+members of the named groups can see that branch, subject to folder access.
+Other readers cannot see the fix or work built on it. Secret files remain
+encrypted. With the default `team` scope, if the client cannot confirm a
+server group named `team`, it holds the embargoed branch back locally.
+
+The Hub attempts release at the deadline. To request early release, run
+`vl embargo release ID` and push the staged release. A protected target
+can still require approval. Until then the fix stays hidden. Once it lands,
+the branch's ordinary folder permissions apply.
 
 ## Who can see a PR
 
@@ -97,7 +125,9 @@ vl merge fix --into main --embargo-for security distro-partners --until 2026-12-
 
 All of that is plain text, protected by the server's permissions.
 
-**Branch names are seen by everyone who can read the project**, even when the branch's files are hidden from them: name agent branches neutrally (by task id, not by what they fix).
+Everyone who can read the project sees ordinary branch names, even when
+their files are hidden. Use neutral names such as task ids. The Hub hides
+unreleased embargo branch names from readers outside the embargo.
 
 **Not exceptions:** HTTPS (TLS) between `vl` and the server protects the network connection, and a device's own private key may be protected at rest by a passphrase or the OS keychain. Neither encrypts project data.
 
@@ -112,24 +142,20 @@ All of that is plain text, protected by the server's permissions.
 
 ## What the server sees
 
-| | public | private folders | secrets and embargoes | personal keys |
-|---|---|---|---|---|
-| Anyone on Earth | ✅ | ❌ | ❌ | ❌ |
-| People and agents with access | ✅ | ✅ | ✅ decrypted on their device | ❌ |
-| The server (and anyone who breaks in) | ✅ | ✅ | ❌ ciphertext only | ❌ never uploaded |
-| A public mirror | ✅ | ❌ never sent | ❌ never sent | ❌ |
+| Reader | Public code | Private code | Shared secret contents | Unreleased code on the Hub | Personal SSH keys |
+|---|---|---|---|---|---|
+| Anonymous reader | Yes | No | No | No | No |
+| People and agents | Yes | With folder access | Decrypted on a device holding the key | With embargo and folder access | No |
+| Hub operator | Plain text | Plain text | Ciphertext only | Plain text | Never uploaded |
 
 ## As built (milestone S1, 2026-11-06)
 
 What the server and `vl` do today; `docs/HUB.md` §13 has the details.
 
 - **`.veilpolicy` access lines** are `PATH  public` and `PATH  group-or-person…`, with **the last matching line winning**. Paths are folders or files from the project root (a line with `*` or `?` grants nothing on the server). Anything no line matches is private to admins.
-  ```
-  vl access billing/ finance      # writes the line; push it (admins only)
-  vl access billing/              # asks the server who can see billing/, and which line decides
-  vl group create finance; vl group add finance alice; vl group manager finance carol
-  vl admin add dave; vl admin remove alice; vl admin list
-  ```
+  See [Publish a policy](#publish-a-policy) for a full example. Use
+  [`vl group`](reference/group.md) to manage membership and choose managers,
+  and [`vl admin`](reference/admin.md) to add or remove project admins.
 - **Folder access means read and write; `public` means read for everyone on Earth.** Writing a public folder needs a named group or person (`src/  public devs`).
 - **Folders under access lines are plain text** in snapshots and on the server. The server's check is what protects them, on every request: clone, pull, the fetch API and every listing. Nobody receives a file, or a name, from a folder they cannot see.
 - **History without access:** you do not see the folder's files or names in any snapshot, and a change that touched only such folders is not in your history at all. A change that touched both shows only your part (and its description). That such a change also touched folders you cannot see is not secret (you may notice it, as when you cannot land it yourself: only someone who sees all of it can); what it changed there, and where, is. Every snapshot you receive carries a signature that verifies: its author's, or the server's on the part it left out.
@@ -137,8 +163,7 @@ What the server and `vl` do today; `docs/HUB.md` §13 has the details.
 - **Managers** add and remove other people in their groups, never themselves.
 - **Secrets** (`HUB.md` §13.11, §13.12):
   - new repositories encrypt `.env`, `.env.*`, `.envrc` and Terraform state on the device and sync them; only devices holding the key open them;
-  - **each access line's secrets have their own key**, held by the people the line gives the folder to and by the admins: finance opens `billing/.env`, never `infra/.env`. A secret no line gives anyone is the admins';
-  - personal private keys and credentials (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `.netrc`, …) never leave the device, and the server refuses them;
+  - **each access line naming a group or person has its own key** for shared secrets. Admins also hold that key. With no matching access line, or a line naming only `public`, `cloak rule` uses the admins' `team` key. Making a folder public never gives anonymous readers the key.
   - existing repositories switch only with `vl upgrade --sync-secrets`, which lists the files first; a project from S1 (one key for every secret) moves to a key per folder only with an admin's `vl upgrade --rule-keys`, which lists every secret and who will hold its key first;
   - **a hacked server can never hand out a key.** Keys go only to **confirmed devices**: a person's first device is confirmed by an **invite** (`vl invite alice --to finance` prints a one-time link, valid 7 days, whose secret the server never sees; alice runs `vl join -` and pastes it) or by the admin comparing its fingerprint with them (`vl group add … --confirm 4F2A-…`), and their later devices by the person from a device they already use (`vl identity confirm`). The key ring itself checks every device it receives, by signatures the server cannot make; the server's lists are never enough. **Every key ring belongs to one project,** and a device trusts a project's keys only once it knows the project's fingerprint from outside the server (the invite link carries it; otherwise the person compares it with an admin, or with another of their devices, and runs `vl identity confirm` in the clone), so a hacked server can hand out neither another project's keys nor keys of its own;
   - **keys are shared in the background:** a teammate's device that holds a key gives it to a newly confirmed device within seconds of its next `vl` command; an admin's `vl group add` still grants it at once. A manager's addition, or anything the server does on its own, gives folder access but no key;

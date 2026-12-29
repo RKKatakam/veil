@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     crypto::{domains, random_key, Envelope},
     error::{Result, VeilError},
-    identity::{verify_signature, wrap_key, Identity, WrappedKey},
+    identity::{format_public_key, parse_public_key, verify_signature, wrap_key, Identity, WrappedKey},
     policy::{Policy, Tier},
     vpath::VPath,
 };
@@ -110,6 +110,9 @@ pub struct ShareTarget<'a> {
 impl ShareRecord {
     /// Seal `content` for `devices` (member ids, `veil1…`), signed by `signer`. Each call makes a fresh key.
     pub fn seal(signer: &Identity, t: &ShareTarget<'_>, at: i64, content: &[u8], devices: &[String]) -> Result<ShareRecord> {
+        if t.version == 0 {
+            return Err(VeilError::Policy("share versions start at 1".into()));
+        }
         if content.len() > MAX_SHARE_BYTES {
             return Err(VeilError::Policy(format!(
                 "{} is {} bytes; a share carries at most {} KiB",
@@ -126,9 +129,9 @@ impl ShareRecord {
         let sealed = hex::encode(Envelope::seal_random(&key, &label, content)?.to_bytes());
         let mut wraps = Vec::new();
         for d in devices {
-            let pk = crate::identity::parse_public_key(d)?;
+            let pk = parse_public_key(d)?;
             wraps.push(ShareWrap {
-                device: d.clone(),
+                device: format_public_key(&pk),
                 key: wrap_key(&pk, &key, &label)?,
             });
         }
@@ -277,9 +280,30 @@ mod tests {
     }
 
     #[test]
+    fn shares_require_a_positive_version_and_store_canonical_device_ids() {
+        let alice = Identity::generate("alice");
+        let bob = Identity::generate("bob");
+        let devices = [bob.public_hex()];
+        let err = ShareRecord::seal(&alice, &target(0), 5, b"value", &devices).unwrap_err();
+        assert!(matches!(err, VeilError::Policy(m) if m == "share versions start at 1"));
+        let hex = hex::encode_upper(bob.public_key());
+        for spelling in [bob.public_id(), format!("veil1{hex}"), format!(" {hex} ")] {
+            let record = ShareRecord::seal(&alice, &target(1), 5, b"value", &[spelling]).unwrap();
+            record.verify().unwrap();
+            assert_eq!(record.devices(), devices);
+            assert_eq!(record.open(&bob).unwrap(), b"value");
+        }
+    }
+
+    #[test]
     fn any_change_breaks_the_signature() {
         let (alice, bob, eve) = (Identity::generate("alice"), Identity::generate("bob"), Identity::generate("eve"));
         let r = ShareRecord::seal(&alice, &target(2), 5, b"KEY=1\n", &[bob.public_hex()]).unwrap();
+        r.verify().unwrap();
+        let mut empty = r.clone();
+        empty.wraps.clear();
+        assert_eq!(empty.verify().unwrap_err(), "malformed share record");
+        let bad_signature = "the share's signature does not verify";
         type Edit = Box<dyn Fn(&mut ShareRecord)>;
         let edits: Vec<Edit> = vec![
             Box::new(|r| r.path = "infra/.env".into()),
@@ -288,17 +312,16 @@ mod tests {
             Box::new(|r| r.version = 9),
             Box::new(|r| r.project = "f".repeat(32)),
             Box::new(|r| r.at = 6),
-            Box::new(|r| r.wraps.clear()),
         ];
         for e in edits {
             let mut t = r.clone();
             e(&mut t);
-            assert!(t.verify().is_err(), "{t:?}");
+            assert_eq!(t.verify().unwrap_err(), bad_signature, "{t:?}");
         }
         let other = ShareRecord::seal(&eve, &target(2), 5, b"X", &[eve.public_hex()]).unwrap();
         let mut t = r.clone();
         t.wraps.push(other.wraps[0].clone());
-        assert!(t.verify().is_err());
+        assert_eq!(t.verify().unwrap_err(), bad_signature);
         let mut t = r.clone();
         t.signer = eve.verifying_hex();
         t.signature = eve.sign(domains::SIG_CONTEXT_HUB_SHARE, &t.signing_body());
@@ -353,7 +376,17 @@ mod tests {
     #[test]
     fn size_and_device_limits() {
         let alice = Identity::generate("alice");
-        assert!(ShareRecord::seal(&alice, &target(1), 5, &vec![0; MAX_SHARE_BYTES + 1], &[alice.public_hex()]).is_err());
-        assert!(ShareRecord::seal(&alice, &target(1), 5, b"x", &[]).is_err());
+        assert_eq!((MAX_SHARE_BYTES, MAX_SHARE_DEVICES), (65_536, 64));
+        let devices: Vec<_> = (0..=MAX_SHARE_DEVICES).map(|_| Identity::generate("bob").public_hex()).collect();
+        let content = vec![0; MAX_SHARE_BYTES + 1];
+        let record = ShareRecord::seal(&alice, &target(1), 5, &content[..MAX_SHARE_BYTES], &devices[..MAX_SHARE_DEVICES]).unwrap();
+        record.verify().unwrap();
+        assert_eq!(record.wraps.len(), MAX_SHARE_DEVICES);
+        let err = ShareRecord::seal(&alice, &target(1), 5, &content, &devices[..1]).unwrap_err();
+        assert!(matches!(err, VeilError::Policy(m) if m.contains("65537 bytes; a share carries at most 64 KiB")));
+        for invalid in [&devices[..0], &devices[..]] {
+            let err = ShareRecord::seal(&alice, &target(1), 5, b"x", invalid).unwrap_err();
+            assert!(matches!(err, VeilError::Policy(m) if m == "a share is sealed for 1 to 64 devices"));
+        }
     }
 }

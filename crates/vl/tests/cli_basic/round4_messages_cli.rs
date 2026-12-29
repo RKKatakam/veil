@@ -1,9 +1,7 @@
 
-use crate::adversarial_support;
-
 use std::process::Stdio;
 
-use adversarial_support::*;
+use crate::adversarial_support::*;
 
 fn cloaked_project(env: &Env) -> std::path::PathBuf {
     let proj = env.project(
@@ -24,22 +22,24 @@ fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
 #[test]
 fn a_closed_stdout_pipe_exits_quietly_with_141() {
     let env = Env::new();
     let proj = env.project("alice", "proj", &[("a.txt", "a\n")]);
     for args in [&["log"][..], &["show", "@-"], &["files", "-r", "@-"], &["cat", "a.txt", "-r", "@-"], &["completions", "bash"]] {
-        let mut child = env.cmd("alice", &proj, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        drop(child.stdout.take());
-        let out = child.wait_with_output().unwrap();
+        let out = env.cmd("alice", &proj, args).stdout(closed_pipe()).output().unwrap();
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(141), "vl {args:?}: {:?}\n{err}", out.status);
         assert!(!err.contains("panicked") && !err.contains("Broken pipe"), "vl {args:?}:\n{err}");
     }
-    let mut child = env.cmd("alice", &proj, &["log"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    drop(child.stdout.take());
-    drop(child.stderr.take());
-    assert_eq!(child.wait().unwrap().code(), Some(141));
+    let out = env.cmd("alice", &proj, &["log"]).stdout(closed_pipe()).stderr(closed_pipe()).output().unwrap();
+    assert_eq!(out.status.code(), Some(141));
     assert!(!proj.join(".veil/lock").exists());
     env.ok("alice", &proj, &["status"]);
 }
@@ -48,15 +48,9 @@ fn a_closed_stdout_pipe_exits_quietly_with_141() {
 fn a_closed_pipe_does_not_hide_a_failure() {
     let env = Env::new();
     let proj = env.project("alice", "proj", &[("a.txt", "a\n")]);
-    let mut child = env
-        .cmd("alice", &proj, &["cat", "missing.txt"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(child.stdout.take());
-    let out = child.wait_with_output().unwrap();
+    let out = env.cmd("alice", &proj, &["cat", "missing.txt"]).stdout(closed_pipe()).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("missing.txt does not exist in"), "{}", stderr(&out));
 }
 
 #[cfg(target_os = "linux")]

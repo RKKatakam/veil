@@ -23,7 +23,6 @@ fn anon(backend: Arc<MemoryBackend>) -> Repo {
 
 struct Embargoed {
     alice: Repo,
-    _fs: Arc<MemoryBackend>,
     main: ObjectId,
     fix: ObjectId,
     merge: ObjectId,
@@ -49,7 +48,6 @@ fn embargoed_fix() -> Embargoed {
     alice.checkout_tree(&*fs, Some(&alice.snapshot(&main).unwrap().tree), &to).unwrap();
     Embargoed {
         alice,
-        _fs: fs,
         main,
         fix,
         merge: res.snapshot,
@@ -66,12 +64,17 @@ fn a_tag_on_the_embargoed_fix_is_not_pushed_until_release() {
     assert!(r.tags_skipped.iter().any(|(t, _)| t == "fix"), "{:?}", r.tags_skipped);
     assert!(r.tags_skipped.iter().any(|(t, _)| t == "main"), "{:?}", r.tags_skipped);
     assert!(backend_contains(&*mirror, b"verify_signature").is_empty());
-    assert!(anon(mirror.clone()).exact().snapshot(&e.fix).unwrap().is_none());
+    let before = anon(mirror.clone());
+    assert!(!before.view().tags.contains_key("fix"));
+    assert!(!before.view().tags.contains_key("main"));
+    assert!(before.exact().snapshot(&e.fix).unwrap().is_none());
 
     e.alice.release_embargo(&e.embargo).unwrap();
     let r = remote::push(&mut e.alice, mirror.clone(), true, &[], false).unwrap();
     assert!(r.tags_skipped.is_empty(), "{:?}", r.tags_skipped);
     let pubrepo = anon(mirror);
+    assert_eq!(pubrepo.view().tags["fix"].target, e.fix);
+    assert_eq!(pubrepo.view().tags["main"].target, e.merge);
     assert!(pubrepo.exact().snapshot(&e.fix).unwrap().is_some(), "the fix's history follows the release");
     assert!(String::from_utf8(read_at(&pubrepo, &e.fix, "auth.rs")).unwrap().contains("verify_signature"));
 }

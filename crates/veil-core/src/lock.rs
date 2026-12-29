@@ -1,4 +1,10 @@
-//! The repository lock: a renewed lease that is only stolen from a holder that is provably gone.
+//! Repository locks use a renewable lease. Local locks require evidence that
+//! the holder is gone, even after expiry. Fencing holders stop publishing on
+//! expiry, so contenders can take over after observing unchanged bytes for a
+//! lease plus grace, or by wall time with an additional clock-skew allowance.
+//! A lock left for recovery can be taken over immediately. Unparseable bytes
+//! must stay unchanged for a full lease. Legacy PID and timestamp files are
+//! treated as local locks.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -268,9 +274,9 @@ fn fmt_age(ms: i64) -> String {
 pub enum Verdict {
     /// The holder is (or may be) working: wait.
     Wait,
-    /// The holder is provably gone: the lock may be removed.
+    /// The takeover rules allow replacing the lock.
     Steal(String),
-    /// The lease expired but the holder cannot be proven gone: wait, and if the wait times out report this reason.
+    /// Takeover is unsafe. Wait and report this reason on timeout.
     Stuck(String),
 }
 
@@ -363,12 +369,8 @@ fn assess_full(info: &LockInfo, extra: &Extras, now: i64, unchanged_for: Option<
             None => Verdict::Stuck(format!("held by {}; cannot check whether it is alive", info.describe())),
         };
     }
-    if info.host == me.host {
-        if let Some(boot) = boot_time_ms() {
-            if info.renewed < boot {
-                return Verdict::Steal("last renewed before this machine booted".into());
-            }
-        }
+    if !me.host.is_empty() && info.host == me.host && ctx.boot_ms.or_else(boot_time_ms).is_some_and(|boot| info.renewed < boot) {
+        return Verdict::Steal("last renewed before this machine booted".into());
     }
     Verdict::Stuck(format!(
         "held by {}, which cannot be proven gone from this machine; if it is, remove {LOCK_PATH}",
@@ -469,19 +471,22 @@ impl RepoLock {
     pub fn acquire_reentrant(backend: Arc<dyn StorageBackend>) -> Result<RepoLock> {
         let path = VPath::new(LOCK_PATH)?;
         if let Some((info, extra)) = backend.read_opt(&path)?.and_then(|raw| parse_file(&raw)) {
-            if held_by_this_thread(&info.token) {
-                return Ok(RepoLock {
+            let holder = live_tokens().get(&info.token).cloned().flatten();
+            if let Some(holder) = holder.filter(|h| h.thread == std::thread::current().id()) {
+                let nested = RepoLock {
                     backend,
                     path,
                     token: info.token.clone(),
                     info,
                     extra: Arc::new(Mutex::new(extra)),
-                    lost: Arc::new(AtomicBool::new(false)),
+                    lost: holder.lost,
                     heartbeat: None,
                     nested: true,
-                    fence: None,
+                    fence: holder.fence,
                     abandoned: false,
-                });
+                };
+                nested.ensure_held()?;
+                return Ok(nested);
             }
         }
         Self::acquire(backend)
@@ -567,10 +572,18 @@ impl RepoLock {
                     ..extra.clone()
                 };
                 let ours = encode(&info, &extra);
-                match take_over(&*backend, &path, &raw, &ours, ctx, &mut guards_seen)? {
-                    TakeOver::Ours => {
+                match replace_guarded(&*backend, &path, &raw, &ours, ctx, &mut guards_seen, None)? {
+                    TakeOver::Ours(released) => {
                         let mut lock = Self::held(backend, path, info, extra, token, opts, ctx, attempt);
+                        // The replacement is already ours. Retain the pending
+                        // recovery window on *any* subsequent error.
                         lock.abandon();
+                        if let Err(error) = released {
+                            // A transient unlink failure must not leave a guard
+                            // bearing our still-live PID blocking other processes.
+                            let _ = clear_stale_guards(&*lock.backend, ctx);
+                            return Err(error);
+                        }
                         crate::fsck::recover_interrupted_writes(&*lock.backend, window)?;
                         lock.abandoned = false;
                         lock.extras().recover_window = None;
@@ -612,13 +625,17 @@ impl RepoLock {
             extra.clone(),
             opts.renew_every,
             lost.clone(),
-            ctx.clock.clone(),
+            ctx.clone(),
             fence.clone(),
         );
         RepoLock {
             backend,
             path,
-            token: token.keep(),
+            token: token.keep(Holder {
+                thread: std::thread::current().id(),
+                lost: lost.clone(),
+                fence: fence.clone(),
+            }),
             info,
             extra,
             lost,
@@ -703,8 +720,9 @@ impl Drop for RepoLock {
                 }
             }
         }
+        self.lost.store(true, Ordering::SeqCst);
         unregister(&self.token);
-        Turn::released();
+        Turn::changed(turns());
     }
 }
 
@@ -717,7 +735,7 @@ impl Heartbeat {
         extra: Arc<Mutex<Extras>>,
         every: Duration,
         lost: Arc<AtomicBool>,
-        clock: Arc<dyn LockClock>,
+        ctx: LockContext,
         fence: Option<Fence>,
     ) -> Option<Heartbeat> {
         if cfg!(not(feature = "os")) {
@@ -727,6 +745,8 @@ impl Heartbeat {
         let thread = std::thread::Builder::new()
             .name("veil-lock-heartbeat".into())
             .spawn(move || {
+                let clock = &ctx.clock;
+                let mut guards_seen = GuardsSeen::new();
                 let mut next = clock.now() + every;
                 while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(clock.poll_interval(every)) {
                     let started = clock.now();
@@ -746,7 +766,17 @@ impl Heartbeat {
                         Ok(Some(raw)) if LockInfo::parse(&raw).is_some_and(|i| i.token == info.token) => {
                             info.renewed = clock.wall_ms();
                             let extra = extra.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if backend.write(&path, &encode(&info, &extra)).is_ok() {
+                            let renewed = encode(&info, &extra);
+                            // Fence renewals against contenders using the same
+                            // guard and exact byte comparison as a takeover.
+                            let written = match &fence {
+                                Some(f) => matches!(
+                                    replace_guarded(&*backend, &path, &raw, &renewed, &ctx, &mut guards_seen, Some(f)),
+                                    Ok(TakeOver::Ours(_))
+                                ),
+                                None => backend.write(&path, &renewed).is_ok(),
+                            };
+                            if written {
                                 if let Some(f) = &fence {
                                     if f.lapsed() {
                                         lost.store(true, Ordering::SeqCst);
@@ -771,8 +801,8 @@ impl Heartbeat {
 }
 
 enum TakeOver {
-    /// `path` now holds our lock.
-    Ours,
+    /// The write succeeded, even if releasing its guard then failed.
+    Ours(Result<()>),
     /// The stale lock was gone or changed: try to acquire again at once.
     Retry,
     /// Another contender is taking over: wait.
@@ -783,33 +813,37 @@ const GUARD_LEASE: Duration = Duration::from_secs(5);
 
 const MAX_GUARD_DEPTH: usize = 8;
 
-fn take_over(
+fn replace_guarded(
     backend: &dyn StorageBackend,
     path: &VPath,
     observed: &[u8],
     ours: &[u8],
     ctx: &LockContext,
     seen: &mut GuardsSeen,
+    renewing: Option<&Fence>,
 ) -> Result<TakeOver> {
     let guard_path = VPath::new(STEAL_PATH)?;
     let started = ctx.clock.now();
     let Some(guard) = claim(backend, &guard_path, ctx, seen, 0)? else {
         return Ok(TakeOver::Busy);
     };
-    let result = (|| -> Result<TakeOver> {
-        if backend.read_opt(path)?.as_deref() == Some(observed) {
-            if ctx.fencing && ctx.clock.now().saturating_sub(started) >= GUARD_LEASE {
-                return Ok(TakeOver::Retry);
-            }
-            backend.write(path, ours)?;
-            return Ok(TakeOver::Ours);
+    let written = (|| -> Result<bool> {
+        if backend.read_opt(path)?.as_deref() != Some(observed)
+            || (ctx.fencing && ctx.clock.now().saturating_sub(started) >= GUARD_LEASE)
+            || renewing.is_some_and(Fence::lapsed)
+        {
+            return Ok(false);
         }
-        Ok(TakeOver::Retry)
+        backend.write(path, ours)?;
+        Ok(true)
     })();
     let released = guard.release(backend, &guard_path);
-    let result = result?;
-    released?;
-    Ok(result)
+    if written? {
+        Ok(TakeOver::Ours(released))
+    } else {
+        released?;
+        Ok(TakeOver::Retry)
+    }
 }
 
 fn not_a_lock_file(path: &str, what: &str) -> VeilError {
@@ -897,7 +931,12 @@ fn claim(
     })();
     let released = sub.release(backend, &sub_path);
     let won = won?;
-    released?;
+    if let Err(error) = released {
+        if won {
+            let _ = guard.release(backend, path);
+        }
+        return Err(error);
+    }
     Ok(won.then_some(guard))
 }
 
@@ -914,7 +953,7 @@ pub struct GuardFile {
     pub stale: Option<String>,
 }
 
-/// The takeover guard and sub-guards present in `.veil/`, shallowest first, each judged by the takeover rules (for `vl fsck` and `vl doctor`). A guard is only ever held for the few milliseconds of a takeover; one that stays was left by a contender that crashed. A leftover top-level guard is cleared by the next takeover, and stale sub-guards by [`clear_stale_guards`].
+/// The takeover guard and sub-guards present in `.veil/`, shallowest first, each judged by the takeover rules (for `vl fsck` and `vl doctor`). Takeovers and fencing renewals hold guards briefly. A persistent guard can indicate an interrupted write. A leftover top-level guard is cleared by the next takeover, and stale sub-guards by [`clear_stale_guards`].
 pub fn takeover_guards(backend: &dyn StorageBackend) -> Result<Vec<GuardFile>> {
     takeover_guards_in(backend, &LockContext::for_backend(backend))
 }
@@ -973,9 +1012,17 @@ pub fn clear_stale_guards(backend: &dyn StorageBackend, ctx: &LockContext) -> Re
     Ok(cleared)
 }
 
-static LIVE: Mutex<BTreeMap<String, ThreadId>> = Mutex::new(BTreeMap::new());
+#[derive(Clone)]
+struct Holder {
+    thread: ThreadId,
+    lost: Arc<AtomicBool>,
+    fence: Option<Fence>,
+}
 
-fn live_tokens() -> std::sync::MutexGuard<'static, BTreeMap<String, ThreadId>> {
+// Pending acquisitions and takeover guards are live but cannot be nested.
+static LIVE: Mutex<BTreeMap<String, Option<Holder>>> = Mutex::new(BTreeMap::new());
+
+fn live_tokens() -> std::sync::MutexGuard<'static, BTreeMap<String, Option<Holder>>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -983,20 +1030,18 @@ fn unregister(token: &str) {
     live_tokens().remove(token);
 }
 
-fn held_by_this_thread(token: &str) -> bool {
-    !token.is_empty() && live_tokens().get(token) == Some(&std::thread::current().id())
-}
-
 struct Registered(Option<String>);
 
 impl Registered {
     fn new(token: String) -> Registered {
-        live_tokens().insert(token.clone(), std::thread::current().id());
+        live_tokens().insert(token.clone(), None);
         Registered(Some(token))
     }
 
-    fn keep(mut self) -> String {
-        self.0.take().expect("token")
+    fn keep(mut self, holder: Holder) -> String {
+        let token = self.0.take().expect("token");
+        *live_tokens().get_mut(&token).expect("registered token") = Some(holder);
+        token
     }
 }
 
@@ -1051,10 +1096,6 @@ impl Turn {
         if t.changes == self.seen.get() {
             let _ = TURN_CHANGED.wait_timeout(t, d);
         }
-    }
-
-    fn released() {
-        Self::changed(turns());
     }
 
     fn changed(mut t: std::sync::MutexGuard<'static, Turns>) {
@@ -1484,7 +1525,8 @@ fn boot_time_ms() -> Option<i64> {
 fn sysctl_bytes(name: &str) -> Option<Vec<u8>> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut len: libc::size_t = 0;
-    // SAFETY: size query with a null buffer, then a read into a buffer of
+    // SAFETY: cname and len live across both calls. Null output requests
+    // the size, then buf provides exactly len writable bytes.
     unsafe {
         if libc::sysctlbyname(cname.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 {
             return None;
@@ -1600,8 +1642,22 @@ fn parse_stat(stat: &str) -> (Option<char>, Option<u64>) {
 }
 
 #[cfg(all(feature = "os", target_os = "linux"))]
-fn exited(state: Option<char>) -> bool {
-    matches!(state, Some('Z' | 'X'))
+fn exited(state: char) -> bool {
+    matches!(state, 'Z' | 'X')
+}
+
+#[cfg(all(feature = "os", target_os = "linux"))]
+fn all_tasks_exited(states: impl IntoIterator<Item = Option<char>>) -> Option<bool> {
+    // The leader may have exited with live workers. Only a complete,
+    // nonempty scan can establish that the entire process exited.
+    let mut any = false;
+    for state in states {
+        if !exited(state?) {
+            return Some(false);
+        }
+        any = true;
+    }
+    any.then_some(true)
 }
 
 #[cfg(all(feature = "os", target_os = "linux"))]
@@ -1623,11 +1679,12 @@ fn system_entry(pid: u32) -> ProcEntry {
     let (state, ticks) = parse_stat(&stat);
     let zombie = match state {
         None => None,
-        Some(_) if !exited(state) => Some(false),
-        Some(_) => std::fs::read_dir(format!("{dir}/task")).ok().map(|tasks| {
-            tasks.flatten().all(|t| {
-                std::fs::read_to_string(t.path().join("stat")).map_or(true, |s| exited(parse_stat(&s).0))
-            })
+        Some(s) if !exited(s) => Some(false),
+        Some(_) => std::fs::read_dir(format!("{dir}/task")).ok().and_then(|tasks| {
+            all_tasks_exited(tasks.map(|task| {
+                let stat = std::fs::read_to_string(task.ok()?.path().join("stat")).ok()?;
+                parse_stat(&stat).0
+            }))
         }),
     };
     let start = ticks.map(|ticks| {
@@ -1747,8 +1804,13 @@ mod tests {
         }
     }
 
-    fn me() -> &'static HostIdentity {
-        host_identity()
+    #[cfg(all(feature = "os", target_os = "linux"))]
+    #[test]
+    fn an_exited_leader_requires_positive_evidence_for_every_task() {
+        assert_eq!(all_tasks_exited([]), None);
+        assert_eq!(all_tasks_exited([Some('Z'), None]), None);
+        assert_eq!(all_tasks_exited([Some('Z'), Some('S')]), Some(false));
+        assert_eq!(all_tasks_exited([Some('Z'), Some('X')]), Some(true));
     }
 
     #[test]
@@ -1793,18 +1855,154 @@ mod tests {
 
     #[test]
     fn same_process_unregistered_token_is_reclaimed_but_live_one_is_not() {
-        let mut i = info(std::process::id(), &me().host, &me().boot, 0);
-        if me().host.is_empty() {
-            return; // platform cannot identify the machine; nothing is stolen
-        }
-        assert!(matches!(assess(&i, now_millis()), Verdict::Steal(_)));
+        let host = HostIdentity::simulated("local");
+        let mut i = info(my_pid(), &host.host, &host.boot, 0);
+        let ctx = LockContext { host: Some(host), ..Default::default() };
+        let assess = |i: &LockInfo| assess_in(i, false, now_millis(), None, &ctx);
+        assert!(matches!(assess(&i), Verdict::Steal(_)));
         let reg = Registered::new(i.token.clone());
-        assert_eq!(assess(&i, now_millis()), Verdict::Wait);
+        assert_eq!(assess(&i), Verdict::Wait);
         drop(reg);
         i.renewed = 0;
-        assert!(matches!(assess(&i, now_millis()), Verdict::Steal(_)));
+        assert!(matches!(assess(&i), Verdict::Steal(_)));
     }
 
+    #[test]
+    fn reboot_evidence_requires_a_named_host_and_uses_the_supplied_boot_time() {
+        for name in ["", "local"] {
+            let i = info(my_pid(), name, "old-boot", 60_000);
+            let mut ctx = LockContext {
+                host: Some(HostIdentity::simulated(name)),
+                boot_ms: Some(i.renewed + 1),
+                ..Default::default()
+            };
+            let verdict = assess_in(&i, false, i.renewed + 60_000, None, &ctx);
+            if name.is_empty() {
+                assert!(matches!(verdict, Verdict::Stuck(_)));
+            } else {
+                assert!(matches!(verdict, Verdict::Steal(_)));
+            }
+            ctx.boot_ms = Some(i.renewed);
+            assert!(matches!(assess_in(&i, false, i.renewed + 60_000, None, &ctx), Verdict::Stuck(_)));
+        }
+    }
+
+    #[test]
+    fn guard_cleanup_failure_preserves_the_pending_recovery_window() {
+        #[derive(Debug, Default)]
+        struct FailGuardRemoval(MemoryBackend, AtomicBool);
+
+        impl StorageBackend for FailGuardRemoval {
+            fn kind(&self) -> &'static str {
+                self.0.kind()
+            }
+            fn read(&self, path: &VPath) -> Result<Vec<u8>> {
+                self.0.read(path)
+            }
+            fn write(&self, path: &VPath, data: &[u8]) -> Result<()> {
+                self.0.write(path, data)
+            }
+            fn create_new(&self, path: &VPath, data: &[u8]) -> Result<bool> {
+                self.0.create_new(path, data)
+            }
+            fn remove_file(&self, path: &VPath) -> Result<()> {
+                if path.as_str() == STEAL_PATH && !self.1.swap(true, Ordering::SeqCst) {
+                    return Err(VeilError::repo("guard removal failed"));
+                }
+                self.0.remove_file(path)
+            }
+            fn remove_dir_all(&self, path: &VPath) -> Result<()> {
+                self.0.remove_dir_all(path)
+            }
+            fn create_dir_all(&self, path: &VPath) -> Result<()> {
+                self.0.create_dir_all(path)
+            }
+            fn list_dir(&self, path: &VPath) -> Result<Vec<crate::vfs::DirEntry>> {
+                self.0.list_dir(path)
+            }
+            fn metadata(&self, path: &VPath) -> Result<Option<crate::vfs::Metadata>> {
+                self.0.metadata(path)
+            }
+            fn set_executable(&self, path: &VPath, executable: bool) -> Result<()> {
+                self.0.set_executable(path, executable)
+            }
+        }
+
+        let fs = Arc::new(FailGuardRemoval::default());
+        let path = VPath::new(LOCK_PATH).unwrap();
+        let damaged = VPath::new(&format!(".veil/objects/ab/{}", "0".repeat(62))).unwrap();
+        fs.write(&damaged, b"interrupted").unwrap();
+        let old = info(7, "prior", "boot", 0);
+        let extra = Extras { recover: true, recover_window: Some(RecoveryWindow::All), ..Default::default() };
+        fs.write(&path, &encode(&old, &extra)).unwrap();
+        let mut ctx = LockContext { host: Some(HostIdentity::simulated("first")), ..Default::default() };
+        let opts = LockOptions { wait: Duration::ZERO, ..Default::default() };
+        let err = RepoLock::acquire_in(fs.clone(), &opts, &ctx).unwrap_err();
+        assert!(err.to_string().contains("guard removal failed"));
+        let (replacement, pending) = parse_file(&fs.read(&path).unwrap()).unwrap();
+        assert_ne!(replacement.token, old.token);
+        assert!(pending.recover);
+        assert_eq!(pending.recover_window, Some(RecoveryWindow::All));
+        assert!(fs.exists(&damaged).unwrap());
+
+        ctx.host = Some(HostIdentity::simulated("next"));
+        let lock = RepoLock::acquire_in(fs.clone(), &opts, &ctx).unwrap();
+        lock.ensure_held().unwrap();
+        assert!(!fs.exists(&damaged).unwrap());
+    }
+
+    #[test]
+    fn reentrant_handles_share_the_outer_lease() {
+        let fs = Arc::new(MemoryBackend::new());
+        let clock = Arc::new(SimClock::new(now_millis()));
+        let ctx = LockContext { clock: clock.clone(), fencing: true, ..Default::default() };
+        let opts = LockOptions::default();
+        let lock = RepoLock::acquire_in(fs.clone(), &opts, &ctx).unwrap();
+        lock.pause_renewal();
+        drop(RepoLock::acquire_reentrant(fs.clone()).unwrap());
+        lock.ensure_held().unwrap();
+        let nested = RepoLock::acquire_reentrant(fs.clone()).unwrap();
+        clock.advance(opts.lease);
+        assert!(RepoLock::acquire_reentrant(fs.clone()).is_err());
+        assert!(nested.ensure_held().is_err());
+        assert!(lock.ensure_held().is_err());
+        assert_eq!(RepoLock::holder(&*fs).unwrap().unwrap().token, lock.token);
+    }
+
+    #[test]
+    fn delayed_renewal_cannot_replace_another_token_or_renew_after_expiry() {
+        let fs = MemoryBackend::new();
+        let path = VPath::new(LOCK_PATH).unwrap();
+        let clock = Arc::new(SimClock::new(now_millis()));
+        let ctx = LockContext { clock: clock.clone(), fencing: true, ..Default::default() };
+        let fence = Fence {
+            clock: clock.clone(),
+            lease: Duration::from_secs(1),
+            confirmed: Arc::new(Mutex::new(clock.now())),
+            paused: Arc::new(AtomicBool::new(false)),
+        };
+        let renew = || replace_guarded(&fs, &path, b"old", b"renewed", &ctx, &mut GuardsSeen::new(), Some(&fence)).unwrap();
+        fs.write(&path, b"replacement").unwrap();
+        assert!(matches!(renew(), TakeOver::Retry));
+        assert_eq!(fs.read(&path).unwrap(), b"replacement");
+        fs.write(&path, b"old").unwrap();
+        clock.advance(fence.lease);
+        assert!(matches!(renew(), TakeOver::Retry));
+        assert_eq!(fs.read(&path).unwrap(), b"old");
+    }
+
+    #[cfg(not(feature = "os"))]
+    #[test]
+    fn portable_locks_have_no_heartbeat_thread() {
+        let fs = Arc::new(MemoryBackend::new());
+        let lock = RepoLock::acquire(fs.clone()).unwrap();
+        assert!(lock.heartbeat.is_none());
+        lock.ensure_held().unwrap();
+        drop(lock);
+        assert!(RepoLock::holder(&*fs).unwrap().is_none());
+    }
+
+    #[cfg(feature = "os")]
     #[test]
     fn heartbeat_renews_the_lease() {
         let fs: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());

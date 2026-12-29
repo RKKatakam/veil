@@ -64,10 +64,6 @@ pub fn record_session(hash: String, from_cookie: bool, web_token: bool) {
     });
 }
 
-fn normal_host(h: &str) -> String {
-    h.trim().trim_end_matches(":443").to_ascii_lowercase()
-}
-
 fn csrf_err(msg: &'static str) -> Error {
     Error::new(StatusCode::FORBIDDEN, CSRF_FAILED, msg)
 }
@@ -85,7 +81,7 @@ pub fn check_same_origin(headers: &HeaderMap) -> Result<()> {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(normal_host)
+        .map(auth::normal_host)
         .unwrap_or_default();
 
     let mut verified = false;
@@ -99,7 +95,7 @@ pub fn check_same_origin(headers: &HeaderMap) -> Result<()> {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if let Some(orig) = origin.filter(|o| !(verified && *o == "null")) {
         let orig_host = orig.strip_prefix("https://").unwrap_or("");
-        if orig_host.is_empty() || orig_host.contains('/') || host.is_empty() || normal_host(orig_host) != host {
+        if orig_host.is_empty() || orig_host.contains('/') || host.is_empty() || auth::normal_host(orig_host) != host {
             return Err(csrf_err("request Origin does not match Host"));
         }
         verified = true;
@@ -129,8 +125,15 @@ pub fn require_csrf(headers: &HeaderMap, session_hash: Option<&str>, form_csrf: 
 }
 
 pub fn require_current_csrf(headers: &HeaderMap, form_csrf: Option<&str>) -> Result<()> {
-    let hash = current(|c| c.session_hash.clone()).flatten();
+    let hash = current_session_hash();
     require_csrf(headers, hash.as_deref(), form_csrf)
+}
+
+pub(super) fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"))
 }
 
 /// Router middleware: tracks browser/web context per request, attaches CSP & security headers, and renders static non-leaking HTML error pages on web UI routes.
@@ -138,13 +141,7 @@ pub async fn layer(mut req: Request, next: Next) -> Response {
     set_request_authority(&mut req);
     let path = req.uri().path().to_string();
     let is_api = path.starts_with("/v1/");
-    let wants_json = is_api
-        || ((path.starts_with("/web/") || path.contains("/web/"))
-            && req
-                .headers()
-                .get(header::ACCEPT)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|a| a.contains("application/json")));
+    let wants_json = is_api || ((path.starts_with("/web/") || path.contains("/web/")) && accepts_json(req.headers()));
     let had_cookie = auth::cookie_token(req.headers()).is_some();
     let init = WebCtx {
         is_web: !is_api || auth::has_browser_or_web_headers(req.headers()),
@@ -192,11 +189,7 @@ fn decode_form_component(raw: &[u8]) -> String {
                 i += 1;
             }
             b'%' if i + 2 < raw.len() => {
-                if let (Ok(s), Some(b)) = (
-                    std::str::from_utf8(&raw[i + 1..i + 3]),
-                    std::str::from_utf8(&raw[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()),
-                ) {
-                    let _ = s;
+                if let Some(b) = std::str::from_utf8(&raw[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(b);
                     i += 3;
                 } else {
@@ -246,6 +239,7 @@ pub async fn login_page_route(Query(q): Query<LoginPageQuery>) -> Response {
       <div class="form-row">
         <input id="veil-passkey-person" type="text" placeholder="Username (optional)" autocomplete="username webauthn">
         <button type="submit">Sign in with passkey</button>
+        <button id="veil-older-passkeys" type="submit" hidden>Try older passkeys</button>
       </div>
     </form>
     <h3>Enroll this browser (<code>vl web</code>)</h3>
@@ -323,15 +317,10 @@ pub async fn adopt_session_route(State(hub): State<HubState>, headers: HeaderMap
     let Some((person, expires_at)) = row else {
         return Err(Error::unauthorized("web session expired or unknown"));
     };
-    let max_age = ((expires_at - now) / 1000).max(1);
+    let max_age = (expires_at - now) / 1000;
     let cookie = session_cookie_value(token, max_age);
     let csrf = csrf_for_session(&hash);
-    let wants_json = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/json"));
-
-    let mut resp = if wants_json {
+    let mut resp = if accepts_json(&headers) {
         Json(json!({ "person": person, "expires_at": expires_at, "csrf": csrf })).into_response()
     } else {
         redirect_see_other("/")
@@ -344,7 +333,7 @@ pub async fn adopt_session_route(State(hub): State<HubState>, headers: HeaderMap
     Ok(resp)
 }
 
-/// `POST /web/logout`: verify same-origin + CSRF, clear `__Host-veil_session`, and if the session belongs to an enrolled browser device (`d.browser`), revoke that browser device immediately (deleting its wrapped rings & passkey credential and queuing key rotation across all projects, matching S2 device removal).
+/// End only this web session after verifying the origin and CSRF token. Browser removal is a separate action.
 pub async fn logout_route(State(hub): State<HubState>, headers: HeaderMap, body: Bytes) -> Result<Response> {
     let tok = auth::cookie_token(&headers).ok_or_else(|| Error::unauthorized("not signed in"))?;
     let hash = auth::session_hash(tok);
@@ -363,4 +352,13 @@ pub async fn logout_route(State(hub): State<HubState>, headers: HeaderMap, body:
         HeaderValue::from_str(&clear_session_cookie_value()).map_err(|e| Error::Other(e.into()))?,
     );
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn form_escapes_preserve_malformed_bytes_and_distinguish_encoded_plus() {
+        assert_eq!(super::decode_form_component(b"%2B+%C3%A9%qq%"), "+ é%qq%");
+        assert_eq!(super::decode_form_component(b"%\xff+"), "%\u{fffd} ");
+    }
 }

@@ -1,4 +1,6 @@
-//! Derived data as one viewer may see it: the internal reads of the per-path indexes (blame, file history and search build on them: S14, S15). The query API of S13 does not use them: it walks each viewer's own graph (`crate::query::graph`), whose order and cost depend on nothing hidden. Every answer here is in **real** snapshot ids; mapping them to the viewer's projected ids (`sync::projected`) is the caller's last step. A viewer's answer depends only on what they may read, so it equals the answer computed on a project holding only their projected history (the projection-equivalence test, `tests/server_hub/derived.rs`).
+//! Internal reads of real snapshot IDs through one viewer's access rules.
+//! The caller maps these IDs to projected snapshots with `sync::projected`.
+//! The query API walks the viewer's own graph in `crate::query::graph`.
 
 use std::{
     cell::{Cell, RefCell},
@@ -87,7 +89,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    /// Is `id` in the viewer's history, or does it collapse into its first parent (`docs/HUB.md` §13.4)? A change with one parent is in it when it changed something the viewer may read, or nothing at all (its tree is its parent's); a merge also when its parents are different snapshots for the viewer.
+    /// Is `id` in the viewer's history, or does it collapse into its first parent? A change with one parent is in it when it changed something the viewer may read, or nothing at all (its tree is its parent's); a merge also when its parents are different snapshots for the viewer.
     pub fn visible(&self, id: &ObjectId) -> Result<bool> {
         let mut stack = vec![*id];
         while let Some(&x) = stack.last() {
@@ -225,23 +227,15 @@ impl<'a> Reader<'a> {
         let Some(all) = self.g.cx.changed(row.changed.as_deref().unwrap_or(NONE))? else {
             return Ok(None);
         };
-        let side = |path: &str, e: &Option<veil_core::TreeEntry>| e.clone().filter(|e| Lines::side_visible(self.view, path, e));
-        let mut mine: Vec<PathChange> = Vec::new();
-        for pc in &all.paths {
-            let (old, new) = (side(&pc.path, &pc.old), side(&pc.path, &pc.new));
-            if old.is_none() && new.is_none() {
-                continue;
-            }
-            mine.push(PathChange {
-                path: pc.path.clone(),
-                from: Vec::new(),
-                capped: false,
-                old,
-                new,
-                prev: pc.prev.clone(),
-            });
-        }
         let recompute = !all.similar || all.paths.iter().any(|p| p.capped);
+        let mut mine = Vec::new();
+        for mut pc in all.paths {
+            pc.old = pc.old.filter(|e| Lines::side_visible(self.view, &pc.path, e));
+            pc.new = pc.new.filter(|e| Lines::side_visible(self.view, &pc.path, e));
+            if pc.old.is_some() || pc.new.is_some() {
+                mine.push(pc);
+            }
+        }
         if recompute {
             let part: Vec<Change> = mine
                 .iter()
@@ -257,24 +251,13 @@ impl<'a> Reader<'a> {
                 p.capped = c;
             }
         } else {
-            let readable_sources: std::collections::HashSet<&str> = mine.iter().filter(|p| p.old.is_some()).map(|p| p.path.as_str()).collect();
-            let stored: HashMap<&str, &PathChange> = all.paths.iter().map(|p| (p.path.as_str(), p)).collect();
-            let picks: Vec<Vec<changes::From>> = mine
-                .iter()
-                .map(|p| {
-                    if p.old.is_some() || p.new.is_none() {
-                        return Vec::new();
-                    }
-                    stored[p.path.as_str()]
-                        .from
-                        .iter()
-                        .filter(|f| readable_sources.contains(f.path.as_str()))
-                        .cloned()
-                        .collect()
-                })
-                .collect();
-            for (p, f) in mine.iter_mut().zip(picks) {
-                p.from = f;
+            let readable_sources: std::collections::HashSet<String> = mine.iter().filter(|p| p.old.is_some()).map(|p| p.path.clone()).collect();
+            for p in &mut mine {
+                if p.old.is_some() || p.new.is_none() {
+                    p.from.clear();
+                } else {
+                    p.from.retain(|f| readable_sources.contains(&f.path));
+                }
             }
         }
         Ok(Some(mine))

@@ -52,7 +52,7 @@ pub const IDX_MAGIC: &[u8; 8] = b"VEILIDX1";
 
 fn newer_magic(found: &[u8], ours: &[u8; 8]) -> Option<VeilError> {
     let v = *found.get(7)?;
-    (found.len() >= 8 && found[..7] == ours[..7] && v.is_ascii_digit() && v > ours[7]).then(|| {
+    (found[..7] == ours[..7] && v.is_ascii_digit() && v > ours[7]).then(|| {
         VeilError::Unsupported(format!(
             "{} version {} needs a newer vl (this is vl {})",
             if ours == PACK_MAGIC { "pack" } else { "pack index" },
@@ -76,11 +76,18 @@ const STREAM_CHUNK: usize = 1 << 20;
 #[cfg(feature = "os")]
 const HEAD_READ: usize = 41 + 18 + 3 + (128 << 10);
 
-/// Largest object a pack entry may hold by default: the ceiling one file read from an SFTP remote has (`VEIL_SFTP_MAX_FILE`), and the Veil Hub's object limit. `VEIL_MAX_OBJECT` (bytes, or a `K`/`M`/`G` suffix) overrides it. An entry declaring more is refused before anything is decoded (BUG-490).
+/// Largest object a pack entry may declare by default, matching the Veil Hub's object limit. `VEIL_MAX_OBJECT` (bytes, or a `K`/`M`/`G` suffix) overrides it. An entry declaring more is refused before anything is decoded (BUG-490).
 pub const DEFAULT_MAX_OBJECT: u64 = 4 << 30;
 
-/// Most entries one pack may hold: far more than any pack vl writes (sync packs close at about 128 MiB, see `remote.rs`), so an index claiming more is damaged or hostile.
+/// Maximum entry count accepted by both pack writers and the index reader.
 pub const MAX_PACK_ENTRIES: usize = 1 << 25;
+
+fn pack_count(len: usize) -> Result<u32> {
+    if len > MAX_PACK_ENTRIES {
+        return Err(VeilError::repo(format!("too many objects for one pack (maximum {MAX_PACK_ENTRIES})")));
+    }
+    Ok(len as u32)
+}
 
 /// The largest object a pack entry may declare in this process: `VEIL_MAX_OBJECT`, or [`DEFAULT_MAX_OBJECT`] (also when the setting does not parse).
 pub fn max_object_size() -> u64 {
@@ -393,7 +400,7 @@ impl Pack {
     /// The entry of `id` as stored, if this pack has it.
     pub(crate) fn entry(&self, backend: &dyn StorageBackend, id: &ObjectId) -> Result<Option<Entry>> {
         match self.index.find(id) {
-            Some(i) => self.read_entry(backend, i).map(Some),
+            Some(i) => self.read_entry(backend, i, true).map(Some),
             None => Ok(None),
         }
     }
@@ -441,11 +448,11 @@ impl Pack {
         Ok(Some(all))
     }
 
-    fn read_entry(&self, backend: &dyn StorageBackend, i: usize) -> Result<Entry> {
+    fn read_entry(&self, backend: &dyn StorageBackend, i: usize, cached: bool) -> Result<Entry> {
         let len = usize::try_from(self.index.lens[i]).map_err(|_| corrupt(self.what(), "entry too large"))?;
         let offset = self.index.offsets[i];
         let ranged;
-        let whole = self.whole(backend)?;
+        let whole = if cached { self.whole(backend)? } else { None };
         let raw: &[u8] = match &whole {
             Some(all) => &all[offset as usize..offset as usize + len],
             None => {
@@ -529,6 +536,23 @@ impl Pack {
         id: &ObjectId,
         bases: &LruCache<Arc<Vec<u8>>>,
     ) -> Result<Option<Vec<u8>>> {
+        self.get_inner(backend, id, Some(bases))
+    }
+
+    /// Before removing another copy, check this entry and its complete delta
+    /// chain against the backend, bypassing both whole-pack and base caches.
+    pub(crate) fn verify_copy(&self, backend: &dyn StorageBackend, id: &ObjectId) -> Result<()> {
+        self.get_inner(backend, id, None)?
+            .map(drop)
+            .ok_or_else(|| corrupt(self.what(), format!("missing entry {id}")))
+    }
+
+    fn get_inner(
+        &self,
+        backend: &dyn StorageBackend,
+        id: &ObjectId,
+        bases: Option<&LruCache<Arc<Vec<u8>>>>,
+    ) -> Result<Option<Vec<u8>>> {
         let Some(mut i) = self.index.find(id) else {
             return Ok(None);
         };
@@ -539,11 +563,11 @@ impl Pack {
                 return Err(corrupt(self.what(), "delta chain too long (cycle?)"));
             }
             if !chain.is_empty() {
-                if let Some(b) = bases.get(&cur) {
+                if let Some(b) = bases.and_then(|cache| cache.get(&cur)) {
                     break b;
                 }
             }
-            let e = self.read_entry(backend, i)?;
+            let e = self.read_entry(backend, i, bases.is_some())?;
             match (e.kind, e.base) {
                 (EntryKind::Delta, Some(b)) => {
                     chain.push((cur, e));
@@ -562,7 +586,9 @@ impl Pack {
         };
         let mut base_id = cur;
         while let Some((oid, e)) = chain.pop() {
-            bases.insert(base_id, base.clone(), base.len());
+            if let Some(cache) = bases {
+                cache.insert(base_id, base.clone(), base.len());
+            }
             let raw = decompress(&e.data, e.raw_len, Some(&base), &oid).map_err(|m| corrupt(oid.hex(), m))?;
             base = Arc::new(self.check(&oid, e.raw_len, raw)?);
             base_id = oid;
@@ -640,22 +666,28 @@ struct StandIn {
 impl StandIn {
     fn new(len: u64, head: &[u8]) -> Option<StandIn> {
         let len = usize::try_from(len).ok()?;
-        if len == 0 || head.len() > len {
+        if len == 0 || len > isize::MAX as usize || head.len() > len {
             return None;
         }
-        // SAFETY: a new private anonymous mapping, at an address the kernel
+        // SAFETY: the kernel picks a fresh private anonymous mapping. Check
+        // MAP_FAILED before taking ownership and using the address.
         let at = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
         if at == libc::MAP_FAILED {
             return None;
         }
         let s = StandIn { at, len };
-        // SAFETY: `head.len() <= len`, the mapping is writable and nothing
+        if at.is_null() {
+            return None; // Drop unmaps even an address that cannot back a Rust slice.
+        }
+        // SAFETY: `head.len() <= len` and the new writable mapping cannot
+        // overlap the already-live allocation from which we copy.
         unsafe { std::ptr::copy_nonoverlapping(head.as_ptr(), s.at.cast::<u8>(), head.len()) };
         Some(s)
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: `len` readable bytes mapped in `new`, alive as long as
+        // SAFETY: `new` mapped `len` readable, zero-initialized bytes. The
+        // borrow of self keeps Drop from unmapping them while the slice lives.
         unsafe { std::slice::from_raw_parts(self.at.cast::<u8>(), self.len) }
     }
 }
@@ -694,7 +726,7 @@ pub(crate) fn verify_zstd(data: &[u8], raw_len: u64, dict: Option<&[u8]>, id: &O
     Ok(())
 }
 
-/// Decode one zstd frame of exactly `raw_len` bytes (optionally against `dict`) that must hash to `id`. Small objects are decoded into a buffer of their size at once; above [`BULK_LIMIT`] the frame is first streamed into the hash only, and decoded into memory once that matched (BUG-490). Neither pass ever produces more than `raw_len` bytes.
+/// Decode one zstd frame of exactly `raw_len` bytes (optionally against `dict`). The caller verifies the result against `id`. Small objects are decoded directly into a buffer of their size; above [`BULK_LIMIT`] the frame is first streamed into the hash only, and decoded into memory once that matched (BUG-490). Neither pass ever produces more than `raw_len` bytes.
 pub(crate) fn decompress(data: &[u8], raw_len: u64, dict: Option<&[u8]>, id: &ObjectId) -> std::result::Result<Vec<u8>, String> {
     if raw_len <= BULK_LIMIT {
         return decompress_bulk(data, raw_len, dict);
@@ -753,9 +785,7 @@ pub(crate) fn frame_content_size(data: &[u8]) -> Option<u64> {
 
 /// Without the C library (WASM: frames from the server only) the size the frame's header declares; data after the frame is never decoded.
 #[cfg(not(feature = "zstd"))]
-pub(crate) fn frame_content_size(data: &[u8]) -> Option<u64> {
-    pure::frame_content_size(data)
-}
+pub(crate) use pure::frame_content_size;
 
 #[cfg(feature = "zstd")]
 fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
@@ -790,14 +820,7 @@ fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&
 }
 
 #[cfg(not(feature = "zstd"))]
-fn decompress_bulk(data: &[u8], raw_len: u64, dict: Option<&[u8]>) -> std::result::Result<Vec<u8>, String> {
-    pure::decompress(data, raw_len, dict)
-}
-
-#[cfg(not(feature = "zstd"))]
-fn stream(data: &[u8], raw_len: u64, dict: Option<&[u8]>, sink: &mut dyn FnMut(&[u8])) -> std::result::Result<(), String> {
-    pure::stream(data, raw_len, dict, sink)
-}
+use pure::{decompress as decompress_bulk, stream};
 
 /// Reading zstd frames with `ruzstd`, the pure-Rust decoder (no C library: builds without `zstd`, such as WASM). With both features the C library reads, and this is only tested against it.
 #[cfg(feature = "ruzstd")]
@@ -865,7 +888,9 @@ pub(crate) mod pure {
                 break;
             }
         }
-        take(d.collect())?;
+        if !src.is_empty() {
+            return Err("trailing bytes after zstd frame".into());
+        }
         if total != raw_len {
             return Err(too_long());
         }
@@ -981,22 +1006,8 @@ impl PackBuilder {
             return Err(corrupt(id.hex(), "hash mismatch while packing"));
         }
         let (kind, data, base_id, depth) = self.encode(raw, base)?;
-        let offset = self.flushed + self.buf.len() as u64;
-        self.buf.push(kind as u8);
-        self.buf.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-        if let Some(b) = base_id {
-            self.buf.extend_from_slice(&b.0);
-        }
-        self.buf.extend_from_slice(&data);
-        self.entries.push((id, offset, self.flushed + self.buf.len() as u64 - offset));
-        self.depth.insert(id, depth);
-        self.stats.objects += 1;
-        self.stats.raw_bytes += raw.len() as u64;
-        match kind {
-            EntryKind::Stored => self.stats.stored += 1,
-            EntryKind::Zstd => self.stats.compressed += 1,
-            EntryKind::Delta => self.stats.deltas += 1,
-        }
+        let entry = Entry { kind, raw_len: raw.len() as u64, base: base_id, data };
+        self.append(id, &entry, depth);
         Ok(())
     }
 
@@ -1013,6 +1024,11 @@ impl PackBuilder {
             (EntryKind::Delta, None) => return Ok(false),
             _ => 0,
         };
+        self.append(id, e, depth);
+        Ok(true)
+    }
+
+    fn append(&mut self, id: ObjectId, e: &Entry, depth: u32) {
         let offset = self.flushed + self.buf.len() as u64;
         self.buf.push(e.kind as u8);
         self.buf.extend_from_slice(&e.raw_len.to_le_bytes());
@@ -1029,7 +1045,6 @@ impl PackBuilder {
             EntryKind::Zstd => self.stats.compressed += 1,
             EntryKind::Delta => self.stats.deltas += 1,
         }
-        Ok(true)
     }
 
     #[cfg(feature = "zstd")]
@@ -1069,7 +1084,7 @@ impl PackBuilder {
         if self.entries.is_empty() {
             return Ok(None);
         }
-        let count = u32::try_from(self.entries.len()).map_err(|_| VeilError::repo("too many objects for one pack"))?;
+        let count = pack_count(self.entries.len())?;
         self.buf[8..12].copy_from_slice(&count.to_le_bytes());
         let sum = *blake3::hash(&self.buf).as_bytes();
         self.buf.extend_from_slice(&sum);
@@ -1195,11 +1210,20 @@ impl<'a> PackWriter<'a> {
     }
 
     /// Write the rest, the count and the checksum, publish the `.pack`, then write the `.idx` into `dir` (the stream's directory) of `backend`. Returns the pack name, or `None` (and publishes nothing) if no objects were added.
-    pub fn finish(mut self, backend: &dyn StorageBackend, dir: &VPath) -> Result<Option<(String, PackStats)>> {
+    pub fn finish(self, backend: &dyn StorageBackend, dir: &VPath) -> Result<Option<(String, PackStats)>> {
+        self.finish_with_index(dir, |path, bytes| backend.write(path, bytes))
+    }
+
+    /// Publish the pack before the caller makes its index visible.
+    pub(crate) fn finish_with_index(
+        mut self,
+        dir: &VPath,
+        write_index: impl FnOnce(&VPath, &[u8]) -> Result<()>,
+    ) -> Result<Option<(String, PackStats)>> {
         if self.b.entries.is_empty() {
             return Ok(None);
         }
-        let count = u32::try_from(self.b.entries.len()).map_err(|_| VeilError::repo("too many objects for one pack"))?;
+        let count = pack_count(self.b.entries.len())?;
         self.flush()?;
         self.hash.patch(8, &count.to_le_bytes());
         self.out.write_at(8, &count.to_le_bytes())?;
@@ -1208,7 +1232,7 @@ impl<'a> PackWriter<'a> {
         let index = PackIndex::build(std::mem::take(&mut self.b.entries), sum);
         let name = index.name();
         self.out.finish(pack_file(dir, &name).file_name())?;
-        backend.write(&index_file(dir, &name), &index.encode())?;
+        write_index(&index_file(dir, &name), &index.encode())?;
         self.b.stats.pack_bytes = self.b.flushed + SUM_LEN as u64;
         Ok(Some((name, self.b.stats)))
     }
@@ -1331,19 +1355,28 @@ mod tests {
         }
     }
 
+    fn noise(n: usize, mut x: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writer_count_matches_reader_limit() {
+        assert_eq!(pack_count(MAX_PACK_ENTRIES).unwrap() as usize, MAX_PACK_ENTRIES);
+        assert!(pack_count(MAX_PACK_ENTRIES + 1).is_err());
+    }
+
     #[test]
     fn pack_writer_matches_pack_builder() {
         let objects: Vec<(ObjectId, Vec<u8>)> = (0..600u32)
             .map(|i| {
-                let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(i / 3);
-                let mut b: Vec<u8> = (0..16_000)
-                    .map(|_| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        (x >> 24) as u8
-                    })
-                    .collect();
+                let mut b = noise(16_000, 0x9e37_79b9_7f4a_7c15 ^ u64::from(i / 3));
                 b[i as usize % 3] ^= 1;
                 blob(&b)
             })
@@ -1360,7 +1393,10 @@ mod tests {
         let (na, sa) = pb.finish(&fa, &dir).unwrap().unwrap();
         let (nb, sb) = pw.finish(&fb, &dir).unwrap().unwrap();
         assert_eq!((&na, &sa), (&nb, &sb));
+        #[cfg(feature = "zstd")]
         assert!(sa.deltas > 300, "{sa:?}");
+        #[cfg(not(feature = "zstd"))]
+        assert_eq!((sa.stored, sa.compressed, sa.deltas), (objects.len(), 0, 0));
         assert!(fa.read(&pack_file(&dir, &na)).unwrap().len() > 2 * WRITE_CHUNK, "the writer flushed several times");
         for f in [pack_file(&dir, &na), index_file(&dir, &na)] {
             assert_eq!(fa.read(&f).unwrap(), fb.read(&f).unwrap(), "{f}");
@@ -1368,12 +1404,30 @@ mod tests {
         Pack::open(&fb, &dir, &na).unwrap().verify(&fb).unwrap();
 
         let fc = MemoryBackend::new();
+        fc.create_dir_all(&dir).unwrap();
         let mut pw = PackWriter::new(fc.create_stream(&dir, true).unwrap(), DEFAULT_LEVEL).unwrap();
         pw.add(objects[1].0, &objects[1].1, None).unwrap();
         drop(pw);
-        assert!(fc.list_dir(&dir).map_or(true, |l| l.is_empty()));
+        assert!(fc.list_dir(&dir).unwrap().is_empty());
         let pw = PackWriter::new(fc.create_stream(&dir, true).unwrap(), DEFAULT_LEVEL).unwrap();
         assert!(pw.finish(&fc, &dir).unwrap().is_none());
+    }
+
+    #[cfg(all(feature = "os", not(target_family = "wasm")))]
+    #[test]
+    fn dropping_streaming_writer_removes_disk_temp() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = crate::vfs::DiskBackend::new(root.path());
+        let dir = VPath::new(".veil/objects/pack").unwrap();
+        let mut writer = PackWriter::new(fs.create_stream(&dir, true).unwrap(), DEFAULT_LEVEL).unwrap();
+        let (id, raw) = blob(&noise(WRITE_CHUNK + 1, 42));
+        writer.add(id, &raw, None).unwrap();
+        let files = fs.list_dir(&dir).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(crate::vfs::is_temp_name(&files[0].name));
+        assert!(fs.metadata(&dir.join(&files[0].name)).unwrap().unwrap().len > 0);
+        drop(writer);
+        assert!(fs.list_dir(&dir).unwrap().is_empty());
     }
 
     #[cfg(feature = "zstd")]
@@ -1381,15 +1435,7 @@ mod tests {
     fn large_deltas_are_small() {
         let fs = MemoryBackend::new();
         let dir = VPath::new("p").unwrap();
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let base: Vec<u8> = (0..6 << 20)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                (x >> 24) as u8
-            })
-            .collect();
+        let base = noise(6 << 20, 0x9e37_79b9_7f4a_7c15);
         let mut edited = base.clone();
         for b in &mut edited[1000..1064] {
             *b ^= 0x5a;
@@ -1611,16 +1657,7 @@ mod tests {
 
         use super::super::{delta_compress, pure, DEFAULT_LEVEL, LONG_DELTA};
 
-        fn noise(n: usize, mut x: u64) -> Vec<u8> {
-            (0..n)
-                .map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    (x >> 24) as u8
-                })
-                .collect()
-        }
+        use super::noise;
 
         fn text(n: usize) -> Vec<u8> {
             (0..).flat_map(|i| format!("line {i} of the text\n").into_bytes()).take(n).collect()

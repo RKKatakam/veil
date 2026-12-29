@@ -29,10 +29,11 @@ pub const BROKEN_PIPE_STATUS: u8 = 141;
 /// Exit status of `vl commit`, `vl new`, `vl push` and `vl land` when the working copy holds quarantined files (BUG-2140): the work is done, without them.
 pub const QUARANTINE_STATUS: u8 = 3;
 
-/// Standard output that never fails: see the module notes above.
+/// Standard output. Interrupted writes are retried by the caller. Other
+/// failures are reported by [`exit_status`] after the command finishes.
 pub struct Out;
 
-/// Standard error that never fails.
+/// Standard error. Stop writing after a permanent error.
 pub struct ErrOut;
 
 fn stream_write(closed: &AtomicBool, stdout: bool, f: impl FnOnce() -> io::Result<usize>, len: usize) -> io::Result<usize> {
@@ -115,7 +116,7 @@ fn needs_escape(c: char) -> bool {
     c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Make repository data safe to print on one line: tag, author, signer, scope and file names and descriptions can come from a remote, and raw escape sequences could rewrite earlier output, set the window title or plant hyperlinks. Offending characters are shown as `\x1b`, `\n`, `\u{202e}`, ... Everything else, including our own colours (applied
+/// Make repository data safe to print on one line: tag, author, signer, scope and file names and descriptions can come from a remote, and raw escape sequences could rewrite earlier output, set the window title or plant hyperlinks. Offending characters are shown as `\x1b`, `\n`, `\u{202e}`, ... Apply colours after escaping.
 pub fn safe(s: &str) -> Cow<'_, str> {
     escape(s, false)
 }
@@ -125,7 +126,7 @@ pub fn safe_content_line(s: &str) -> Cow<'_, str> {
     escape(s.strip_suffix('\r').unwrap_or(s), true)
 }
 
-fn escape(s: &str, keep_tabs: bool) -> Cow<'_, str> {
+pub(crate) fn escape(s: &str, keep_tabs: bool) -> Cow<'_, str> {
     let escaped = |c: char| needs_escape(c) && !(keep_tabs && c == '\t');
     if !s.chars().any(escaped) {
         return Cow::Borrowed(s);
@@ -257,14 +258,7 @@ pub fn quarantine_status(r: &BuildReport, done: &str) -> ExitCode {
     ExitCode::from(QUARANTINE_STATUS)
 }
 
-/// A file a recording left out because the scanner took it for a secret.
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
-pub struct LeftOut {
-    pub path: VPath,
-    rule: String,
-    line: usize,
-    held: bool,
-}
+pub use veil_core::sandbox::LeftOut;
 
 /// The files `r`'s recording left out as secrets. `skip_injected`: not a copy of a secret injected into a sandbox, which the sandbox's cleanup takes out (`vl ws exec --with-isolated`): nothing of the command's own.
 pub fn left_out(r: &BuildReport, skip_injected: bool) -> Vec<LeftOut> {
@@ -290,7 +284,7 @@ pub fn print_left_out(files: &[LeftOut], done: &str, hint: &str, until: bool) {
     ));
     for f in files {
         let state = if f.held { "edit held back" } else { "never recorded" };
-        err_line(format_args!("  {} ({} at line {}; {state})", safe(f.path.as_str()), f.rule, f.line));
+        err_line(format_args!("  {} ({} at line {}; {state})", safe(f.path.as_str()), safe(&f.rule), f.line));
     }
     let until = match until {
         true => format!(". Exit status {QUARANTINE_STATUS} until then"),
@@ -332,11 +326,8 @@ pub fn print_build_warnings(r: &BuildReport) {
     }
 }
 
-/// What to tell the member about an edit of `.veilpolicy` a command made that the recording held back (BUG-560), if there is one. `kept`: where the edit stays (`the sandbox (…)`, `the mount`) and the workspace to accept it in; `None` for a throwaway sandbox, where it is lost.
-pub fn policy_edit_held_message(r: &BuildReport, kept: Option<(&str, &str)>) -> Option<String> {
+fn policy_preview(held: &[HeldBack]) -> Vec<String> {
     const SHOWN: usize = 5;
-    let why = r.policy_edit_held.as_ref()?;
-    let held = &r.policy_held_back;
     let mut list: Vec<String> = held
         .iter()
         .take(SHOWN)
@@ -345,6 +336,14 @@ pub fn policy_edit_held_message(r: &BuildReport, kept: Option<(&str, &str)>) -> 
     if held.len() > SHOWN {
         list.push(format!("and {} more", held.len() - SHOWN));
     }
+    list
+}
+
+/// What to tell the member about an edit of `.veilpolicy` a command made that the recording held back (BUG-560), if there is one. `kept`: where the edit stays (`the sandbox (…)`, `the mount`) and the workspace to accept it in; `None` for a throwaway sandbox, where it is lost.
+pub fn policy_edit_held_message(r: &BuildReport, kept: Option<(&str, &str)>) -> Option<String> {
+    let why = r.policy_edit_held.as_ref()?;
+    let held = &r.policy_held_back;
+    let list = policy_preview(held);
     let paths = match list.is_empty() {
         true => String::new(),
         false => format!("; these keep their recorded protection: {}", list.join(", ")),
@@ -368,18 +367,10 @@ pub fn policy_edit_held_message(r: &BuildReport, kept: Option<(&str, &str)>) -> 
 
 /// Local files kept under the accepted policy because `.veilpolicy` (as changed by a merge, pull, checkout, …) would weaken their protection. `own_edit_pending`: the member's own edit of `.veilpolicy` could not be applied on its own and waits too, so some of `held` may be theirs.
 pub fn print_policy_held_back(held: &[HeldBack], own_edit_pending: bool) {
-    const SHOWN: usize = 5;
     if held.is_empty() {
         return;
     }
-    let mut list: Vec<String> = held
-        .iter()
-        .take(SHOWN)
-        .map(|h| format!("{} ({} → {})", safe(&h.shown_path()), h.accepted, h.wanted))
-        .collect();
-    if held.len() > SHOWN {
-        list.push(format!("and {} more", held.len() - SHOWN));
-    }
+    let list = policy_preview(held);
     let origin = match own_edit_pending {
         false => "and that change came from a merge, pull, checkout, restore or undo (or a symlinked policy file) rather than your own edit",
         true => "through a change from a merge, pull, checkout, restore or undo that you have not accepted, or through your \
@@ -437,7 +428,7 @@ pub fn signature_detail(status: &SignatureStatus, s: &Snapshot) -> String {
     }
 }
 
-/// What to tell someone who asked for the content of `path` (entry `e`), which this repository cannot show. `None`: no explanation beyond the engine's error (see `api::redaction_for_diff`). Why this reader cannot materialise `e`, in a few words (`cloaked:team; no key`, `cloaked:team; not received`), for listings; [`hidden_explanation`] says what to do.
+/// Why this reader cannot materialise `e`, in a few words (`cloaked:team; no key`, `cloaked:team; not received`), for listings; [`hidden_explanation`] says what to do.
 pub fn hidden_reason(repo: &Repo, e: &TreeEntry) -> Option<String> {
     let present = repo.store().has(&e.id);
     Some(match &e.visibility {
@@ -447,6 +438,7 @@ pub fn hidden_reason(repo: &Repo, e: &TreeEntry) -> Option<String> {
     })
 }
 
+/// What to tell someone who asked for the content of `path` (entry `e`), which this repository cannot show. `None`: no explanation beyond the engine's error (see `api::redaction_for_diff`).
 pub fn hidden_explanation(repo: &Repo, path: &VPath, e: &TreeEntry) -> Option<String> {
     let path = safe(path.as_str());
     let present = repo.store().has(&e.id);

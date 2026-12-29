@@ -121,11 +121,11 @@ impl<R: BufRead, W: Write> Picker<R, W> {
             Content::Whole(w) => {
                 let note = format!("  (whole file: {})", safe(&w.why()));
                 writeln!(self.out, "{}", self.paint(&note, "2"))?;
-                return self.whole(u, pick);
+                return self.whole(pick);
             }
             Content::Pending => {
                 writeln!(self.out, "{}", self.paint("  (whole file)", "2"))?;
-                return self.whole(u, pick);
+                return self.whole(pick);
             }
         };
         let total = t.diff.hunks.len() + usize::from(t.mode.is_some());
@@ -199,7 +199,7 @@ impl<R: BufRead, W: Write> Picker<R, W> {
         Ok(Flow::Next)
     }
 
-    fn whole(&mut self, _u: &Unit, pick: &mut Pick) -> Result<Flow> {
+    fn whole(&mut self, pick: &mut Pick) -> Result<Flow> {
         match self.ask(&format!("{} [y,n,q,?]? ", self.purpose.verb("this file")), false)? {
             Answer::Yes | Answer::All => pick.whole = true,
             Answer::Quit => return Ok(Flow::Quit),
@@ -347,6 +347,8 @@ mod tests {
         let (sel, out) = run(&units, "y\nn\n").unwrap();
         assert!(sel[&VPath::new("bin").unwrap()].whole);
         assert!(out.contains("whole file: binary"));
+        assert!(out.lines().any(|line| line == r"+\x1b]0;pwned\x07"), "{out:?}");
+        assert!(!out.contains('\x07'));
         assert!(!out.contains('\x1b'), "escape sequences in content never reach the terminal: {out:?}");
         let (_, out) = run(&units[1..], "s\nn\n").unwrap();
         assert!(out.contains("cannot be split further"));

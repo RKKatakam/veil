@@ -1,4 +1,4 @@
-//! TLS for every connection (`docs/HUB.md` §4.1): a certificate and key in PEM files, or a self-signed certificate for local development.
+//! TLS for every connection: a certificate and key in PEM files, or a self-signed certificate for local development.
 
 use std::{path::Path, sync::Arc};
 
@@ -24,11 +24,32 @@ pub fn server_config(source: &TlsSource, data_dir: &Path) -> Result<(Arc<rustls:
         TlsSource::SelfSigned => {
             let cert_path = data_dir.join("self-signed-cert.pem");
             let key_path = data_dir.join("self-signed-key.pem");
-            if !cert_path.exists() || !key_path.exists() {
-                let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-                    .map_err(|e| anyhow!("creating a self-signed certificate: {e}"))?;
-                write_private(&key_path, ck.signing_key.serialize_pem().as_bytes())?;
-                std::fs::write(&cert_path, ck.cert.pem())?;
+            if !cert_path.try_exists()? {
+                use std::io::Write;
+                let key = if key_path.try_exists()? {
+                    // An interrupted first start may have persisted just the key.
+                    rcgen::KeyPair::from_pem(&std::fs::read_to_string(&key_path)?)
+                        .with_context(|| format!("restore a valid private key at {}", key_path.display()))?
+                } else {
+                    let key = rcgen::KeyPair::generate()?;
+                    write_private(&key_path, key.serialize_pem().as_bytes())?;
+                    key
+                };
+                let params = rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
+                let cert = params.self_signed(&key)?;
+                let mut builder = tempfile::Builder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    builder.permissions(std::fs::Permissions::from_mode(0o666));
+                }
+                let mut file = builder.tempfile_in(data_dir)?;
+                file.write_all(cert.pem().as_bytes())?;
+                file.as_file().sync_all()?;
+                file.persist_noclobber(&cert_path)?;
+            } else if !key_path.try_exists()? {
+                anyhow::bail!("{} has no matching private key: restore {} or move the certificate aside to generate a new pair",
+                              cert_path.display(), key_path.display());
             }
             (std::fs::read_to_string(&cert_path)?, std::fs::read_to_string(&key_path)?)
         }
@@ -79,6 +100,21 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_self_signed_start_preserves_the_private_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("self-signed-key.pem");
+        let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        write_private(&path, key.as_bytes()).unwrap();
+        let (_, cert, leaf) = server_config(&TlsSource::SelfSigned, dir.path()).unwrap();
+        assert!(names(&leaf, "localhost"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), key);
+        assert_eq!(server_config(&TlsSource::SelfSigned, dir.path()).unwrap().1, cert);
+        std::fs::remove_file(&path).unwrap();
+        assert!(server_config(&TlsSource::SelfSigned, dir.path()).is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn names_are_the_certificates_own() {

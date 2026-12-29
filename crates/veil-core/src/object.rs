@@ -13,7 +13,7 @@ use crate::{
 /// Signature context for snapshots (see [`Snapshot::sign`]).
 pub const SNAPSHOT_SIG_CONTEXT: &str = "snapshot";
 
-const BLOB_TAG: &[u8] = b"veil:blob\n";
+pub(crate) const BLOB_TAG: &[u8] = b"veil:blob\n";
 const TREE_TAG: &[u8] = b"veil:tree\n";
 const SNAP_TAG: &[u8] = b"veil:snap\n";
 const CONF_TAG: &[u8] = b"veil:conf\n";
@@ -878,7 +878,7 @@ pub const MAX_TASK: usize = 4096;
 /// Longest run id, in bytes.
 pub const MAX_RUN: usize = 64;
 
-/// Who produced a snapshot's content (`Snapshot::agent`, format 10; `docs/design/scale/7-agent-attribution.md`). Plain text, never encrypted: it is seen by exactly the people who see the change.
+/// Who produced a snapshot's content ([`Snapshot::agent`], format 10). Plain text, never encrypted: it is seen by exactly the people who see the change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attribution {
@@ -1032,9 +1032,6 @@ impl Snapshot {
 
     /// Id this snapshot would have without its signature. This is the value that is signed, so a signature commits to every other field (parents, tree, change id, author, description, ...).
     pub fn unsigned_id(&self) -> ObjectId {
-        if self.signature.is_none() {
-            return ObjectId::hash(&Object::Snapshot(self.clone()).encode());
-        }
         let mut s = self.clone();
         s.signature = None;
         ObjectId::hash(&Object::Snapshot(s).encode())
@@ -1152,10 +1149,8 @@ impl Object {
     /// Decode a snapshot from `raw` when `raw` has already been verified on write (skipping the redundant `serde_json::to_vec` canonical re-encode).
     pub fn decode_snapshot_trusted(raw: &[u8]) -> Result<Snapshot> {
         let Some(b) = raw.strip_prefix(SNAP_TAG) else {
-            return match Object::decode(raw)? {
-                Object::Snapshot(s) => Ok(s),
-                o => Err(VeilError::Corrupt("snapshot".into(), format!("expected a snapshot, found a {}", o.kind_name()))),
-            };
+            let o = Object::decode(raw)?;
+            return Err(VeilError::Corrupt("snapshot".into(), format!("expected a snapshot, found a {}", o.kind_name())));
         };
         let s: Snapshot = serde_json::from_slice(b)?;
         s.validate_format_10()?;
@@ -1171,7 +1166,7 @@ impl Object {
         }
     }
 
-    /// Lowest repository format whose readers can read the raw object (binary trees: 2; AES-SIV sealed objects: 3; conflict objects and trees holding a conflict entry: 4; trees holding a symlink, conflicts with such a term, and annotated tags: 5; everything else: 1).
+    /// Lowest repository format whose readers can read the raw object (binary trees: 2; AES-SIV sealed objects: 3; conflict objects and trees holding a conflict entry: 4; trees holding a symlink, conflicts with such a term, and annotated tags: 5; snapshots with attribution, abandonment or attempts: 10; everything else: 1).
     pub fn min_repo_format(raw: &[u8]) -> u32 {
         if let Some(enc) = Object::tree_encoding(raw) {
             match Object::decode(raw) {

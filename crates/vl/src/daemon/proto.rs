@@ -1,4 +1,4 @@
-//! The daemon's local protocol (its socket, `docs/HUB.md` §13.29).
+//! The daemon's versioned local socket protocol and length-prefixed framing.
 
 use std::{
     io::{Read, Write},
@@ -18,7 +18,7 @@ pub const Q: u8 = b'Q';
 pub const A: u8 = b'A';
 /// Stop: the same in every version. Empty, it stops any daemon (`vl daemon stop`); with one byte, the sender's version, it stops only a daemon of an older one (BUG-1517).
 pub const S: u8 = b'S';
-/// Progress, empty: the daemon is working on the answer (sent every 0.1 s until it ends; a client takes any gap of more than 0.5 s, or more than 35 s without a whole object or the end, for a failed daemon, BUG-1518, BUG-1582).
+/// Progress, empty: the daemon is working on the answer (sent every 0.1 s until it ends; a client takes any gap of more than 0.5 s, or more than 35 s without a whole object or the end of a batch, or 2 s without the end of any other reply, for a failed daemon, BUG-1518, BUG-1582).
 pub const P: u8 = b'P';
 /// One object: its id (32 bytes), then its bytes.
 pub const O: u8 = b'O';

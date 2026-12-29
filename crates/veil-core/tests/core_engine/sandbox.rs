@@ -1,5 +1,6 @@
 
-use std::{path::Path, sync::Arc, time::Duration};
+use crate::adversarial_support::{new_repo, p};
+use std::{io::ErrorKind, path::Path, time::Duration};
 
 use proptest::prelude::*;
 use veil_core::{
@@ -9,18 +10,14 @@ use veil_core::{
     statcache::StatCache,
     vfs::SandboxFs,
     workspace::SnapshotOptions,
-    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
+    ObjectId, Repo, StorageBackend,
 };
 
 const WS: &str = "agent";
 const PATHS: &[&str] = &["a", "b", "d/c", "d/e/f", "x.bin"];
 
-fn p(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
-
 fn repo() -> Repo {
-    let mut repo = Repo::init(Arc::new(MemoryBackend::new()), Some(Identity::generate("alice")), "alice").unwrap();
+    let mut repo = new_repo("alice").0;
     let base = repo.workspace_wc("default").unwrap();
     repo.create_workspace(WS, vec![base]).unwrap();
     repo
@@ -67,20 +64,20 @@ fn apply_command(dir: &Path, ops: &[Op]) {
             Op::Write(i, n) => {
                 let f = dir.join(PATHS[i]);
                 std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-                if f.is_dir() {
-                    continue;
-                }
                 std::fs::write(&f, content(i, n)).unwrap();
             }
             Op::Remove(i) => {
-                let _ = std::fs::remove_file(dir.join(PATHS[i]));
+                if let Err(e) = std::fs::remove_file(dir.join(PATHS[i])) {
+                    assert_eq!(e.kind(), ErrorKind::NotFound, "remove {}: {e}", PATHS[i]);
+                }
             }
             Op::Sneaky(i, n) => {
                 let f = dir.join(PATHS[i]);
-                let Ok(m) = std::fs::metadata(&f) else { continue };
-                if !m.is_file() {
-                    continue;
-                }
+                let m = match std::fs::metadata(&f) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => panic!("stat {}: {e}", f.display()),
+                };
                 let mtime = m.modified().unwrap();
                 std::fs::write(&f, content(i, n)).unwrap();
                 std::fs::File::options().write(true).open(&f).unwrap().set_modified(mtime).unwrap();
@@ -211,8 +208,8 @@ fn injection_is_undone_and_copies_are_cleaned() {
 
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
-        let path = e.path();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
         if path.is_dir() {
             out.extend(walk(&path));
         } else {

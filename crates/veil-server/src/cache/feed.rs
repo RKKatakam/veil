@@ -1,4 +1,4 @@
-//! The server's side of the regional caches: `POST /v1/cache/epochs`, the access-epoch feed they poll (`docs/HUB.md` §13.18).
+//! The server's side of the regional caches: `POST /v1/cache/epochs`, the access-epoch feed they poll.
 
 use std::collections::BTreeMap;
 
@@ -39,8 +39,17 @@ pub struct FeedAnswer {
 /// Load or create the caches' token in `data_dir` (`hub-cache-token`, 32 random bytes in hex, 0600); its hash. Servers sharing the data directory accept the same token.
 pub fn load_token(data_dir: &std::path::Path) -> anyhow::Result<blake3::Hash> {
     let path = data_dir.join("hub-cache-token");
-    if !path.exists() {
-        let _ = crate::tls::write_private(&path, hex::encode(veil_core::crypto::random_bytes::<32>()).as_bytes());
+    if !path.try_exists()? {
+        use std::io::Write;
+        // Publish a fully written private file without replacing a concurrent winner.
+        let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
+        tmp.write_all(hex::encode(veil_core::crypto::random_bytes::<32>()).as_bytes())?;
+        tmp.as_file().sync_all()?;
+        if let Err(e) = tmp.persist_noclobber(&path) {
+            if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.error.into());
+            }
+        }
     }
     let token = std::fs::read_to_string(&path)?;
     let token = token.trim();
@@ -78,4 +87,29 @@ pub async fn epochs(State(hub): State<HubState>, headers: HeaderMap, body: Bytes
         projects: projects.into_iter().collect(),
         devices: devices.into_iter().collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn concurrent_starts_share_one_complete_cache_token() {
+        let d = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                barrier.wait();
+                super::load_token(d.path()).unwrap()
+            })).collect();
+            let hashes: Vec<_> = starts.into_iter().map(|t| t.join().unwrap()).collect();
+            let path = d.path().join("hub-cache-token");
+            let token = std::fs::read(&path).unwrap();
+            assert_eq!(token.len(), 64);
+            assert!(hashes.iter().all(|h| *h == blake3::hash(&token)));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        });
+    }
 }

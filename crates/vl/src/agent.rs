@@ -1,5 +1,4 @@
-//! Agent attribution as `vl` sets it (`Snapshot::agent`;
-//! `docs/design/scale/7-agent-attribution.md`): **only from this `vl`
+//! Agent attribution (`Snapshot::agent`) comes **only from this `vl`
 //! process's own arguments and environment**, never from anything in the
 //! repository, the working copy or a sandbox.
 //!
@@ -37,7 +36,12 @@ pub struct AgentArgs {
     pub run: Option<String>,
 }
 
-static FROM_ARGS: Mutex<Option<Attribution>> = Mutex::new(None);
+enum Source {
+    Environment,
+    Fixed(Option<Attribution>),
+}
+
+static SOURCE: Mutex<Source> = Mutex::new(Source::Environment);
 
 fn checked(agent: String, task: Option<String>, prompt: Option<String>, run: Option<String>, source: &str) -> Result<Attribution> {
     let a = Attribution {
@@ -52,11 +56,25 @@ fn checked(agent: String, task: Option<String>, prompt: Option<String>, run: Opt
     Ok(a)
 }
 
-/// Take the attribution of `vl ws exec`'s flags for this process.
+fn from_args(args: &AgentArgs) -> Result<Option<Attribution>> {
+    args.agent.as_ref().map(|agent| {
+        checked(agent.clone(), args.task.clone(), args.prompt_ref.clone(), args.run.clone(), "--agent")
+    }).transpose()
+}
+
+/// Validate the run before opening the repository. Opening may independently
+/// record local edits, so use only valid inherited attribution for those.
+pub fn prepare_override(args: &AgentArgs) -> Result<()> {
+    if from_args(args)?.is_some() {
+        *SOURCE.lock().unwrap_or_else(|e| e.into_inner()) = Source::Fixed(from_env().unwrap_or(None));
+    }
+    Ok(())
+}
+
+/// Activate the run's attribution once the repository is open.
 pub fn set_from_args(args: &AgentArgs) -> Result<()> {
-    if let Some(agent) = &args.agent {
-        let a = checked(agent.clone(), args.task.clone(), args.prompt_ref.clone(), args.run.clone(), "--agent")?;
-        *FROM_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+    if let Some(a) = from_args(args)? {
+        *SOURCE.lock().unwrap_or_else(|e| e.into_inner()) = Source::Fixed(Some(a));
     }
     Ok(())
 }
@@ -73,9 +91,13 @@ fn env(name: &str) -> Result<Option<String>> {
 /// This process's attribution: `vl ws exec`'s flags, else the
 /// environment, else none.
 pub fn current() -> Result<Option<Attribution>> {
-    if let Some(a) = FROM_ARGS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Ok(Some(a));
+    match &*SOURCE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Source::Environment => from_env(),
+        Source::Fixed(a) => Ok(a.clone()),
     }
+}
+
+fn from_env() -> Result<Option<Attribution>> {
     let Some(agent) = env("VEIL_AGENT")? else {
         for other in ["VEIL_AGENT_TASK", "VEIL_AGENT_PROMPT_REF", "VEIL_AGENT_RUN"] {
             if env(other)?.is_some() {

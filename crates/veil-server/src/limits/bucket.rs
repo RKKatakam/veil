@@ -106,7 +106,8 @@ impl Bucket {
         self.short = (self.short + dt * f64::from(r.per_second)).min(f64::from(r.per_second));
         self.long = (self.long + dt * f64::from(r.per_hour) / 3600.0).min(f64::from(r.per_hour));
         self.rate = r;
-        self.at = now;
+        // A request can sample the clock before another caller wins the shard.
+        self.at = self.at.max(now);
     }
 
     fn is_full(&self, r: Rate) -> bool {
@@ -230,28 +231,43 @@ mod tests {
         let w = b.take_at(DEVICE, t0).unwrap_err();
         assert!(w > Duration::from_millis(50) && w <= Duration::from_millis(100), "{w:?}");
         let mut at = t0;
-        let mut served = 10;
-        loop {
+        for _ in 10..100 {
             at += Duration::from_millis(100);
-            match b.take_at(DEVICE, at) {
-                Ok(()) => served += 1,
-                Err(w) => {
-                    assert!(w > Duration::from_secs(20) && w <= Duration::from_secs(36), "{w:?}: the hour's bucket, 36 s a token");
-                    break;
-                }
-            }
+            b.take_at(DEVICE, at).unwrap();
         }
-        assert_eq!(served, 100);
+        let w = b.take_at(DEVICE, at + Duration::from_millis(100)).unwrap_err();
+        assert!(w > Duration::from_secs(20) && w <= Duration::from_secs(36), "{w:?}: the hour's bucket, 36 s a token");
+    }
+
+    #[test]
+    fn late_lock_acquisition_does_not_refill_an_interval_twice() {
+        let b = Buckets::new(Rate { per_second: 1, per_hour: 100 });
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        b.take_at(DEVICE, t0).unwrap();
+        b.take_at(DEVICE, t1).unwrap();
+        assert!(b.take_at(DEVICE, t0).is_err());
+        assert!(b.take_at(DEVICE, t1).is_err());
     }
 
     #[test]
     fn many_keys_keep_the_map_bounded() {
         let b = Buckets::new(Rate { per_second: 2, per_hour: 10 });
         let t0 = Instant::now();
-        for i in 0..200_000u128 {
-            let _ = b.take_at(Key::Ip(i), t0);
+        let t1 = t0 + Duration::from_secs(1);
+        b.take_at(DEVICE, t1).unwrap();
+        b.take_at(DEVICE, t1).unwrap();
+        // Force this shard to evict, with the eviction refill sampled late.
+        let shard = b.shard(&DEVICE);
+        for key in (0..).map(Key::Ip).filter(|k| std::ptr::eq(b.shard(k), shard)).take(SHARD_KEYS) {
+            b.take_at(key, t0).unwrap();
         }
-        assert!(b.len() <= SHARDS * SHARD_KEYS, "{}", b.len());
+        assert!(shard.lock().unwrap().len() <= SHARD_KEYS);
+        assert!(b.take_at(DEVICE, t1).is_err(), "the more depleted key survives eviction");
+        for i in 0..(SHARDS * SHARD_KEYS + 1) as u128 {
+            b.take_at(Key::Ip(i + (1 << 64)), t1).unwrap();
+        }
+        assert!(b.shards.iter().all(|s| s.lock().unwrap().len() <= SHARD_KEYS));
     }
 
     #[test]

@@ -1,28 +1,7 @@
 
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
+use std::path::{Path, PathBuf};
 
-fn vl(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vl"))
-        .env("VEIL_TEST_PATH_REMOTES", "1")
-        .args(args)
-        .current_dir(cwd)
-        .env("VEIL_HOME", home)
-        .env("VEIL_USER", "alice")
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap()
-}
-
-fn text(o: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    )
-}
+use crate::{adversarial_support::text, snapshot_dir, vl};
 
 fn ok(home: &Path, cwd: &Path, args: &[&str]) -> String {
     let o = vl(home, cwd, args);
@@ -33,9 +12,9 @@ fn ok(home: &Path, cwd: &Path, args: &[&str]) -> String {
 fn objects(repo: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for d in std::fs::read_dir(repo.join(".veil/objects")).unwrap() {
-        let d = d.unwrap().path();
-        if d.is_dir() {
-            for f in std::fs::read_dir(&d).unwrap() {
+        let d = d.unwrap();
+        if d.file_type().unwrap().is_dir() {
+            for f in std::fs::read_dir(d.path()).unwrap() {
                 out.push(f.unwrap().path());
             }
         }
@@ -63,17 +42,13 @@ fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
 fn fsck_passes_on_a_healthy_repository_and_writes_nothing() {
     let (_tmp, home, repo) = setup();
     std::fs::write(repo.join("a.txt"), "unsnapshotted edit\n").unwrap();
-    let before = objects(&repo);
-    let heads = || {
-        let mut v: Vec<String> = std::fs::read_dir(repo.join(".veil/op_heads")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        v.sort();
-        v
-    };
-    let head = heads();
+    let mut before = Vec::new();
+    snapshot_dir(&repo, &mut before);
     let out = ok(&home, &repo, &["fsck"]);
     assert!(out.contains("No corruption found"), "{out}");
-    assert_eq!(objects(&repo), before, "fsck does not snapshot");
-    assert_eq!(heads(), head);
+    let mut after = Vec::new();
+    snapshot_dir(&repo, &mut after);
+    assert!(before == after, "fsck changed the dirty working tree or repository data");
 }
 
 #[test]
@@ -90,10 +65,18 @@ fn fsck_fails_on_a_damaged_object() {
 }
 
 #[test]
-fn fsck_fails_on_a_missing_object_and_a_broken_op_head() {
+fn fsck_reports_the_missing_public_blob_and_its_path() {
     let (_tmp, home, repo) = setup();
-    let f = objects(&repo).into_iter().next().unwrap();
-    std::fs::remove_file(f).unwrap();
+    let id = veil_core::object::Object::blob_id(b"hello again\n").hex();
+    std::fs::remove_file(repo.join(".veil/objects").join(&id[..2]).join(&id[2..])).unwrap();
+    let out = vl(&home, &repo, &["fsck", "--verbose"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains(&format!("/a.txt: content {id} is missing")), "{}", text(&out));
+}
+
+#[test]
+fn fsck_reports_a_broken_op_head() {
+    let (_tmp, home, repo) = setup();
     std::fs::write(repo.join(".veil/op_head"), "garbage").unwrap();
     assert!(!vl(&home, &repo, &["status"]).status.success());
     let o = vl(&home, &repo, &["fsck", "--verbose"]);

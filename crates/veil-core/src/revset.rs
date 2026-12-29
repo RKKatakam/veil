@@ -79,7 +79,7 @@ pub fn resolve_set(repo: &Repo, spec: &str, current_ws: &str) -> Result<Vec<Obje
         a => vec![resolve(repo, a, current_ws)?],
     };
     let heads: Vec<ObjectId> = match b.trim() {
-        "" => repo.view().refs().into_iter().collect(),
+        "" => repo.view().refs(),
         b => vec![resolve(repo, b, current_ws)?],
     };
     let set = repo.exact().range(&heads, &exclude)?;
@@ -179,14 +179,17 @@ fn resolve_base(repo: &Repo, base: &str, ws: &str) -> Result<ObjectId> {
     let visible_matching = |keep: &dyn Fn(&ObjectId, &ChangeId) -> bool| -> Result<Vec<ObjectId>> {
         let found: HashSet<ObjectId> =
             repo.held().entries_matching(view.refs(), |id, e| keep(id, &e.change_id))?.into_iter().collect();
-        let mut v: Vec<ObjectId> = repo.held().visible_among(&found)?.into_iter().collect();
-        v.sort();
-        Ok(v)
+        Ok(repo.held().visible_among(&found)?.into_iter().collect())
     };
     if let Some(hex) = ChangeId::reverse_hex_to_hex(base) {
         let mut matches: Vec<(ObjectId, ChangeId)> = Vec::new();
         let mut ids = visible_matching(&|_, c| hex_starts_with(&c.0, &hex))?;
         if let Some(r) = server_names(repo, base)? {
+            // A truncated page might contain only versions of a single change
+            // while another change with this prefix is still unseen.
+            if r.more {
+                return Err(VeilError::Revset(format!("change id prefix '{base}' is ambiguous")));
+            }
             for id in r.changes {
                 if !ids.contains(&id) {
                     ids.push(id);
@@ -231,7 +234,6 @@ fn resolve_base(repo: &Repo, base: &str, ws: &str) -> Result<ObjectId> {
                     found.push(id);
                 }
             }
-            found.sort();
         }
         match found.as_slice() {
             [one] => return Ok(*one),
@@ -247,10 +249,12 @@ fn resolve_base(repo: &Repo, base: &str, ws: &str) -> Result<ObjectId> {
     Err(VeilError::Revset(format!("revision '{base}' not found")))
 }
 
-/// In a thin clone, the server's answer for id prefix `prefix` (a change id as written, or snapshot id digits) over this person's history, each snapshot it names held (fetched alone, a page of one): what held history cannot decide (`docs/HUB.md` §13.21, "Revised: names and fetching"; BUG-1261, 1266). One request; a name that matches nothing fetches nothing. `None` in any other repository, or from a server older than protocol revision 5.
+/// Resolve a thin clone's id prefix over this person's server history. Fetch
+/// each named snapshot that is missing here. Other repositories and servers
+/// older than protocol revision 5 return `None`.
 pub(crate) fn server_names(repo: &Repo, prefix: &str) -> Result<Option<crate::hub::wire::Resolved>> {
     let store = repo.store();
-    if !store.is_partial() || !store.may_fetch() {
+    if !store.may_fetch() {
         return Ok(None);
     }
     let Some(promisor) = store.promisor() else {
@@ -288,10 +292,10 @@ fn recorded_snapshots_with_prefix(repo: &Repo, prefix: &str) -> Result<Vec<Objec
             }
         }
     }
+    candidates.retain(|id| hex_starts_with(&id.0, prefix));
     for p in store.packs()? {
-        candidates.extend(p.index().ids().iter().filter(|id| id.hex().starts_with(prefix)));
+        candidates.extend(p.index().ids().iter().filter(|id| hex_starts_with(&id.0, prefix)));
     }
-    candidates.retain(|id| id.hex().starts_with(prefix));
     candidates.sort();
     candidates.dedup();
     candidates.retain(|id| matches!(repo.held().snapshot(id), Ok(Some(_))));
@@ -319,7 +323,6 @@ fn recorded_snapshots_with_prefix(repo: &Repo, prefix: &str) -> Result<Vec<Objec
             }
         }
     }
-    found.sort();
     Ok(found)
 }
 
@@ -362,5 +365,55 @@ impl RevisionNames {
             return Ok(true);
         }
         Ok(server_names(repo, &name.to_ascii_lowercase())?.is_some_and(|r| !r.snapshots.is_empty() || !r.changes.is_empty() || r.more))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{hub::wire::Resolved, promisor::{Located, Promisor}, vpath::VPath};
+    use std::sync::Arc;
+
+    struct Names(Resolved);
+
+    impl Promisor for Names {
+        fn fetch(&self, _: &[Located]) -> Result<Vec<Option<Vec<u8>>>> {
+            panic!("all candidates are held")
+        }
+
+        fn history(&self, _: &[ObjectId], _: usize) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+            panic!("all candidates are held")
+        }
+
+        fn server_tips(&self) -> Vec<ObjectId> {
+            Vec::new()
+        }
+
+        fn resolve(&self, _: &str, _: &[ObjectId]) -> Result<Option<Resolved>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn a_truncated_page_cannot_prefer_a_local_version() {
+        let repo = Repo::init_bare(Arc::new(crate::MemoryBackend::new())).unwrap();
+        let store = repo.store();
+        let local = repo.root_id();
+        let mut changes = vec![local];
+        for timestamp in 1..16 {
+            let mut s = (*repo.snapshot(&local).unwrap()).clone();
+            s.timestamp = timestamp;
+            changes.push(store.put_snapshot(&s).unwrap());
+        }
+        store.set_partial(VPath::new(crate::promisor::CACHE_DIR).unwrap(), 1 << 20);
+        for more in [false, true] {
+            store.set_promisor(Arc::new(Names(Resolved { changes: changes.clone(), more, ..Default::default() })));
+            let result = resolve(&repo, "z", "default");
+            if more {
+                assert!(matches!(result, Err(VeilError::Revset(m)) if m == "change id prefix 'z' is ambiguous"));
+            } else {
+                assert_eq!(result.unwrap(), local);
+            }
+        }
     }
 }

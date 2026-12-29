@@ -44,6 +44,7 @@ fn only_admins_change_access_lines() {
     p.dev.ok(&d, &["push"]);
     let api = hub.api();
     let got = api.post_json(Some(&p.dev.token()), &format!("/v1/projects/{}/history", p.name), &json!({"tips": [tip(&hub, &p).hex()]}));
+    got.snapshot_frames();
     assert_no_marker(&[("history".into(), got.body)], &restricted_markers(), &p.dev.name);
 }
 
@@ -69,9 +70,14 @@ fn group_self_adds_and_manager_overreach_are_refused() {
     p.carol.ok(p.carol.home.path(), &["clone", &hub.url(&p.name), c.to_str().unwrap()]);
     let out = p.carol.fails(&c, &["group", "add", "finance", &p.carol.name]);
     assert!(out.contains("ask an admin"), "{out}");
-    p.carol.fails(&c, &["group", "manager", "finance", &p.dev.name]);
-    p.carol.fails(&c, &["group", "create", "x"]);
-    p.carol.fails(&c, &["group", "add", "security", &p.dev.name]);
+    for args in [
+        &["group", "manager", "finance", p.dev.name.as_str()][..],
+        &["group", "create", "x"],
+        &["group", "add", "security", &p.dev.name],
+    ] {
+        let out = p.carol.fails(&c, args);
+        assert!(out.contains("only an admin"), "{args:?}: {out}");
+    }
     p.carol.ok(&c, &["group", "add", "finance", &p.dev.name]);
     p.carol.ok(&c, &["group", "remove", "finance", &p.dev.name]);
     let list = p.dev.ok(&d, &["group", "list"]);
@@ -88,6 +94,7 @@ fn group_self_adds_and_manager_overreach_are_refused() {
     let out = p.admin.ok(&p.dir, &["push"]);
     assert!(out.contains(&format!("squatted/ → group {gname}")), "{out}");
     let got = api.post_json(Some(&token), &format!("/v1/projects/{}/history", p.name), &json!({"tips": [tip(&hub, &p).hex()]}));
+    got.snapshot_frames();
     assert_no_marker(&[("squatter".into(), got.body)], &["MARKER-SQUAT-CONTENT-77d1e0a2", "squatted"], "a squatter");
 }
 
@@ -166,8 +173,10 @@ fn labels_in_pushed_snapshots_are_never_authority() {
     let token = p.dev.token();
     let tips = api.tips(Some(&token), &p.name).unwrap();
     let mut got = Vec::new();
+    assert!(tips.branches.contains_key("main"));
     for t in tips.branches.values() {
         let h = api.post_json(Some(&token), &format!("/v1/projects/{}/history", p.name), &json!({"tips": [t.hex()]}));
+        assert!(h.snapshot_frames().iter().any(|(id, _)| id == t));
         got.push(("history".into(), h.body));
     }
     let d = p.dev.dir("c");
@@ -198,6 +207,9 @@ fn secrets_arrive_sealed_and_personal_keys_never() {
         let r = c.push("main", "secret");
         if why.is_empty() {
             assert_eq!(r.status, 200, "{path}: {}", String::from_utf8_lossy(&r.body));
+            let pushed = r.json();
+            assert_eq!(pushed["results"][0]["branch"], "main", "{pushed}");
+            assert_eq!(pushed["results"][0]["ok"], true, "{pushed}");
             continue;
         }
         assert_eq!(r.status, 403, "{path}: {}", String::from_utf8_lossy(&r.body));

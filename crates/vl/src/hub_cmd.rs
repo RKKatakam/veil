@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use veil_core::{
-    policy::{split_fields, valid_principal_name, POLICY_FILE},
+    policy::{read_policy_file, valid_principal_name, PolicyFile, POLICY_FILE},
     repo::{RemoteConfig, DEFAULT_WORKSPACE},
     DiskBackend, Repo, StorageBackend, VPath,
 };
@@ -34,7 +34,8 @@ pub fn client_for(ctx: &Ctx, remote: &str) -> Result<(Client, RemoteConfig)> {
             crate::render::safe(&r.url)
         )
     })??;
-    Ok((Client::new(&url, load_identity()?)?, r))
+    let identity = ctx.repo.identity().cloned().ok_or_else(|| anyhow!("no device identity for this repository"))?;
+    Ok((Client::new(&url, identity)?, r))
 }
 
 pub fn login(url: &str, name: Option<&str>, ca: Option<&Path>) -> Result<ExitCode> {
@@ -60,18 +61,7 @@ pub fn login(url: &str, name: Option<&str>, ca: Option<&Path>) -> Result<ExitCod
 }
 
 pub fn web(server: Option<&str>, label: Option<&str>, json: bool) -> Result<ExitCode> {
-    let here = server.is_none().then(|| {
-        let root = crate::ctx::find_root(&std::env::current_dir().ok()?)?;
-        let cfg = veil_core::repo::read_config(&DiskBackend::new(&root)).ok()?;
-        Some(HubUrl::parse(&cfg.remotes.get("origin")?.url)?.ok()?.authority)
-    });
-    let (authority, _me) = match here.flatten() {
-        Some(a) => hub::signed_in_servers()?
-            .into_iter()
-            .find(|(x, _)| *x == a)
-            .ok_or_else(|| anyhow!("this device is not signed in to {a} (`vl login veil://{a}`)"))?,
-        None => resolve_server(server)?,
-    };
+    let (authority, _me) = crate::hub_keys::device_server(server)?;
     let hub_url = HubUrl::parse(&format!("veil://{authority}")).ok_or_else(|| anyhow!("bad server"))??;
     let client = Client::new(&hub_url, load_identity()?)?;
     let enrolled = client.web_enroll(label)?;
@@ -180,38 +170,73 @@ pub fn clone(url: &HubUrl, dest: Option<&Path>, only: Option<&str>, thin: Option
         None => None,
     };
     let dest = dest.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(&url.project));
-    if dest.exists() && std::fs::read_dir(&dest)?.next().is_some() {
+    clone_into(&dest, |dest, created| clone_populate(url, dest, only.as_deref(), thin, created))
+}
+
+/// Reserve only the repository metadata. Other files can arrive in the destination
+/// during a fetch. Once checkout has a journal, keep it for the next command.
+pub(crate) fn clone_into<T>(dest: &Path, populate: impl FnOnce(&Path, bool) -> Result<T>) -> Result<T> {
+    use std::{fs, io::ErrorKind};
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let created = match fs::create_dir(dest) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e.into()),
+    };
+    let dest = dest.canonicalize()?;
+    if fs::read_dir(&dest)?.next().transpose()?.is_some() {
         bail!("destination {} is not empty", dest.display());
     }
-    let created = !dest.exists();
-    std::fs::create_dir_all(&dest)?;
-    let dest = dest.canonicalize()?;
-    let r = clone_populate(url, &dest, only.as_deref(), thin, created);
-    if r.is_err() {
-        let _ = if created {
-            std::fs::remove_dir_all(&dest)
-        } else {
-            std::fs::read_dir(&dest).and_then(|d| {
-                for e in d.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        std::fs::remove_dir_all(&p)?;
-                    } else {
-                        std::fs::remove_file(&p)?;
-                    }
-                }
-                Ok(())
-            })
-        };
+    let state = veil_core::repo::state_dir(&dest);
+    fs::create_dir(&state)?;
+    // Keep an open handle on Unix so a removed directory's inode cannot be
+    // reused by a replacement while the fetch is in progress.
+    #[cfg(unix)]
+    let handle = fs::File::open(&state)?;
+    #[cfg(unix)]
+    let owned = handle.metadata()?;
+    #[cfg(not(unix))]
+    let owned = fs::symlink_metadata(&state)?;
+    let result = (|| {
+        let disk = DiskBackend::new(&dest);
+        disk.sync_dir_later(&VPath::root())?;
+        disk.sync_barrier()?;
+        crate::ctx::mark_clone_incomplete(&disk)?;
+        populate(&dest, created)
+    })();
+    if result.is_err() {
+        let ours = fs::symlink_metadata(&state).is_ok_and(|now| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                now.is_dir() && (now.dev(), now.ino()) == (owned.dev(), owned.ino())
+            }
+            #[cfg(not(unix))]
+            {
+                now.is_dir() && owned.created().is_ok_and(|t| now.created().ok() == Some(t))
+            }
+        });
+        let incomplete = fs::symlink_metadata(dest.join(crate::ctx::CLONE_INCOMPLETE)).is_ok_and(|m| m.is_file());
+        let journal = dest.join(veil_core::working_copy::CHECKOUT_STATE_PATH);
+        if ours && incomplete && fs::symlink_metadata(journal).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            if let Err(e) = fs::remove_dir_all(&state) {
+                crate::render::warn(&format!("could not remove the partial clone in {}: {e}", dest.display()));
+            }
+            if created {
+                // rmdir fails harmlessly if any unrelated entry is present.
+                let _ = fs::remove_dir(&dest);
+            }
+        }
     }
-    r
+    result
 }
 
 fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Option<u64>, created: bool) -> Result<ExitCode> {
     let identity = load_identity()?;
     let client = Client::new(url, identity.clone())?;
     let fs = Arc::new(DiskBackend::new(dest));
-    crate::ctx::mark_clone_incomplete(&fs)?;
     if created {
         fs.defer_durability();
     }
@@ -240,18 +265,7 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
     for w in &report.warnings {
         warn_untrusted(w);
     }
-    let target = ["main", "trunk", "master"]
-        .iter()
-        .find_map(|t| repo.view().tags.get(*t).map(|t| t.target))
-        .or_else(|| {
-            repo.view()
-                .tags
-                .iter()
-                .find(|(b, _)| veil_core::embargo::embargo_id_of_branch(b).is_none())
-                .map(|(_, t)| t.target)
-        })
-        .or_else(|| repo.view().tags.values().next().map(|t| t.target))
-        .unwrap_or(repo.root_id());
+    let target = hub::checkout_branch(&repo.view().tags).map(|t| t.target).unwrap_or(repo.root_id());
     let wc = repo.new_change(DEFAULT_WORKSPACE, vec![target], "").context("starting a change")?;
     let to = repo.snapshot(&wc)?.tree;
     let mut partial = None;
@@ -259,8 +273,7 @@ fn clone_populate(url: &HubUrl, dest: &Path, only: Option<&str>, mut thin: Optio
         if veil_core::tree::lookup(repo.store(), &to, &VPath::new(o)?)?.is_none_or(|e| e.kind != veil_core::EntryKind::Dir) {
             bail!("no directory '{o}' that you can see in this project");
         }
-        let (_, hidden) = hub::restrict_to(repo.store(), to, o)?;
-        partial = Some((hub::without(repo.store(), to, o)?, hidden));
+        partial = Some(hub::without(repo.store(), to, o)?);
     }
     #[cfg(debug_assertions)]
     if let Some(seed) = std::env::var("VEIL_TEST_CLONE_POWER_CUT").ok().and_then(|s| s.parse::<u64>().ok()) {
@@ -323,12 +336,12 @@ pub fn move_if_view_changed(ctx: &mut Ctx, cmd: &crate::cli::Cmd) -> Result<bool
     if !ctx.repo.store().view_changed() {
         return Ok(false);
     }
-    move_now(ctx, hub::MoveView::Always)
+    move_now(ctx)
 }
 
 /// Before a push: what it sends stands on server snapshots this clone met in a view its person no longer has? Then the clone moves first, and the push sends the work as the current view has it, which the server grafts (BUG-1509).
 pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Result<bool> {
-    if !moves() || MOVED.load(std::sync::atomic::Ordering::SeqCst) || !ctx.repo.is_partial() {
+    if !moves() || MOVED.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(false);
     }
     if ctx.repo.config().partial.as_ref().is_none_or(|p| p.remote != remote) {
@@ -336,24 +349,17 @@ pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Re
     }
     let store = ctx.repo.store().clone();
     let v = ctx.repo.view();
-    let mut stack: Vec<veil_core::ObjectId> = v
+    let (mut stack, mut pushed): (Vec<veil_core::ObjectId>, Vec<String>) = v
         .tags
         .iter()
         .filter(|(n, _)| only_tags.is_empty() || only_tags.contains(n))
         .filter(|(n, t)| v.remote_tags.get(&format!("{remote}/{n}")) != Some(&t.target))
-        .map(|(_, t)| t.target)
-        .collect();
+        .map(|(n, t)| (t.target, n.clone()))
+        .unzip();
     if stack.is_empty() {
         return Ok(false);
     }
     const FORK_WALK: usize = 1_024;
-    let mut pushed: Vec<String> = v
-        .tags
-        .iter()
-        .filter(|(n, _)| only_tags.is_empty() || only_tags.contains(n))
-        .filter(|(n, t)| v.remote_tags.get(&format!("{remote}/{n}")) != Some(&t.target))
-        .map(|(n, _)| n.clone())
-        .collect();
     let prefix = format!("{remote}/");
     let mut forked_from: std::collections::HashMap<veil_core::ObjectId, Vec<String>> = std::collections::HashMap::new();
     for (n, t) in &v.remote_tags {
@@ -410,7 +416,7 @@ pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Re
         }
         if on_server.contains(&id) {
             if store.current_projection(&id)?.is_some_and(|n| n != id) {
-                return move_now(ctx, hub::MoveView::Always);
+                return move_now(ctx);
             }
             continue;
         }
@@ -419,11 +425,11 @@ pub fn move_before_push(ctx: &mut Ctx, remote: &str, only_tags: &[String]) -> Re
     Ok(false)
 }
 
-fn move_now(ctx: &mut Ctx, mv: hub::MoveView) -> Result<bool> {
+fn move_now(ctx: &mut Ctx) -> Result<bool> {
     MOVED.store(true, std::sync::atomic::Ordering::SeqCst);
     let Some(remote) = ctx.repo.config().partial.as_ref().map(|p| p.remote.clone()) else { return Ok(false) };
     let (client, cfg) = client_for(ctx, &remote)?;
-    let (_, moved) = hub::pull_moving(&mut ctx.repo, &remote, &client, cfg.only.as_deref(), false, mv)?;
+    let (_, moved) = hub::pull_moving(&mut ctx.repo, &remote, &client, cfg.only.as_deref(), false, hub::MoveView::Always)?;
     match moved {
         Some(m) => {
             report_move(ctx, &m)?;
@@ -455,8 +461,8 @@ fn report_move(ctx: &mut Ctx, m: &veil_core::transaction::ViewMove) -> Result<()
 
 pub fn push(ctx: &mut Ctx, remote: &str, tags: &[String], force: bool, verify: &crate::hooks::NoVerifyArgs) -> Result<ExitCode> {
     let (client, cfg) = client_for(ctx, remote)?;
-    crate::hooks::before_push(ctx, verify, remote, &cfg.url, tags)?;
-    let out = hub::push(&mut ctx.repo, remote, &client, tags, force)?;
+    let reviewed = crate::hooks::before_push(ctx, verify, remote, &cfg.url, tags)?;
+    let out = hub::push_checked(&mut ctx.repo, remote, &client, tags, force, reviewed.as_deref())?;
     if out.created {
         println!("Created project {} on {}: you are its admin, and everything is private", client.url.project, client.url.authority);
     }
@@ -473,8 +479,13 @@ pub fn push(ctx: &mut Ctx, remote: &str, tags: &[String], force: bool, verify: &
     for (b, why) in &out.rejected {
         println!("  {} {}: {}", yellow("rejected"), cyan(&safe(b)), safe(why));
     }
+    if out.rings_sent != 0 {
+        println!("Sent {} key ring(s) to {remote}", out.rings_sent);
+    }
     if out.moved.is_empty() && out.deleted.is_empty() && out.rejected.is_empty() {
-        println!("Everything up to date");
+        if out.rings_sent == 0 {
+            println!("Everything up to date");
+        }
     } else {
         println!("Sent {} object(s) to {remote}", out.uploaded);
     }
@@ -554,19 +565,19 @@ pub fn group(ctx: &mut Ctx, c: &GroupCmd) -> Result<()> {
                 show(&g);
             }
         }
-        GroupCmd::Create { name } => show(&client.group("POST", name, "", &[])?),
+        GroupCmd::Create { name } => show(&client.group(name, "", &[])?),
         GroupCmd::Add { group, people, confirm } => {
             if !confirm.is_empty() && people.len() > 1 {
                 bail!("--confirm confirms one person's devices: add {} one at a time", people.join(", "));
             }
-            show(&client.group("POST", group, "/members", people)?);
-            crate::hub_keys::group_added(ctx, &client, group, people, confirm)?;
+            show(&client.group(group, "/members", people)?);
+            crate::hub_keys::members_added(ctx, &client, Some(group), people, confirm)?;
         }
         GroupCmd::Remove { group, people } => {
-            show(&client.group("POST", group, "/members/remove", people)?);
-            crate::hub_keys::group_removed(ctx, &client, group, people)?;
+            show(&client.group(group, "/members/remove", people)?);
+            crate::hub_keys::members_removed(ctx, &client, Some(group), people)?;
         }
-        GroupCmd::Manager { group, people } => show(&client.group("POST", group, "/managers", people)?),
+        GroupCmd::Manager { group, people } => show(&client.group(group, "/managers", people)?),
     }
     Ok(())
 }
@@ -591,18 +602,36 @@ pub fn admin(ctx: &mut Ctx, c: &AdminCmd) -> Result<()> {
                 bail!("--confirm confirms one person's devices: add {} one at a time", people.join(", "));
             }
             show(&client.admins("", people)?);
-            crate::hub_keys::admin_added(ctx, &client, people, confirm)?;
+            crate::hub_keys::members_added(ctx, &client, None, people, confirm)?;
         }
         AdminCmd::Remove { people } => {
             show(&client.admins("/remove", people)?);
-            crate::hub_keys::admin_removed(ctx, &client, people)?;
+            crate::hub_keys::members_removed(ctx, &client, None, people)?;
         }
     }
     Ok(())
 }
 
-fn line_path(p: &str) -> String {
-    format!("{}/", p.trim_matches('/'))
+fn edit_access(text: &str, norm: &str, who: &[String]) -> Result<(String, String, bool)> {
+    use veil_core::hub::access::AccessPolicy;
+    // The access grammar has no literal whitespace escape. Never emit a line
+    // that would grant access to a different path or introduce another rule.
+    if norm.contains(char::is_whitespace) || norm.starts_with('\u{feff}') {
+        bail!("access paths cannot contain whitespace or start with a byte order mark");
+    }
+    let path = format!("{norm}/");
+    let new_line = format!("{path:<23} {}", who.join(" "));
+    let mut lines: Vec<&str> = text.lines().collect();
+    let policy = AccessPolicy::parse(text);
+    let rule = policy.rules.iter().rev().find(|r| r.path == norm);
+    if let Some(r) = rule {
+        lines[r.line - 1] = &new_line;
+    } else {
+        lines.push(&new_line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok((out, new_line, rule.is_some()))
 }
 
 pub fn access(ctx: &mut Ctx, path: &str, who: &[String]) -> Result<()> {
@@ -634,23 +663,13 @@ pub fn access(ctx: &mut Ctx, path: &str, who: &[String]) -> Result<()> {
     }
     let file = VPath::new(POLICY_FILE)?;
     let wc_lock = ctx.lock_dir(None)?;
-    let text = String::from_utf8(ctx.fs.read(&file).unwrap_or_default()).context(".veilpolicy is not UTF-8")?;
-    let new_line = format!("{:<24}{}", line_path(&norm), who.join(" "));
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut replaced = false;
-    for l in lines.iter_mut().rev() {
-        let f = split_fields(l);
-        let access = veil_core::policy::is_access_line(&f) || (f.len() == 2 && (f[1] == "public" || f[1] == "public!"));
-        if access && !replaced && veil_core::hub::access::normalize_access_path(&f[0]).ok().as_deref() == Some(norm.as_str()) {
-            *l = new_line.clone();
-            replaced = true;
-        }
-    }
-    if !replaced {
-        lines.push(new_line.clone());
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let text = match read_policy_file(&*ctx.fs)? {
+        PolicyFile::Absent => String::new(),
+        PolicyFile::File(bytes) => String::from_utf8(bytes).context(".veilpolicy is not UTF-8")?,
+        PolicyFile::Linked(_) => bail!("{POLICY_FILE} is a symlink. Edit its target or replace it with a copy first"),
+        PolicyFile::Unavailable(why) => bail!("cannot read {POLICY_FILE} ({why})"),
+    };
+    let (out, new_line, replaced) = edit_access(&text, &norm, who)?;
     ctx.fs.write(&file, out.as_bytes())?;
     drop(wc_lock);
     println!("{} .veilpolicy: {}", if replaced { "Updated" } else { "Added to" }, safe(&new_line));
@@ -670,6 +689,23 @@ pub fn invite(ctx: &mut Ctx, person: &str, group: &str) -> Result<()> {
 pub fn share_keys(ctx: &mut Ctx) -> Result<()> {
     let (client, _) = client_for(ctx, "origin")?;
     crate::hub_keys::run_pass(ctx, &client)
+}
+
+fn change_base(tips: &veil_core::hub::wire::Tips, base: Option<&str>, onto: Option<&str>) -> Result<veil_core::ObjectId> {
+    match base {
+        Some(b) => match b.strip_suffix("@tested") {
+            Some(branch) => tips.tested.get(branch).copied().ok_or_else(|| anyhow!("no tested snapshot on '{branch}' yet")),
+            None => tips.branches.get(b).copied().ok_or_else(|| anyhow!("--base takes a snapshot id (hex), a branch name, or <branch>@tested")),
+        },
+        None => {
+            let branch = onto.unwrap_or(&tips.default_branch);
+            tips.tested
+                .get(branch)
+                .or_else(|| tips.branches.get(branch))
+                .copied()
+                .ok_or_else(|| anyhow!("no branch '{}' to start from: give --base", safe(branch)))
+        }
+    }
 }
 
 /// `vl change new`: a commit through the server's API (`docs/HUB.md` §13.13), with no working copy involved. In a clone of the project, secret files are sealed with its keys (the server takes them only as ciphertext); every file is scanned for secrets here first, so one never leaves the device.
@@ -693,7 +729,7 @@ pub fn change(repository: Option<&Path>, cmd: &crate::cli::ChangeCmd) -> Result<
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
-    let clone = crate::ctx::find_root(&start).and_then(|r| Ctx::open(Some(&r), false).ok()).filter(|c| {
+    let clone = Ctx::open(Some(&start), false).ok().filter(|c| {
         let origin = c.repo.config().remotes.get("origin").and_then(|r| HubUrl::parse(&r.url)).and_then(|u| u.ok());
         match project {
             Some(p) => origin.is_some_and(|o| HubUrl::parse(p).and_then(|u| u.ok()) == Some(o)),
@@ -793,29 +829,11 @@ pub fn change(repository: Option<&Path>, cmd: &crate::cli::ChangeCmd) -> Result<
             receipts.insert(*id, r);
         }
     }
-    let base = match base {
-        Some(b) => match ObjectId::from_hex(b) {
-            Ok(id) => id,
-            Err(_) => {
-                let tips = client.tips()?.ok_or_else(|| anyhow!("no project {} that you can see", safe(&url.project)))?;
-                if let Some(branch) = b.strip_suffix("@tested") {
-                    *tips.tested.get(branch).ok_or_else(|| anyhow!("no tested snapshot on '{branch}' yet"))?
-                } else {
-                    *tips
-                        .branches
-                        .get(b.as_str())
-                        .ok_or_else(|| anyhow!("--base takes a snapshot id (hex), a branch name, or <branch>@tested"))?
-                }
-            }
-        },
+    let base = match base.as_deref().and_then(|b| ObjectId::from_hex(b).ok()) {
+        Some(id) => id,
         None => {
             let tips = client.tips()?.ok_or_else(|| anyhow!("no project {} that you can see", safe(&url.project)))?;
-            let branch = onto.clone().unwrap_or(tips.default_branch.clone());
-            tips.tested
-                .get(&branch)
-                .or_else(|| tips.branches.get(&branch))
-                .copied()
-                .ok_or_else(|| anyhow!("no branch '{}' to start from: give --base", safe(&branch)))?
+            change_base(&tips, base.as_deref(), onto.as_deref())?
         }
     };
     let req = ChangeRequest {
@@ -862,4 +880,84 @@ pub fn change(repository: Option<&Path>, cmd: &crate::cli::ChangeCmd) -> Result<
             ExitCode::FAILURE
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_base_prefers_tested_only_for_an_implicit_branch() {
+        let tested = veil_core::ObjectId::hash(b"tested");
+        let tip = veil_core::ObjectId::hash(b"newer");
+        let mut tips = veil_core::hub::wire::Tips { default_branch: "main".into(), ..Default::default() };
+        tips.branches.insert("main".into(), tip);
+        tips.tested.insert("main".into(), tested);
+        assert_eq!(change_base(&tips, None, None).unwrap(), tested);
+        assert_eq!(change_base(&tips, Some("main"), None).unwrap(), tip);
+        assert_eq!(change_base(&tips, Some("main@tested"), None).unwrap(), tested);
+        tips.tested.clear();
+        assert_eq!(change_base(&tips, None, Some("main")).unwrap(), tip);
+        assert!(change_base(&tips, Some("main@tested"), None).is_err());
+    }
+
+    #[test]
+    fn access_always_separates_the_path_from_the_grants() {
+        for len in [22, 23, 24, 96] {
+            let path = "a".repeat(len);
+            let (first, _, replaced) = edit_access("other/ public\n", &path, &["public".into()]).unwrap();
+            assert!(!replaced);
+            let policy = veil_core::hub::access::AccessPolicy::parse(&first);
+            assert_eq!(policy.rules[1].path, path);
+            assert!(policy.rules[1].public);
+            let who = vec!["alice".into(), "bob".into()];
+            let (second, _, replaced) = edit_access(&first, &path, &who).unwrap();
+            assert!(replaced);
+            let policy = veil_core::hub::access::AccessPolicy::parse(&second);
+            assert_eq!(policy.rules.len(), 2);
+            assert_eq!(policy.rules[1].path, path);
+            assert_eq!(policy.rules[1].names, who);
+            assert!(!policy.rules[1].public);
+        }
+        assert!(edit_access("", "some folder", &["public".into()]).is_err());
+    }
+
+    #[test]
+    fn clone_rollback_does_not_remove_replacement_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("clone");
+        let result: Result<()> = clone_into(&dest, |root, _| {
+            std::fs::rename(root.join(".veil"), tmp.path().join("old"))?;
+            std::fs::create_dir(root.join(".veil"))?;
+            std::fs::write(root.join(".veil/unrelated"), b"keep")?;
+            bail!("replaced")
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(dest.join(".veil/unrelated")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn clone_rollback_leaves_unrelated_entries_and_journalled_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        for existing in [false, true] {
+            for journal in [false, true] {
+                let dest = tmp.path().join(format!("clone-{existing}-{journal}"));
+                if existing {
+                    std::fs::create_dir(&dest).unwrap();
+                }
+                let result: Result<()> = clone_into(&dest, |d, created| {
+                    assert_ne!(created, existing);
+                    assert!(d.join(crate::ctx::CLONE_INCOMPLETE).exists());
+                    std::fs::write(d.join("unrelated"), b"mine")?;
+                    if journal {
+                        std::fs::write(d.join(veil_core::working_copy::CHECKOUT_STATE_PATH), b"journal")?;
+                    }
+                    bail!("interrupted")
+                });
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(dest.join("unrelated")).unwrap(), b"mine");
+                assert_eq!(dest.join(crate::ctx::CLONE_INCOMPLETE).exists(), journal);
+            }
+        }
+    }
 }

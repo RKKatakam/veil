@@ -23,22 +23,25 @@ declare -A live
 if [ $LIVE = 1 ]; then
     if [ $APPROVED = 1 ]; then
         size_out=$(run_do compute size list --format Slug,PriceHourly --no-header)
-        while read -r slug price; do [ -n "${slug:-}" ] && live[$slug]=$price; done <<<"$size_out"
+        while read -r slug price; do [[ "$price" =~ ^[0-9]+([.][0-9]+)?$ ]] && live[$slug]=$price; done <<<"$size_out"
     else
         run_do compute size list --format Slug,PriceHourly --no-header
     fi
 fi
+size_price() {
+    if [ "$APPROVED" = 1 ]; then echo "${live[$1]:-}"; else price_of "$1"; fi
+}
 printf '%-28s %-16s %10s %12s\n' "item" "size" "USD/hour" "USD/${HOURS}h"
 total=0
 unknown=0
 line() { # label, size, hourly
     local h=$3
-    [ -z "$h" ] && { printf '%-28s %-16s %10s %12s\n' "$1" "$2" "unknown" "unknown"; echo "   (no built-in price for $2: run with --live --approve, or look it up)" >&2; unknown=1; return; }
+    [ -z "$h" ] && { printf '%-28s %-16s %10s %12s\n' "$1" "$2" "unknown" "unknown"; echo "   (no price for $2: run with --live --approve, or look it up)" >&2; unknown=1; return; }
     printf '%-28s %-16s %10.3f %12.2f\n' "$1" "$2" "$h" "$(echo "$h * $HOURS" | bc -l)"
     total=$(echo "$total + $h" | bc -l)
 }
 while read -r role name size; do
-    p=${live[$size]:-$(price_of "$size")}
+    p=$(size_price "$size")
     line "$name ($role)" "$size" "$p"
 done < <(droplets)
 volume_hourly() { if [ "$OBJECTS" = minio ] && [ "$OBJECTS_VOLUME_GB" -gt 0 ]; then echo "$OBJECTS_VOLUME_GB * $VOLUME_GB_MONTHLY / 672" | bc -l; else echo 0; fi; }
@@ -62,7 +65,7 @@ topo_hourly() { # servers, YugabyteDB nodes, cache, objects: the droplets' (and 
     local HUBS=$1 YB_NODES=$2 WITH_CACHE=$3 OBJECTS=$4 role name size p t
     t=$(volume_hourly)
     while read -r role name size; do
-        p=${live[$size]:-$(price_of "$size")}
+        p=$(size_price "$size")
         [ -n "$p" ] || { echo unknown; return; }   # never priced as free
         t=$(echo "$t + $p" | bc -l)
     done < <(droplets)
@@ -78,7 +81,7 @@ for t in "1 0 0 minio one server, PostgreSQL, MinIO (the default)" "1 3 0 minio 
          "3 0 0 minio three servers + balancer, PostgreSQL, MinIO" "3 3 1 minio the full run + the cache"; do
     read -r h y c o label <<<"$t"
     r=$(topo_hourly "$h" "$y" "$c" "$o")
-    [ "$r" != unknown ] || { printf '   %-66s %9s   (no built-in price for one of its sizes)\n' "$label" unknown; continue; }
+    [ "$r" != unknown ] || { printf '   %-66s %9s   (no price for one of its sizes)\n' "$label" unknown; continue; }
     printf '   %-66s %9.3f %9.2f %11.2f %13.2f\n' "$label" "$r" "$(echo "$r * $HOURS + $SPACES_MONTHLY" | bc -l)" \
         "$(echo "$r * 24 + $SPACES_MONTHLY" | bc -l)" "$(echo "$r * 672 + $SPACES_MONTHLY" | bc -l)"
 done

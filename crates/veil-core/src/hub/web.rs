@@ -1,4 +1,4 @@
-//! Web client helpers shared by `veil-server` and the portable WASM build (`docs/HUB.md` §13.39; `docs/design/server/phase-4-agent-scale.md` §4.12).
+//! Web client helpers shared by `veil-server` and the portable WASM build.
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -11,10 +11,10 @@ use crate::{
     error::{Result, VeilError},
     hub::{
         grant::{Grant, GrantBody},
-        wire::device_fingerprint,
+        web_secrets::{browser_device_public, BrowserDevicePublic},
     },
     hunks::diff_text,
-    identity::{parse_public_identity, Identity},
+    identity::Identity,
     object::{EntryKind, Object},
     ObjectId,
 };
@@ -86,20 +86,12 @@ pub struct WebEnrollResponse {
 
 /// Stored `token_hash` of a `web-` token, domain-separated under [`HUB_WEB_SESSION`] so pre-S25 servers never match it.
 pub fn web_token_hash(token: &str) -> String {
-    blake3::Hasher::new_derive_key(HUB_WEB_SESSION)
-        .update(token.as_bytes())
-        .finalize()
-        .to_hex()
-        .to_string()
+    hex::encode(blake3::derive_key(HUB_WEB_SESSION, token.as_bytes()))
 }
 
 /// Stored `code_hash` of a `web-enroll-` token, domain-separated under [`HUB_WEB_ENROLL`].
 pub fn web_enroll_hash(code: &str) -> String {
-    blake3::Hasher::new_derive_key(HUB_WEB_ENROLL)
-        .update(code.as_bytes())
-        .finalize()
-        .to_hex()
-        .to_string()
+    hex::encode(blake3::derive_key(HUB_WEB_ENROLL, code.as_bytes()))
 }
 
 /// Per-session CSRF token derived from the server's stored `session_hash`.
@@ -404,12 +396,7 @@ pub fn seal_new_browser_device(person: &str, credential_id: &str, prf_output: &[
     let wrap_key = derive_prf_wrapping_key(prf_output)?;
     let label = browser_device_label(credential_id)?;
     let id = Identity::generate(person);
-    let public_identity = id.public_id();
-    let pub_parsed = parse_public_identity(&public_identity)?;
-    let fingerprint = device_fingerprint(&pub_parsed)
-        .ok_or_else(|| VeilError::Corrupt("browser-device".into(), "invalid public identity".into()))?;
-    let signing_key = id.verifying_hex();
-    let member_id = id.public_hex();
+    let BrowserDevicePublic { public_identity, signing_key, member_id, fingerprint } = browser_device_public(&id)?;
     let plain_json = Zeroizing::new(id.to_json());
     let env = Envelope::seal_random(&wrap_key, &label, plain_json.as_bytes())?;
     Ok(BrowserDeviceBundle {
@@ -435,7 +422,6 @@ mod tests {
         let hostile = "<script>alert(\"xss\", '1') & </script>";
         let escaped = html_escape(hostile);
         assert_eq!(escaped, "&lt;script&gt;alert(&quot;xss&quot;, &#x27;1&#x27;) &amp; &lt;/script&gt;");
-        assert!(!escaped.contains('<') && !escaped.contains('>') && !escaped.contains('"') && !escaped.contains('\''));
     }
 
     #[test]
@@ -456,6 +442,7 @@ mod tests {
     #[test]
     fn sealed_objects_and_metadata_never_expose_secret_bytes() {
         assert_eq!(classify_file_meta(r#"{"sealed":true,"encoding":"object","kind":"file"}"#).unwrap(), WebFileState::Sealed);
+        assert_eq!(classify_file_meta(r#"{"sealed":true,"encoding":"content","kind":"file"}"#).unwrap(), WebFileState::Sealed);
         assert_eq!(classify_file_meta(r#"{"sealed":false,"encoding":"object","kind":"file"}"#).unwrap(), WebFileState::Sealed);
         assert_eq!(classify_file_meta(r#"{"sealed":false,"encoding":"content","kind":"file"}"#).unwrap(), WebFileState::PlainFile);
 
@@ -490,8 +477,12 @@ mod tests {
         assert!(bundle.public_identity.starts_with("veil1"));
         assert_ne!(bundle.signing_key, alice.verifying_hex(), "browser device must be a distinct device");
         assert_eq!(bundle.fingerprint.len(), 24);
-        assert!(!bundle.sealed_identity_hex.contains("signing_seed"));
-        assert!(!bundle.sealed_identity_hex.contains("secret"));
+        let record = hex::decode(&bundle.sealed_identity_hex).unwrap();
+        let envelope = Envelope::from_bytes(&record).unwrap();
+        assert_eq!(envelope.scope, browser_device_label("cred-abc123").unwrap());
+        for marker in ["signing_seed", "secret"] {
+            assert!(!record.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        }
         assert!(seal_new_browser_device("alice", "cred-abc123", &[0u8; 32]).is_err());
         assert!(seal_new_browser_device("alice", "cred-abc123", &[1u8; 16]).is_err());
     }

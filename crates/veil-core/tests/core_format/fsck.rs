@@ -17,14 +17,13 @@ fn p(s: &str) -> VPath {
 struct Fixture {
     repo: Repo,
     fs: Arc<MemoryBackend>,
-    _id: Identity,
     main: ObjectId,
 }
 
 fn fixture() -> Fixture {
     let fs = Arc::new(MemoryBackend::new());
     let id = Identity::generate("alice");
-    let mut repo = Repo::init(fs.clone(), Some(id.clone()), "alice").unwrap();
+    let mut repo = Repo::init(fs.clone(), Some(id), "alice").unwrap();
     fs.write(&p(".veilpolicy"), b"secrets/ cloak team\n").unwrap();
     fs.write(&p("src/lib.rs"), b"pub fn f() {}\n").unwrap();
     fs.write(&p("secrets/.env.db"), b"password: hunter2\n").unwrap();
@@ -52,7 +51,6 @@ fn fixture() -> Fixture {
     Fixture {
         repo,
         fs,
-        _id: id,
         main: m.snapshot,
     }
 }
@@ -68,7 +66,7 @@ fn entry(repo: &Repo, snap: &ObjectId, path: &str) -> TreeEntry {
         .unwrap()
 }
 
-fn assert_clean(r: &FsckReport) {
+pub(super) fn assert_clean(r: &FsckReport) {
     let bad: Vec<String> = r
         .findings
         .iter()

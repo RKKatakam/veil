@@ -24,7 +24,7 @@ struct MergeCtx {
     /// The merged view and rewrites, before any was dropped.
     view: View,
     rewritten: HashMap<ObjectId, Rewrite>,
-    /// Seed of change ids the merge creates, and their timestamp: two processes merging the same heads write the same objects.
+    /// Deterministic change ids and timestamp for a merge of these heads.
     seed: ObjectId,
     timestamp: i64,
     warnings: Vec<String>,
@@ -51,6 +51,16 @@ enum Rewrite {
     Abandoned(Vec<ObjectId>),
 }
 
+impl Rewrite {
+    fn decode(repo: &Repo, old: &ObjectId, new: &[ObjectId]) -> Result<Option<Self>> {
+        Ok(match new {
+            [] => repo.exact().snapshot(old)?.map(|s| Self::Abandoned(s.parents.clone())),
+            [one] => Some(Self::Replaced(*one)),
+            _ => None,
+        })
+    }
+}
+
 pub struct Transaction<'r> {
     pub(crate) repo: &'r mut Repo,
     pub view: View,
@@ -64,7 +74,7 @@ pub struct Transaction<'r> {
     undo_of: Option<ObjectId>,
     redo_of: Option<ObjectId>,
     restore_of: Option<ObjectId>,
-    /// The repository lock (format ≤ 5, remotes); `None` when lock-free.
+    /// The repository lock for remote transactions and merge publication.
     lock: Option<RepoLock>,
     /// The heads this transaction started from: its operation's parents.
     base: Vec<ObjectId>,
@@ -93,6 +103,18 @@ pub struct Transaction<'r> {
     carried_sealed: HashSet<VPath>,
     /// [`Transaction::drop_ancestor_heads`] ran: the heads it leaves are apart (none descends from another), for the snapshots held when it ran; with the history index's drop count read before its walk ([`crate::settled::record`]).
     settles: Option<u64>,
+}
+
+/// Whether an entry or either side of its conflict contains sealed content.
+/// An unreadable conflict supplies no evidence of a previously sealed path.
+pub(crate) fn has_sealed_content(store: &crate::store::ObjectStore, entry: &crate::object::TreeEntry) -> bool {
+    match entry.kind {
+        crate::object::EntryKind::Conflict => store
+            .conflict(&entry.id)
+            .ok()
+            .is_some_and(|cf| cf.adds.iter().chain(&cf.removes).flatten().any(|t| !t.visibility.is_public())),
+        _ => !entry.visibility.is_public(),
+    }
 }
 
 const STAGED_OP: &str = "operation";
@@ -159,8 +181,8 @@ impl<'r> Transaction<'r> {
         })
     }
 
-    /// The merge of the heads `parents` (sorted) into one operation: starts from their merged `view`, applies `rewritten` (the sides' rewrites) at commit, and keeps every change any of `before` had inside an unreleased embargo inside it. Takes no lock: the caller holds it if the repository needs one.
-    pub(crate) fn for_merge(repo: &'r mut Repo, parents: Vec<ObjectId>, stale: RawHeads, plan: crate::repo::MergePlan) -> Result<Self> {
+    /// The merge of the repository's heads (sorted) into one operation: starts from their merged `view`, applies `rewritten` (the sides' rewrites) at commit, and keeps every change any of `before` had inside an unreleased embargo inside it. The commit coordinates publication with other settlers.
+    pub(crate) fn for_merge(repo: &'r mut Repo, plan: crate::repo::MergePlan) -> Result<Self> {
         let crate::repo::MergePlan {
             view,
             rewritten,
@@ -170,11 +192,10 @@ impl<'r> Transaction<'r> {
             before,
             timestamp,
             warnings,
+            ..
         } = plan;
-        let n = parents.len();
+        let n = repo.base.len();
         let mut tx = Transaction::new(repo, format!("merge {n} concurrent operations"), None)?;
-        tx.base = parents;
-        tx.stale = stale;
         tx.workspace = None;
         tx.record_always = true;
         let mut seed = Vec::new();
@@ -183,19 +204,11 @@ impl<'r> Transaction<'r> {
         }
         let mut rw = HashMap::new();
         for (old, new) in rewritten {
-            let r = match new.as_slice() {
-                [] => match tx.repo.exact().snapshot(&old)? {
-                    Some(s) => Rewrite::Abandoned(s.parents.clone()),
-                    None => continue,
-                },
-                [one] => Rewrite::Replaced(*one),
-                _ => continue,
-            };
-            rw.insert(old, r);
+            if let Some(r) = Rewrite::decode(tx.repo, &old, &new)? {
+                rw.insert(old, r);
+            }
         }
-        tx.view = view.clone();
         tx.start_view = view.clone();
-        tx.rewritten = rw.clone();
         tx.merge = Some(MergeCtx {
             before,
             view,
@@ -209,28 +222,6 @@ impl<'r> Transaction<'r> {
             transient,
         });
         Ok(tx)
-    }
-
-    fn own_retractor(&self) -> Result<Option<crate::repo::Retractor>> {
-        use crate::repo::Retractor;
-        if let Some(u) = self.undo_of {
-            return Ok(Some(Retractor::Undo(u)));
-        }
-        if let Some(u) = self.redo_of {
-            return Ok(Some(Retractor::Redo(u)));
-        }
-        let target = match self.restore_of {
-            Some(t) => Some(t),
-            None => self
-                .description
-                .strip_prefix("restore to operation ")
-                .filter(|_| !self.base.is_empty() && self.merge.is_none())
-                .and_then(|p| self.repo.ops.resolve_prefix_from(&self.base, p).ok()),
-        };
-        match target {
-            Some(t) => Ok(Some(Retractor::Restore(self.repo.ops.split(&self.base, &[t])?.only_a.into_iter().collect()))),
-            None => Ok(None),
-        }
     }
 
     /// Record this operation as one of no particular workspace (tags, remotes, push, pull): `vl undo` in any workspace may undo it.
@@ -312,10 +303,6 @@ impl<'r> Transaction<'r> {
 
     /// Sign `snap` as produced by this repository's identity (or strip any stale signature when there is no identity). Every snapshot a transaction writes passes through here, so whoever *produced* a snapshot is its signer, including when the auto-rebase rewrites a snapshot somebody else authored.
     pub(crate) fn signed(&self, snap: &Snapshot) -> Snapshot {
-        self.sign(snap)
-    }
-
-    fn sign(&self, snap: &Snapshot) -> Snapshot {
         let mut s = snap.clone();
         match self.repo.identity() {
             Some(id) => s.sign(id),
@@ -386,14 +373,7 @@ impl<'r> Transaction<'r> {
             for p in &s.parents {
                 let Some(ps) = self.repo.exact().snapshot(p).ok().flatten() else { continue };
                 let Some(pe) = crate::tree::lookup(store, &ps.tree, path).ok().flatten() else { continue };
-                let has_sealed = match pe.kind {
-                    EntryKind::Conflict => store
-                        .conflict(&pe.id)
-                        .ok()
-                        .is_some_and(|cf| cf.adds.iter().chain(&cf.removes).flatten().any(|t| !t.visibility.is_public())),
-                    _ => !pe.visibility.is_public(),
-                };
-                if has_sealed {
+                if has_sealed_content(store, &pe) {
                     return true;
                 }
             }
@@ -518,17 +498,8 @@ impl<'r> Transaction<'r> {
     }
 
     pub(crate) fn carry_entries(&mut self, carried: &[(VPath, crate::object::TreeEntry)]) {
-        use crate::object::EntryKind;
-        let store = &self.repo.store;
         for (path, e) in carried {
-            let has_sealed = match e.kind {
-                EntryKind::Conflict => store
-                    .conflict(&e.id)
-                    .ok()
-                    .is_some_and(|cf| cf.adds.iter().chain(&cf.removes).flatten().any(|t| !t.visibility.is_public())),
-                _ => !e.visibility.is_public(),
-            };
-            if has_sealed {
+            if has_sealed_content(&self.repo.store, e) {
                 self.carried_sealed.insert(path.clone());
             }
         }
@@ -571,7 +542,7 @@ impl<'r> Transaction<'r> {
     pub fn write_snapshot(&mut self, snap: &Snapshot) -> Result<ObjectId> {
         self.check_parents(snap)?;
         let snap = self.stamped(self.indexed(snap.clone())?);
-        let signed = self.sign(&snap);
+        let signed = self.signed(&snap);
         let id = self.repo.store.put_snapshot(&signed)?;
         self.add_head(id)?;
         Ok(id)
@@ -625,7 +596,7 @@ impl<'r> Transaction<'r> {
 
     /// Drop any head in `self.view.heads` that another head already descends from, keeping `heads` the maximal tips of the visible DAG.
     pub(crate) fn drop_ancestor_heads(&mut self) -> Result<()> {
-        self.settles = Some(self.repo.graph_voids());
+        self.settles = Some(self.repo.held().index().voids());
         if self.view.heads.len() <= 1 {
             return Ok(());
         }
@@ -733,7 +704,7 @@ impl<'r> Transaction<'r> {
                 na.predecessors = vec![*a];
                 na.conflicts = conflicts.into_iter().collect();
                 let na = self.indexed(na)?;
-                store.put_snapshot(&self.sign(&na))?
+                store.put_snapshot(&self.signed(&na))?
             };
             if !out.contains(&id) {
                 out.push(id);
@@ -758,7 +729,7 @@ impl<'r> Transaction<'r> {
         if prev.unsigned_id() == same.unsigned_id() {
             return Ok(old);
         }
-        let id = self.repo.store.put_snapshot(&self.sign(&new))?;
+        let id = self.repo.store.put_snapshot(&self.signed(&new))?;
         self.rewritten.insert(old, Rewrite::Replaced(id));
         self.view.heads.remove(&old);
         self.release_parents(&prev.parents, &new.parents)?;
@@ -925,7 +896,7 @@ impl<'r> Transaction<'r> {
             ns.conflicts = conflicts.into_iter().collect();
             ns.attempts = self.rebase_attempts(&s.attempts, &ns.parents, ns.change_id)?;
             let ns = self.indexed(ns)?;
-            let nid = store.put_snapshot(&self.sign(&ns))?;
+            let nid = store.put_snapshot(&self.signed(&ns))?;
             self.rewritten.insert(*id, Rewrite::Replaced(nid));
             self.view.heads.remove(id);
             self.add_head(nid)?;
@@ -1045,7 +1016,7 @@ impl<'r> Transaction<'r> {
         out
     }
 
-    /// Rebase the descendants of what was rewritten so far now, rather than at commit: for a rewrite that then edits one of them (`vl squash
+    /// Rebase descendants before another edit in this transaction needs their updated versions, as in `vl squash`.
     pub(crate) fn rebase_now(&mut self) -> Result<()> {
         if self.rewritten.is_empty() {
             return Ok(());
@@ -1222,7 +1193,7 @@ impl<'r> Transaction<'r> {
                 }
                 r => r?,
             };
-            let nid = store.put_snapshot(&self.sign(&ns))?;
+            let nid = store.put_snapshot(&self.signed(&ns))?;
             self.rewritten.insert(id, Rewrite::Replaced(nid));
             if !pinned.contains(&crate::repo::RefKey::Head(id)) {
                 self.view.heads.remove(&id);
@@ -1614,14 +1585,9 @@ impl<'r> Transaction<'r> {
         Ok(out)
     }
 
-    /// The warnings of a merge transaction (what its conflicts decided).
-    pub(crate) fn take_merge_warnings(&mut self) -> Vec<String> {
-        self.merge.as_mut().map(|m| std::mem::take(&mut m.warnings)).unwrap_or_default()
-    }
-
     fn freshen_references(&self, all: bool) -> Result<()> {
         let store = &self.repo.store;
-        let staged: std::collections::HashSet<ObjectId> = store.tx_staged().into_iter().collect();
+        let staged = store.tx_staged();
         let mut refs: Vec<ObjectId> = self.view.refs();
         refs.extend(self.view.annotations());
         if !all {
@@ -1719,18 +1685,15 @@ impl<'r> Transaction<'r> {
     }
 
     fn operation(&self) -> Operation {
-        let format6 = self.repo.format() >= crate::oplog::OP_HEADS_REPO_FORMAT;
         let mut parents = self.base.clone();
         parents.sort();
         let mut rewritten = BTreeMap::new();
-        if format6 {
-            for (old, r) in &self.rewritten {
-                let new = match r {
-                    Rewrite::Replaced(n) => vec![*n],
-                    Rewrite::Abandoned(_) => Vec::new(),
-                };
-                rewritten.insert(*old, new);
-            }
+        for (old, r) in &self.rewritten {
+            let new = match r {
+                Rewrite::Replaced(n) => vec![*n],
+                Rewrite::Abandoned(_) => Vec::new(),
+            };
+            rewritten.insert(*old, new);
         }
         let (timestamp, user) = match &self.merge {
             Some(m) => (m.timestamp, "veil".to_string()),
@@ -1745,7 +1708,7 @@ impl<'r> Transaction<'r> {
             manual_undo: self.manual_undo.clone(),
             undo_of: self.undo_of,
             redo_of: self.redo_of,
-            workspace: self.workspace.clone().filter(|_| format6),
+            workspace: self.workspace.clone(),
             rewritten,
             restore_of: self.restore_of,
         }
@@ -1790,23 +1753,19 @@ impl<'r> Transaction<'r> {
         if self.merge.is_some() {
             self.merge_rebase()?;
         } else {
-            if let Some(ret) = self.own_retractor()? {
+            if let Some(ret) = self.repo.classify_retractor(
+                &self.base, &self.description, false, self.undo_of, self.redo_of, self.restore_of,
+            )? {
                 let plan = self.repo.reinstated_for_command(&self.base, &ret, &self.view)?;
                 let mut transient = BTreeSet::new();
                 for (old, new) in plan.rewritten {
                     if self.rewritten.contains_key(&old) {
                         continue;
                     }
-                    let r = match new.as_slice() {
-                        [] => match self.repo.exact().snapshot(&old)? {
-                            Some(s) => Rewrite::Abandoned(s.parents.clone()),
-                            None => continue,
-                        },
-                        [one] => Rewrite::Replaced(*one),
-                        _ => continue,
-                    };
-                    self.rewritten.insert(old, r);
-                    transient.insert(old);
+                    if let Some(r) = Rewrite::decode(self.repo, &old, &new)? {
+                        self.rewritten.insert(old, r);
+                        transient.insert(old);
+                    }
                 }
                 self.restore = Some(RestoreCtx {
                     pinned: plan.pinned,
@@ -1816,8 +1775,6 @@ impl<'r> Transaction<'r> {
             }
             if !self.rewritten.is_empty() {
                 self.rebase_descendants()?;
-            }
-            if !self.rewritten.is_empty() {
                 self.check_confinement()?;
             }
             if self.view != self.repo.view {
@@ -1866,16 +1823,16 @@ impl<'r> Transaction<'r> {
         let lock_free = self.lock.is_none() && self.merge.is_none();
         static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let publishing = (lock_free && !self.expected.is_empty()).then(|| PUBLISH.lock().unwrap_or_else(|e| e.into_inner()));
-        if lock_free || self.repo.format() >= crate::oplog::OP_HEADS_REPO_FORMAT {
-            self.recheck()?;
-        } else {
-            let config = crate::repo::read_config(&*self.repo.backend)?;
-            if config.format != self.repo.config.format {
-                return Err(VeilError::repo(
-                    "the repository was upgraded while this command ran; run the command again",
-                ));
+        // Two settlers may sign the same rebased child with different
+        // identities. Publish just one merge for a given set of heads.
+        // The loser returns to Repo::settle to read the winning view.
+        if self.merge.is_some() {
+            self.lock = Some(RepoLock::acquire_reentrant(self.repo.backend.clone())?);
+            if self.repo.ops.raw_heads()? != self.stale {
+                return Ok(None);
             }
         }
+        self.recheck()?;
         if let Some(lock) = &self.lock {
             lock.ensure_held()?;
         }
@@ -1902,12 +1859,13 @@ impl<'r> Transaction<'r> {
         };
         self.repo.view = std::mem::take(&mut self.view);
         self.repo.pin_working_copies();
-        self.repo.persist_index();
+        self.repo.held().index().persist(self.repo);
         if let (Some(voids), None) = (self.settles, &self.merge) {
             crate::settled::record(self.repo, &id, voids);
         }
-        let warnings = self.take_merge_warnings();
-        self.repo.warnings.extend(warnings);
+        if let Some(m) = &mut self.merge {
+            self.repo.warnings.append(&mut m.warnings);
+        }
         Ok(Some(id))
     }
 }

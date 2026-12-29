@@ -24,7 +24,9 @@ pub const PAD: usize = 128;
 pub const MAX_NAME_LEN: usize = 128;
 /// Largest entry value.
 pub const MAX_VALUE_LEN: usize = 64 * 1024;
-const MAX_RECORD_FILE: u64 = 4 * MAX_VALUE_LEN as u64;
+// A control byte can become six JSON bytes (\u00xx), then each sealed byte
+// becomes two hex digits. Allow room for the name, padding, labels and signature.
+const MAX_RECORD_FILE: u64 = (2 * 6 * MAX_VALUE_LEN + 4096) as u64;
 /// Records stamped further than this in the future are refused on sync.
 pub const MAX_CLOCK_SKEW_MS: i64 = 24 * 3600 * 1000;
 
@@ -38,7 +40,7 @@ pub struct VaultRecord {
     pub scope: String,
     /// Name and value, sealed under `vault:<scope>#<key-id>`.
     pub sealed: Envelope,
-    /// Milliseconds since the epoch (see the module documentation).
+    /// Milliseconds since the epoch. Writes rank by timestamp, then signing key, then record id.
     pub timestamp: i64,
     pub signature: Signature,
 }
@@ -73,7 +75,7 @@ impl VaultRecord {
 
     /// The record id: BLAKE3 of [`VaultRecord::to_bytes`], hex.
     pub fn id(&self) -> String {
-        blake3::hash(&self.to_bytes()).to_hex().to_string()
+        record_id(&self.to_bytes())
     }
 
     /// Build a record: `name` = `value` (`None`: a deletion), sealed with `keys`' current generation key of `scope` and signed by `signer`. Nothing is checked or written; [`Keychain::team_secret_write`] is the way to write one (tests use this to forge records).
@@ -116,6 +118,7 @@ impl VaultRecord {
 
     /// Re-sign the record with `signer` (after editing a field).
     pub fn resign(&mut self, signer: &crate::identity::Identity) {
+        self.signature.signer = signer.public_hex();
         self.signature = Signature::create(signer, SIG_CONTEXT, &self.signing_body());
     }
 
@@ -235,6 +238,10 @@ fn scope_dir(scope: &str) -> Result<VPath> {
     VPath::new(&format!("{TEAM_VAULT_DIR}/{scope}"))
 }
 
+fn record_id(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
 fn record_path(scope: &str, id: &str) -> Result<VPath> {
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         return Err(VeilError::NotFound(format!("vault record '{id}'")));
@@ -263,7 +270,7 @@ fn parse_record(scope: &str, id: &str, raw: &[u8]) -> std::result::Result<VaultR
     if rec.to_bytes() != raw {
         return Err("not in canonical form".into());
     }
-    if rec.id() != id {
+    if record_id(raw) != id {
         return Err("its name is not its id".into());
     }
     Ok(rec)
@@ -427,24 +434,15 @@ fn check_record(rec: &VaultRecord, state: &RingState) -> std::result::Result<u32
     if !rec.signature_valid() {
         return Err(IgnoredReason::BadSignature);
     }
-    let Some(kid) = rec.key_id() else {
-        return Err(IgnoredReason::UnknownGeneration);
-    };
-    let Some(generation) = state.generations.iter().position(|g| g == kid) else {
-        return Err(IgnoredReason::UnknownGeneration);
-    };
+    let generation = record_generation(rec, state).ok_or(IgnoredReason::UnknownGeneration)?;
     let sig = &rec.signature;
-    let current = state
-        .members
-        .get(&sig.signer)
-        .is_some_and(|m| m.signing_key.as_deref() == Some(sig.key.as_str()));
-    if !current {
+    if !state.is_member_with_key(&sig.signer, &sig.key) {
         return Err(match state.ever_signers.get(&sig.key) {
             Some((member, name)) if *member == sig.signer => IgnoredReason::FormerMember(name.clone()),
             _ => IgnoredReason::NotAMember,
         });
     }
-    Ok(generation as u32)
+    Ok(generation)
 }
 
 type Opened = (String, Option<String>, u32);
@@ -473,7 +471,7 @@ fn verified_state(keys: &Keychain, scope: &str) -> Result<(KeyRing, RingState)> 
     let state = ring
         .verify()
         .map_err(|e| VeilError::repo(format!("the key ring of scope '{scope}' does not verify: {e}")))?;
-    if state.legacy || ring.is_legacy() {
+    if state.legacy {
         return Err(VeilError::repo(format!(
             "scope '{scope}' still has an unsigned legacy key ring, which cannot say who may write its team vault; \
              an admin change (`vl scope rotate {scope}`) upgrades it"
@@ -495,20 +493,6 @@ fn generation_starts(ring: &KeyRing) -> BTreeMap<u32, i64> {
     out
 }
 
-fn ever_members(ring: &KeyRing) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for c in &ring.log {
-        match &c.op {
-            RingOp::Genesis { members, .. } => out.extend(members.iter().map(|m| m.id.clone())),
-            RingOp::Grant { member } | RingOp::Share { member, .. } => {
-                out.insert(member.id.clone());
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 /// What decides whether a record was sealed under a stale generation ([`Entry::stale_generation`]).
 pub(crate) struct Staleness {
     current: u32,
@@ -519,10 +503,10 @@ pub(crate) struct Staleness {
 
 impl Staleness {
     pub(crate) fn new(ring: &KeyRing, state: &RingState) -> Staleness {
-        let former = ever_members(ring)
-            .into_iter()
-            .filter(|m| !state.members.contains_key(m))
-            .filter_map(|m| last_generation_held(ring, state, &m))
+        let former = state.ever_members
+            .iter()
+            .filter(|m| !state.members.contains_key(*m))
+            .filter_map(|m| last_generation_held(ring, state, m))
             .collect();
         Staleness {
             current: state.generation,
@@ -531,11 +515,13 @@ impl Staleness {
         }
     }
 
-    /// Was a record sealed under `generation` at `timestamp` written after the scope had moved past `generation`, and is it readable by a former member who could not have read a record sealed at that time under the generation then current? Timestamps are self-asserted: this flags an honest writer whose ring was stale, not a member who backdates a record on purpose (they could hand the value over directly anyway). Was a record sealed under `generation` stamped after the next generation started (written with a ring that had not caught up)?
+    /// Was the record stamped at or after the start of the next generation?
+    /// Writer clocks are self-reported, so this detects an honest writer with a stale ring.
     pub(crate) fn written_late(&self, generation: u32, timestamp: i64) -> bool {
-        self.starts.get(&(generation + 1)).is_some_and(|start| timestamp > *start)
+        self.starts.get(&(generation + 1)).is_some_and(|start| timestamp >= *start)
     }
 
+    /// Could a former member read this record but not one sealed under the generation current at the writer's timestamp?
     pub(crate) fn stale(&self, generation: u32, timestamp: i64) -> bool {
         if generation >= self.current {
             return false;
@@ -551,9 +537,8 @@ impl Staleness {
     }
 }
 
-fn read_vault(keys: &Keychain, backend: &dyn StorageBackend, scope: &str, ring: &KeyRing, state: &RingState) -> Result<TeamVault> {
+fn read_vault(keys: &Keychain, ring: &KeyRing, state: &RingState, records: &BTreeMap<String, VaultRecord>, bad: Vec<String>) -> TeamVault {
     let staleness = Staleness::new(ring, state);
-    let (records, bad) = load_records(backend, scope)?;
     let mut out = TeamVault {
         ignored: bad
             .into_iter()
@@ -566,7 +551,7 @@ fn read_vault(keys: &Keychain, backend: &dyn StorageBackend, scope: &str, ring: 
     };
     let mut best: BTreeMap<String, (&str, &VaultRecord, u32, Option<String>, u32)> = BTreeMap::new();
     let mut former = Vec::new();
-    for (id, rec) in &records {
+    for (id, rec) in records {
         let generation = match check_record(rec, state) {
             Ok(g) => g,
             Err(reason @ IgnoredReason::FormerMember(_)) => {
@@ -626,10 +611,10 @@ fn read_vault(keys: &Keychain, backend: &dyn StorageBackend, scope: &str, ring: 
             },
         );
     }
-    Ok(out)
+    out
 }
 
-/// Delete, on `backend`, every record superseded by a newer record of the same signer for the same name (both well signed and opened with `keys`). Never changes what the vault holds (module documentation). Returns how many records were deleted.
+/// After verifying signatures and opening payloads, keep the highest-ranked record for each name, signer and signing key. Other signers' writes can still count after a revocation. Returns how many records were deleted.
 pub(crate) fn compact(keys: &Keychain, backend: &dyn StorageBackend, scope: &str) -> Result<usize> {
     let (records, _) = load_records(backend, scope)?;
     type Newest<'a> = BTreeMap<(String, &'a str, &'a str), ((i64, &'a str, &'a str), &'a str)>;
@@ -672,9 +657,7 @@ pub fn last_generation_held(ring: &KeyRing, state: &RingState, member: &str) -> 
             }
             RingOp::Invite { .. } | RingOp::Uninvite { .. } => None,
         };
-        if g.is_some() {
-            last = last.max(g);
-        }
+        last = last.max(g);
     }
     last
 }
@@ -848,7 +831,8 @@ impl Keychain {
                 "you are not a member of scope '{scope}', so you cannot read its team vault"
             )));
         }
-        read_vault(self, &**self.backend(), scope, &ring, &state)
+        let (records, bad) = load_records(&**self.backend(), scope)?;
+        Ok(read_vault(self, &ring, &state, &records, bad))
     }
 
     /// The live secrets of `scope` (name → value), for `vl run`.
@@ -884,9 +868,7 @@ impl Keychain {
             validate_value(v)?;
         }
         let (ring, state) = verified_state(self, scope)?;
-        let me = self
-            .identity()
-            .ok_or_else(|| VeilError::repo("no identity configured (run `vl identity new`)"))?;
+        let me = self.me()?;
         let my_id = me.public_hex();
         let my_key = me.verifying_hex();
         match state.members.get(&my_id) {
@@ -908,7 +890,12 @@ impl Keychain {
         let now = crate::now_millis();
         let ahead = now.saturating_add(MAX_CLOCK_SKEW_MS);
         let mut notes = Vec::new();
-        let (records, _) = load_records(backend, scope)?;
+        let (mut records, bad) = load_records(backend, scope)?;
+        let vault = read_vault(self, &ring, &state, &records, bad);
+        let previous = vault.entries.get(name).cloned();
+        if value.is_none() && previous.as_ref().is_none_or(|p| p.value.is_none()) {
+            return Err(VeilError::NotFound(format!("secret '{name}' in the team vault of scope '{scope}'")));
+        }
         let mut history = History::open(self, scope)?;
         if let Some(h) = history.as_mut() {
             h.note_records(self, &state, records.values());
@@ -923,9 +910,11 @@ impl Keychain {
                 }
             }
         }
-        if let Some(furthest) = replaced.iter().map(|(_, t)| *t).max() {
+        // Check deletion and the environment budget against the original view.
+        // Only timestamp selection ignores our own superseded future writes.
+        let remaining = if let Some(furthest) = replaced.iter().map(|(_, t)| *t).max() {
             for (id, _) in &replaced {
-                backend.remove_file(&record_path(scope, id)?)?;
+                records.remove(id);
             }
             notes.push(format!(
                 "{} earlier write(s) of {name} by you were stamped up to {} ahead of this device's clock (was the \
@@ -933,13 +922,12 @@ impl Keychain {
                 replaced.len(),
                 human_ms(furthest - now)
             ));
-        }
-        let vault = read_vault(self, backend, scope, &ring, &state)?;
-        let previous = vault.entries.get(name).cloned();
-        if value.is_none() && previous.as_ref().is_none_or(|p| p.value.is_none()) {
-            return Err(VeilError::NotFound(format!("secret '{name}' in the team vault of scope '{scope}'")));
-        }
-        if let Some(p) = previous.as_ref().filter(|p| p.timestamp > ahead) {
+            Some(read_vault(self, &ring, &state, &records, Vec::new()))
+        } else {
+            None
+        };
+        let current = remaining.as_ref().unwrap_or(&vault).entries.get(name);
+        if let Some(p) = current.filter(|p| p.timestamp > ahead) {
             return Err(VeilError::repo(format!(
                 "the current write of {name} in scope '{scope}' (by {}) is stamped {} ahead of this device's clock, \
                  so no write made now would win over it, and teammates refuse records that far ahead; check this \
@@ -964,7 +952,7 @@ impl Keychain {
                 )));
             }
         }
-        let floor = previous.as_ref().map_or(i64::MIN, |p| p.timestamp.saturating_add(1));
+        let floor = current.map_or(i64::MIN, |p| p.timestamp.saturating_add(1));
         let mut since = state.generation;
         if let Some(v) = value {
             if let Some(p) = previous.as_ref().filter(|p| p.value.as_deref() == Some(v)) {
@@ -989,17 +977,22 @@ impl Keychain {
         if let Some(h) = &history {
             h.save(self)?;
         }
+        for (id, _) in replaced {
+            backend.remove_file(&record_path(scope, &id)?)?;
+        }
         compact(self, backend, scope)?;
         Ok(WriteOutcome { previous, record, notes })
     }
 
     fn write_record(&self, scope: &str, name: &str, value: Option<&str>, since: u32, timestamp: i64) -> Result<String> {
-        let me = self
-            .identity()
-            .ok_or_else(|| VeilError::repo("no identity configured (run `vl identity new`)"))?;
+        let me = self.me()?;
         let rec = VaultRecord::seal(self, me, scope, name, value, since, timestamp)?;
-        let id = rec.id();
-        self.backend().write(&record_path(scope, &id)?, &rec.to_bytes())?;
+        let bytes = rec.to_bytes();
+        if bytes.len() as u64 > MAX_RECORD_FILE {
+            return Err(VeilError::repo("team vault record exceeds the file size limit"));
+        }
+        let id = record_id(&bytes);
+        self.backend().write(&record_path(scope, &id)?, &bytes)?;
         Ok(id)
     }
 
@@ -1084,9 +1077,15 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
     for scope in vault_scopes(src_backend)? {
         let have = list_ids(dst_backend, &scope)?;
         let src_ids = list_ids(src_backend, &scope)?;
-        if !pulling {
-            defuse_future_records(local, dst_backend, &scope, &have, &src_ids, ahead, &mine, warnings)?;
-        }
+        // A corrected write must reach the destination before its future-dated
+        // predecessor can be removed, including when retrying an interrupted push.
+        let finish_push = |warnings: &mut Vec<String>| {
+            if pulling {
+                Ok(())
+            } else {
+                defuse_future_records(local, dst_backend, &scope, &have, &src_ids, ahead, &mine, warnings)
+            }
+        };
         let mut incoming = Vec::new();
         let mut problems: BTreeMap<String, usize> = BTreeMap::new();
         for id in src_ids.difference(&have) {
@@ -1102,6 +1101,7 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
             }
         };
         if incoming.is_empty() {
+            finish_push(warnings)?;
             flush(problems, warnings);
             continue;
         }
@@ -1112,6 +1112,7 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
                     "team vault of scope '{scope}': {} record(s) not copied: {e}",
                     incoming.len()
                 ));
+                flush(problems, warnings);
                 continue;
             }
         };
@@ -1134,18 +1135,14 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
                      of whoever wrote them"
                         .to_string()
                 }),
-                Ok(_) => match open_record(local, rec) {
+                Ok(_) | Err(IgnoredReason::FormerMember(_)) => match open_record(local, rec) {
                     Some(Err(())) => Err(IgnoredReason::Unreadable.describe()),
-                    _ => Ok(None),
-                },
-                Err(IgnoredReason::FormerMember(n)) => match open_record(local, rec) {
-                    Some(Err(())) => Err(IgnoredReason::Unreadable.describe()),
-                    _ => Ok(Some(IgnoredReason::FormerMember(n.clone()).describe())),
+                    opened => Ok((checked.as_ref().err().map(IgnoredReason::describe), opened)),
                 },
                 Err(r) => Err(r.describe()),
             };
-            let note = match verdict {
-                Ok(note) => note,
+            let (note, opened) = match verdict {
+                Ok(pair) => pair,
                 Err(why) => {
                     *problems.entry(format!("not copied ({why})")).or_default() += 1;
                     continue;
@@ -1161,7 +1158,6 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
             if let Some(n) = note.filter(|_| pulling) {
                 *problems.entry(format!("kept but ignored ({n})")).or_default() += 1;
             }
-            let opened = open_record(local, rec);
             if let (Some(h), Some(Ok((name, Some(value), since)))) = (history.as_mut(), &opened) {
                 h.note(name, value, (*since).min(generation));
             }
@@ -1197,6 +1193,7 @@ pub(crate) fn sync(src: &Keychain, dst: &Keychain, local: &Keychain, pulling: bo
         if let Some(h) = &history {
             h.save(local)?;
         }
+        finish_push(warnings)?;
         if copied > 0 && local.is_member(&scope) {
             compact(local, dst_backend, &scope)?;
         }
@@ -1223,15 +1220,11 @@ fn reseal_for_push(
     }
     local.invalidate();
     let mut names = Vec::new();
-    let mut old = BTreeSet::new();
     for rec in stale {
         let Some(Ok((name, value, since))) = open_record(local, rec) else { continue };
         let new = VaultRecord::seal(local, me, scope, &name, value.as_deref(), since, rec.timestamp.saturating_add(1))?;
         local.backend().write(&new.path()?, &new.to_bytes())?;
         dst.write(&new.path()?, &new.to_bytes())?;
-        if let Some(kid) = rec.key_id() {
-            old.insert(kid.to_string());
-        }
         names.push(name);
     }
     compact(local, &**local.backend(), scope)?;
@@ -1274,14 +1267,16 @@ fn defuse_future_records(
         return Ok(());
     }
     let (records, _) = load_records(&**local.backend(), scope)?;
-    let written: BTreeSet<String> = records
-        .values()
-        .filter(|r| mine(r) && r.timestamp <= ahead)
-        .filter_map(|r| match open_record(local, r) {
-            Some(Ok((name, ..))) => Some(name),
-            _ => None,
-        })
-        .collect();
+    let mut written = BTreeSet::new();
+    for (id, rec) in records {
+        if rec.timestamp < 0 || rec.timestamp > ahead || !mine(&rec) {
+            continue;
+        }
+        let Some(Ok((name, ..))) = open_record(local, &rec) else { continue };
+        if matches!(read_record(dst, scope, &id)?, Some(Ok(_))) {
+            written.insert(name);
+        }
+    }
     let mut removed = 0;
     for (id, name) in future {
         if written.contains(&name) {
@@ -1301,7 +1296,14 @@ fn defuse_future_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::Suite;
+    use std::sync::Arc;
+    use crate::{crypto::Suite, identity::Identity, MemoryBackend};
+
+    fn team() -> Keychain {
+        let keys = Keychain::new(Arc::new(MemoryBackend::new()), Some(Identity::generate("alice")), "r".into());
+        keys.create_scope("team").unwrap();
+        keys
+    }
 
     fn fixed_record() -> VaultRecord {
         VaultRecord {
@@ -1319,6 +1321,129 @@ mod tests {
                 sig: "cc".into(),
             },
         }
+    }
+
+    #[test]
+    fn maximum_escaped_values_survive_both_record_size_checks() {
+        let keys = team();
+        let name = "A".repeat(MAX_NAME_LEN);
+        for ch in ["\\", "\u{1}"] {
+            let value = ch.repeat(MAX_VALUE_LEN);
+            let write = keys.team_secret_write("team", &name, Some(&value)).unwrap();
+            let vault = keys.team_vault("team").unwrap();
+            let entry = vault.get(&name).unwrap();
+            assert_eq!(entry.record, write.record);
+            assert_eq!(entry.value.as_deref(), Some(value.as_str()));
+        }
+    }
+
+    #[test]
+    fn resign_uses_the_new_signer_in_the_signed_body() {
+        let mut record = fixed_record();
+        let alice = Identity::generate("alice");
+        let bob = Identity::generate("bob");
+        for signer in [&alice, &alice, &bob] {
+            record.timestamp += 1;
+            record.resign(signer);
+            assert!(record.signature_valid());
+            assert_eq!(record.signature.signer, signer.public_hex());
+            assert_eq!(record.signature.key, signer.verifying_hex());
+        }
+    }
+
+    #[test]
+    fn removing_a_future_write_leaves_a_tombstone_even_if_it_was_the_only_record() {
+        let keys = team();
+        let ahead = crate::now_millis() + 2 * MAX_CLOCK_SKEW_MS;
+        let first = keys.write_record("team", "KEY", Some("value"), 0, ahead).unwrap();
+        let removed = keys.team_secret_write("team", "KEY", None).unwrap();
+        assert_eq!(removed.previous.unwrap().record, first);
+        let vault = keys.team_vault("team").unwrap();
+        let tombstone = &vault.entries["KEY"];
+        assert_eq!(tombstone.record, removed.record);
+        assert_eq!(tombstone.value, None);
+        assert!(tombstone.timestamp < ahead);
+        assert!(!keys.backend().exists(&record_path("team", &first).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn refusing_a_replacement_keeps_the_future_write() {
+        let keys = team();
+        let ahead = crate::now_millis() + 2 * MAX_CLOCK_SKEW_MS;
+        let first = keys.write_record("team", "KEY", Some("value"), 0, ahead).unwrap();
+        let max = "x".repeat(MAX_VALUE_LEN);
+        for name in ["A", "B", "C"] {
+            keys.write_record("team", name, Some(&max), 0, 1).unwrap();
+        }
+        let err = keys.team_secret_write("team", "KEY", Some(&max)).unwrap_err();
+        assert!(matches!(err, VeilError::Repo(m) if m.contains("more than the")));
+        assert_eq!(keys.team_vault("team").unwrap().get("KEY").unwrap().record, first);
+    }
+
+    #[test]
+    fn failed_storage_leaves_the_future_write_intact() {
+        let fs = Arc::new(crate::vault::tests::FaultBackend::default());
+        let keys = Keychain::new(fs.clone(), Some(Identity::generate("alice")), "r".into());
+        keys.create_scope("team").unwrap();
+        let ahead = crate::now_millis() + 2 * MAX_CLOCK_SKEW_MS;
+        let first = keys.write_record("team", "KEY", Some("value"), 0, ahead).unwrap();
+        *fs.fail_write.lock().unwrap() = Some(TEAM_VAULT_DIR.into());
+        assert!(matches!(keys.team_secret_write("team", "KEY", Some("new")), Err(VeilError::Io { .. })));
+        assert_eq!(keys.team_vault("team").unwrap().get("KEY").unwrap().record, first);
+        let second = keys.team_secret_write("team", "KEY", Some("new")).unwrap();
+        assert_eq!(second.previous.unwrap().record, first);
+        assert_eq!(keys.team_vault("team").unwrap().get("KEY").unwrap().record, second.record);
+    }
+
+    #[test]
+    fn a_failed_push_keeps_the_future_write_until_its_replacement_arrives() {
+        let src = team();
+        let fs = Arc::new(crate::vault::tests::FaultBackend::default());
+        let dst = Keychain::new(fs.clone(), src.identity().cloned(), "r".into());
+        dst.save_ring(&src.load_ring("team").unwrap().unwrap()).unwrap();
+        let ahead = crate::now_millis() + 2 * MAX_CLOCK_SKEW_MS;
+        let old = dst.write_record("team", "KEY", Some("old"), 0, ahead).unwrap();
+        let new = src.team_secret_write("team", "KEY", Some("new")).unwrap();
+        *fs.fail_write.lock().unwrap() = Some(TEAM_VAULT_DIR.into());
+        assert!(matches!(sync(&src, &dst, &src, false, &mut Vec::new()), Err(VeilError::Io { .. })));
+        assert_eq!(dst.team_vault("team").unwrap().get("KEY").unwrap().record, old);
+        sync(&src, &dst, &src, false, &mut Vec::new()).unwrap();
+        assert_eq!(dst.team_vault("team").unwrap().get("KEY").unwrap().record, new.record);
+        assert!(!fs.exists(&record_path("team", &old).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn push_reseals_a_write_stamped_exactly_at_revocation() {
+        let src = team();
+        let bob = Identity::generate("bob");
+        src.grant("team", &bob.public_id(), "bob").unwrap();
+        let dst = Keychain::new(Arc::new(MemoryBackend::new()), src.identity().cloned(), "r".into());
+        dst.save_ring(&src.load_ring("team").unwrap().unwrap()).unwrap();
+        assert!(dst.revoke("team", &bob.public_hex()).unwrap());
+        let at = dst.load_ring("team").unwrap().unwrap().log.last().unwrap().timestamp;
+        let old = src.write_record("team", "KEY", Some("value"), 0, at).unwrap();
+        let mut warnings = Vec::new();
+        sync(&src, &dst, &src, false, &mut warnings).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("re-sealed under generation 1")));
+        assert!(!dst.backend().exists(&record_path("team", &old).unwrap()).unwrap());
+        let vault = dst.team_vault("team").unwrap();
+        let entry = vault.get("KEY").unwrap();
+        assert_eq!(entry.generation, 1);
+        assert_eq!(entry.value.as_deref(), Some("value"));
+    }
+
+    #[test]
+    fn sync_reports_unreadable_records_even_when_the_ring_is_missing() {
+        let src = team();
+        let dst = Keychain::new(Arc::new(MemoryBackend::new()), None, "r".into());
+        src.team_secret_write("team", "KEY", Some("value")).unwrap();
+        src.backend().write(&record_path("team", &"0".repeat(64)).unwrap(), b"{}").unwrap();
+        let mut warnings = Vec::new();
+        sync(&src, &dst, &dst, true, &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("1 record(s) not copied (not a readable record)")));
+        assert!(warnings.iter().any(|w| w.contains("1 record(s) not copied: not found: scope 'team'")));
+        assert!(list_ids(&**dst.backend(), "team").unwrap().is_empty());
     }
 
     #[test]
@@ -1351,7 +1476,12 @@ mod tests {
         let id = r.id();
         let mut v: serde_json::Value = serde_json::from_slice(&r.to_bytes()).unwrap();
         v["extra"] = 1.into();
-        assert!(parse_record("team", &id, &serde_json::to_vec(&v).unwrap()).is_err());
+        let extra = serde_json::to_vec(&v).unwrap();
+        assert!(serde_json::from_slice::<VaultRecord>(&extra).unwrap_err().to_string().contains("unknown field"));
+        assert!(parse_record("team", &id, &extra).is_err());
+        let pretty = serde_json::to_vec_pretty(&r).unwrap();
+        assert_eq!(serde_json::from_slice::<VaultRecord>(&pretty).unwrap(), r);
+        assert_eq!(parse_record("team", &id, &pretty).unwrap_err(), "not in canonical form");
         assert!(parse_record("ops", &id, &r.to_bytes()).is_err());
         assert!(parse_record("team", &"0".repeat(64), &r.to_bytes()).is_err());
         assert!(record_path("team", "../../x").is_err());
@@ -1391,11 +1521,16 @@ mod tests {
             starts: [(0, 0), (1, 100), (2, 200)].into_iter().collect(),
             former: vec![0],
         };
+        assert!(!st.written_late(0, 99));
+        assert!(st.written_late(0, 100));
+        assert!(st.stale(0, 100));
         assert!(st.stale(0, 150), "after generation 1 started, readable by the member revoked at 1");
         assert!(!st.stale(0, 50), "written while generation 0 was current");
         assert!(!st.stale(1, 250), "the former member never held generation 1");
         assert!(!st.stale(2, 250), "current generation");
         let plain_rotation = Staleness { former: vec![], ..st };
+        assert!(plain_rotation.written_late(0, 100));
+        assert!(!plain_rotation.stale(0, 100));
         assert!(!plain_rotation.stale(0, 150), "nobody revoked: nobody new can read it");
     }
 }

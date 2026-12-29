@@ -37,7 +37,21 @@ fn guard<T>(f: impl FnOnce() -> Result<T, i32>) -> Result<T, i32> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Err(libc::EIO))
 }
 
+fn reply_empty(reply: ReplyEmpty, f: impl FnOnce() -> Result<(), i32>) {
+    match guard(f) {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(err(e)),
+    }
+}
+
 impl Adapter {
+    fn reply_entry(&self, reply: ReplyEntry, f: impl FnOnce() -> Result<Attr, i32>) {
+        match guard(f) {
+            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
+            Err(e) => reply.error(err(e)),
+        }
+    }
+
     fn attr(&self, a: &Attr) -> FileAttr {
         let (kind, perm, nlink) = match a.kind {
             NodeKind::Dir => (FileType::Directory, 0o700, 2),
@@ -93,10 +107,7 @@ pub fn mount(fs: Arc<MountFs>, dir: &Path, ws: &str, upper: &Path) -> std::io::R
 
 impl Filesystem for Adapter {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match guard(|| self.fs.lookup(parent.0, name)) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
-            Err(e) => reply.error(err(e)),
-        }
+        self.reply_entry(reply, || self.fs.lookup(parent.0, name));
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
@@ -141,38 +152,25 @@ impl Filesystem for Adapter {
         }
     }
 
-    fn mknod(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
-        let _ = mode;
+    fn mknod(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, _mode: u32, _umask: u32, _rdev: u32, reply: ReplyEntry) {
         reply.error(err(libc::EPERM));
     }
 
     fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
-        match guard(|| self.fs.mkdir(parent.0, name)) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
-            Err(e) => reply.error(err(e)),
-        }
+        self.reply_entry(reply, || self.fs.mkdir(parent.0, name));
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match guard(|| self.fs.unlink(parent.0, name)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(e)),
-        }
+        reply_empty(reply, || self.fs.unlink(parent.0, name));
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match guard(|| self.fs.rmdir(parent.0, name)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(e)),
-        }
+        reply_empty(reply, || self.fs.rmdir(parent.0, name));
     }
 
     fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
         use std::os::unix::ffi::OsStrExt;
-        match guard(|| self.fs.symlink(parent.0, link_name, target.as_os_str().as_bytes())) {
-            Ok(a) => reply.entry(&TTL, &self.attr(&a), Generation(0)),
-            Err(e) => reply.error(err(e)),
-        }
+        self.reply_entry(reply, || self.fs.symlink(parent.0, link_name, target.as_os_str().as_bytes()));
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -195,10 +193,7 @@ impl Filesystem for Adapter {
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
             return reply.error(err(libc::EINVAL));
         }
-        match guard(|| self.fs.rename(parent.0, name, newparent.0, newname, flags.contains(RenameFlags::RENAME_NOREPLACE))) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(e)),
-        }
+        reply_empty(reply, || self.fs.rename(parent.0, name, newparent.0, newname, flags.contains(RenameFlags::RENAME_NOREPLACE)));
     }
 
     fn link(&self, _req: &Request, _ino: INodeNo, _newparent: INodeNo, _newname: &OsStr, reply: ReplyEntry) {
@@ -250,10 +245,7 @@ impl Filesystem for Adapter {
     }
 
     fn flush(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _lock_owner: LockOwner, reply: ReplyEmpty) {
-        match guard(|| self.fs.flush(fh.0)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(e)),
-        }
+        reply_empty(reply, || self.fs.flush(fh.0));
     }
 
     fn release(
@@ -266,17 +258,11 @@ impl Filesystem for Adapter {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        match guard(|| self.fs.release(fh.0)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(e)),
-        }
+        reply_empty(reply, || self.fs.release(fh.0));
     }
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
-        match guard(|| self.fs.flush(fh.0)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err(e)),
-        }
+        reply_empty(reply, || self.fs.flush(fh.0));
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {

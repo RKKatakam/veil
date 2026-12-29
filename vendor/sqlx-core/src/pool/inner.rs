@@ -101,6 +101,7 @@ impl<DB: Database> PoolInner<DB> {
             for permits in 1..=self.options.max_connections {
                 // Close any currently idle connections in the pool.
                 while let Some(idle) = self.idle_conns.pop() {
+                    self.num_idle.fetch_sub(1, Ordering::AcqRel);
                     let _ = idle.live.float((*self).clone()).close().await;
                 }
 
@@ -202,15 +203,16 @@ impl<DB: Database> PoolInner<DB> {
 
         let Floating { inner: idle, guard } = floating.into_idle();
 
+        // Another worker may already hold a permit and pop immediately after push.
+        self.num_idle.fetch_add(1, Ordering::AcqRel);
         if self.idle_conns.push(idle).is_err() {
+            self.num_idle.fetch_sub(1, Ordering::AcqRel);
             panic!("BUG: connection queue overflow in release()");
         }
 
         // NOTE: we need to make sure we drop the permit *after* we push to the idle queue
         // don't decrease the size
         guard.release_permit();
-
-        self.num_idle.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Try to atomically increment the pool size for a new connection.

@@ -141,7 +141,7 @@ fn history_all(th: &TestHub, h: &Hist, a: &Ask, rev: &str, path: &str, follow: b
 #[test]
 fn blame_and_history_match_the_projected_files() {
     let th = TestHub::start();
-    for seed in seeds(&[301, 302, 303]) {
+    for seed in seeds("VEIL_QUERY_SEED", &[301, 302, 303]) {
         let carol = 720_000 + seed as i64;
         let (policy_text, bindings) = policy(carol);
         let mut h = Hist::new(&th, &policy_text, &bindings);
@@ -177,8 +177,7 @@ fn blame_and_history_match_the_projected_files() {
                             assert_eq!(lines, model_blame(&m, *x, path, &mut memo), "seed {seed}, {who}: blame {path}@{rev}");
                             blamed += 1;
                         }
-                        _ if !readable => assert_eq!(got.unwrap_err(), missing, "seed {seed}, {who}: hidden {path}"),
-                        _ => {}
+                        _ => assert_eq!(got.unwrap_err(), missing, "seed {seed}, {who}: hidden or absent {path}@{rev}"),
                     }
                     let got = history_all(&th, &h, &a, rev, path, false, 2);
                     let want = model_history(&m, *x, path);
@@ -268,7 +267,9 @@ fn blame_and_history_cut_at_the_boundary() {
             let into = history_all(&th, &h, &a, "main", "fin/old.txt", true, 50).unwrap();
             assert_eq!(into, vec![(c5.clone(), "fin/old.txt".into(), "renamed".into()), (c1.clone(), "pub/old.txt".into(), "added".into())], "{who}");
         } else {
-            assert!(blame[..10].iter().all(|l| *l == (c3.clone(), "pub/pay.txt".into(), l.2)), "{who}: {blame:?}");
+            for (i, line) in blame[..10].iter().enumerate() {
+                assert_eq!(*line, (c3.clone(), "pub/pay.txt".into(), i as u32 + 1), "{who}: {blame:?}");
+            }
             assert_eq!(blame[10], (c4.clone(), "pub/pay.txt".into(), 11));
             assert_eq!(history, vec![(c4.clone(), "pub/pay.txt".into(), "modified".into()), (c3.clone(), "pub/pay.txt".into(), "added".into())], "{who}");
             assert_eq!(c1, c2);

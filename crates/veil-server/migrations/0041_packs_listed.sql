@@ -1,10 +1,7 @@
--- BUG-2462: a project's listed packs are read in order (each server's
--- listing, `pack::Packs::refresh_in`; each background merge pass, its
--- count of small packs and its listing, `pack_gc`) and, by the primary
--- key alone, each read also walked the rows of the packs merges replaced,
--- kept a grace period before they are swept: at 3,000 packs listed a
--- second, about 180,000 rows, read by every pass. Only listed rows are
--- indexed here, in the order they are read. Idempotent (IF NOT EXISTS).
+-- BUG-2462: listing packs by primary key also walked rows left by
+-- historical compaction. At 3,000 packs per second, each pass scanned
+-- about 180,000 replaced rows during the grace period. Index only listed
+-- rows in the order pack::Packs::refresh_in reads them.
 --
 -- The listing reads this index alone once it exists, so it must hold every
 -- listed row: it is built online (BUG-2482), on PostgreSQL and on

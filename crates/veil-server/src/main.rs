@@ -1,4 +1,4 @@
-//! `veil-server`: run the Veil server (`docs/HUB.md`).
+//! `veil-server`: run the Veil server.
 //!
 //! ```text
 //! veil-server --database-url postgres://… --data ./hub [--listen 127.0.0.1:8443]
@@ -6,17 +6,16 @@
 //!             [--object-layout objects]
 //!             [--tls-cert cert.pem --tls-key key.pem]   (default: self-signed)
 //!             [--device-rate 200/50000] [--anonymous-rate 20/1000]
-//!             [--max-connections 1024] [--request-memory 512M]   (docs/HUB.md §13.25)
+//!             [--max-connections 1024] [--request-memory 512M]
 //! veil-server migrate --database-url postgres://… [--offline]   (apply migrations, then exit)
 //! veil-server cache --upstream https://hub:8443 --token-file TOKEN --dir DIR
 //!             [--listen 127.0.0.1:8444] [--size 10G] [--memory 128M] [--max-connections 1024]
 //!             [--upstream-ca PEM]
-//!             (a regional cache: docs/HUB.md §13.18)
 //! ```
 //!
 //! On `SIGUSR1` the server writes its request-path counters (storage
 //! writes and reads, cache hits and misses) to `DATA/stats.json`, for the
-//! benchmarks' cost gates (`docs/design/server/storage-and-cost.md` §9).
+//! benchmarks' cost gates.
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -45,7 +44,7 @@ struct Args {
     /// PEM, in the file VEIL_S3_CA names).
     #[arg(long, requires = "s3_bucket")]
     s3_endpoint: Option<String>,
-    #[arg(long)]
+    #[arg(long, requires = "s3_endpoint")]
     s3_bucket: Option<String>,
     #[arg(long, default_value = "us-east-1")]
     s3_region: String,
@@ -56,13 +55,13 @@ struct Args {
     /// TLS certificate chain (PEM); without it, a self-signed certificate.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
     /// How long a session lasts, in seconds.
     #[arg(long, default_value_t = 12 * 3600)]
     session_seconds: u64,
-    /// Database connections for requests (the background deriver opens 8
-    /// more of its own).
+    /// Database connections for requests (at least 2, including one for
+    /// database notifications). The background deriver opens 8 more.
     #[arg(long, default_value_t = 32)]
     db_connections: u32,
     /// Requests per signed-in device (one person's agents share it): a
@@ -70,26 +69,32 @@ struct Args {
     /// past it). A person's devices and agent sessions together have ten
     /// times it, and so have the people of one address whom no project
     /// but their own names.
-    #[arg(long, default_value = "200/50000", value_parser = rate)]
+    #[arg(long, default_value = "200/50000", value_parser = veil_server::limits::bucket::Rate::parse)]
     device_rate: veil_server::limits::bucket::Rate,
     /// Requests per address without a session this server knows
     /// (anonymous reads of public folders, sign-in), as --device-rate.
-    #[arg(long, default_value = "20/1000", value_parser = rate)]
+    #[arg(long, default_value = "20/1000", value_parser = veil_server::limits::bucket::Rate::parse)]
     anonymous_rate: veil_server::limits::bucket::Rate,
     /// Most client connections open at once (the next waits until one
     /// closes; one address, an IPv6 /56, opens at most an eighth of them,
     /// a regional cache's as many as it needs).
     #[arg(long, default_value_t = 1024)]
     max_connections: usize,
-    /// Most bytes of request bodies held at once, all requests together
-    /// (an eighth kept for small bodies, a quarter for requests without a
-    /// session), and as many of answers being written (K, M, G suffixes).
+    /// Budget for buffered request bodies, with the same budget for answers
+    /// being written (K, M, G suffixes). An eighth is kept for small bodies
+    /// and a quarter for requests without a session. One signed-in upload
+    /// larger than its pool may run at a time, up to the endpoint limit
+    /// (2 GiB for object uploads), so peak memory can exceed this budget.
     #[arg(long, default_value = "512M", value_parser = bytes)]
     request_memory: u64,
 }
 
-fn rate(s: &str) -> Result<veil_server::limits::bucket::Rate, String> {
-    veil_server::limits::bucket::Rate::parse(s)
+fn tls_source(cert: Option<PathBuf>, key: Option<PathBuf>) -> TlsSource {
+    match (cert, key) {
+        (Some(cert), Some(key)) => TlsSource::Files { cert, key },
+        (None, None) => TlsSource::SelfSigned,
+        _ => unreachable!("clap requires both TLS files"),
+    }
 }
 
 #[derive(Subcommand)]
@@ -108,7 +113,7 @@ enum Command {
         offline: bool,
     },
     /// Run a regional cache of the object routes in front of a Veil
-    /// server (`docs/HUB.md` §13.18). It holds objects only, no key and no
+    /// server. It holds objects only, no key and no
     /// database, and serves one only under a grant the server signed.
     Cache {
         /// The Veil server: `https://host:port`.
@@ -141,7 +146,7 @@ enum Command {
         /// TLS certificate chain (PEM); without it, a self-signed certificate.
         #[arg(long, requires = "tls_key")]
         tls_cert: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, requires = "tls_cert")]
         tls_key: Option<PathBuf>,
     },
 }
@@ -205,10 +210,7 @@ async fn serve() -> anyhow::Result<()> {
             upstream_ca: upstream_ca.map(std::fs::read_to_string).transpose()?,
             token: std::fs::read_to_string(&token_file).map_err(|e| anyhow::anyhow!("reading {}: {e}", token_file.display()))?,
             dir,
-            tls: match (tls_cert, tls_key) {
-                (Some(cert), Some(key)) => TlsSource::Files { cert, key },
-                _ => TlsSource::SelfSigned,
-            },
+            tls: tls_source(tls_cert, tls_key),
             size,
             memory,
             max_connections,
@@ -232,9 +234,10 @@ async fn serve() -> anyhow::Result<()> {
         },
         None => Storage::Dir(a.storage.unwrap_or_else(|| data.join("objects"))),
     };
-    let tls = match (a.tls_cert, a.tls_key) {
-        (Some(cert), Some(key)) => TlsSource::Files { cert, key },
-        _ => TlsSource::SelfSigned,
+    let tls = tls_source(a.tls_cert, a.tls_key);
+    let certificate = match &tls {
+        TlsSource::Files { cert, .. } => cert.clone(),
+        TlsSource::SelfSigned => data.join("self-signed-cert.pem"),
     };
     let running = veil_server::start(Config {
         listen: a.listen,
@@ -257,9 +260,7 @@ async fn serve() -> anyhow::Result<()> {
     .await?;
     println!("veil-server listening on https://{}", running.addr);
     println!("object layout: {}", running.hub.objects.layout());
-    if matches!(running.cert_pem.as_str(), s if !s.is_empty()) {
-        println!("certificate: {}", data.join("self-signed-cert.pem").display());
-    }
+    println!("certificate: {}", certificate.display());
     let hub = running.hub.clone();
     let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -352,13 +353,31 @@ mod tests {
     }
 
     #[test]
+    fn tls_and_storage_flags_require_complete_pairs() {
+        use clap::Parser;
+        let server = ["veil-server", "--data", "data"];
+        let cache = ["veil-server", "cache", "--upstream", "https://hub", "--token-file", "token", "--dir", "data"];
+        for base in [server.as_slice(), cache.as_slice()] {
+            let parse = |flags: &[&str]| super::Args::try_parse_from(base.iter().chain(flags).copied());
+            assert!(parse(&[]).is_ok());
+            assert!(parse(&["--tls-cert", "cert.pem"]).is_err());
+            assert!(parse(&["--tls-key", "key.pem"]).is_err());
+            assert!(parse(&["--tls-cert", "cert.pem", "--tls-key", "key.pem"]).is_ok());
+        }
+        let parse = |flags: &[&str]| super::Args::try_parse_from(server.iter().chain(flags).copied());
+        assert!(parse(&["--s3-bucket", "bucket"]).is_err());
+        assert!(parse(&["--s3-endpoint", "https://storage"]).is_err());
+        assert!(parse(&["--s3-endpoint", "https://storage", "--s3-bucket", "bucket"]).is_ok());
+    }
+
+    #[test]
     fn object_layout_flag_and_env() {
         use clap::Parser;
         use veil_server::ObjectLayout::Objects;
 
         assert_eq!(super::object_layout(None, None).unwrap(), Objects);
         assert_eq!(super::object_layout(None, Some("objects")).unwrap(), Objects);
-        assert_eq!(super::object_layout(Some(Objects), Some("objects")).unwrap(), Objects);
+        assert_eq!(super::object_layout(Some(Objects), Some("packs")).unwrap(), Objects);
         let packs_err = super::object_layout(None, Some("packs")).unwrap_err().to_string();
         assert!(packs_err.contains("VEIL_OBJECT_LAYOUT:"), "unexpected error: {packs_err}");
         assert!(packs_err.contains("packs"), "unexpected error: {packs_err}");

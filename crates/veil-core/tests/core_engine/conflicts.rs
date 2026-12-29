@@ -6,12 +6,8 @@ use std::sync::Arc;
 use adversarial_support::*;
 use veil_core::{
     conflict::Pick,
-    object::Visibility, EntryKind, MemoryBackend, ObjectId, Repo, StorageBackend, TreeEntry,
+    object::Object, EntryKind, MemoryBackend, ObjectId, Repo, StorageBackend, TreeEntry,
 };
-
-fn team() -> Visibility {
-    Visibility::Cloaked { scope: "team".into() }
-}
 
 fn wc_tree(repo: &Repo) -> ObjectId {
     repo.snapshot(&repo.workspace_wc(WS).unwrap()).unwrap().tree
@@ -33,31 +29,21 @@ fn conflicts(repo: &Repo) -> Vec<String> {
 struct World {
     repo: Repo,
     fs: Arc<MemoryBackend>,
-    _base: ObjectId,
     ours: ObjectId,
     theirs: ObjectId,
 }
 
-fn world(theirs_sealed: bool) -> World {
+fn world() -> World {
     let (mut repo, fs, _) = new_repo("alice");
     let base = commit_files(&mut repo, &*fs, &[("f.txt", "a\nb\nc\n"), ("other.txt", "x\n")], "base");
     let ours = commit_files(&mut repo, &*fs, &[("f.txt", "a\nOURS\nc\n")], "ours");
-    let theirs = if theirs_sealed {
-        let store = repo.store();
-        let mut root = (*store.tree(&repo.snapshot(&base).unwrap().tree).unwrap()).clone();
-        let mut e = root.get("f.txt").unwrap().clone();
-        e.id = store.store_file(b"a\nTHEIRS\nc\n", &team()).unwrap();
-        e.size = "a\nTHEIRS\nc\n".len() as u64;
-        e.visibility = team();
-        root.insert(e);
-        raw_snapshot(&repo, vec![base], store.put_tree(&root).unwrap(), "theirs")
-    } else {
+    let theirs = {
         repo.create_workspace("t", vec![base]).unwrap();
         let o = repo.workspace_overlay("t").unwrap();
         o.write(&p("f.txt"), b"a\nTHEIRS\nc\n").unwrap();
         repo.snapshot_workspace("t", &o).unwrap().snapshot
     };
-    World { repo, fs, _base: base, ours, theirs }
+    World { repo, fs, ours, theirs }
 }
 
 impl World {
@@ -80,18 +66,25 @@ impl World {
 
 #[test]
 fn a_merge_records_a_conflict_entry_rendered_only_on_checkout() {
-    let mut w = world(false);
+    let mut w = world();
     let m = w.merge();
     let e = file_entry(&w.repo, &m, "f.txt").unwrap();
     assert_eq!(e.kind, EntryKind::Conflict);
     assert!(e.visibility.is_public() && !e.executable && e.size == 0);
     let c = w.repo.store().conflict(&e.id).unwrap();
     assert_eq!((c.adds.len(), c.removes.len()), (2, 1));
+    let mut inputs: std::collections::HashSet<_> = ["a\nb\nc\n", "a\nOURS\nc\n", "a\nTHEIRS\nc\n"]
+        .into_iter()
+        .map(|text| ObjectId::hash(&Object::Blob(text.as_bytes().to_vec()).encode()))
+        .collect();
+    assert_eq!(c.referenced_ids().into_iter().collect::<std::collections::HashSet<_>>(), inputs);
     for id in w.repo.store().list_objects().unwrap() {
-        if let Ok(b) = w.repo.store().read_blob(&id) {
+        if let Object::Blob(b) = w.repo.store().open(&id).unwrap() {
+            inputs.remove(&id);
             assert!(!String::from_utf8_lossy(&b).contains("<<<<<<<"), "a marker file was stored");
         }
     }
+    assert!(inputs.is_empty(), "missing input blobs: {inputs:?}");
     let text = w.disk("f.txt");
     assert_eq!(text, "a\n<<<<<<< ours\nOURS\n||||||| original\nb\n=======\nTHEIRS\n>>>>>>> theirs\nc\n");
     assert_eq!(w.repo.snapshot(&m).unwrap().conflicts, vec!["f.txt"]);
@@ -102,7 +95,7 @@ fn a_merge_records_a_conflict_entry_rendered_only_on_checkout() {
 
 #[test]
 fn removing_the_markers_resolves_the_conflict() {
-    let mut w = world(false);
+    let mut w = world();
     w.merge();
     w.fs.write(&p("f.txt"), b"a\nBOTH\nc\n").unwrap();
     w.snap();
@@ -114,7 +107,7 @@ fn removing_the_markers_resolves_the_conflict() {
 
 #[test]
 fn deleting_the_file_resolves_the_conflict_as_a_deletion() {
-    let mut w = world(false);
+    let mut w = world();
     w.merge();
     w.fs.remove_file(&p("f.txt")).unwrap();
     w.snap();
@@ -124,7 +117,7 @@ fn deleting_the_file_resolves_the_conflict_as_a_deletion() {
 
 #[test]
 fn a_partly_edited_copy_stays_a_conflict_with_its_sides_parsed_back() {
-    let mut w = world(false);
+    let mut w = world();
     w.merge();
     let text = w.disk("f.txt").replace("a\n", "A-EDITED\n").replace("THEIRS\n", "THEIRS-2\n");
     w.fs.write(&p("f.txt"), text.as_bytes()).unwrap();

@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -75,7 +75,6 @@ pub struct Case<'a> {
     pub args: Vec<String>,
     pub runs: Option<usize>,
     pub trace: bool,
-    pub env: Vec<(String, String)>,
 }
 
 impl<'a> Case<'a> {
@@ -87,7 +86,6 @@ impl<'a> Case<'a> {
             args: args.iter().map(|s| s.to_string()).collect(),
             runs: None,
             trace: false,
-            env: Vec::new(),
         }
     }
     pub fn runs(mut self, n: usize) -> Self {
@@ -122,10 +120,6 @@ impl Bench {
         enough_disk(phase, free, need, self.opts.min_free)
     }
 
-    fn total_snapshots(&self) -> usize {
-        self.snapshots.len()
-    }
-
     /// Run a case `runs` times (`prep` before each), plus one traced run.
     pub fn case(&mut self, c: Case<'_>, mut prep: impl FnMut(&mut Bench, usize) -> Result<()>) -> Result<Value> {
         if self.skipped(c.name) {
@@ -134,25 +128,19 @@ impl Bench {
         check_stop()?;
         let runs = c.runs.unwrap_or(self.opts.runs);
         let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
-        let env: Vec<(&str, &str)> = c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut secs = Vec::new();
         let mut user = Vec::new();
         let mut sys = Vec::new();
         let mut rss = 0u64;
-        let mut server_rss: Option<u64> = None;
-        let mut server_before: Option<u64> = None;
+        let mut server = crate::server::Rss::default();
         let mut server_io: Option<(u64, u64)> = None;
         let mut last = Outcome::default();
         for i in 0..runs {
             prep(self, i)?;
-            if let Some(k) = self.server_pid.and_then(crate::server::reset_peak) {
-                server_before.get_or_insert(k);
-            }
+            server.begin(self.server_pid);
             let io_before = self.server_pid.and_then(crate::server::io_bytes);
-            let o = self.env.run_full(&c.cwd, &args, false, &env, Some(self.opts.timeout))?;
-            if let Some(k) = self.server_pid.and_then(crate::server::peak_kib) {
-                server_rss = Some(server_rss.unwrap_or(0).max(k));
-            }
+            let o = self.env.run_full(&c.cwd, &args, false, Some(self.opts.timeout))?;
+            server.end(self.server_pid);
             if let (Some(a), Some(b)) = (io_before, self.server_pid.and_then(crate::server::io_bytes)) {
                 server_io = Some((b.0 - a.0, b.1 - a.1));
             }
@@ -171,12 +159,20 @@ impl Bench {
             check_stop()?;
         }
         let mut traced = Value::Null;
+        let mut trace_error = None;
         if c.trace && last.ok() {
             prep(self, runs)?;
-            let o = self.env.run_full(&c.cwd, &args, true, &env, Some(self.opts.timeout * 3))?;
-            if let Some(t) = &o.trace {
+            let o = self.env.run_full(&c.cwd, &args, true, Some(self.opts.timeout * 3))?;
+            if !o.ok() {
+                if let Some(t) = &o.trace {
+                    let _ = std::fs::remove_file(t);
+                }
+                let error = format!("exit {}: {}", o.code, o.stderr.lines().last().unwrap_or(""));
+                self.note(format!("{} trace failed ({error})", c.name));
+                trace_error = Some(error);
+            } else if let Some(t) = &o.trace {
                 let s = trace::summarise_files(t, &self.snapshots, &c.cwd);
-                traced = trace_json(&s, self.total_snapshots());
+                traced = trace_json(&s, self.snapshots.len());
                 traced["traced_secs"] = json!(o.secs);
                 traced["store_packed"] = json!(snapshots_packed(&c.cwd, &self.snapshots));
             }
@@ -201,12 +197,13 @@ impl Bench {
             "user_secs": median(&mut user),
             "sys_secs": median(&mut sys),
             "maxrss_mib": rss as f64 / 1024.0,
-            "server_maxrss_mib": server_rss.map(|k| k as f64 / 1024.0),
-            "server_rss_before_mib": server_before.map(|k| k as f64 / 1024.0),
+            "server_maxrss_mib": server.peak.map(|k| k as f64 / 1024.0),
+            "server_rss_before_mib": server.before.map(|k| k as f64 / 1024.0),
             "server_read_bytes": server_io.map(|io| io.0),
             "server_written_bytes": server_io.map(|io| io.1),
             "stdout_bytes": last.stdout_bytes,
             "trace": traced,
+            "trace_error": trace_error,
         });
         let tr = if traced.is_null() {
             String::new()
@@ -216,8 +213,8 @@ impl Bench {
                 traced["snapshots_read"], traced["local_lock"]["hold_ms"].as_f64().unwrap_or(0.0)
             )
         };
-        let srv = server_rss
-            .map(|k| format!(", server {:.0} → {:.0} MiB", server_before.unwrap_or(0) as f64 / 1024.0, k as f64 / 1024.0))
+        let srv = server.peak
+            .map(|k| format!(", server {:.0} → {:.0} MiB", server.before.unwrap_or(0) as f64 / 1024.0, k as f64 / 1024.0))
             .unwrap_or_default();
         let io = server_io
             .map(|(r, w)| format!(", server read {:.1} / wrote {:.1} MiB", r as f64 / 1048576.0, w as f64 / 1048576.0))
@@ -256,10 +253,6 @@ impl Bench {
             writeln!(f, "// bench edit {} {}", self.edit_seq, i)?;
         }
         Ok(())
-    }
-
-    fn vl_ok(&self, cwd: &Path, args: &[&str]) -> Result<Outcome> {
-        self.env.ok(cwd, args)
     }
 
     pub fn note(&mut self, s: impl Into<String>) {
@@ -389,7 +382,7 @@ pub fn local(b: &mut Bench, label: &str, trace: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_name(prefix: &str) -> String {
+pub(crate) fn run_name(prefix: &str) -> String {
     let hex: String = veil_core::crypto::random_bytes::<6>().iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}-{}-{hex}", std::process::id())
 }
@@ -400,25 +393,30 @@ pub fn server(b: &mut Bench, server: &crate::server::Server) -> Result<()> {
     let project = run_name(b.manifest["profile"].as_str().unwrap_or("bench"));
     let url = server.url(&project);
     let g = "server";
+    let initial = "push, initial (all tags)";
+    if b.skipped(initial) {
+        b.note("skipping server cases because they depend on the initial push");
+        return Ok(());
+    }
     let clone_parent = b.dir.join("clone-server");
     remove_tree(&clone_parent, &b.dir)?;
     let store = b.manifest["store_disk_bytes_loose"].as_u64().unwrap_or(2_000_000_000);
     let tree = b.manifest["tree_disk_bytes"].as_u64().unwrap_or(1_000_000_000);
     b.preflight("push to the server", store)?;
     let me = run_name("bench");
-    b.vl_ok(&repo, &["login", &format!("veil://{}", server.authority), "--name", &me, "--ca", &s(&server.cert)])?;
+    b.env.ok(&repo, &["login", &format!("veil://{}", server.authority), "--name", &me, "--ca", &s(&server.cert)])?;
     let _ = b.env.run(&repo, &["remote", "rm", "hub"], false);
-    b.vl_ok(&repo, &["remote", "add", "hub", &url])?;
+    b.env.ok(&repo, &["remote", "add", "hub", &url])?;
     b.server_pid = Some(server.pid());
     let commit_on_main = |b: &mut Bench, msg: &str| -> Result<()> {
         b.dirty(1)?;
         let repo = b.repo.clone();
-        b.vl_ok(&repo, &["commit", "-m", msg])?;
-        b.vl_ok(&repo, &["tag", "set", "main", "-r", "@-"]).map(|_| ())
+        b.env.ok(&repo, &["commit", "-m", msg])?;
+        b.env.ok(&repo, &["tag", "set", "main", "-r", "@-"]).map(|_| ())
     };
     let r = (|| -> Result<()> {
-        let r = b.case(Case::new("push, initial (all tags)", g, &repo, &["push", "hub"]).runs(1), |_, _| Ok(()))?;
-        if r.get("ok") != Some(&json!(true)) {
+        let r = b.case(Case::new(initial, g, &repo, &["push", "hub"]).runs(1), |_, _| Ok(()))?;
+        if r["ok"] == false {
             push_in_steps(b, g)?;
             b.case(Case::new("push, all tags after the steps", g, &repo, &["push", "hub"]).runs(1), |_, _| Ok(()))?;
         }
@@ -462,22 +460,19 @@ fn push_in_steps(b: &mut Bench, g: &str) -> Result<()> {
     let main = b.manifest["main"].as_str().unwrap_or_default().to_string();
     b.note("the initial push was refused: pushing `main` in fast-forward steps instead (BUG-857)");
     let (mut done, mut step, mut pushes, mut refused) = (0usize, 512usize, 0usize, 0usize);
-    let (mut secs, mut rss, mut srss, mut sbefore) = (0.0f64, 0u64, None::<u64>, None::<u64>);
+    let (mut secs, mut rss) = (0.0f64, 0u64);
+    let mut server = crate::server::Rss::default();
     let mut failure = None;
     while done < line.len() {
         check_stop()?;
         let to = (done + step).min(line.len());
-        b.vl_ok(&repo, &["tag", "set", "main", "-r", &line[to - 1], "--allow-backwards"])?;
-        if let Some(k) = b.server_pid.and_then(crate::server::reset_peak) {
-            sbefore.get_or_insert(k);
-        }
-        let o = b.env.run_full(&repo, &["push", "hub", "-t", "main"], false, &[], Some(b.opts.timeout))?;
+        b.env.ok(&repo, &["tag", "set", "main", "-r", &line[to - 1], "--allow-backwards"])?;
+        server.begin(b.server_pid);
+        let o = b.env.run_full(&repo, &["push", "hub", "-t", "main"], false, Some(b.opts.timeout))?;
         pushes += 1;
         secs += o.secs;
         rss = rss.max(o.maxrss_kib);
-        if let Some(k) = b.server_pid.and_then(crate::server::peak_kib) {
-            srss = Some(srss.unwrap_or(0).max(k));
-        }
+        server.end(b.server_pid);
         if o.ok() {
             done = to;
             step = (step * 2).min(512);
@@ -489,14 +484,14 @@ fn push_in_steps(b: &mut Bench, g: &str) -> Result<()> {
             break;
         }
     }
-    b.vl_ok(&repo, &["tag", "set", "main", "-r", &main, "--allow-backwards"])?;
+    b.env.ok(&repo, &["tag", "set", "main", "-r", &main, "--allow-backwards"])?;
     let name = "push, initial in steps along main (BUG-857)";
     b.say(&format!("  {name:<34} {secs:>9.3} s  {:>7.1} MiB, {pushes} pushes, {refused} refused", rss as f64 / 1024.0));
     b.cases.push(json!({
         "name": name, "group": g, "ok": failure.is_none(), "error": failure,
         "runs": [secs], "median_secs": secs, "spread": 0.0,
-        "maxrss_mib": rss as f64 / 1024.0, "server_maxrss_mib": srss.map(|k| k as f64 / 1024.0),
-        "server_rss_before_mib": sbefore.map(|k| k as f64 / 1024.0),
+        "maxrss_mib": rss as f64 / 1024.0, "server_maxrss_mib": server.peak.map(|k| k as f64 / 1024.0),
+        "server_rss_before_mib": server.before.map(|k| k as f64 / 1024.0),
         "pushes": pushes, "refused": refused, "trace": null,
     }));
     match failure {
@@ -530,7 +525,7 @@ pub fn gc_incremental(b: &mut Bench) -> Result<()> {
     };
     let before = packs(&repo);
     std::fs::write(repo.join("bench-g2.txt"), b"one small change\n")?;
-    let _ = b.env.run(&repo, &["commit", "-m", "one small change"], false)?;
+    b.env.ok(&repo, &["commit", "-m", "one small change"])?;
     b.case(Case::new("gc, after one commit (incremental)", "local", &repo, &["gc"]).runs(1), |_, _| Ok(()))?;
     let after = packs(&repo);
     let kept = before.iter().filter(|p| after.contains(p)).count();
@@ -573,10 +568,6 @@ pub fn fs_type(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub fn elapsed(t: Instant) -> String {
-    format!("{:.0} s", t.elapsed().as_secs_f64())
-}
-
 pub fn read_snapshots(dir: &Path) -> Result<HashSet<String>> {
     let text = std::fs::read_to_string(dir.join("snapshots.txt")).context("snapshots.txt")?;
     Ok(text.lines().map(str::to_string).collect())
@@ -605,14 +596,21 @@ mod tests {
 
     #[test]
     fn removal_stays_inside_the_bench_directory() {
-        let tmp = std::env::temp_dir().join(format!("veil-bench-test-{}", std::process::id()));
-        let inside = tmp.join("a");
+        let tmp = std::env::temp_dir().join(run_name("veil-bench-test"));
+        let bench = tmp.join("bench");
+        let inside = bench.join("a");
+        let outside = tmp.join("sibling");
         std::fs::create_dir_all(&inside).unwrap();
-        assert!(remove_tree(&tmp, &tmp).is_err(), "never the bench directory itself");
-        assert!(remove_tree(Path::new("/etc"), &tmp).is_err());
-        assert!(remove_tree(&tmp.join("../outside"), &tmp).is_err(), "no `..` escapes");
-        remove_tree(&inside, &tmp).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let marker = outside.join("sentinel");
+        std::fs::write(&marker, "intact").unwrap();
+        for path in [&bench, &outside, &bench.join("../sibling")] {
+            let err = remove_tree(path, &bench).unwrap_err();
+            assert!(err.to_string().starts_with("refusing to remove "), "{err}");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "intact");
+        }
+        remove_tree(&inside, &bench).unwrap();
         assert!(!inside.exists());
-        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

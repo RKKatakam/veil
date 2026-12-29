@@ -1,14 +1,14 @@
 //! Repository integrity checker (`vl fsck`).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     sync::Arc,
 };
 
 use crate::{
     error::Result,
-    id::ObjectId,
+    id::{ChangeId, ObjectId},
     identity::{parse_public_key, Identity},
     keychain::{EmbargoRecord, KeyRing, Keychain},
     lock::{RepoLock, STEAL_PATH},
@@ -231,9 +231,9 @@ pub fn fsck(backend: Arc<dyn StorageBackend>, identity: Option<Identity>) -> Res
         keys,
         report,
         verified: HashSet::new(),
-        seen_snapshots: HashSet::new(),
+        seen_snapshots: HashMap::new(),
         seen_trees: HashSet::new(),
-        seen_blobs: HashSet::new(),
+        seen_blobs: HashMap::new(),
         missing: BTreeMap::new(),
         embargoes: BTreeMap::new(),
         unknown_embargoes: BTreeSet::new(),
@@ -271,6 +271,25 @@ enum Load {
     Bad,
 }
 
+enum Location<'a> {
+    Object,
+    Path(&'a str),
+    ConflictTerm,
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotRef {
+    Root,
+    Parent { withheld: bool },
+    Attempt(ChangeId),
+}
+
+enum BlobCheck {
+    Missing,
+    Bad,
+    Checked { scope: Option<String>, link: Option<LinkProblem> },
+}
+
 struct Checker {
     backend: Arc<dyn StorageBackend>,
     store: ObjectStore,
@@ -278,9 +297,9 @@ struct Checker {
     report: FsckReport,
     /// Objects whose hash and encoding were checked (good or bad).
     verified: HashSet<ObjectId>,
-    seen_snapshots: HashSet<ObjectId>,
+    seen_snapshots: HashMap<ObjectId, Option<(ChangeId, bool)>>,
     seen_trees: HashSet<ObjectId>,
-    seen_blobs: HashSet<ObjectId>,
+    seen_blobs: HashMap<ObjectId, BlobCheck>,
     /// Missing objects with the most severe classification seen so far.
     missing: BTreeMap<ObjectId, (Severity, String)>,
     /// Embargo id → released.
@@ -332,21 +351,14 @@ impl Checker {
             }
         };
         let first = self.first_visit(id);
-        if ObjectId::hash(&raw) != *id {
-            if first {
-                self.push(
-                    Severity::Corrupt,
-                    format!("object {id}: content does not match its hash"),
-                );
-            }
-            return Load::Bad;
-        }
         let need = Object::min_repo_format(&raw);
         if first && need > self.store.format() {
             let what = if raw.starts_with(b"veil:conf\n") {
                 "conflict object"
             } else if raw.starts_with(b"veil:atag\n") {
                 "annotated tag"
+            } else if Object::is_snapshot_raw(&raw) {
+                "snapshot"
             } else if Object::tree_encoding(&raw).is_some() {
                 "tree"
             } else {
@@ -406,7 +418,7 @@ impl Checker {
         Some(obj)
     }
 
-    fn note_missing(&mut self, id: ObjectId, severity: Severity, message: String, at: Option<&str>) {
+    fn note_missing(&mut self, id: ObjectId, severity: Severity, message: String, at: Location<'_>) {
         let (severity, message) = match self.store.is_partial() && severity == Severity::Corrupt {
             true => match self.gap(&id, at) {
                 crate::promisor::Gap::Server => (Severity::Note, format!("{message} (not fetched: this thin clone reads it from the server)")),
@@ -426,40 +438,53 @@ impl Checker {
         }
     }
 
-    fn gap(&mut self, id: &ObjectId, at: Option<&str>) -> crate::promisor::Gap {
+    fn gap(&mut self, id: &ObjectId, at: Location<'_>) -> crate::promisor::Gap {
         if self.server.is_none() {
-            let tips = self.server_tips.clone();
-            self.server = Some(self.store.server_history(&tips));
+            self.server = Some(self.store.server_provenance(&self.server_tips));
         }
         let server = self.server.as_ref().expect("computed above");
         match (at, self.walking) {
-            (None, _) if server.contains(id) => crate::promisor::Gap::Server,
-            (None, _) => crate::promisor::Gap::Lost,
-            (Some(at), Some(snap)) => {
+            (Location::Object, _) if server.contains(id) => crate::promisor::Gap::Server,
+            (Location::Object, _) => crate::promisor::Gap::Lost,
+            (Location::Path(at), Some(snap)) => {
                 let path = at.split_once(":/").map_or("", |(_, p)| p);
-                if path.contains(" (conflict ") {
-                    return crate::promisor::Gap::Unknown;
-                }
                 self.store.classify_gap(server, &snap, path.trim_end_matches('/'), id)
             }
-            (Some(_), None) => crate::promisor::Gap::Unknown,
+            (Location::ConflictTerm, Some(snap)) if server.contains(&snap) => crate::promisor::Gap::Server,
+            _ => crate::promisor::Gap::Unknown,
+        }
+    }
+
+    fn check_snapshot_ref(&mut self, id: ObjectId, from: &str, edge: SnapshotRef, change: ChangeId, abandoned: bool) {
+        match edge {
+            SnapshotRef::Parent { .. } if abandoned => {
+                self.push(Severity::Corrupt, format!("{from}: parent {id} is an abandoned attempt"));
+            }
+            SnapshotRef::Attempt(expected) if !abandoned || change != expected => {
+                self.push(Severity::Corrupt, format!("{from}: {id} must be an abandoned version of the same change"));
+            }
+            _ => {}
         }
     }
 
     fn walk_snapshots(&mut self, roots: Vec<(ObjectId, String)>) {
-        let mut stack: Vec<(ObjectId, String, bool)> = roots.into_iter().rev().map(|(id, from)| (id, from, false)).collect();
-        while let Some((id, from, withheld)) = stack.pop() {
-            if !self.seen_snapshots.insert(id) {
-                if !withheld && self.missing.contains_key(&id) {
+        let mut stack: Vec<_> = roots.into_iter().rev().map(|(id, from)| (id, from, SnapshotRef::Root)).collect();
+        while let Some((id, from, edge)) = stack.pop() {
+            let withheld = matches!(edge, SnapshotRef::Parent { withheld: true });
+            if let Some(seen) = self.seen_snapshots.get(&id).copied() {
+                if let Some((change, abandoned)) = seen {
+                    self.check_snapshot_ref(id, &from, edge, change, abandoned);
+                } else if !withheld && self.missing.contains_key(&id) {
                     self.note_missing(
                         id,
                         Severity::Corrupt,
                         format!("snapshot {id} (referenced by {from}) is missing"),
-                        None,
+                        Location::Object,
                     );
                 }
                 continue;
             }
+            self.seen_snapshots.insert(id, None);
             let s = match self.load(&id) {
                 Load::Obj(Object::Snapshot(s)) => s,
                 Load::Obj(o) => {
@@ -474,7 +499,7 @@ impl Checker {
                         id,
                         Severity::Redacted,
                         format!("snapshot {id} (merged by {from}) is withheld until its embargo is released"),
-                        None,
+                        Location::Object,
                     );
                     continue;
                 }
@@ -483,12 +508,15 @@ impl Checker {
                         id,
                         Severity::Corrupt,
                         format!("snapshot {id} (referenced by {from}) is missing"),
-                        None,
+                        Location::Object,
                     );
                     continue;
                 }
                 Load::Bad => continue,
             };
+            let abandoned = s.abandoned.is_some();
+            self.seen_snapshots.insert(id, Some((s.change_id, abandoned)));
+            self.check_snapshot_ref(id, &from, edge, s.change_id, abandoned);
             self.report.snapshots += 1;
             let me = format!("snapshot {}", id.short());
             let embargoed = s
@@ -496,10 +524,10 @@ impl Checker {
                 .as_ref()
                 .is_some_and(|e| !self.embargoes.get(e).copied().unwrap_or(false));
             for (i, p) in s.parents.iter().enumerate().rev() {
-                stack.push((*p, me.clone(), embargoed && i > 0));
+                stack.push((*p, me.clone(), SnapshotRef::Parent { withheld: embargoed && i > 0 }));
             }
             for a in &s.attempts {
-                stack.push((*a, format!("{me} (an attempt)"), false));
+                stack.push((*a, format!("{me} (an attempt)"), SnapshotRef::Attempt(s.change_id)));
             }
             for p in &s.predecessors {
                 if !self.store.has(p) {
@@ -510,14 +538,14 @@ impl Checker {
                 self.check_embargo_known(e);
             }
             self.walking = Some(id);
-            self.check_tree(s.tree, &format!("{me}:/"), false);
+            self.check_tree(s.tree, &format!("{me}:/"));
             self.walking = None;
         }
     }
 
-    fn check_tree(&mut self, id: ObjectId, path: &str, redactable: bool) {
-        let mut stack = vec![(id, path.to_string(), redactable, 0usize)];
-        while let Some((id, path, redactable, depth)) = stack.pop() {
+    fn check_tree(&mut self, id: ObjectId, path: &str) {
+        let mut stack = vec![(id, path.to_string(), 0usize)];
+        while let Some((id, path, depth)) = stack.pop() {
             if depth > MAX_TREE_DEPTH {
                 self.push(
                     Severity::Corrupt,
@@ -525,32 +553,31 @@ impl Checker {
                 );
                 continue;
             }
-            let children = self.check_tree_node(id, &path, redactable);
-            stack.extend(children.into_iter().rev().map(|(id, p, r)| (id, p, r, depth + 1)));
+            let children = self.check_tree_node(id, &path);
+            stack.extend(children.into_iter().rev().map(|(id, p)| (id, p, depth + 1)));
         }
     }
 
-    fn check_tree_node(&mut self, id: ObjectId, path: &str, redactable: bool) -> Vec<(ObjectId, String, bool)> {
+    fn check_tree_node(&mut self, id: ObjectId, path: &str) -> Vec<(ObjectId, String)> {
         let mut next = Vec::new();
         if !self.seen_trees.insert(id) {
-            if !redactable && self.missing.contains_key(&id) {
-                self.note_missing(id, Severity::Corrupt, format!("directory {path}: tree {id} is missing"), Some(path));
+            if self.missing.contains_key(&id) {
+                self.note_missing(id, Severity::Corrupt, format!("directory {path}: tree {id} is missing"), Location::Path(path));
             }
             return next;
         }
         let obj = match self.load(&id) {
             Load::Obj(o) => o,
             Load::Missing => {
-                let sev = if redactable {
-                    Severity::Redacted
-                } else {
-                    Severity::Corrupt
-                };
-                self.note_missing(id, sev, format!("directory {path}: tree {id} is missing"), Some(path));
+                self.note_missing(id, Severity::Corrupt, format!("directory {path}: tree {id} is missing"), Location::Path(path));
                 return next;
             }
             Load::Bad => return next,
         };
+        if matches!(obj, Object::Sealed(_)) && self.store.format() >= crate::repo::ONLY_SECRETS_REPO_FORMAT {
+            self.push(Severity::Corrupt, format!("directory {path}: tree {id} is encrypted, only secret files may be sealed"));
+            return next;
+        }
         let tree = match self.unseal(&id, obj, path) {
             Some(Object::Tree(t)) => t,
             Some(o) => {
@@ -567,45 +594,17 @@ impl Checker {
             None => return next,
         };
         self.report.trees += 1;
-        let mut prev: Option<&str> = None;
+        // Both tree decoders have already checked names, kinds and ordering.
         for e in &tree.entries {
-            let bad_name = e.name.is_empty() || e.name == "." || e.name == ".." || e.name.contains(['/', '\0']);
-            if bad_name {
-                self.push(
-                    Severity::Corrupt,
-                    format!(
-                        "directory {path}: tree {} has an invalid entry name {:?}",
-                        id.short(),
-                        e.name
-                    ),
-                );
-                continue;
-            }
-            if prev.is_some_and(|p| p >= e.name.as_str()) {
-                self.push(
-                    Severity::Corrupt,
-                    format!(
-                        "directory {path}: tree {} entries are not sorted and unique",
-                        id.short()
-                    ),
-                );
-            }
-            prev = Some(&e.name);
-        }
-        for e in &tree.entries {
-            if e.name.is_empty() || e.name.contains('/') {
-                continue;
-            }
             let child = if path.ends_with('/') {
                 format!("{path}{}", e.name)
             } else {
                 format!("{path}/{}", e.name)
             };
             match e.kind {
-                EntryKind::Dir => next.push((e.id, child, !e.visibility.is_public())),
-                EntryKind::File => self.check_file(e, &child),
+                EntryKind::Dir => next.push((e.id, child)),
+                EntryKind::File | EntryKind::Symlink => self.check_file(e, &child, false),
                 EntryKind::Conflict => self.check_conflict(e, &child),
-                EntryKind::Symlink => self.check_special(e, &child),
             }
         }
         next
@@ -631,7 +630,7 @@ impl Checker {
                 return;
             }
             Load::Missing => {
-                self.note_missing(e.id, Severity::Corrupt, format!("conflict {path}: conflict object {} is missing", e.id), Some(path));
+                self.note_missing(e.id, Severity::Corrupt, format!("conflict {path}: conflict object {} is missing", e.id), Location::Path(path));
                 return;
             }
             Load::Bad => return,
@@ -640,26 +639,13 @@ impl Checker {
         for (i, t) in c.interleaved().enumerate() {
             let Some(t) = t else { continue };
             let what = if i % 2 == 0 { "side" } else { "base" };
-            self.check_file(&t.entry(&e.name), &format!("{path} (conflict {what} {})", i / 2 + 1));
-            self.report.files -= 1;
-        }
-    }
-
-    fn check_special(&mut self, e: &TreeEntry, path: &str) {
-        self.check_file(e, path);
-        let Ok(data) = self.store.read_blob(&e.id) else { return };
-        if let Some(why) = special_content_problem_symlink(&data) {
-            self.push(Severity::Warning, format!("{} {path}: {why}", e.kind.name()));
+            self.check_file(&t.entry(&e.name), &format!("{path} (conflict {what} {})", i / 2 + 1), true);
         }
     }
 
     fn check_annotations(&mut self, view: &crate::oplog::View, check_names: bool, roots: &mut Vec<(ObjectId, String)>, seen: &mut HashSet<ObjectId>) {
-        let named: Vec<(Option<(&str, ObjectId)>, ObjectId)> = view
-            .tags
-            .iter()
-            .filter_map(|(n, t)| t.annotation.map(|a| (Some((n.as_str(), t.target)), a)))
-            .collect();
-        for (tag, id) in named {
+        for (name, tag) in &view.tags {
+            let Some(id) = tag.annotation else { continue };
             let first = seen.insert(id);
             if !first && !check_names {
                 continue;
@@ -674,7 +660,7 @@ impl Checker {
                 }
                 Load::Missing => {
                     if first {
-                        self.note_missing(id, Severity::Corrupt, format!("annotated tag {id} is missing"), None);
+                        self.note_missing(id, Severity::Corrupt, format!("annotated tag {id} is missing"), Location::Object);
                     }
                     continue;
                 }
@@ -683,8 +669,8 @@ impl Checker {
             if first {
                 roots.push((atag.target, format!("annotated tag {}", id.short())));
             }
-            if let (true, Some((name, target))) = (check_names, tag) {
-                let v = atag.verify(name, &target);
+            if check_names {
+                let v = atag.verify(name, &tag.target);
                 if !matches!(
                     v,
                     crate::tag_object::AtagVerification::Signed { .. }
@@ -699,73 +685,71 @@ impl Checker {
         }
     }
 
-    fn check_file(&mut self, e: &TreeEntry, path: &str) {
-        self.report.files += 1;
-        let (missing_as, why) = match &e.visibility {
-            Visibility::Public => (Severity::Corrupt, String::new()),
-            Visibility::Cloaked { scope } => (
-                Severity::Redacted,
-                format!(" (a secret sealed under '{scope}': withheld from public receivers)"),
-            ),
-        };
-        let label = format!("{} {path}", if e.kind.is_special() { e.kind.name() } else { "file" });
-        self.check_blob(e.id, &label, missing_as, &why, Some(e.visibility.key_scope()), Some(path));
-    }
-
-    fn check_blob(
-        &mut self,
-        id: ObjectId,
-        label: &str,
-        missing_as: Severity,
-        why: &str,
-        expected_scope: Option<Option<String>>,
-        at: Option<&str>,
-    ) {
-        if !self.seen_blobs.insert(id) {
-            if self.missing.contains_key(&id) {
-                self.note_missing(id, missing_as, format!("{label}: content {id} is missing{why}"), at);
-            }
-            return;
+    fn check_file(&mut self, e: &TreeEntry, path: &str, conflict_term: bool) {
+        if !conflict_term {
+            self.report.files += 1;
         }
-        let obj = match self.load(&id) {
-            Load::Obj(o) => o,
-            Load::Missing => {
-                self.note_missing(id, missing_as, format!("{label}: content {id} is missing{why}"), at);
+        let id = e.id;
+        let label = || format!("{} {path}", e.kind.name());
+        if !self.seen_blobs.contains_key(&id) {
+            let checked = match self.load(&id) {
+                Load::Missing => BlobCheck::Missing,
+                Load::Bad => BlobCheck::Bad,
+                Load::Obj(obj) => {
+                    let scope = match &obj {
+                        Object::Sealed(env) => Some(crate::keychain::split_label(&env.scope).0.to_string()),
+                        _ => None,
+                    };
+                    let link = match self.unseal(&id, obj, &label()) {
+                        Some(Object::Blob(data)) => link_problem(&data),
+                        None => None,
+                        Some(o) => {
+                            self.push(
+                                Severity::Corrupt,
+                                format!("{}: {} should be file content but is a {}", label(), id.short(), o.kind_name()),
+                            );
+                            None
+                        }
+                    };
+                    BlobCheck::Checked { scope, link }
+                }
+            };
+            self.seen_blobs.insert(id, checked);
+        }
+        let (scope, link) = match &self.seen_blobs[&id] {
+            BlobCheck::Bad => return,
+            BlobCheck::Missing => {
+                let (severity, why) = match &e.visibility {
+                    Visibility::Public => (Severity::Corrupt, String::new()),
+                    Visibility::Cloaked { scope } => (
+                        Severity::Redacted,
+                        format!(" (a secret sealed under '{scope}': withheld from public receivers)"),
+                    ),
+                };
+                let at = if conflict_term { Location::ConflictTerm } else { Location::Path(path) };
+                self.note_missing(id, severity, format!("{}: content {id} is missing{why}", label()), at);
                 return;
             }
-            Load::Bad => return,
+            BlobCheck::Checked { scope, link } => (scope, *link),
         };
-        let actual_scope = match &obj {
-            Object::Sealed(env) => Some(crate::keychain::split_label(&env.scope).0.to_string()),
-            _ => None,
-        };
-        if let Some(expected) = expected_scope {
-            if expected != actual_scope {
-                let show = |s: &Option<String>| {
-                    s.as_deref()
-                        .map_or("plaintext".to_string(), |s| format!("sealed under '{s}'"))
-                };
-                self.push(
-                    Severity::Warning,
-                    format!(
-                        "{label}: entry says {} but object {} is {}",
-                        show(&expected),
-                        id.short(),
-                        show(&actual_scope)
-                    ),
-                );
-            }
+        let expected = e.visibility.key_scope();
+        if &expected != scope {
+            let show = |s: &Option<String>| {
+                s.as_deref().map_or_else(|| "plaintext".to_string(), |s| format!("sealed under '{s}'"))
+            };
+            self.push(
+                Severity::Warning,
+                format!("{}: entry says {} but object {} is {}", label(), show(&expected), id.short(), show(scope)),
+            );
         }
-        match self.unseal(&id, obj, label) {
-            Some(Object::Blob(_)) | None => {}
-            Some(o) => self.push(
-                Severity::Corrupt,
-                format!(
-                    "{label}: {} should be file content but is a {}",
-                    id.short(),
-                    o.kind_name()
-                ),
-            ),
+        if let Some(problem) = link.filter(|_| e.kind.is_special()) {
+            self.push(Severity::Warning, format!("{}: {}", label(), problem.message()));
+        }
+    }
+
+    fn check_unreachable(&mut self, id: &ObjectId) {
+        if !matches!(self.load(id), Load::Missing) {
+            self.report.objects_unreachable += 1;
         }
     }
 
@@ -800,10 +784,7 @@ impl Checker {
                         }
                     }
                 }
-                self.report.objects_unreachable += 1;
-                if let Load::Missing = self.load(&id) {
-                    self.report.objects_unreachable -= 1;
-                }
+                self.check_unreachable(&id);
             }
         }
         Ok(())
@@ -826,26 +807,28 @@ impl Checker {
                 if self.verified.contains(id) {
                     continue;
                 }
-                self.report.objects_unreachable += 1;
-                if let Load::Missing = self.load(id) {
-                    self.report.objects_unreachable -= 1;
-                }
+                self.check_unreachable(id);
             }
         }
         Ok(())
     }
 
+    fn metadata_stem<'a>(&mut self, entry: &'a crate::vfs::DirEntry, path: &str) -> Option<&'a str> {
+        let stem = entry.name.strip_suffix(".json").filter(|_| entry.kind == NodeKind::File);
+        if stem.is_none() {
+            if is_temp(&entry.name) {
+                self.temp_files += 1;
+            } else {
+                self.push(Severity::Note, format!("unexpected entry {path}"));
+            }
+        }
+        stem
+    }
+
     fn check_meta(&mut self) -> Result<()> {
         for e in self.list(".veil/meta/keyrings")? {
             let path = format!(".veil/meta/keyrings/{}", e.name);
-            let Some(scope) = e.name.strip_suffix(".json").filter(|_| e.kind == NodeKind::File) else {
-                if is_temp(&e.name) {
-                    self.temp_files += 1;
-                } else {
-                    self.push(Severity::Note, format!("unexpected entry {path}"));
-                }
-                continue;
-            };
+            let Some(scope) = self.metadata_stem(&e, &path) else { continue };
             self.report.keyrings += 1;
             let raw = self.backend.read(&vpath(&path))?;
             match serde_json::from_slice::<KeyRing>(&raw) {
@@ -928,14 +911,7 @@ impl Checker {
         }
         for e in self.list(".veil/meta/embargoes")? {
             let path = format!(".veil/meta/embargoes/{}", e.name);
-            let Some(id) = e.name.strip_suffix(".json").filter(|_| e.kind == NodeKind::File) else {
-                if is_temp(&e.name) {
-                    self.temp_files += 1;
-                } else {
-                    self.push(Severity::Note, format!("unexpected entry {path}"));
-                }
-                continue;
-            };
+            let Some(id) = self.metadata_stem(&e, &path) else { continue };
             self.report.embargoes += 1;
             let raw = self.backend.read(&vpath(&path))?;
             if let Err(err) = crate::keychain::check_embargo_format(&raw) {
@@ -1022,10 +998,7 @@ impl Checker {
                 }
                 if !ops.contains_key(p) && !damaged.contains(p) {
                     let msg = format!("operation {}: parent operation {} is missing", id.short(), p.short());
-                    self.report.findings.push(Finding {
-                        severity: Severity::Corrupt,
-                        message: msg,
-                    });
+                    self.push(Severity::Corrupt, msg);
                 }
             }
         }
@@ -1057,8 +1030,8 @@ impl Checker {
             }
         }
 
-        let remote = self.remote.clone();
-        self.server_tips = ops.values().flat_map(|op| crate::promisor::own_tips(&op.view.remote_tags, &remote).collect::<Vec<_>>()).collect();
+        let remote = &self.remote;
+        self.server_tips = ops.values().flat_map(|op| crate::promisor::own_tips(&op.view.remote_tags, remote)).collect();
         let mut roots = Vec::new();
         for h in &heads {
             roots.extend(
@@ -1090,13 +1063,11 @@ impl Checker {
         }
         let mut seen = HashSet::new();
         for h in &heads {
-            let view = ops[h].view.clone();
-            self.check_annotations(&view, true, &mut roots, &mut seen);
+            self.check_annotations(&ops[h].view, true, &mut roots, &mut seen);
         }
-        let others: Vec<crate::oplog::View> = ops.iter().filter(|(id, _)| !heads.contains(id)).map(|(_, op)| op.view.clone()).collect();
-        for view in others {
-            if view.uses_format_5() {
-                self.check_annotations(&view, false, &mut roots, &mut seen);
+        for (id, op) in &ops {
+            if !heads.contains(id) && op.view.uses_format_5() {
+                self.check_annotations(&op.view, false, &mut roots, &mut seen);
             }
         }
         Ok(roots)
@@ -1245,24 +1216,200 @@ impl Checker {
     }
 }
 
-/// Longest symlink target checkout will write (`PATH_MAX` on Linux).
+/// Longest target in the repository format. Checkout allows up to [`crate::vfs::MAX_LINK_TARGET`] bytes.
 pub const MAX_LINK_TARGET: usize = 4096;
 
-/// Why `data` is not a valid symlink target, if it is not.
-pub fn special_content_problem_symlink(data: &[u8]) -> Option<String> {
+#[derive(Clone, Copy)]
+enum LinkProblem {
+    Empty,
+    TooLong,
+    Nul,
+    Utf8,
+    Checkout,
+}
+
+impl LinkProblem {
+    fn message(self) -> String {
+        match self {
+            Self::Empty => "empty link target".into(),
+            Self::TooLong => format!("link target over {MAX_LINK_TARGET} bytes"),
+            Self::Nul => "link target contains NUL".into(),
+            Self::Utf8 => "link target is not UTF-8".into(),
+            Self::Checkout => format!("link target exceeds the checkout limit of {} bytes", crate::vfs::MAX_LINK_TARGET),
+        }
+    }
+}
+
+// Keep just the outcome: an ordinary file's bytes can also be a link target elsewhere.
+fn link_problem(data: &[u8]) -> Option<LinkProblem> {
     if data.is_empty() {
-        Some("empty link target".into())
+        Some(LinkProblem::Empty)
     } else if data.len() > MAX_LINK_TARGET {
-        Some(format!("link target over {MAX_LINK_TARGET} bytes"))
+        Some(LinkProblem::TooLong)
     } else if data.contains(&0) {
-        Some("link target contains NUL".into())
+        Some(LinkProblem::Nul)
     } else if std::str::from_utf8(data).is_err() {
-        Some("link target is not UTF-8".into())
+        Some(LinkProblem::Utf8)
+    } else if data.len() > crate::vfs::MAX_LINK_TARGET {
+        Some(LinkProblem::Checkout)
     } else {
         None
     }
 }
 
+/// A violation of the repository's symlink format. Checkout has a separate, shorter length limit.
+pub fn special_content_problem_symlink(data: &[u8]) -> Option<String> {
+    link_problem(data).filter(|p| !matches!(p, LinkProblem::Checkout)).map(LinkProblem::message)
+}
+
 fn printable(s: &str) -> String {
     s.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        object::{Conflict, ConflictTerm, Snapshot, Tree},
+        repo::{write_config, PartialConfig},
+        vfs::MemoryBackend,
+    };
+
+    fn fixture(partial: bool) -> Repo {
+        let fs = Arc::new(MemoryBackend::new());
+        let repo = Repo::init(fs.clone(), None, "test").unwrap();
+        if !partial {
+            return repo;
+        }
+        let mut config = repo.config().clone();
+        config.partial = Some(PartialConfig { remote: "origin".into(), cache_limit: 1 << 20 });
+        write_config(&*fs, &config).unwrap();
+        Repo::open(fs, None, "test").unwrap()
+    }
+
+    // Record a view directly so writer-side checks cannot mask malformed edges.
+    fn record(repo: &Repo, snapshot: Snapshot, remote: bool) {
+        let id = repo.store().put(&Object::Snapshot(snapshot)).unwrap();
+        let mut op = repo.ops.get(&repo.op_id()).unwrap();
+        op.view.heads.insert(id);
+        if remote {
+            op.view.remote_tags.insert("origin/main".into(), id);
+        }
+        repo.ops.put(&op).unwrap();
+    }
+
+    fn file(name: &str, id: ObjectId) -> TreeEntry {
+        TreeEntry { kind: EntryKind::File, ..TreeEntry::dir(name, id) }
+    }
+
+    #[test]
+    fn repeated_blob_checks_each_scope_and_conflict_link_target() {
+        let repo = fixture(false);
+        let store = repo.store();
+        let id = store.put(&Object::Blob(b"bad\0target".to_vec())).unwrap();
+        let link = TreeEntry { kind: EntryKind::Symlink, ..file("link", id) };
+        let term = Some(ConflictTerm::of(&link));
+        let conflict = Conflict { adds: vec![term.clone(), None], removes: vec![term] };
+        let conflict = store.put(&Object::Conflict(conflict)).unwrap();
+        let mut secret = file("b", id);
+        secret.visibility = Visibility::Cloaked { scope: "team".into() };
+        let tree = store.put_tree(&Tree { entries: vec![file("a", id), secret, TreeEntry::conflict("c", conflict)] }).unwrap();
+        record(&repo, Snapshot::root(tree), false);
+        let report = fsck_repo(&repo).unwrap();
+        assert!(report.is_ok(), "{:?}", report.findings);
+        assert_eq!(report.files, 3);
+        for needle in ["b: entry says sealed", "conflict side 1): link target contains NUL", "conflict base 1): link target contains NUL"] {
+            assert!(report.of(Severity::Warning).any(|f| f.message.contains(needle)), "{:?}", report.findings);
+        }
+    }
+
+    #[test]
+    fn format_and_checkout_have_distinct_link_limits() {
+        let repo = fixture(false);
+        let mut tree = Tree::default();
+        for len in [4095, 4096] {
+            let bytes = vec![b'a'; len];
+            assert!(special_content_problem_symlink(&bytes).is_none());
+            let id = repo.store().put(&Object::Blob(bytes)).unwrap();
+            tree.entries.push(TreeEntry { kind: EntryKind::Symlink, ..file(&len.to_string(), id) });
+        }
+        record(&repo, Snapshot::root(repo.store().put_tree(&tree).unwrap()), false);
+        let report = fsck_repo(&repo).unwrap();
+        assert!(report.is_ok());
+        assert_eq!(report.count(Severity::Warning), 1);
+        assert!(report.of(Severity::Warning).any(|f| f.message.contains("4096: link target exceeds the checkout limit")));
+    }
+
+    #[test]
+    fn sealed_directory_is_corrupt_even_without_the_key() {
+        let repo = fixture(false);
+        let tree = Object::Tree(Tree::default()).encode();
+        let sealed = crate::crypto::Envelope::seal(&[1; 32], "team", &tree, true).unwrap();
+        let id = repo.store().put(&Object::Sealed(sealed)).unwrap();
+        record(&repo, Snapshot::root(id), false);
+        let report = fsck_repo(&repo).unwrap();
+        assert!(report.of(Severity::Corrupt).any(|f| f.message.contains(&format!("tree {id} is encrypted"))));
+    }
+
+    #[test]
+    fn older_repo_identifies_format_ten_snapshot() {
+        let repo = Repo::init_for_clone_at(Arc::new(MemoryBackend::new()), None, "test", 8).unwrap();
+        let mut s = Snapshot::root(repo.store().empty_tree().unwrap());
+        s.abandoned = Some("old version".into());
+        let bytes = Object::Snapshot(s).encode();
+        repo.backend().write(&repo.store().loose_path(&ObjectId::hash(&bytes)), &bytes).unwrap();
+        let report = fsck_repo(&repo).unwrap();
+        assert!(report.of(Severity::Corrupt).any(|f| f.message.contains("format-10 snapshot")));
+    }
+
+    #[test]
+    fn conflict_like_filename_is_local_loss_and_fsck_leaves_cache_untouched() {
+        let repo = fixture(true);
+        let id = ObjectId::hash(b"lost");
+        let cache_path = repo.store().cache().unwrap().loose_path(&id);
+        repo.backend().write(&cache_path, b"bad cache").unwrap();
+        let tree = Tree { entries: vec![file("notes (conflict copy)", id)] };
+        let mut s = Snapshot::root(repo.store().put_tree(&tree).unwrap());
+        s.parents.push(repo.root_id());
+        record(&repo, s, false);
+        let report = fsck_repo(&repo).unwrap();
+        assert!(report.of(Severity::Corrupt).any(|f| f.message.contains("notes (conflict copy)") && f.message.contains("unpushed")));
+        assert_eq!(repo.backend().read(&cache_path).unwrap(), b"bad cache");
+    }
+
+    #[test]
+    fn server_attempts_can_have_unfetched_trees() {
+        let mut repo = fixture(true);
+        let absent = ObjectId::hash(b"unfetched tree");
+        let mut attempt = Snapshot::root(absent);
+        attempt.parents.push(repo.root_id());
+        attempt.abandoned = Some("superseded".into());
+        let attempt = repo.store().put(&Object::Snapshot(attempt)).unwrap();
+        let mut tip = Snapshot::root(repo.store().empty_tree().unwrap());
+        tip.parents.push(repo.root_id());
+        tip.attempts.push(attempt);
+        record(&repo, tip, true);
+        let report = fsck_repo(&repo).unwrap();
+        assert!(report.is_ok(), "{:?}", report.findings);
+        assert!(report.of(Severity::Note).any(|f| f.message.contains(&absent.hex()) && f.message.contains("not fetched")));
+        let gc = crate::gc::gc(&mut repo, &Default::default()).unwrap();
+        assert!(gc.incomplete.is_empty(), "{:?}", gc.incomplete);
+    }
+
+    #[test]
+    fn revisited_attempt_and_parent_edges_are_checked() {
+        let repo = fixture(false);
+        let tree = repo.store().empty_tree().unwrap();
+        let mut attempt = Snapshot::root(tree);
+        attempt.abandoned = Some("abandoned".into());
+        attempt.change_id = ChangeId([1; 16]);
+        let attempt = repo.store().put(&Object::Snapshot(attempt)).unwrap();
+        let mut tip = Snapshot::root(tree);
+        tip.parents.push(attempt);
+        tip.attempts = vec![repo.root_id(), attempt];
+        record(&repo, tip, false);
+        let report = fsck_repo(&repo).unwrap();
+        assert_eq!(report.of(Severity::Corrupt).filter(|f| f.message.contains("abandoned version of the same change")).count(), 2);
+        assert!(report.of(Severity::Corrupt).any(|f| f.message.contains(&format!("parent {attempt} is an abandoned attempt"))));
+    }
 }

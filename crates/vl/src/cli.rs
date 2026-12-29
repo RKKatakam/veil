@@ -243,13 +243,15 @@ pub enum Cmd {
     ///
     /// One line per file: tier, size in bytes, path (`*` marks an
     /// executable), and a note in parentheses. Tiers: `public`;
-    /// `embargoed` (plain, but an unreleased embargo withholds this version:
-    /// no push sends it before the release); `cloaked:<scope>` (a secret file encrypted for a scope you are in);
+    /// `embargoed` (plain, with access restricted before release: the Hub
+    /// can receive it early for the embargo group); `cloaked:<scope>`
+    /// (a secret file encrypted for a scope you are in);
     /// `redacted` (a secret sealed for someone else, or withheld from this
     /// repository: the note says for whom). For the working copy (`-r @`,
     /// the default) the local-only files are listed too: `isolated` (never
     /// snapshotted or pushed), `quarantined` (a secret was found in it) and,
-    /// with `--all`, `ignored`. No content is ever printed.
+    /// with `--all`, `ignored`. Readable recorded symlinks show their
+    /// targets. Regular file contents are never printed.
     Ls {
         /// Files or directories to list (default: all).
         paths: Vec<String>,
@@ -279,11 +281,11 @@ pub enum Cmd {
     },
     /// Upgrade the repository to the newest format.
     ///
-    /// Existing repositories keep working at their format without this;
-    /// upgrading enables what the newer format adds (format 2: binary
-    /// trees, which make `vl status` faster). Old objects keep their ids,
-    /// nothing is rewritten, and older vl releases can no longer read the
-    /// repository afterwards. Runs `fsck` first; resumable after a crash.
+    /// This vl opens formats 8–10. It can upgrade from format 6 or later
+    /// unless the repository uses removed encryption features. Old objects
+    /// keep their ids. Older releases that lack support for the new format
+    /// can no longer read the repository. Runs `fsck` first and can resume
+    /// after a crash.
     Upgrade {
         /// Show what would happen without changing anything.
         #[arg(long)]
@@ -292,8 +294,8 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
         /// Start encrypting and syncing shared secrets (`.env`, `.env.*`,
-        /// `.envrc`, Terraform state) under the `team` key, as new
-        /// repositories do: lists the files that would start syncing, then
+        /// `.envrc`, Terraform state) with the matching access rule's key,
+        /// falling back to `team`. Lists the files that would start syncing, then
         /// adds the rules to `.veilpolicy` (with --dry-run: only lists).
         /// Personal private keys stay on this device.
         #[arg(long, conflicts_with = "force")]
@@ -829,7 +831,7 @@ pub enum Cmd {
     Daemon(crate::daemon::DaemonCmd),
 
     /// Hooks run before commits and pushes; repository-suggested ones only
-    /// once this device trusts them (not implemented yet).
+    /// once this device trusts them.
     #[command(subcommand)]
     Hooks(hooks::HooksCmd),
 
@@ -864,7 +866,7 @@ pub enum Cmd {
         /// objects older than 10 minutes, merge small packs, and prune
         /// only after a week or 10,000 rewritten snapshots. Exits at once
         /// if another gc is running.
-        #[arg(long, conflicts_with_all = ["keep_ops_days", "prune_now"])]
+        #[arg(long, conflicts_with_all = ["keep_ops_days", "prune_now", "grace_minutes", "level", "no_deltas"])]
         auto: bool,
     },
     /// Check this machine's setup and explain every problem found: identity,
@@ -900,6 +902,8 @@ pub struct PickArgs {
     /// as `vl diff -r REV --json` lists them (from 1), `N.M` for the M-th
     /// edit of hunk N, or `mode` for the executable bit, separated by
     /// commas (`--hunks src/main.rs:1,3.2`). Repeat for more files.
+    /// With a textconv driver, numbered hunks in --hunks and --plan are
+    /// refused. Use -i to pick from the original text or take the whole file.
     #[arg(long, value_name = "PATH:LIST", conflicts_with = "interactive")]
     pub hunks: Vec<String>,
     /// Choose from a JSON plan in FILE (`-` for standard input):
@@ -930,9 +934,14 @@ impl Cmd {
             | Cmd::Diff { out, .. }
             | Cmd::Scan { out, .. }
             | Cmd::Tag(TagCmd::List { out })
-            | Cmd::Secret(SecretCmd::List { out, .. })
+            | Cmd::Secret(
+                SecretCmd::List { out, .. }
+                | SecretCmd::Share { out, .. }
+                | SecretCmd::Unshare { out, .. }
+                | SecretCmd::Shares { out },
+            )
             | Cmd::Workspace(WsCmd::List { out })
-            | Cmd::Op(OpCmd::Log { out, .. })
+            | Cmd::Op(OpCmd::Log { out, .. } | OpCmd::Heads { out })
             | Cmd::Ls { out, .. }
             | Cmd::Resolve { out, .. }
             | Cmd::Split { out, .. }
@@ -953,7 +962,8 @@ impl Cmd {
                 | PrCmd::Diff { out, .. }
                 | PrCmd::Update { out, .. }
                 | PrCmd::Comment { out, .. }
-                | PrCmd::Review { out, .. },
+                | PrCmd::Review { out, .. }
+                | PrCmd::Land { out, .. },
             ) => out,
             _ => return false,
         };
@@ -1225,7 +1235,7 @@ pub enum SecretCmd {
         /// your shell history).
         value: Option<String>,
         /// Store it in this scope's team vault (sealed for its members)
-        /// instead of the local vault.
+        /// instead of the local vault. Hub pushes do not sync team vaults.
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
     },
@@ -1249,7 +1259,8 @@ pub enum SecretCmd {
         #[command(flatten)]
         out: JsonOut,
     },
-    /// Delete a secret (in a team vault: a signed deletion that syncs).
+    /// Delete a secret. In a team vault this records a signed deletion
+    /// on this device. Hub pushes do not sync team vaults.
     Rm {
         /// Secret name.
         name: String,
@@ -1430,7 +1441,8 @@ pub enum ChangeCmd {
         #[arg(long, value_name = "FILE")]
         edits: PathBuf,
         /// The snapshot the edits are on, as the server shows it to you
-        /// (default: the tip of `--onto`, or of the default branch).
+        /// (default: the newest tested snapshot of `--onto` or the default
+        /// branch, falling back to that branch's tip).
         #[arg(long, value_name = "ID")]
         base: Option<String>,
         /// The change's description.
@@ -1676,10 +1688,12 @@ pub enum WsCmd {
     /// from; the computer's tools are read-only; HOME and /tmp are empty
     /// and private (~/.ssh, ~/.gnupg, the Veil identity and other projects
     /// are not there); only the sandbox's own processes are visible. A
-    /// read-only allow-list shows toolchains and agent configuration
+    /// configured allow-list shows toolchains and agent configuration
     /// (~/.cargo, ~/.rustup, ~/.claude, ...; more with --allow or
     /// [exec.confine] allow in .veil/local/config.toml or
-    /// $VEIL_HOME/config.toml). When the command exits, everything it
+    /// $VEIL_HOME/config.toml). Eligible paths get a private writable
+    /// copy or overlay when available and are read-only otherwise.
+    /// When the command exits, everything it
     /// started stops. --memory, --cpus, --cpu-time, --pids and --timeout
     /// limit it ([exec.limits] gives defaults); vl itself stays outside
     /// the limits, so the run is always recorded.

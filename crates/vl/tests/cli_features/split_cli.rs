@@ -1,9 +1,7 @@
 
-use crate::adversarial_support;
+use std::{os::unix::fs::PermissionsExt, path::Path};
 
-use std::{io::Write as _, os::unix::fs::PermissionsExt, path::Path, process::Stdio};
-
-use adversarial_support::*;
+use crate::adversarial_support::*;
 use serde_json::Value;
 
 const OLD: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
@@ -18,11 +16,7 @@ fn project(env: &Env) -> std::path::PathBuf {
 }
 
 fn with_stdin(env: &Env, dir: &Path, args: &[&str], input: &str) -> std::process::Output {
-    let mut c = env.cmd("alice", dir, args);
-    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-    child.wait_with_output().unwrap()
+    piped(env, "alice", dir, args, input.as_bytes())
 }
 
 fn cat(env: &Env, dir: &Path, rev: &str, path: &str) -> String {
@@ -120,7 +114,10 @@ fn refusals_say_why() {
         assert!(!out.status.success(), "{args:?}");
         assert!(text(&out).contains(want), "{args:?}: {}", text(&out));
     }
-    assert!(!env.vl("alice", &proj, &["split", "-i", "--hunks", "a.txt:1"]).status.success(), "-i and --hunks exclude each other");
+    let out = env.vl("alice", &proj, &["split", "-i", "--hunks", "a.txt:1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("--interactive") && err.contains("--hunks") && err.contains("cannot be used with"), "{err}");
     env.ok("alice", &proj, &["commit", "-m", "work"]);
     let out = env.vl("alice", &proj, &["split", "a.txt"]);
     assert!(!out.status.success(), "{}", text(&out));
@@ -182,17 +179,8 @@ fn cloaked_hunks_stay_cloaked() {
     let e = ls["entries"].as_array().unwrap().iter().find(|e| e["path"] == "secret/.env.s").unwrap().clone();
     assert_eq!(e["visibility"]["kind"], "cloaked", "{e}");
     assert_eq!(e["visibility"]["scope"], "team", "{e}");
-    let mut hits = Vec::new();
     let objects = proj.join(".veil/objects");
-    for d in std::fs::read_dir(&objects).unwrap().flatten() {
-        if d.path().is_dir() {
-            for f in std::fs::read_dir(d.path()).unwrap().flatten() {
-                let data = std::fs::read(f.path()).unwrap();
-                if data.windows(4).any(|w| w == b"TWO\n") {
-                    hits.push(f.path());
-                }
-            }
-        }
-    }
+    assert!(!files_containing(&objects, b"secret/.env.s cloak team").is_empty());
+    let hits = files_containing(&objects, b"TWO\n");
     assert!(hits.is_empty(), "{hits:?}");
 }

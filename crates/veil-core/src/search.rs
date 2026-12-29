@@ -1,6 +1,6 @@
 //! History search: the `vl log` filters (paths, `--author`, `--signed-by`, `-S`, `-G`, `--follow`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -12,7 +12,7 @@ use crate::{
     object::{EntryKind, Snapshot, TreeEntry, Visibility},
     rename::{self, RenameOptions},
     repo::Repo,
-    tree::{diff_trees_hiding, lookup, prefetch_changes, TreeChange},
+    tree::{diff_trees_hiding, lookup, prefetch_changes, same, TreeChange},
     vpath::VPath,
 };
 
@@ -169,28 +169,14 @@ impl<'a> Searcher<'a> {
             _ => self.filter.paths.clone(),
         };
         let store = repo.store();
-        let restrict = |tree: ObjectId| -> Result<ObjectId> {
-            match &self.filter.within {
-                Some(set) => crate::vfs::restrict(store, &tree, set),
-                None => Ok(tree),
-            }
-        };
-        let s_tree = restrict(s.tree)?;
-        let parent_trees: Vec<Option<ObjectId>> = s
-            .parents
-            .iter()
-            .map(|p| match repo.exact().snapshot(p)? {
-                Some(ps) => Ok(Some(restrict(ps.tree)?)),
-                None => Ok(None),
-            })
-            .collect::<Result<_>>()?;
+        let (s_tree, parent_trees) = self.trees(&s)?;
         if !paths.is_empty() {
             let mut touched = false;
             for p in &paths {
                 let here = lookup_entry(repo, &s_tree, p)?;
                 let differs = |t: &Option<ObjectId>| -> Result<bool> {
                     Ok(match t {
-                        Some(t) => !same(&lookup_entry(repo, t, p)?, &here),
+                        Some(t) => !same(lookup_entry(repo, t, p)?.as_ref(), here.as_ref()),
                         None => here.is_some(),
                     })
                 };
@@ -217,18 +203,15 @@ impl<'a> Searcher<'a> {
             Some(Some(t)) => Some(*t),
             _ => None,
         };
-        let all_changes: Vec<TreeChange> = diff_trees_hiding(store, base.as_ref(), Some(&s_tree))?.0;
-        let matches_path = |path: &VPath| paths.is_empty() || paths.iter().any(|p| *path == *p || path.starts_with(p));
+        let mut all_changes: Vec<TreeChange> = diff_trees_hiding(store, base.as_ref(), Some(&s_tree))?.0;
+        let matches_path = |path: &VPath| paths.is_empty() || paths.iter().any(|p| path.starts_with(p));
         let need_detect = all_changes.iter().any(|c| matches_path(&c.path) && (c.old.is_none() || c.new.is_none()));
+        if !need_detect {
+            all_changes.retain(|c| matches_path(&c.path));
+        }
+        let within_limit = |c: &TreeChange| [&c.old, &c.new].into_iter().flatten().all(|e| e.size <= MAX_SEARCHED_FILE as u64);
+        prefetch_changes(store, base.as_ref(), Some(&s_tree), all_changes.iter().filter(|c| within_limit(c)))?;
         let changes: Vec<TreeChange> = if need_detect {
-            prefetch_changes(
-                store,
-                base.as_ref(),
-                Some(&s_tree),
-                all_changes
-                    .iter()
-                    .filter(|c| [&c.old, &c.new].into_iter().flatten().all(|e| e.size <= MAX_SEARCHED_FILE as u64)),
-            )?;
             let d = rename::detect(store, base.as_ref(), Some(&s_tree), &all_changes, self.filter.reader, &self.filter.renames)?;
             self.stats.add(&d.stats);
             d.items()
@@ -241,27 +224,21 @@ impl<'a> Searcher<'a> {
                 })
                 .collect()
         } else {
-            let filtered: Vec<TreeChange> = all_changes.into_iter().filter(|c| matches_path(&c.path)).collect();
-            prefetch_changes(
-                store,
-                base.as_ref(),
-                Some(&s_tree),
-                filtered
-                    .iter()
-                    .filter(|c| [&c.old, &c.new].into_iter().flatten().all(|e| e.size <= MAX_SEARCHED_FILE as u64)),
-            )?;
-            filtered
+            all_changes
         };
         let mut matched = Vec::new();
         let mut sealed_for = Vec::new();
-        for c in &changes {
+        let mut seen = HashSet::new();
+        for c in changes.iter().filter(|c| within_limit(c)) {
             let old = self.read(c.old.as_ref())?;
             let new = self.read(c.new.as_ref())?;
             let (old, new) = match (old, new) {
                 (Ok(a), Ok(b)) => (a, b),
-                (Err(v), _) | (_, Err(v)) => {
-                    if let Some(v) = v {
-                        sealed_for.push(v);
+                (a, b) => {
+                    for v in [a.err(), b.err()].into_iter().flatten().flatten() {
+                        if seen.insert(v.clone()) {
+                            sealed_for.push(v);
+                        }
                     }
                     continue;
                 }
@@ -293,7 +270,6 @@ impl<'a> Searcher<'a> {
             return Ok(Match::Yes { files });
         }
         if !sealed_for.is_empty() {
-            sealed_for.dedup();
             return Ok(Match::Skipped { sealed_for });
         }
         Ok(Match::No)
@@ -302,12 +278,12 @@ impl<'a> Searcher<'a> {
     #[allow(clippy::type_complexity)]
     fn read(&mut self, e: Option<&TreeEntry>) -> Result<std::result::Result<Option<(ObjectId, Vec<u8>)>, Option<Visibility>>> {
         let Some(e) = e else { return Ok(Ok(None)) };
-        if !e.kind.is_file_like() || e.size > MAX_SEARCHED_FILE as u64 {
+        if !e.kind.is_file_like() {
             return Ok(Ok(None));
         }
         Ok(match readable_version_counted(self.repo.store(), e, self.filter.reader, &mut self.stats)? {
             Readable::Plain { id, data, .. } if data.len() <= MAX_SEARCHED_FILE => Ok(Some((id, data))),
-            Readable::Plain { .. } => Ok(None),
+            Readable::Plain { .. } => Err(None),
             Readable::Redacted(h) => Err(Some(h.visibility)),
         })
     }
@@ -319,6 +295,11 @@ impl<'a> Searcher<'a> {
         let Some(p) = self.followed.remove(id).or_else(|| self.filter.paths.first().cloned()) else {
             return Ok(());
         };
+        let (s_tree, parent_trees) = self.trees(s)?;
+        self.follow(s, &s_tree, &[p], &parent_trees)
+    }
+
+    fn trees(&self, s: &Snapshot) -> Result<(ObjectId, Vec<Option<ObjectId>>)> {
         let store = self.repo.store();
         let restrict = |tree: ObjectId| -> Result<ObjectId> {
             match &self.filter.within {
@@ -335,7 +316,7 @@ impl<'a> Searcher<'a> {
                 None => Ok(None),
             })
             .collect::<Result<_>>()?;
-        self.follow(s, &s_tree, &[p], &parent_trees)
+        Ok((s_tree, parent_trees))
     }
 
     fn follow(&mut self, s: &Snapshot, s_tree: &ObjectId, paths: &[VPath], parent_trees: &[Option<ObjectId>]) -> Result<()> {
@@ -365,14 +346,6 @@ fn lookup_entry(repo: &Repo, tree: &ObjectId, p: &VPath) -> Result<Option<TreeEn
         Ok(e) => Ok(e),
         Err(err) if err.is_unreadable() => Ok(None),
         Err(err) => Err(err),
-    }
-}
-
-fn same(a: &Option<TreeEntry>, b: &Option<TreeEntry>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x.same_content(y),
-        _ => false,
     }
 }
 
@@ -406,6 +379,53 @@ pub fn searchable(k: EntryKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(repo: &Repo, parent: ObjectId, entries: Vec<TreeEntry>) -> ObjectId {
+        let store = repo.store();
+        let mut tree = crate::object::Tree::default();
+        for entry in entries {
+            tree.insert(entry);
+        }
+        let tree = store.put_tree(&tree).unwrap();
+        store.put_snapshot(&Snapshot { parents: vec![parent], ..Snapshot::root(tree) }).unwrap()
+    }
+
+    #[test]
+    fn crossing_the_size_limit_is_neither_an_addition_nor_a_deletion() {
+        let repo = Repo::init_bare(std::sync::Arc::new(crate::MemoryBackend::new())).unwrap();
+        let entry = |data: &[u8], size| {
+            let id = repo.store().store_file(data, &Visibility::Public).unwrap();
+            TreeEntry { kind: EntryKind::File, size, ..TreeEntry::dir("file", id) }
+        };
+        let small = entry(b"match\n", 6);
+        let start = snapshot(&repo, repo.root_id(), vec![small.clone()]);
+        let large = snapshot(&repo, start, vec![entry(b"match\nmore\n", MAX_SEARCHED_FILE as u64 + 1)]);
+        let end = snapshot(&repo, large, vec![small]);
+        let removed = snapshot(&repo, end, vec![]);
+        for pickaxe in [Pickaxe::string("match", false).unwrap(), Pickaxe::regex("^match$", false).unwrap()] {
+            let mut search = Searcher::new(&repo, LogFilter { pickaxe: Some(pickaxe), ..Default::default() });
+            let yes = Match::Yes { files: vec![VPath::new("file").unwrap()] };
+            assert_eq!(search.check(&removed).unwrap(), yes);
+            assert_eq!(search.check(&end).unwrap(), Match::No);
+            assert_eq!(search.check(&large).unwrap(), Match::No);
+            assert_eq!(search.check(&start).unwrap(), yes);
+        }
+    }
+
+    #[test]
+    fn skipped_search_reports_both_audiences_once_in_order() {
+        let repo = Repo::init_bare(std::sync::Arc::new(crate::MemoryBackend::new())).unwrap();
+        let hidden = |name, scope: &str| TreeEntry {
+            kind: EntryKind::File,
+            visibility: Visibility::Cloaked { scope: scope.into() },
+            ..TreeEntry::dir(name, ObjectId::hash(scope.as_bytes()))
+        };
+        let start = snapshot(&repo, repo.root_id(), vec![hidden("f", "alpha")]);
+        let end = snapshot(&repo, start, vec![hidden("f", "beta"), hidden("g", "alpha")]);
+        let filter = LogFilter { pickaxe: Some(Pickaxe::string("match", false).unwrap()), ..Default::default() };
+        let got = Searcher::new(&repo, filter).check(&end).unwrap();
+        assert_eq!(got, Match::Skipped { sealed_for: vec![hidden("f", "alpha").visibility, hidden("f", "beta").visibility] });
+    }
 
     #[test]
     fn g_matches_added_and_removed_lines_only() {

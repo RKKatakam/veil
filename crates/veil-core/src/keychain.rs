@@ -49,23 +49,27 @@ pub fn max_ring_format(repo_format: u32) -> u32 {
     }
 }
 
-/// Embargo record format: 2, the plain record. Format-1 records (no `format` field) held an embargo key, removed with every encryption of non-secret content: `vl upgrade` converts them, this build refuses them, as it refuses a newer format (see `docs/FORMAT.md`) instead of reading, and re-writing, half of it.
+/// Format 2 holds a plain embargo record. Historical records without a format held an embargo key and block repository upgrades. A newer format must never be partially read and rewritten.
 pub const EMBARGO_FORMAT: u32 = 2;
 
 /// Refuse an embargo record not written in [`EMBARGO_FORMAT`].
 pub fn check_embargo_format(raw: &[u8]) -> Result<()> {
     let v: serde_json::Value = serde_json::from_slice(raw)?;
-    match v.get("format").map(|f| f.as_u64()) {
-        Some(Some(f)) if f == u64::from(EMBARGO_FORMAT) => Ok(()),
-        None => Err(VeilError::Unsupported(
-            "an embargo record of an older format (it held an embargo key); run `vl upgrade`".into(),
-        )),
-        Some(f) => Err(VeilError::Unsupported(format!(
+    let format = v.get("format").ok_or_else(|| VeilError::Unsupported(
+        "an embargo record of an older format (it held an embargo key) blocks repository upgrades".into(),
+    ))?;
+    require_embargo_format(format.as_u64())
+}
+
+fn require_embargo_format(format: Option<u64>) -> Result<()> {
+    if format != Some(u64::from(EMBARGO_FORMAT)) {
+        return Err(VeilError::Unsupported(format!(
             "embargo record format {} needs a newer vl (this is vl {})",
-            f.map_or("?".to_string(), |f| f.to_string()),
+            format.map_or("?".to_string(), |f| f.to_string()),
             env!("CARGO_PKG_VERSION")
-        ))),
+        )));
     }
+    Ok(())
 }
 
 const RING_SIG_CONTEXT: &str = domains::SIG_CONTEXT_RING_CHANGE;
@@ -106,7 +110,7 @@ pub struct MemberGrant {
     /// Ed25519 verifying key (hex). Members without one cannot sign ring changes or have their signatures attributed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key: Option<String>,
-    /// The member's binding: `signing_key`'s signature (context `member-binding`) over the X25519 key of `id`, proving the holder of the signing key chose this member id (BUG-069). Ring format 3 only; grants recorded earlier (and in format-1/2 repositories) have none.
+    /// The member's binding: `signing_key`'s signature (context `member-binding`) over the X25519 key of `id`, proving the holder of the signing key chose this member id (BUG-069). Available from ring format 3 onward. Earlier grants have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
     pub role: Role,
@@ -158,7 +162,7 @@ pub enum RingOp {
     Uninvite { key: String },
     /// Ring format 4, signed by **any current member**: add a device of a person the ring already trusts, at the current generation, with a proof the server cannot forge ([`ShareProof`]).
     Share { member: MemberGrant, proof: ShareProof },
-    /// Ring format 4, signed by a current member: remove another device of
+    /// Ring format 4, signed by a current member to remove a device registered under the same name.
     RevokeOwn { member: String, rotation: Rotation },
 }
 
@@ -522,7 +526,7 @@ impl KeyRing {
         }
     }
 
-    /// Replay and verify the ring: chain links, signatures, and that every change was signed by an admin authorised at that point of the log.
+    /// Replay and verify chain links, signatures and authority at each change. A current member can share or revoke their own device in format 4. Other changes require an admin.
     pub fn verify(&self) -> std::result::Result<RingState, String> {
         validate_scope_name(&self.scope).map_err(|e| e.to_string())?;
         if self.format > RING_FORMAT {
@@ -645,7 +649,6 @@ impl KeyRing {
                             if member.generation != st.generation {
                                 return Err(at("grant wraps a key from the wrong generation"));
                             }
-                            parse_public_key(&member.id).map_err(|e| at(&e.to_string()))?;
                             let demotes_last_admin = st.members.get(&member.id).is_some_and(|m| m.role == Role::Admin)
                                 && member.role != Role::Admin
                                 && st.admins() == 1;
@@ -654,10 +657,13 @@ impl KeyRing {
                             }
                             add_member(st, member).map_err(|e| at(&e))?;
                         }
-                        RingOp::Revoke { member, rotation } => {
+                        RingOp::Revoke { member, rotation } | RingOp::RevokeOwn { member, rotation } => {
                             let Some(info) = st.members.get(member) else {
                                 return Err(at("revokes a non-member"));
                             };
+                            if matches!(op, RingOp::RevokeOwn { .. }) && info.name != st.members[&c.signer].name {
+                                return Err(at("a member may remove only their own devices"));
+                            }
                             if info.role == Role::Admin && st.admins() == 1 {
                                 return Err(at("would leave the scope without an admin"));
                             }
@@ -670,23 +676,6 @@ impl KeyRing {
                         RingOp::Rotate { rotation } => {
                             let all: BTreeSet<&String> = st.members.keys().collect();
                             check_rotation(st, rotation, &all).map_err(|e| at(&e))?;
-                            st.generation = rotation.generation;
-                            st.generations.push(rotation.key_id.clone());
-                        }
-                        RingOp::RevokeOwn { member, rotation } => {
-                            let signer_name = &st.members[&c.signer].name;
-                            let Some(info) = st.members.get(member) else {
-                                return Err(at("revokes a non-member"));
-                            };
-                            if info.name != *signer_name {
-                                return Err(at("a member may remove only their own devices"));
-                            }
-                            if info.role == Role::Admin && st.admins() == 1 {
-                                return Err(at("would leave the scope without an admin"));
-                            }
-                            let remaining: BTreeSet<&String> = st.members.keys().filter(|k| *k != member).collect();
-                            check_rotation(st, rotation, &remaining).map_err(|e| at(&e))?;
-                            st.members.remove(member);
                             st.generation = rotation.generation;
                             st.generations.push(rotation.key_id.clone());
                         }
@@ -1120,12 +1109,9 @@ impl Keychain {
     }
 
     fn derive_access(&self, ring: &KeyRing) -> ScopeAccess {
-        let Ok(state) = ring.verify() else {
+        let Ok(state) = self.trusted_state(ring) else {
             return ScopeAccess::default();
         };
-        if self.bound(&state).is_err() {
-            return ScopeAccess::default();
-        }
         let mut access = ScopeAccess {
             genesis: state.genesis_key_id().to_string(),
             current: state.key_id().to_string(),
@@ -1241,9 +1227,7 @@ impl Keychain {
     /// The id of this repository's project: its `team` ring's genesis hash, if that ring verifies and is the one this device anchored.
     pub fn project_id(&self) -> Option<String> {
         let team = self.load_ring(crate::policy::DEFAULT_SCOPE).ok()??;
-        let st = team.verify().ok()?;
-        self.bound(&st).ok()?;
-        st.project
+        self.trusted_state(&team).ok()?.project
     }
 
     /// Is a verified ring this repository's (BUG-845)? `team` must be the ring whose fingerprint this device anchored (when it records one, [`Keychain::anchor`]); every other ring must name this repository's project ([`Keychain::project_id`]) in its signed genesis. A ring bound to no project is accepted only where nothing is anchored (a repository that is not a clone of a server project).
@@ -1273,7 +1257,7 @@ impl Keychain {
         }
     }
 
-    fn me(&self) -> Result<&Identity> {
+    pub(crate) fn me(&self) -> Result<&Identity> {
         self.identity
             .as_ref()
             .ok_or_else(|| VeilError::repo("no identity configured (run `vl identity new`)"))
@@ -1298,7 +1282,12 @@ impl Keychain {
         let c = self.signed_change(&ring, op)?;
         ring.log.push(c);
         ring.format = ring.format.max(ring.required_format());
-        ring.verify().map_err(|e| VeilError::Policy(format!("refusing to write an invalid key ring: {e}")))?;
+        let state = ring.verify().map_err(|e| VeilError::Policy(format!("refusing to write an invalid key ring: {e}")))?;
+        // Older logs allowed admins with only a member id. Keep them readable,
+        // but never append a demotion or revocation that leaves nobody able to sign.
+        if !state.members.values().any(|m| m.role == Role::Admin && m.signing_key.is_some()) {
+            return Err(VeilError::Policy("would leave the scope without an admin with a signing key".into()));
+        }
         self.save_ring(&ring)?;
         Ok(ring)
     }
@@ -1321,7 +1310,6 @@ impl Keychain {
     /// Create a new scope whose only member (and admin) is this identity.
     pub fn create_scope(&self, scope: &str) -> Result<()> {
         let _lock = self.lock_meta()?;
-        validate_scope_name(scope)?;
         if self.load_ring(scope)?.is_some() {
             return Err(VeilError::AlreadyExists(format!("scope '{scope}'")));
         }
@@ -1379,7 +1367,7 @@ impl Keychain {
         self.genesis(&scope, &key, members)
     }
 
-    /// Give an identity access to the scope's current key generation (or update an existing member's name, role or signing key). `public_key` is the full public identity (`vl identity show`); the short member id also works but leaves the member without a signing key. The earlier unbound full form (`veil1<x25519><ed25519>`) is refused: nothing proves its signing key belongs to that member (BUG-069).
+    /// Give an identity access to the scope's current key generation (or update an existing member's name, role or signing key). `public_key` is the full public identity (`vl identity show`); a short member id preserves an existing signing key but supplies none for a new member. The earlier unbound full form (`veil1<x25519><ed25519>`) is refused: nothing proves its signing key belongs to that member (BUG-069).
     pub fn grant(&self, scope: &str, public_key: &str, name: &str) -> Result<()> {
         self.grant_role(scope, public_key, name, Role::Member)
     }
@@ -1413,6 +1401,11 @@ impl Keychain {
             (None, Some(m)) => (m.signing_key.clone(), m.binding.clone()),
             (None, None) => (None, None),
         };
+        if role == Role::Admin && signing_key.is_none() {
+            return Err(VeilError::Policy(format!(
+                "an admin of scope '{scope}' needs a signing key; ask {name} for the full public identity from `vl identity show`"
+            )));
+        }
         let member = MemberGrant {
             id: pk.member_id(),
             name: name.to_string(),
@@ -1629,7 +1622,10 @@ impl Keychain {
         Ok(out)
     }
 
-    /// Hand the admin rights of `retired` (an identity this device used before `vl identity new --force`) over to this identity, in every scope (BUG-089): the retired identity signs a grant that makes this identity an admin, with its full public identity. With `revoke_retired`, this identity then revokes the retired one (which rotates the key). Scopes where this identity is already an admin, or where the retired one is not, are reported and left alone.
+    /// Recover the admin rights of a replaced identity (`vl identity new --force`, BUG-089).
+    /// Where needed, the retired admin grants the current identity admin rights.
+    /// With `revoke_retired`, the current admin then revokes the retired member,
+    /// even if the grant happened on an earlier run, and adopts their winning vault entries.
     pub fn recover_admin(&self, retired: &Identity, revoke_retired: bool) -> Result<Vec<(String, AdminRecovery)>> {
         let _lock = self.lock_meta()?;
         let me = self.me()?.clone();
@@ -1662,7 +1658,19 @@ impl Keychain {
                     old.grant_role(&scope, &me.public_id(), &me.name, Role::Admin)?;
                     self.invalidate();
                 }
-                let revoked = revoke_retired && retired_member && self.revoke(&scope, &retired.public_hex())?;
+                let revoked = if revoke_retired && retired_member {
+                    match self.revoke_with_vault(&scope, &retired.public_hex())? {
+                        Some(report) => {
+                            if let Some(warning) = report.warning {
+                                return Err(VeilError::repo(format!("retired identity revoked from scope '{scope}', but {warning}")));
+                            }
+                            true
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
                 if me_admin && !revoked {
                     AdminRecovery::AlreadyAdmin
                 } else {
@@ -1718,16 +1726,11 @@ impl Keychain {
         if let Err(e) = self.check_with_keys(incoming, &inc) {
             return reject(format!("rejected ({e})"));
         }
-        let local = match self.load_ring(scope) {
-            Ok(Some(l)) => l,
-            Ok(None) => {
-                self.save_ring(incoming)?;
-                return Ok(RingMerge::Updated);
-            }
-            Err(_) => {
-                self.save_ring(incoming)?;
-                return Ok(RingMerge::Updated);
-            }
+        // Only absence permits a first install. A failed read, malformed JSON or
+        // mismatched scope leaves us unable to check for unpushed changes.
+        let Some(local) = self.load_ring(scope)? else {
+            self.save_ring(incoming)?;
+            return Ok(RingMerge::Updated);
         };
         if local == *incoming {
             return Ok(RingMerge::Unchanged);
@@ -2057,6 +2060,7 @@ impl Keychain {
     /// Merge an embargo record received from another repository. Returns a warning when it was refused: a record whose fixed fields (scope, deadline, creation) differ from the local one's is another embargo under the same id. A release it carries is taken.
     pub fn merge_embargo(&self, incoming: &EmbargoRecord) -> Result<Option<String>> {
         let _lock = self.lock_meta()?;
+        require_embargo_format(Some(u64::from(incoming.format)))?;
         let id = &incoming.id;
         let groups = incoming.groups();
         if Self::embargo_path(id).is_err() || groups.is_empty() || groups.iter().any(|g| validate_scope_name(g).is_err()) {
@@ -2136,6 +2140,128 @@ mod tests {
     fn chain(name: &str) -> (Keychain, Identity) {
         let id = Identity::generate(name);
         (Keychain::new(Arc::new(MemoryBackend::new()), Some(id.clone()), "r".into()), id)
+    }
+
+    #[test]
+    fn a_new_admin_needs_a_signing_key_but_a_short_regrant_preserves_it() {
+        let (keys, _) = chain("alice");
+        let bob = Identity::generate("bob");
+        keys.create_scope("team").unwrap();
+        let err = keys.grant_role("team", &bob.public_hex(), "bob", Role::Admin).unwrap_err();
+        assert!(matches!(err, VeilError::Policy(m) if m.contains("needs a signing key")));
+        assert_eq!(keys.load_ring("team").unwrap().unwrap().log.len(), 1);
+        keys.grant("team", &bob.public_id(), "bob").unwrap();
+        keys.grant_role("team", &bob.public_hex(), "bob", Role::Admin).unwrap();
+        let state = keys.ring_state("team").unwrap().unwrap().unwrap();
+        assert!(state.is_admin(&bob.public_hex(), &bob.verifying_hex()));
+    }
+
+    #[test]
+    fn historical_admin_without_a_signing_key_cannot_replace_the_last_signing_admin() {
+        let (keys, alice) = chain("alice");
+        let bob = Identity::generate("bob");
+        let second = Identity::generate("alice");
+        keys.create_scope("team").unwrap();
+        keys.grant("team", &second.public_id(), "alice").unwrap();
+        keys.grant("team", &bob.public_hex(), "bob").unwrap();
+        // Reproduce a short-id admin grant recorded by an earlier writer.
+        let mut ring = keys.load_ring("team").unwrap().unwrap();
+        let mut op = ring.log.pop().unwrap().op;
+        let RingOp::Grant { member } = &mut op else { panic!() };
+        assert!(member.signing_key.is_none());
+        member.role = Role::Admin;
+        ring.log.push(keys.signed_change(&ring, op).unwrap());
+        ring.verify().unwrap();
+        keys.save_ring(&ring).unwrap();
+        let other = Keychain::new(keys.backend.clone(), Some(second), "r".into());
+        for err in [
+            keys.grant("team", &alice.public_id(), "alice").unwrap_err(),
+            keys.revoke("team", &alice.public_hex()).unwrap_err(),
+            other.revoke_device("team", &alice.public_hex()).unwrap_err(),
+        ] {
+            assert!(matches!(err, VeilError::Policy(m) if m.contains("without an admin with a signing key")));
+        }
+        assert_eq!(keys.load_ring("team").unwrap().unwrap(), ring);
+        assert!(keys.revoke("team", &bob.public_hex()).unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_local_ring_is_never_treated_as_absent() {
+        let fs = Arc::new(crate::vault::tests::FaultBackend::default());
+        let keys = Keychain::new(fs.clone(), Some(Identity::generate("alice")), "r".into());
+        keys.create_scope("team").unwrap();
+        let older = keys.load_ring("team").unwrap().unwrap();
+        keys.rotate("team").unwrap();
+        let local = keys.load_ring("team").unwrap().unwrap();
+        let path = Keychain::ring_path("team");
+        *fs.fail_read.lock().unwrap() = Some(path.clone());
+        assert!(matches!(keys.merge_ring(&older), Err(VeilError::Io { .. })));
+        assert_eq!(keys.load_ring("team").unwrap().unwrap(), local);
+        assert_eq!(keys.merge_ring(&older).unwrap(), RingMerge::Unchanged);
+        fs.write(&path, b"{").unwrap();
+        assert!(matches!(keys.merge_ring(&older), Err(VeilError::Json(_))));
+        assert_eq!(fs.read(&path).unwrap(), b"{");
+    }
+
+    #[test]
+    fn an_unsupported_embargo_neither_installs_nor_releases_a_record() {
+        let (keys, _) = chain("alice");
+        let mut rec = EmbargoRecord {
+            format: EMBARGO_FORMAT + 1,
+            id: "abc".into(),
+            scope: "team".into(),
+            until: None,
+            released_at: None,
+            created: 1,
+            state: None,
+            reason: None,
+        };
+        assert!(matches!(keys.merge_embargo(&rec), Err(VeilError::Unsupported(_))));
+        assert_eq!(keys.load_embargo(&rec.id).unwrap(), None);
+        rec.format = EMBARGO_FORMAT;
+        assert_eq!(keys.merge_embargo(&rec).unwrap(), None);
+        let mut release = rec.clone();
+        release.format += 1;
+        release.released_at = Some(2);
+        assert!(matches!(keys.merge_embargo(&release), Err(VeilError::Unsupported(_))));
+        let conflict = EmbargoRecord { until: Some(3), ..rec.clone() };
+        assert!(keys.merge_embargo(&conflict).unwrap().unwrap().contains("conflicts with the local one"));
+        assert_eq!(keys.load_embargo(&rec.id).unwrap().as_ref(), Some(&rec));
+    }
+
+    #[test]
+    fn admin_handover_keeps_the_retired_writers_values_and_deletions() {
+        let (old, retired) = chain("alice");
+        let me = Identity::generate("new");
+        let current = Keychain::new(old.backend.clone(), Some(me.clone()), "r".into());
+        old.create_scope("team").unwrap();
+        old.grant("team", &me.public_id(), "new").unwrap();
+        current.team_secret_write("team", "DELETED", Some("old")).unwrap();
+        old.team_secret_write("team", "DELETED", None).unwrap();
+        old.team_secret_write("team", "LIVE", Some("kept")).unwrap();
+        assert_eq!(current.recover_admin(&retired, false).unwrap(), vec![("team".into(), AdminRecovery::HandedOver { revoked: false })]);
+        assert_eq!(current.recover_admin(&retired, true).unwrap(), vec![("team".into(), AdminRecovery::HandedOver { revoked: true })]);
+        let vault = current.team_vault("team").unwrap();
+        assert_eq!(vault.get("LIVE").unwrap().value.as_deref(), Some("kept"));
+        assert_eq!(vault.entries["DELETED"].value, None);
+        for name in ["LIVE", "DELETED"] {
+            assert_eq!(vault.entries[name].signer, me.public_hex());
+            assert_eq!(vault.entries[name].generation, 1);
+        }
+    }
+
+    #[test]
+    fn recovery_reports_failed_vault_adoption_after_revocation() {
+        let fs = Arc::new(crate::vault::tests::FaultBackend::default());
+        let retired = Identity::generate("alice");
+        let old = Keychain::new(fs.clone(), Some(retired.clone()), "r".into());
+        let current = Keychain::new(fs.clone(), Some(Identity::generate("new")), "r".into());
+        old.create_scope("team").unwrap();
+        old.team_secret_write("team", "LIVE", Some("kept")).unwrap();
+        *fs.fail_write.lock().unwrap() = Some(crate::team_vault::TEAM_VAULT_DIR.into());
+        let err = current.recover_admin(&retired, true).unwrap_err();
+        assert!(matches!(err, VeilError::Repo(m) if m.contains("revoked from scope 'team'") && m.contains("could not re-sign")));
+        assert!(!current.ring_state("team").unwrap().unwrap().unwrap().members.contains_key(&retired.public_hex()));
     }
 
     #[test]

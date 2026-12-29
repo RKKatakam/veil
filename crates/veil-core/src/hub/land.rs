@@ -1,5 +1,4 @@
-//! The landing service's messages (`docs/HUB.md` §13.19; `docs/design/
-//! server/phase-4-agent-scale.md` §4.1, §5.1).
+//! Requests, tickets and results for the landing service.
 //!
 //! ```text
 //! POST /v1/projects/{p}/land            LandRequest → LandResult
@@ -131,8 +130,7 @@ mod tests {
 
     #[test]
     fn requests_and_results_round_trip() {
-        let r: LandRequest = serde_json::from_str(r#"{"onto":"main","base":"00","edits":[]}"#).unwrap_or_default();
-        assert!(r.wait || r.onto.is_empty());
+        assert!(serde_json::from_str::<LandRequest>(r#"{"onto":"main","base":"00","edits":[]}"#).is_err());
         let id = ObjectId::hash(b"x");
         let r: LandRequest = serde_json::from_str(&format!(r#"{{"onto":"main","snapshot":"{}"}}"#, id.hex())).unwrap();
         assert!(r.wait && r.snapshot == Some(id));

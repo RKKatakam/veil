@@ -35,13 +35,15 @@ def main(d: pathlib.Path) -> int:
 
     try:
         runs = json.loads((d / "spaces.json").read_text())["runs"]
+        if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):
+            raise ValueError("expected exactly one Spaces workload point")
         r = runs[0]
     except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
         print("| check | value | verdict | |\n|---|---|---|---|")
         print(f"| spaces.json | missing or unreadable ({type(e).__name__}) | **FAIL** | |")
         print("\nspaces: a check FAILED")
         return 1
-    num = lambda k: r.get(k) if isinstance(r.get(k), (int, float)) else None
+    num = lambda k: r.get(k) if type(r.get(k)) in (int, float) and 0 <= r[k] < float("inf") else None
     ops, rate, errors = num("ops") or 0, num("ops_per_s") or 0.0, num("errors")
     offered = r.get("rate")
     check("pushes", int(ops), ops > 0)

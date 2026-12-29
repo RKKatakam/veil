@@ -93,15 +93,9 @@ impl Detected {
     }
 }
 
-fn empty_blob() -> ObjectId {
-    Object::blob_id(b"")
-}
-
 struct Source {
     path: VPath,
     entry: TreeEntry,
-    /// Deleted in the change set: may be renamed (once).
-    deleted: bool,
     /// Index into the input changes (deleted sources only).
     change: Option<usize>,
 }
@@ -137,11 +131,11 @@ fn detect_in(
     for (i, c) in changes.iter().enumerate() {
         match (&c.old, &c.new) {
             (Some(e), None) if e.kind.is_file_like() => {
-                sources.push(Source { path: c.path.clone(), entry: e.clone(), deleted: true, change: Some(i) })
+                sources.push(Source { path: c.path.clone(), entry: e.clone(), change: Some(i) })
             }
             (None, Some(e)) if e.kind.is_file_like() => dests.push(i),
             (Some(e), Some(_)) if o.copies && e.kind.is_file_like() => {
-                sources.push(Source { path: c.path.clone(), entry: e.clone(), deleted: false, change: None })
+                sources.push(Source { path: c.path.clone(), entry: e.clone(), change: None })
             }
             _ => {}
         }
@@ -157,12 +151,12 @@ fn detect_in(
             let changed: HashSet<&VPath> = changes.iter().map(|c| &c.path).collect();
             for (p, e) in walk_files_hiding(store, t)?.0 {
                 if !changed.contains(&p) {
-                    sources.push(Source { path: p, entry: e, deleted: false, change: None });
+                    sources.push(Source { path: p, entry: e, change: None });
                 }
             }
         }
     }
-    let empty = empty_blob();
+    let empty = Object::blob_id(b"");
     let mut assigned: HashMap<usize, (usize, u8, bool)> = HashMap::new();
     let mut renamed: HashSet<usize> = HashSet::new();
 
@@ -173,22 +167,15 @@ fn detect_in(
         any: Option<usize>,
         any_by_name: HashMap<String, usize>,
     }
-    let mut buckets: HashMap<(u8, ObjectId), Bucket> = HashMap::new();
-    let kind_tag = |k: EntryKind| -> u8 {
-        match k {
-            EntryKind::File => 0,
-            EntryKind::Conflict => 1,
-            _ => 2,
-        }
-    };
+    let mut buckets: HashMap<(EntryKind, ObjectId), Bucket> = HashMap::new();
     for (si, s) in sources.iter().enumerate() {
         if s.entry.id == empty {
             continue;
         }
-        let b = buckets.entry((kind_tag(s.entry.kind), s.entry.id)).or_default();
+        let b = buckets.entry((s.entry.kind, s.entry.id)).or_default();
         b.any.get_or_insert(si);
         b.any_by_name.entry(s.path.file_name().to_string()).or_insert(si);
-        if s.deleted {
+        if s.change.is_some() {
             b.deleted.push_back(si);
             b.by_name.entry(s.path.file_name().to_string()).or_default().push_back(si);
         }
@@ -198,25 +185,12 @@ fn detect_in(
         if e.id == empty {
             continue;
         }
-        let Some(b) = buckets.get_mut(&(kind_tag(e.kind), e.id)) else { continue };
+        let Some(b) = buckets.get_mut(&(e.kind, e.id)) else { continue };
         let name = changes[di].path.file_name();
-        let mut pick = None;
-        if let Some(q) = b.by_name.get_mut(name) {
-            while let Some(si) = q.pop_front() {
-                if !renamed.contains(&si) {
-                    pick = Some(si);
-                    break;
-                }
-            }
-        }
-        if pick.is_none() {
-            while let Some(si) = b.deleted.pop_front() {
-                if !renamed.contains(&si) {
-                    pick = Some(si);
-                    break;
-                }
-            }
-        }
+        let available = |q: &mut VecDeque<usize>| {
+            std::iter::from_fn(|| q.pop_front()).find(|si| !renamed.contains(si))
+        };
+        let pick = b.by_name.get_mut(name).and_then(available).or_else(|| available(&mut b.deleted));
         match pick {
             Some(si) => {
                 renamed.insert(si);
@@ -230,15 +204,17 @@ fn detect_in(
         }
     }
 
+    // Exclude oversized versions before applying either the pair or byte budget.
+    let eligible = |e: &TreeEntry| e.kind == EntryKind::File && e.id != empty && e.size <= MAX_INEXACT_FILE;
     let open_dests: Vec<usize> = dests
         .iter()
         .copied()
-        .filter(|di| !assigned.contains_key(di) && changes[*di].new.as_ref().is_some_and(|e| e.kind == EntryKind::File && e.id != empty))
+        .filter(|di| !assigned.contains_key(di) && changes[*di].new.as_ref().is_some_and(eligible))
         .collect();
     let open_sources: Vec<usize> = (0..sources.len())
         .filter(|si| {
             let s = &sources[*si];
-            s.entry.kind == EntryKind::File && s.entry.id != empty && (o.copies || (s.deleted && !renamed.contains(si)))
+            eligible(&s.entry) && (o.copies || (s.change.is_some() && !renamed.contains(si)))
         })
         .collect();
     if !open_dests.is_empty() && !open_sources.is_empty() {
@@ -260,7 +236,7 @@ fn detect_in(
                             continue;
                         }
                         let s = &sources[si];
-                        if s.deleted && !renamed.contains(&si) {
+                        if s.change.is_some() && !renamed.contains(&si) {
                             renamed.insert(si);
                             assigned.insert(di, (si, score, true));
                         } else if o.copies {
@@ -273,26 +249,18 @@ fn detect_in(
     }
 
     let consumed: HashSet<usize> = renamed.iter().filter_map(|si| sources[*si].change).collect();
-    let mut pair_at: HashMap<usize, usize> = HashMap::new();
-    let mut dest_order: Vec<usize> = assigned.keys().copied().collect();
-    dest_order.sort_unstable();
-    for di in dest_order {
-        let (si, score, rename) = assigned[&di];
-        let s = &sources[si];
-        let copy = !rename;
-        pair_at.insert(di, d.pairs.len());
-        d.pairs.push(Pair {
-            from: s.path.clone(),
-            to: changes[di].path.clone(),
-            score,
-            copy,
-            old: s.entry.clone(),
-            new: changes[di].new.clone().expect("an addition"),
-        });
-    }
     for (i, c) in changes.iter().enumerate() {
-        if let Some(p) = pair_at.get(&i) {
-            d.order.push((Some(*p), false));
+        if let Some(&(si, score, rename)) = assigned.get(&i) {
+            let s = &sources[si];
+            d.order.push((Some(d.pairs.len()), false));
+            d.pairs.push(Pair {
+                from: s.path.clone(),
+                to: c.path.clone(),
+                score,
+                copy: !rename,
+                old: s.entry.clone(),
+                new: c.new.clone().expect("an addition"),
+            });
         } else if consumed.contains(&i) {
             d.order.push((None, false));
         } else {
@@ -359,9 +327,6 @@ fn similarity(a: &Spans, b: &Spans) -> u8 {
 }
 
 fn read_plain(store: &ObjectStore, e: &TreeEntry, reader: Reader, stats: &mut ReadStats) -> Result<Option<Vec<u8>>> {
-    if e.size > MAX_INEXACT_FILE {
-        return Ok(None);
-    }
     Ok(match readable_version_counted(store, e, reader, stats)? {
         Readable::Plain { data, .. } if data.len() as u64 <= MAX_INEXACT_FILE => Some(data),
         _ => None,
@@ -382,7 +347,7 @@ fn prefetch_inexact(
     }
     let mut left = o.budget;
     let mut within = |e: &TreeEntry| {
-        let take = e.size <= MAX_INEXACT_FILE && e.size <= left;
+        let take = e.size <= left;
         if take {
             left -= e.size;
         }
@@ -477,6 +442,12 @@ mod tests {
         assert!(s.spans.iter().any(|x| x.1 == 4));
         let long = vec![b'x'; 200];
         let s = spans(&long);
+        for n in [63, 64] {
+            assert_eq!(spans(&long[..n]).spans.len(), 1);
+        }
+        let mut weights: Vec<_> = spans(&long[..65]).spans.into_iter().map(|x| x.1).collect();
+        weights.sort_unstable();
+        assert_eq!(weights, [1, 64]);
         assert_eq!(s.spans.iter().map(|x| x.1).sum::<u32>(), 200);
         assert_eq!(s.spans.len(), 2);
     }
@@ -489,5 +460,34 @@ mod tests {
         assert_eq!(similarity(&a, &b), 73, "14 of 19 bytes");
         let c = spans(b"nothing in common here\n");
         assert_eq!(similarity(&a, &c), 0);
+        let short = spans(b"one\n");
+        let long = spans(b"one\ntwo\n");
+        assert_eq!(similarity(&short, &long), 50);
+        assert_eq!(similarity(&long, &short), 50);
+    }
+
+    #[test]
+    fn oversized_files_do_not_consume_the_inexact_budget() {
+        let repo = crate::Repo::init_bare(std::sync::Arc::new(crate::MemoryBackend::new())).unwrap();
+        let store = repo.store();
+        let entry = |name: &str, bytes: &[u8]| {
+            let id = store.store_file(bytes, &crate::object::Visibility::Public).unwrap();
+            TreeEntry { kind: EntryKind::File, size: bytes.len() as u64, ..TreeEntry::dir(name, id) }
+        };
+        let changes = [
+            TreeChange {
+                path: VPath::new("big").unwrap(),
+                old: Some(TreeEntry { size: MAX_INEXACT_FILE + 1, ..entry("big", b"large") }),
+                new: None,
+            },
+            TreeChange { path: VPath::new("a").unwrap(), old: Some(entry("a", b"one\ntwo\n")), new: None },
+            TreeChange { path: VPath::new("b").unwrap(), old: None, new: Some(entry("b", b"one\nsix\n")) },
+        ];
+        let options = RenameOptions { budget: 1 << 20, ..Default::default() };
+        let d = detect(store, None, None, &changes, Reader::Public, &options).unwrap();
+        assert!(!d.truncated);
+        assert_eq!(d.changes, [changes[0].clone()]);
+        assert_eq!(d.pairs.len(), 1);
+        assert_eq!(d.pairs[0].score, 50);
     }
 }

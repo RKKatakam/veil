@@ -151,11 +151,10 @@ impl HubPromisor {
             }
         }
         let asked: Vec<(ObjectId, Vec<ObjectId>, ObjectId)> = placed.iter().map(|(i, root, chain)| (*root, chain.clone(), wants[*i].id)).collect();
-        let mut got = via_daemon(&self.url, &self.identity, &asked);
+        let got = via_daemon(&self.url, &self.identity, &asked);
         for (i, _, _) in placed {
             out[i] = got.get(&wants[i].id).cloned();
         }
-        got.clear();
         out
     }
 }
@@ -174,26 +173,93 @@ impl Promisor for HubPromisor {
         Ok(out)
     }
 
-    fn history(&self, tips: &[ObjectId], limit: usize) -> veil_core::Result<Vec<(ObjectId, Vec<u8>)>> {
-        self.history_direct(tips, limit)
-    }
-
     fn server_tips(&self) -> Vec<ObjectId> {
         self.tips.clone()
     }
 
+    fn history(&self, tips: &[ObjectId], limit: usize) -> veil_core::Result<HistoryPage> {
+        if tips.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.history_page(tips, limit.max(tips.len()))? {
+            Some(page) => Ok(page),
+            None if tips.len() == 1 => Ok(Vec::new()),
+            None => readable_history(tips, limit, |ids, size| self.history_page(ids, size)),
+        }
+    }
+
     fn generations(&self, snapshots: &[ObjectId]) -> veil_core::Result<Option<Vec<Option<u64>>>> {
-        self.generations_direct(snapshots)
+        let mut all = Vec::with_capacity(snapshots.len());
+        for chunk in snapshots.chunks(veil_core::hub::wire::MAX_GENERATIONS) {
+            let body = serde_json::to_vec(&veil_core::hub::wire::GenerationsRequest { snapshots: chunk.to_vec() })?;
+            let mut retries = 0..19;
+            loop {
+                let (status, out) = self.post("/q/generations", body.clone())?;
+                match status {
+                    200 => {
+                        let g: veil_core::hub::wire::Generations = serde_json::from_slice(&out).map_err(|e| unavailable(&self.url, e))?;
+                        if g.generations.len() != chunk.len() {
+                            return Err(unavailable(&self.url, "the server answered other generations than asked"));
+                        }
+                        all.extend(g.generations);
+                        break;
+                    }
+                    404 | 405 => return Ok(None),
+                    503 if !crate::hub::is_warming(status, &out) && retries.next().is_some() => std::thread::sleep(std::time::Duration::from_millis(500)),
+                    s => return Err(self.refused(s, &out)),
+                }
+            }
+        }
+        Ok(Some(all))
     }
 
     fn resolve(&self, prefix: &str, from: &[ObjectId]) -> veil_core::Result<Option<veil_core::hub::wire::Resolved>> {
-        self.resolve_direct(prefix, from)
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(Some(Default::default()));
+        }
+        let mut path = format!("/q/resolve?prefix={prefix}");
+        if !from.is_empty() {
+            let from: Vec<String> = from.iter().take(veil_core::hub::wire::MAX_RESOLVE_FROM).map(|f| f.hex()).collect();
+            path.push_str(&format!("&from={}", from.join(",")));
+        }
+        let mut retries = 0..19;
+        loop {
+            let (status, out) = {
+                let c = self.client()?;
+                c.as_ref().expect("made").get_status(&path).map_err(|e| unavailable(&self.url, format!("{e:#}")))?
+            };
+            match status {
+                200 => return serde_json::from_slice(&out).map(Some).map_err(|e| unavailable(&self.url, e)),
+                404 | 405 => return Ok(None),
+                503 if !crate::hub::is_warming(status, &out) && retries.next().is_some() => std::thread::sleep(std::time::Duration::from_millis(500)),
+                s => return Err(self.refused(s, &out)),
+            }
+        }
     }
 
     fn query(&self, route: &str, params: &[(&str, String)]) -> veil_core::Result<std::result::Result<serde_json::Value, (String, String)>> {
-        self.query_direct(route, params)
+        let mut retries = 0..19;
+        loop {
+            let r = {
+                let c = self.client()?;
+                c.as_ref().expect("made").query(route, params).map_err(|e| unavailable(&self.url, format!("{e:#}")))?
+            };
+            match r {
+                Ok(v) => return Ok(Ok(v)),
+                Err((code, msg)) if matches!(code.as_str(), "warming" | "deadline" | "indexing") => {
+                    if code != "warming" && retries.next().is_some() {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        continue;
+                    }
+                    return Err(unavailable(&self.url, format!("the server answered {msg} ({code})")));
+                }
+                Err((code, msg)) => return Ok(Err((code, msg))),
+            }
+        }
     }
 }
+
+type HistoryPage = Vec<(ObjectId, Vec<u8>)>;
 
 impl HubPromisor {
     fn fetch_direct(&self, wants: &[Located]) -> veil_core::Result<Vec<Option<Vec<u8>>>> {
@@ -220,10 +286,7 @@ impl HubPromisor {
         }
     }
 
-    fn history_direct(&self, tips: &[ObjectId], limit: usize) -> veil_core::Result<Vec<(ObjectId, Vec<u8>)>> {
-        if tips.is_empty() {
-            return Ok(Vec::new());
-        }
+    fn history_page(&self, tips: &[ObjectId], limit: usize) -> veil_core::Result<Option<HistoryPage>> {
         let req = HistoryRequest { tips: tips.to_vec(), stop: Vec::new(), limit: Some(limit) };
         let body = serde_json::to_vec(&req)?;
         let mut answer = self.post("/history", body.clone())?;
@@ -236,96 +299,39 @@ impl HubPromisor {
         }
         let (status, out) = answer;
         match status {
-            200 => crate::hub::objects_of(&out).map_err(|e| unavailable(&self.url, format!("{e:#}"))),
-            404 if tips.len() == 1 => Ok(Vec::new()),
-            404 => {
-                let mut all = Vec::new();
-                for t in tips {
-                    all.extend(self.history_direct(std::slice::from_ref(t), limit)?);
-                    if all.len() >= limit {
-                        break;
-                    }
-                }
-                Ok(all)
-            }
+            200 => crate::hub::objects_of(&out).map(Some).map_err(|e| unavailable(&self.url, format!("{e:#}"))),
+            404 => Ok(None),
             s => Err(self.refused(s, &out)),
         }
     }
+}
 
-    fn generations_direct(&self, snapshots: &[ObjectId]) -> veil_core::Result<Option<Vec<Option<u64>>>> {
-        let mut all = Vec::with_capacity(snapshots.len());
-        for chunk in snapshots.chunks(veil_core::hub::wire::MAX_GENERATIONS) {
-            let body = serde_json::to_vec(&veil_core::hub::wire::GenerationsRequest { snapshots: chunk.to_vec() })?;
-            let mut got = None;
-            for attempt in 0..20 {
-                let (status, out) = self.post("/q/generations", body.clone())?;
-                match status {
-                    200 => {
-                        let g: veil_core::hub::wire::Generations = serde_json::from_slice(&out).map_err(|e| unavailable(&self.url, e))?;
-                        if g.generations.len() != chunk.len() {
-                            return Err(unavailable(&self.url, "the server answered other generations than asked"));
-                        }
-                        got = Some(g.generations);
-                        break;
-                    }
-                    404 | 405 => return Ok(None),
-                    503 if attempt < 19 && !crate::hub::is_warming(status, &out) => std::thread::sleep(std::time::Duration::from_millis(500)),
-                    s => return Err(self.refused(s, &out)),
-                }
-            }
-            match got {
-                Some(g) => all.extend(g),
-                None => return Err(unavailable(&self.url, "the server kept preparing this history")),
-            }
+/// A single inaccessible tip can make a batch return 404. Probe each tip with
+/// a one-snapshot page (which also includes that snapshot's attempts). Count
+/// distinct projections, then let the server order and deduplicate ancestors.
+fn readable_history(
+    tips: &[ObjectId],
+    limit: usize,
+    mut page: impl FnMut(&[ObjectId], usize) -> veil_core::Result<Option<HistoryPage>>,
+) -> veil_core::Result<HistoryPage> {
+    use std::collections::HashSet;
+    let mut asked = HashSet::new();
+    let mut projections = HashSet::new();
+    let mut readable = Vec::new();
+    let mut seen = HashSet::new();
+    let mut frames = Vec::new();
+    for tip in tips.iter().filter(|id| asked.insert(**id)) {
+        let Some(single) = page(std::slice::from_ref(tip), 1)? else { continue };
+        let Some((first, _)) = single.first() else { continue };
+        if projections.insert(*first) {
+            readable.push(*tip);
+            frames.extend(single.into_iter().filter(|(id, _)| seen.insert(*id)));
         }
-        Ok(Some(all))
     }
-
-    fn resolve_direct(&self, prefix: &str, from: &[ObjectId]) -> veil_core::Result<Option<veil_core::hub::wire::Resolved>> {
-        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Ok(Some(Default::default()));
-        }
-        let mut path = format!("/q/resolve?prefix={prefix}");
-        if !from.is_empty() {
-            let from: Vec<String> = from.iter().take(veil_core::hub::wire::MAX_RESOLVE_FROM).map(|f| f.hex()).collect();
-            path.push_str(&format!("&from={}", from.join(",")));
-        }
-        for attempt in 0..20 {
-            let (status, out) = {
-                let c = self.client()?;
-                c.as_ref().expect("made").get_status(&path).map_err(|e| unavailable(&self.url, format!("{e:#}")))?
-            };
-            match status {
-                200 => return serde_json::from_slice(&out).map(Some).map_err(|e| unavailable(&self.url, e)),
-                404 | 405 => return Ok(None),
-                503 if attempt < 19 && !crate::hub::is_warming(status, &out) => std::thread::sleep(std::time::Duration::from_millis(500)),
-                s => return Err(self.refused(s, &out)),
-            }
-        }
-        Err(unavailable(&self.url, "the server kept preparing this history"))
+    if readable.is_empty() || readable.len() >= limit {
+        return Ok(frames);
     }
-
-    fn query_direct(&self, route: &str, params: &[(&str, String)]) -> veil_core::Result<std::result::Result<serde_json::Value, (String, String)>> {
-        const RETRIES: usize = 19;
-        for attempt in 0..=RETRIES {
-            let r = {
-                let c = self.client()?;
-                c.as_ref().expect("made").query(route, params).map_err(|e| unavailable(&self.url, format!("{e:#}")))?
-            };
-            match r {
-                Ok(v) => return Ok(Ok(v)),
-                Err((code, msg)) if matches!(code.as_str(), "warming" | "deadline" | "indexing") => {
-                    if attempt < RETRIES && code != "warming" {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        continue;
-                    }
-                    return Err(unavailable(&self.url, format!("the server answered {msg} ({code})")));
-                }
-                Err((code, msg)) => return Ok(Err((code, msg))),
-            }
-        }
-        Err(unavailable(&self.url, "the server kept preparing this history"))
-    }
+    page(&readable, limit)?.ok_or_else(|| VeilError::Unavailable("the readable history changed while fetching a page. Try again".into()))
 }
 
 /// Attach the server to a thin clone opened as `repo` (nothing for any
@@ -334,8 +340,7 @@ impl HubPromisor {
 pub fn attach(repo: &Repo, identity: &Identity) {
     let Some(p) = &repo.config().partial else { return };
     let Some(Some(Ok(url))) = repo.config().remotes.get(&p.remote).map(|r| HubUrl::parse(&r.url)) else { return };
-    let prefix = format!("{}/", p.remote);
-    let tips = repo.view().remote_tags.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| *v).collect();
+    let tips = veil_core::promisor::own_tips(&repo.view().remote_tags, &p.remote).collect();
     pin_working_copies(repo, &url);
     repo.store().set_promisor(Arc::new(HubPromisor {
         url,
@@ -503,4 +508,37 @@ fn promote_local(repo: &Repo) -> Result<usize> {
     })?;
     incoming.finish()?;
     Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_history_keeps_projected_tips_and_attempts_before_filling_the_page() {
+        let [a, b, c, alias, projected, attempt, ancestor] = [0u8, 1, 2, 3, 4, 5, 6].map(|n| ObjectId::hash(&[n]));
+        for limit in [1, 2, 3] {
+            let frames = readable_history(&[a, b, alias, c, a], limit, |asked, size| {
+                let ids = match asked {
+                    [id] if *id == b => return Ok(None),
+                    [id] if *id == a || *id == alias => {
+                        assert_eq!(size, 1);
+                        vec![projected, attempt]
+                    }
+                    [id] if *id == c => vec![c, attempt],
+                    _ => {
+                        assert_eq!(asked, [a, c]);
+                        assert_eq!(size, 3);
+                        vec![projected, attempt, c, ancestor]
+                    }
+                };
+                Ok(Some(ids.into_iter().map(|id| (id, vec![])).collect()))
+            }).unwrap();
+            let mut expected = vec![projected, attempt, c];
+            if limit == 3 {
+                expected.push(ancestor);
+            }
+            assert_eq!(frames.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), expected);
+        }
+    }
 }

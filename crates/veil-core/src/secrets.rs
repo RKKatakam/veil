@@ -49,7 +49,8 @@ enum Check {
     UrlPassword,
     /// A PEM private-key header. In text that is enough; inside binary data (NUL bytes nearby) it must be followed by key material, because programs that read keys carry the bare header as a string constant.
     PemHeader,
-    /// A JSON Web Token: the pattern covers the header and the start of the payload; the rest of the payload and the signature are checked in code, so the pattern stays short (see "linear" in the module docs).
+    /// The JWT pattern stays short by matching only the header and start of the payload.
+    /// [`jwt_tail`] bounds the remaining checks and [`WORK_FACTOR`] caps repeated work in a search.
     Jwt,
 }
 
@@ -248,13 +249,12 @@ fn unbounded(pattern: &str) -> String {
         let end = after.find('}').filter(|&e| after[..e].bytes().all(|b| b.is_ascii_digit() || b == b','));
         match end.map(|e| (&after[..e], e)) {
             Some((body, e)) if !body.is_empty() && !body.starts_with(',') => {
-                let (min, max) = body.split_once(',').unwrap_or((body, body));
+                let (min, range) = body.split_once(',').map_or((body, false), |(min, _)| (min, true));
                 let min: usize = min.parse().expect("repetition count");
-                match (max.is_empty(), body.contains(','), min >= 12) {
-                    (true, _, _) => out.push_str(&format!("{{{min},}}")),
-                    (false, true, _) => out.push_str(&format!("{{{min},}}")),
-                    (false, false, true) => out.push_str("{12,}"),
-                    (false, false, false) => out.push_str(&format!("{{{min}}}")),
+                match (range, min >= 12) {
+                    (true, _) => out.push_str(&format!("{{{min},}}")),
+                    (false, true) => out.push_str("{12,}"),
+                    (false, false) => out.push_str(&format!("{{{min}}}")),
                 }
                 rest = &after[e + 1..];
             }
@@ -936,7 +936,7 @@ fn word_before<'a>(lower: &'a [u8], text: &[u8], end: usize) -> &'a [u8] {
     &lower[j..end]
 }
 
-fn ends_with_words(lower: &[u8], text: &[u8], end: usize, name: &str) -> bool {
+fn suffix_start(lower: &[u8], end: usize, name: &str) -> Option<usize> {
     let mut j = end;
     for (n, w) in name.split('_').rev().enumerate() {
         if n > 0 && j > 0 && lower[j - 1] == b'_' {
@@ -944,10 +944,14 @@ fn ends_with_words(lower: &[u8], text: &[u8], end: usize, name: &str) -> bool {
         }
         match j.checked_sub(w.len()) {
             Some(i) if &lower[i..j] == w.as_bytes() => j = i,
-            _ => return false,
+            _ => return None,
         }
     }
-    word_start(lower, text, j)
+    Some(j)
+}
+
+fn ends_with_words(lower: &[u8], text: &[u8], end: usize, name: &str) -> bool {
+    suffix_start(lower, end, name).is_some_and(|j| word_start(lower, text, j))
 }
 
 fn words(s: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -1008,21 +1012,8 @@ fn rejected_by_context(lower: &[u8], text: &[u8], kw: usize) -> bool {
 
 fn compound(lower: &[u8], kw: usize, k: &[u8]) -> bool {
     let end = if kw > 0 && lower[kw - 1] == b'_' { kw - 1 } else { kw };
-    COMPOUNDS.iter().filter(|(c, _)| c.as_bytes() == k).flat_map(|(_, names)| names.iter()).any(|name| {
-        let mut j = end;
-        name.split('_').rev().enumerate().all(|(n, w)| {
-            if n > 0 && j > 0 && lower[j - 1] == b'_' {
-                j -= 1;
-            }
-            match j.checked_sub(w.len()) {
-                Some(i) if &lower[i..j] == w.as_bytes() => {
-                    j = i;
-                    true
-                }
-                _ => false,
-            }
-        })
-    })
+    COMPOUNDS.iter().filter(|(c, _)| c.as_bytes() == k).flat_map(|(_, names)| names.iter())
+        .any(|name| suffix_start(lower, end, name).is_some())
 }
 
 fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8], text: &[u8]) -> Key {
@@ -1056,21 +1047,17 @@ fn credential_key(caps: &regex::bytes::Captures, g: &AssignGroups, lower: &[u8],
     }
     let mut kind = Key::Credential;
     let mut old_rule = matches!(k, b"password" | b"passwd") || compound || (matches!(k, b"secret" | b"token") && !after_ident);
-    if compound {
-        if k == b"token" && word_end.is_some_and(|e| TOKEN_NOT_CREDENTIAL.iter().any(|w| w.as_bytes() == word_before(lower, text, e))) {
-            return Key::No;
-        }
-    } else if matches!(k, b"secret" | b"token" | b"pwd") {
+    if k == b"token" && word_end.is_some_and(|e| TOKEN_NOT_CREDENTIAL.iter().any(|w| w.as_bytes() == word_before(lower, text, e))) {
+        return Key::No;
+    }
+    if !compound && matches!(k, b"secret" | b"token" | b"pwd") {
         if after_ident && word_end.is_none() {
             return Key::No; // `mytoken`, `topsecret`, `OLDPWD`
-        }
-        if k == b"token" && word_end.is_some_and(|e| TOKEN_NOT_CREDENTIAL.iter().any(|w| w.as_bytes() == word_before(lower, text, e))) {
-            return Key::No;
         }
         if hump || k == b"pwd" {
             kind = Key::Strict; // (`pwd.getpwuid(…)` in Python)
         }
-    } else if caps.get(g.gk).is_some() {
+    } else if !compound && caps.get(g.gk).is_some() {
         let end = word_end.unwrap_or(kw.start());
         let names = if k == b"salt" { SALT_NAMES } else { KEY_NAMES };
         if !names.iter().any(|n| ends_with_words(lower, text, end, n)) {
@@ -1269,24 +1256,20 @@ fn identifier_like(s: &[u8]) -> bool {
         .all(|s| wordlike(s, true))
 }
 
+fn pem_body_prefix(rest: &[u8]) -> bool {
+    rest.get(..32).is_some_and(|prefix| prefix.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')))
+}
+
 fn pem_body_follows(rest: &[u8]) -> bool {
     let rest = rest.strip_prefix(b"\r").unwrap_or(rest);
     let Some(rest) = rest.strip_prefix(b"\n") else { return false };
-    rest.starts_with(b"Proc-Type:")
-        || rest
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-            .count()
-            >= 32
+    rest.starts_with(b"Proc-Type:") || pem_body_prefix(rest)
 }
 
 fn escaped_pem_body_follows(rest: &[u8]) -> bool {
     let rest = rest.strip_prefix(b"\\r").unwrap_or(rest);
     let Some(rest) = rest.strip_prefix(b"\\n") else { return false };
-    rest.iter()
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        .count()
-        >= 32
+    pem_body_prefix(rest)
 }
 
 const JWT_MAX: usize = 64 << 10;
@@ -1308,6 +1291,7 @@ const MAX_FINDINGS: usize = 16;
 const CHUNK: usize = 256 << 10;
 const OVERLAP: usize = 16 << 10;
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Hit {
     rule: &'static str,
     offset: usize,
@@ -1321,7 +1305,14 @@ fn search_tokens(hay: &[u8], from: usize, limit: usize, stripped: bool, out: &mu
     search_all_tokens(hay, from, limit, stripped, out);
 }
 
+#[cfg(test)]
+thread_local! {
+    static FULL_TOKEN_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn search_all_tokens(hay: &[u8], from: usize, limit: usize, stripped: bool, out: &mut Vec<Hit>) {
+    #[cfg(test)]
+    FULL_TOKEN_SEARCHES.set(FULL_TOKEN_SEARCHES.get() + 1);
     let rules = rules();
     search_with(&rules.token_re, &|| rules.token_caps(), &rules.token_values, None, stripped, hay, hay, from..limit, out, |caps| {
         let i = rules.token_groups.iter().position(|&g| caps.get(g).is_some()).expect("one alternative matched");
@@ -1630,7 +1621,7 @@ fn xml_key_attributes(buf: &mut [u8], s: &[u8], line: usize) {
         if s[i] == b'\n' {
             break;
         }
-        let q = match s.get(i + 1) {
+        let q = match s[..end].get(i + 1) {
             Some(&q) if q == b'"' || q == b'\'' => q,
             _ => continue,
         };
@@ -1649,11 +1640,6 @@ const KEYWORD_PARTS: &[&str] = &["password", "passwd", "secret", "token", "key",
 
 const CONFIG_COLON: u8 = b'C';
 const CONFIG_EQUALS: u8 = b'E';
-
-#[cfg(test)]
-fn config_separator(line: &[u8]) -> Option<usize> {
-    key_separator(line).ok()
-}
 
 fn key_separator(line: &[u8]) -> Result<usize, usize> {
     let line = &line[..line.len().min(512)];
@@ -1897,6 +1883,15 @@ mod tests {
         }
     }
 
+    fn seeded(mut x: u64) -> impl FnMut() -> u64 {
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
     #[test]
     fn token_literal_check_finds_what_the_full_search_finds() {
         let pieces: &[&str] = &[
@@ -1906,14 +1901,8 @@ mod tests {
             "Xk9mQ2vL7pR4wZt8uY3nXk9mQ2vL7pR4wZt8", "0123456789ABCDEF", "abcdefghijklmnopqrstuvwxyz0123456789", "_", "-", " ", "\n", "\0",
             "\u{9ad8}", "\u{FF}",
         ];
-        let mut x = 0x2545_f491_4f6c_dd1du64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let (mut differed, mut found) = (0, 0);
+        let mut next = seeded(0x2545_f491_4f6c_dd1d);
+        let mut found = 0;
         for _ in 0..20_000 {
             let n = 1 + next() % 12;
             let mut text = Vec::new();
@@ -1923,22 +1912,26 @@ mod tests {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             search_tokens(&text, 0, text.len(), false, &mut a);
             search_all_tokens(&text, 0, text.len(), false, &mut b);
-            let key = |h: &Vec<Hit>| h.iter().map(|h| (h.rule, h.offset, h.excerpt.clone())).collect::<Vec<_>>();
-            differed += usize::from(key(&a) != key(&b));
             found += b.len();
-            assert_eq!(key(&a), key(&b), "{:?}", String::from_utf8_lossy(&text));
+            assert_eq!(a, b, "{:?}", String::from_utf8_lossy(&text));
         }
-        assert_eq!(differed, 0);
         assert!(found > 1000, "the inputs exercise the rules: {found} findings");
     }
 
     #[test]
     fn literal_check_skips_plain_text_and_keeps_utf16_tokens() {
+        FULL_TOKEN_SEARCHES.set(0);
         for text in ["change 1 0.123\n", "fn main() {}\n", "password = \"Xk9mQ2vL7pR4wZt8uY3n\"\n"] {
             let mut hits = Vec::new();
             search_tokens(text.as_bytes(), 0, text.len(), false, &mut hits);
             assert!(hits.is_empty());
         }
+        assert_eq!(FULL_TOKEN_SEARCHES.get(), 0);
+        let token = b"AKIAIOSFODNN7EXAMPLE";
+        let mut hits = Vec::new();
+        search_tokens(token, 0, token.len(), false, &mut hits);
+        assert_eq!(FULL_TOKEN_SEARCHES.get(), 1);
+        assert_eq!(hits.len(), 1);
         let utf16: Vec<u8> = "token AKIAIOSFODNN7EXAMPLE\n".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         assert!(!scan(&utf16).is_empty(), "a UTF-16 token is still found");
         assert!(!scan(b"x = 1\nkey AKIAIOSFODNN7EXAMPLE\n").is_empty());
@@ -1958,13 +1951,7 @@ mod tests {
             b"-----BEGIN RSA PRIVATE KEY-----", b"-----BEGIN\tRSA PRIVATE KEY-----", b"-----begin ", b"-----BEGIN ", b"\xff\xfe",
             b"\0", b"\0\0\0", b"\n", b"\r\n", b" ", b"_", b"-", b".", b"@", b":", b"//", b"Xk9mQ2vL7pR4wZt8uY3n", b"\xe2\x80\x8b",
         ];
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
+        let mut next = seeded(0x9e37_79b9_7f4a_7c15);
         let mut found = 0;
         for round in 0..30_000 {
             let n = 1 + next() % 16;
@@ -1981,8 +1968,7 @@ mod tests {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             search_tokens(&text, from, limit, stripped, &mut a);
             search_all_tokens(&text, from, limit, stripped, &mut b);
-            let key = |h: &Vec<Hit>| h.iter().map(|h| (h.rule, h.offset, h.excerpt.clone())).collect::<Vec<_>>();
-            assert_eq!(key(&a), key(&b), "{:?} {from}..{limit} stripped={stripped}", String::from_utf8_lossy(&text));
+            assert_eq!(a, b, "{:?} {from}..{limit} stripped={stripped}", String::from_utf8_lossy(&text));
             found += b.len();
         }
         assert!(found > 2000, "the inputs exercise the rules: {found} findings");
@@ -2154,13 +2140,7 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
             "key", "Key", "KEY", "token", "Token", "pwd", "Pwd", "salt", "Salt", "secret", "api", "Api", "app", "access", "Access", "auth",
             "client", "my", "x", "X", "whatsapp", "nonce", "_", "_", "-", "2", "s", "license", "logged", "in",
         ];
-        let mut x = 0x9e3779b97f4a7c15u64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
+        let mut next = seeded(0x9e3779b97f4a7c15);
         let rules = rules();
         let (mut checked, mut lower) = (0, Vec::new());
         for _ in 0..20_000 {
@@ -2181,6 +2161,19 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
     }
 
     #[test]
+    fn xml_attribute_quotes_stay_inside_the_line_window() {
+        for eq in [506, 510, 511] {
+            let prefix = "<password ";
+            let xml = format!("{prefix}{} key=\"a.b\"/>", " ".repeat(eq - prefix.len() - 4));
+            assert_eq!(xml.as_bytes()[eq], b'=');
+            let mut lower = Vec::new();
+            assert!(lowercase_into(&mut lower, xml.as_bytes()).is_some());
+            assert_eq!(lower[eq + 3], if eq == 506 { b'_' } else { b'.' });
+            assert!(scan(xml.as_bytes()).is_empty());
+        }
+    }
+
+    #[test]
     fn configuration_lines_and_compounds() {
         for (line, sep) in [
             ("DB_PASSWORD=x", Some(11)),
@@ -2193,9 +2186,9 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
             ("x = password", Some(2)),
             ("<add key=\"x\"/>", None),
         ] {
-            assert_eq!(config_separator(line.as_bytes()), sep, "{line}");
+            assert_eq!(key_separator(line.as_bytes()).ok(), sep, "{line}");
         }
-        assert_eq!(config_separator(format!("{}=x", "a".repeat(600)).as_bytes()), None, "beyond 512 bytes");
+        assert_eq!(key_separator(format!("{}=x", "a".repeat(600)).as_bytes()).ok(), None, "beyond 512 bytes");
         let at = |s: &str, k: &str| {
             let i = s.rfind(k).unwrap();
             compound(s.as_bytes(), i, k.as_bytes())
@@ -2270,7 +2263,11 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
             "self.password_value", "{\"type\":\"string\"},", "[output_token]", "Xk9(mQ2)vL7pR4wZt8", "*default_password_x", "$2b$12$KIXQJbXk9mQ2vL7pR4wZt8",
         ];
         let rules = rules();
-        let (mut fired, mut lower) = (0, Vec::new());
+        let (mut fired, mut compared, mut lower) = (0, 0, Vec::new());
+        let sample = b"password=lookup(user)\n";
+        lowercase_into(&mut lower, sample);
+        let caps = rules.assignments().caps.captures(&lower).unwrap();
+        assert_eq!(assignment_value(&caps, &rules.assignments().groups, sample), Some(9..21));
         for k in keys {
             for l in lines {
                 for v in values {
@@ -2287,17 +2284,19 @@ QyNTUxOQAAACBGqZt3YkVvQ2mR8sXlN0pWcF4hTj7uK9eAoD1bLyS6xQAAAJgVb1oKFW9a
                         let caps = rules.assignments().caps.captures_at(&lower[..m.end()], m.start()).expect("same match");
                         if let Some(span) = assignment_value(&caps, &rules.assignments().groups, text) {
                             assert!(!plausible_value(&text[span]), "{line:?}");
+                            compared += 1;
                         }
                     }
                 }
             }
         }
         assert!(fired > 300, "{fired}");
+        assert!(compared > 100, "{compared} spans compared out of {fired} rejections");
     }
 
     #[test]
     fn unbounded_patterns() {
-        assert_eq!(unbounded(r"a{12,256}b{256}c{0,4}d{16}e{3}[{]x\{"), r"a{12,}b{12,}c{0,}d{12,}e{3}[{]x\{");
+        assert_eq!(unbounded(r"a{12,256}b{256}c{0,4}d{16}e{3}f{5,}[{]x\{"), r"a{12,}b{12,}c{0,}d{12,}e{3}f{5,}[{]x\{");
     }
 
     #[test]

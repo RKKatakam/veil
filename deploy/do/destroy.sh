@@ -11,13 +11,7 @@
 # died before saving its state are removed too.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
-CHECK_ONLY=0
-for a in "$@"; do
-    case "$a" in
-        --check) CHECK_ONLY=1 ;;
-        *) echo "destroy: unknown argument '$a' (usage: destroy.sh [--check] [--approve|--dry-run])" >&2; exit 2 ;;
-    esac
-done
+destroy_args "$@"
 
 spaces() { # METHOD, path, extra curl args...: a signed request to Spaces
     local method=$1 path=$2; shift 2
@@ -28,23 +22,45 @@ spaces() { # METHOD, path, extra curl args...: a signed request to Spaces
 spaces_code() { # METHOD, path -> HTTP status code (or 000 on network error)
     spaces "$1" "$2" -o /dev/null -w '%{http_code}' || echo 000
 }
-# Every Spaces bucket this deployment can make: the server's own ($BUCKET,
-# with VEIL_DO_OBJECTS=spaces), the three same-machine benchmark buckets
-# ($BUCKET-{objects,openscion,scale}) and the `spaces` gate's ($BUCKET-spaces),
-# plus any bucket in the region starting with $NAME- found by listing '/'.
-spaces_buckets() {
-    local b list=()
-    if [ -n "$BUCKET" ]; then
-        list+=("$BUCKET" "$BUCKET-objects" "$BUCKET-openscion" "$BUCKET-scale" "$BUCKET-spaces")
+# Only the saved or explicitly configured bucket and its four derivatives
+# belong to this run. A prefix alone is never authority to delete a bucket.
+buckets=()
+invalid_bucket=0
+if [ -n "$BUCKET" ]; then
+    if valid_bucket_name "$BUCKET"; then
+        buckets=("$BUCKET" "$BUCKET-objects" "$BUCKET-openscion" "$BUCKET-scale" "$BUCKET-spaces")
+    else
+        invalid_bucket=1
+        echo "destroy: invalid bucket name in state or VEIL_DO_BUCKET. Skipping Spaces operations." >&2
     fi
-    if [ $APPROVED = 1 ] && [ -n "${VEIL_DO_SPACES_KEY:-}" ] && [ -n "${VEIL_DO_SPACES_SECRET:-}" ]; then
-        local xml
-        xml=$(spaces GET "/" 2>/dev/null || true)
-        while IFS= read -r b; do
-            [[ "$b" == "$NAME-"* ]] && list+=("$b")
-        done < <(printf '%s\n' "$xml" | grep -oE '<Name>[^<]+</Name>' | sed -e 's/<Name>//' -e 's/<\/Name>//' || true)
-    fi
-    printf '%s\n' "${list[@]+"${list[@]}"}" | awk 'NF && !seen[$0]++'
+fi
+spaces_inventory() {
+    # Read the status and body of the same request. A successful HEAD check
+    # of known names cannot compensate for an incomplete account listing.
+    local response
+    response=$(spaces GET / -w '\n%{http_code}') || return 1
+    [[ "$response" == *$'\n200' ]] || return 1
+    python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+try:
+    root = ET.parse(sys.stdin).getroot()
+except ET.ParseError:
+    sys.exit("malformed Spaces response")
+for node in root.iter():
+    node.tag = node.tag.split("}")[-1]
+if (root.tag != "ListAllMyBucketsResult" or len(root.findall("Buckets")) != 1
+        or root.findtext("IsTruncated", "false").lower() != "false"
+        or root.findtext("ContinuationToken") or root.findtext("NextContinuationToken")):
+    sys.exit("unexpected or incomplete Spaces listing")
+if (root.find("Buckets").text or "").strip():
+    sys.exit("malformed Spaces bucket list")
+for entry in root.find("Buckets"):
+    name = entry.findtext("Name", "")
+    if (entry.tag != "Bucket" or len(entry.findall("Name")) != 1 or len(entry.find("Name"))
+            or (entry.tail or "").strip() or not re.fullmatch(r"[A-Za-z0-9.-]+", name)):
+        sys.exit("invalid Spaces bucket entry")
+    print(name)
+' <<<"${response%$'\n200'}"
 }
 
 if [ $CHECK_ONLY = 0 ]; then
@@ -86,12 +102,11 @@ if [ $CHECK_ONLY = 0 ]; then
     # The Spaces buckets: empty and delete each one (the server's own and
     # bench.sh's -objects, -openscion, -scale). With no bucket left the
     # $5/month Spaces subscription ends.
-    mapfile -t buckets < <(spaces_buckets)
     if [ "${#buckets[@]}" -gt 0 ]; then
         if [ $APPROVED = 1 ]; then
             for b in "${buckets[@]}"; do
                 st=$(spaces_code HEAD "/$b/")
-                [ "$st" = 404 ] && continue
+                [ "$st" = 200 ] || continue
                 if command -v aws >/dev/null; then
                     AWS_ACCESS_KEY_ID=$VEIL_DO_SPACES_KEY AWS_SECRET_ACCESS_KEY=$VEIL_DO_SPACES_SECRET AWS_DEFAULT_REGION=$REGION \
                         aws --endpoint-url "$SPACES_ENDPOINT" s3 rb "s3://$b" --force || echo "destroy: emptying $b with aws failed; empty and delete it in the control panel (Spaces > $b > Settings > Destroy)" >&2
@@ -103,8 +118,8 @@ if [ $CHECK_ONLY = 0 ]; then
         else
             for b in "${buckets[@]}"; do echo "would empty and delete the Spaces bucket $b (aws s3 rb --force)" >&2; done
         fi
-    elif [ $APPROVED = 0 ]; then
-        echo "would empty and delete Spaces buckets ${NAME}-objects-* (aws s3 rb --force)" >&2
+    elif [ $APPROVED = 0 ] && [ $invalid_bucket = 0 ]; then
+        echo "no saved bucket: would only list Spaces buckets for review (set VEIL_DO_BUCKET to confirm ownership)" >&2
     fi
 fi
 
@@ -129,16 +144,30 @@ out=$(run_do compute reserved-ip list --format IP --no-header); n=$(count_lines 
 echo "   reserved IPs in the account (any bills \$4/month when unassigned): $n"; [ "$n" = 0 ] || left=1
 out=$(run_do compute load-balancer list --format Name --no-header); n=$(count_lines "^$NAME" "$out")
 echo "   load balancers named $NAME*: $n"; [ "$n" = 0 ] || left=1
-mapfile -t buckets < <(spaces_buckets)
-if [ "${#buckets[@]}" -eq 0 ]; then
-    if [ $APPROVED = 1 ]; then
-        lcode=$(spaces_code GET "/")
-        echo "   Spaces buckets named $NAME*: 0 (list HTTP $lcode)"
-        case "$lcode" in 200) ;; *) left=1 ;; esac
+if [ $invalid_bucket = 1 ]; then
+    echo "destroy: Spaces cleanup unverified. Retaining state. Confirm the bucket name and retry." >&2
+    exit 1
+fi
+if [ $APPROVED = 1 ]; then
+    if ! inventory=$(spaces_inventory); then
+        echo "destroy: could not verify Spaces inventory" >&2
+        left=1
     else
-        echo "   Spaces buckets named $NAME*: dry"
+        while IFS= read -r b; do
+            [ -n "$b" ] || continue
+            if [[ " ${buckets[*]} " == *" $b "* ]]; then
+                echo "   still listed in Spaces: $b"; left=1
+            elif [[ "$b" == "$NAME-"* ]]; then
+                echo "   unconfirmed Spaces bucket $b left untouched (review before setting VEIL_DO_BUCKET)" >&2
+                # A lost state file may hide an earlier generation of this run.
+                if [[ "$b" =~ ^$NAME-objects-[a-f0-9]{6}(-(objects|openscion|scale|spaces))?$ ]]; then left=1; fi
+            fi
+        done <<<"$inventory"
     fi
 else
+    echo "   would verify Spaces inventory and report unconfirmed $NAME-* names"
+fi
+if [ "${#buckets[@]}" -gt 0 ]; then
     for b in "${buckets[@]}"; do
         if [ $APPROVED = 1 ]; then bs=$(spaces_code HEAD "/$b/"); else echo "would HEAD $SPACES_ENDPOINT/$b/" >&2; bs=dry; fi
         echo "   Spaces bucket $b: HTTP $bs (404 = gone)"

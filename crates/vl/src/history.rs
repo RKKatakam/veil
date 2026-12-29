@@ -1,15 +1,13 @@
 //! History read tools: `vl blame`, `vl grep`, `vl bisect`, the `vl log`
 //! filters and the rename flags of `vl diff` / `vl show`.
 //!
-//! Stream H of the Git-parity round (features 1, 2 and 3:
-//! `docs/design/git-parity/1-blame-bisect-duplicate.md`, `2-renames.md`,
-//! `3-history-search-grep.md`). The engines are in `veil_core::{blame,
+//! The engines are in `veil_core::{blame,
 //! bisect, grep, search, rename}`; every one reads history as this reader
 //! may see it (`veil_core::blame::readable_version`), and none reads the
 //! working copy.
 
 use std::{
-    io::{Read as _, Write as _},
+    io::Read as _,
     path::PathBuf,
     process::{Command, ExitCode},
 };
@@ -78,7 +76,15 @@ pub fn blame_doc(ctx: &Ctx, a: &BlameArgs) -> Result<api::BlameDoc> {
     if a.max_changes == 0 {
         bail!("--max-changes must be at least 1");
     }
-    api::blame(ctx, &api::BlameRequest { path: &a.path, rev: &a.rev, lines, follow: a.follow, max_changes: a.max_changes, public: a.public })
+    api::blame(ctx, &api::BlameRequest {
+        path: &a.path,
+        rev: &a.rev,
+        lines,
+        follow: a.follow,
+        max_changes: a.max_changes,
+        public: a.public,
+        full_descriptions: a.out.json,
+    })
 }
 
 /// `vl blame`.
@@ -334,23 +340,9 @@ pub enum BisectCmd {
         good: Vec<String>,
     },
     /// Mark the current candidate (or REV) good.
-    Good {
-        /// Snapshot to mark (default: the current candidate).
-        rev: Option<String>,
-        /// Move on even if the candidate's change holds edits (they stay in
-        /// that change).
-        #[arg(long)]
-        discard: bool,
-    },
+    Good(MarkArgs),
     /// Mark the current candidate (or REV) bad.
-    Bad {
-        /// Snapshot to mark (default: the current candidate).
-        rev: Option<String>,
-        /// Move on even if the candidate's change holds edits (they stay in
-        /// that change).
-        #[arg(long)]
-        discard: bool,
-    },
+    Bad(MarkArgs),
     /// Skip the current candidate (or REV): it cannot be tested.
     Skip {
         /// Snapshot to skip (default: the current candidate).
@@ -381,6 +373,17 @@ pub enum BisectCmd {
     Log,
 }
 
+#[derive(Args, Debug)]
+pub struct MarkArgs {
+    /// Snapshot to mark (default: the current candidate).
+    rev: Option<String>,
+    /// Move on even if the candidate's change holds edits (they stay in
+    /// that change).
+    #[arg(long)]
+    discard: bool,
+}
+
+const STATE_PATH: &str = ".veil/local/bisect.json";
 const STATE_VERSION: u32 = 1;
 const MAX_STATE: u64 = 1 << 20;
 
@@ -423,13 +426,23 @@ struct LogLine {
 }
 
 fn state_path(ctx: &Ctx) -> PathBuf {
-    veil_core::repo::state_dir(&ctx.root).join("local").join("bisect.json")
+    ctx.root.join(STATE_PATH)
 }
 
 const RESET_HINT: &str = "run `vl bisect reset` to end it";
 
+/// Only confirmed damage permits reset to discard the state without restoring.
+#[derive(Debug)]
+struct Damaged(String);
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the bisection state ({STATE_PATH}) {}; {RESET_HINT}", self.0)
+    }
+}
+
 fn damaged(why: &str) -> anyhow::Error {
-    anyhow!("the bisection state (.veil/local/bisect.json) {why}; {RESET_HINT}")
+    anyhow::Error::msg(Damaged(why.to_string()))
 }
 
 fn load(ctx: &Ctx) -> Result<Option<(State, Ids)>> {
@@ -437,28 +450,28 @@ fn load(ctx: &Ctx) -> Result<Option<(State, Ids)>> {
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(damaged(&format!("cannot be read ({e})"))),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     if !meta.is_file() {
-        return Err(damaged("is not a regular file"));
+        bail!("{} is not a regular file", path.display());
     }
     let mut raw = Vec::new();
     std::fs::File::open(&path)
         .and_then(|f| f.take(MAX_STATE + 1).read_to_end(&mut raw))
-        .map_err(|e| damaged(&format!("cannot be read ({e})")))?;
+        .with_context(|| format!("reading {}", path.display()))?;
     if raw.len() as u64 > MAX_STATE {
         return Err(damaged("is too large"));
     }
     let s: State = serde_json::from_slice(&raw).map_err(|_| damaged("is damaged or from another version of vl"))?;
-    if s.version != STATE_VERSION {
-        return Err(damaged(&format!("has version {}, this vl reads version {STATE_VERSION}", s.version)));
-    }
     if s.workspace != ctx.ws {
         bail!(
             "the bisection runs in workspace {} (this is {}): switch to it, or {RESET_HINT} there",
             safe(&s.workspace),
             safe(&ctx.ws)
         );
+    }
+    if s.version != STATE_VERSION {
+        bail!("the bisection state has version {}, this vl reads version {STATE_VERSION}", s.version);
     }
     let ids = Ids::of(ctx, &s)?;
     Ok(Some((s, ids)))
@@ -475,12 +488,9 @@ impl Ids {
     fn of(ctx: &Ctx, s: &State) -> Result<Ids> {
         let one = |h: &str| -> Result<ObjectId> {
             let id = ObjectId::from_hex(h).map_err(|_| damaged("names something that is not a snapshot id"))?;
-            match ctx.repo.exact().snapshot(&id) {
-                Ok(Some(_)) => Ok(id),
-                _ => Err(anyhow!(
-                    "snapshot {} of the bisection is no longer in this repository (abandoned and collected by `vl gc`?); {RESET_HINT}",
-                    id.short()
-                )),
+            match ctx.repo.exact().snapshot(&id)? {
+                Some(_) => Ok(id),
+                None => Err(damaged(&format!("names snapshot {} which is no longer in this repository (collected by `vl gc`?)", id.short()))),
             }
         };
         let many = |v: &[String]| v.iter().map(|h| one(h)).collect::<Result<Vec<_>>>();
@@ -488,24 +498,17 @@ impl Ids {
     }
 }
 
-fn save(ctx: &Ctx, s: &State) -> Result<()> {
-    let path = state_path(ctx);
-    let dir = path.parent().expect("a parent");
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".bisect.json.{}.tmp", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+fn encode_state(s: &State) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(s)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_STATE {
+        bail!("the bisection state would exceed {MAX_STATE} bytes; the previous state was left unchanged");
     }
-    let mut f = opts.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(serde_json::to_string_pretty(s)?.as_bytes())?;
-    f.write_all(b"\n")?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    Ok(bytes)
+}
+
+fn save(ctx: &Ctx, s: &State) -> Result<()> {
+    ctx.fs.write_secret(&VPath::new(STATE_PATH)?, &encode_state(s)?, false)?;
     Ok(())
 }
 
@@ -563,6 +566,9 @@ fn take_step(ctx: &mut Ctx, s: &mut State, step: Step, by_hand: bool) -> Result<
             }
             s.current = Some(candidate.hex());
             if by_hand {
+                // Reserve the fixed-width change id before moving the workspace.
+                s.step_change = Some(veil_core::ChangeId::ROOT.display());
+                encode_state(s)?;
                 let ws = ctx.ws.clone();
                 let wc = ctx.repo.new_change(&ws, vec![candidate], "")?;
                 s.step_change = Some(ctx.repo.snapshot(&wc)?.change_id.display());
@@ -649,10 +655,10 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
             save(ctx, &s)?;
             Ok(ExitCode::SUCCESS)
         }
-        BisectCmd::Good { rev, discard } | BisectCmd::Bad { rev, discard } | BisectCmd::Skip { rev, discard } => {
+        BisectCmd::Good(MarkArgs { rev, discard }) | BisectCmd::Bad(MarkArgs { rev, discard }) | BisectCmd::Skip { rev, discard } => {
             let verdict = match cmd {
-                BisectCmd::Good { .. } => Verdict::Good,
-                BisectCmd::Bad { .. } => Verdict::Bad,
+                BisectCmd::Good(_) => Verdict::Good,
+                BisectCmd::Bad(_) => Verdict::Bad,
                 _ => Verdict::Skip,
             };
             let _wc = ctx.lock_dir(None)?;
@@ -691,8 +697,8 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
                 };
                 let (code, partial) = run_on(ctx, &candidate, *with_isolated, command)?;
                 let mut verdict = bisect::verdict(code);
+                s.current = None;
                 if verdict == Verdict::Abort {
-                    s.current = None;
                     save_run(ctx, &mut on_disk, &s)?;
                     bail!(
                         "bisect run stopped: `{}` exited with {code} on {} (0 good, 125 skip, 1-127 bad; anything else aborts)",
@@ -718,15 +724,13 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
             let _wc = ctx.lock_dir(None)?;
             let state = match load(ctx) {
                 Ok(s) => s,
-                Err(e) => {
+                Err(e) if e.is::<Damaged>() => {
                     let path = state_path(ctx);
-                    if std::fs::symlink_metadata(&path).is_ok() {
-                        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-                        println!("Removed the bisection state ({}); the working copy stays where it is", e.root_cause());
-                        return Ok(ExitCode::SUCCESS);
-                    }
-                    return Err(e);
+                    std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                    println!("Removed the bisection state ({}); the working copy stays where it is", e.root_cause());
+                    return Ok(ExitCode::SUCCESS);
                 }
+                Err(e) => return Err(e),
             };
             let Some((s, _)) = state else {
                 println!("No bisection in progress");
@@ -745,12 +749,12 @@ pub fn bisect(ctx: &mut Ctx, cmd: &BisectCmd) -> Result<ExitCode> {
             match from {
                 Some(f) => ctx.repo.edit(&ws, f)?,
                 None => {
-                    let parents: Vec<ObjectId> = s
-                        .started_parents
-                        .iter()
-                        .filter_map(|h| ObjectId::from_hex(h).ok())
-                        .filter(|p| ctx.repo.exact().snapshot(p).ok().flatten().is_some())
-                        .collect();
+                    let mut parents = Vec::new();
+                    for parent in s.started_parents.iter().filter_map(|h| ObjectId::from_hex(h).ok()) {
+                        if ctx.repo.exact().snapshot(&parent)?.is_some() {
+                            parents.push(parent);
+                        }
+                    }
                     if !parents.is_empty() {
                         ctx.repo.new_change(&ws, parents, "")?;
                     }
@@ -798,13 +802,59 @@ fn run_on(ctx: &Ctx, candidate: &ObjectId, with_isolated: bool, command: &[Strin
         .status()
         .with_context(|| format!("failed to run {}", safe(&command[0])));
     drop(sb);
-    let status = status?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return Ok((128 + sig, partial));
+    Ok((crate::child_exit_code(status?), partial))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State {
+            version: STATE_VERSION,
+            workspace: "other".into(),
+            started_from: ObjectId([1; 32]).hex(),
+            started_parents: vec![],
+            bad: ObjectId([2; 32]).hex(),
+            good: vec![ObjectId([3; 32]).hex()],
+            skip: vec![],
+            current: None,
+            step_change: None,
+            found: None,
+            log: vec![],
         }
     }
-    Ok((status.code().unwrap_or(1), partial))
+
+    #[test]
+    fn reset_preserves_another_workspaces_session_but_can_remove_damage() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fs = std::sync::Arc::new(veil_core::DiskBackend::new(temp.path()));
+        let repo = veil_core::Repo::init(fs, None, "test")?;
+        let mut ctx = Ctx::open_policy_preview(Some(temp.path()), false)?;
+        let mut other = state();
+        other.bad = repo.workspace_wc(veil_core::repo::DEFAULT_WORKSPACE)?.hex();
+        other.good = vec![repo.root_id().hex()];
+        other.started_from = other.bad.clone();
+        save(&ctx, &other)?;
+        let err = bisect(&mut ctx, &BisectCmd::Reset).unwrap_err();
+        assert!(err.to_string().contains("workspace other"));
+        assert_eq!(std::fs::read(state_path(&ctx))?, encode_state(&other)?);
+        std::fs::write(state_path(&ctx), b"invalid")?;
+        assert_eq!(bisect(&mut ctx, &BisectCmd::Reset)?, ExitCode::SUCCESS);
+        assert!(!state_path(&ctx).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn bisect_state_limit_includes_final_newline() -> Result<()> {
+        let mut s = state();
+        let extra = MAX_STATE as usize - encode_state(&s)?.len();
+        s.workspace.push_str(&"a".repeat(extra));
+        let encoded = encode_state(&s)?;
+        assert_eq!(encoded.len(), MAX_STATE as usize);
+        assert_eq!(encoded.last(), Some(&b'\n'));
+        s.workspace.push('a');
+        assert!(encode_state(&s).is_err());
+        Ok(())
+    }
 }

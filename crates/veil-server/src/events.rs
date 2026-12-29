@@ -1,4 +1,4 @@
-//! The project event stream: `GET /v1/projects/{p}/events` (milestone S18; `docs/HUB.md` §13.30; `docs/design/server/phase-4-agent-scale.md` §4.3, §5.4).
+//! The project event stream at `GET /v1/projects/{p}/events`.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,7 +14,7 @@ use std::{
 use axum::{
     body::Body,
     http::{header, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use bytes::Bytes;
 use serde::Deserialize;
@@ -76,6 +76,17 @@ struct Subscriber {
 }
 
 impl Subscriber {
+    fn wants_ticket(&self, branch: &str, ticket: &str, event: &str, state: &str) -> bool {
+        self.branch.as_deref().is_none_or(|b| b == branch)
+            && self.ticket.as_deref().is_none_or(|t| t == ticket)
+            && self.wants_type(event, state)
+    }
+
+    fn replay_names(&self, branch: &str, result: &LandResult) -> Option<(&'static str, &'static str)> {
+        let names = ticket_names(result.state);
+        (result.state != LandState::Queued && self.wants_ticket(branch, &result.ticket, names.0, names.1)).then_some(names)
+    }
+
     fn wants_type(&self, event_name: &str, state_name: &str) -> bool {
         match &self.types {
             None => true,
@@ -87,47 +98,119 @@ impl Subscriber {
 }
 
 /// Active event streams on this server.
+#[derive(Clone, Default)]
 pub struct Events {
+    streams: Arc<Streams>,
+}
+
+struct Streams {
     next_id: AtomicU64,
     subscribers: Mutex<HashMap<u64, Arc<Subscriber>>>,
     /// Subscribers indexed by `project_id` so `emit_*` only scans listeners on the affected project (O(1) skip when none are listening).
     by_project: Mutex<HashMap<i64, Vec<Arc<Subscriber>>>>,
     per_person: Mutex<HashMap<i64, usize>>,
     per_conn: Mutex<HashMap<(IpAddr, String), usize>>,
-    total_bytes: Arc<AtomicUsize>,
+    total_bytes: AtomicUsize,
 }
 
-impl Default for Events {
+impl Default for Streams {
     fn default() -> Self {
-        Events {
+        Streams {
             next_id: AtomicU64::new(1),
             subscribers: Mutex::new(HashMap::new()),
             by_project: Mutex::new(HashMap::new()),
             per_person: Mutex::new(HashMap::new()),
             per_conn: Mutex::new(HashMap::new()),
-            total_bytes: Arc::new(AtomicUsize::new(0)),
+            total_bytes: AtomicUsize::new(0),
         }
     }
 }
 
 impl Events {
+    // The body owns the subscription as soon as it is registered. Cancelling
+    // during replay releases the same resources as dropping a running stream.
+    fn subscribe(&self, project_id: i64, project_name: &str, person: Person, ip: IpAddr, query: EventsQuery) -> Result<StreamBody> {
+        let conn_key = (ip, person.device_key.clone());
+        let mut pp = self.streams.per_person.lock().unwrap();
+        let mut pc = self.streams.per_conn.lock().unwrap();
+        let mut subs = self.streams.subscribers.lock().unwrap();
+        let mut bp = self.streams.by_project.lock().unwrap();
+        let person_count = pp.get(&person.id).copied().unwrap_or(0);
+        let conn_count = pc.get(&conn_key).copied().unwrap_or(0);
+        let proj_count = bp.get(&project_id).map_or(0, Vec::len);
+        if person_count >= MAX_STREAMS_PER_PERSON
+            || conn_count >= MAX_STREAMS_PER_CONNECTION
+            || proj_count >= MAX_STREAMS_PER_PROJECT
+            || subs.len() >= MAX_TOTAL_STREAMS
+        {
+            return Err(Error::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many event streams open",
+            ));
+        }
+        *pp.entry(person.id).or_default() += 1;
+        *pc.entry(conn_key.clone()).or_default() += 1;
+        let id = self.streams.next_id.fetch_add(1, Ordering::Relaxed);
+        let types = query
+            .types
+            .as_ref()
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty());
+        let session_hash = if person.agent.is_none() { crate::web::current_session_hash() } else { None };
+        let sub = Arc::new(Subscriber {
+            id,
+            project_id,
+            project_name: project_name.to_owned(),
+            person,
+            session_hash,
+            conn_key,
+            ticket: query.ticket,
+            branch: query.branch,
+            types,
+            queue: Mutex::new(SubQueue {
+                frames: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+            }),
+            wake: Notify::new(),
+            released: AtomicBool::new(false),
+        });
+        subs.insert(id, sub.clone());
+        bp.entry(project_id).or_default().push(sub.clone());
+        Ok(StreamBody {
+            events: self.clone(),
+            sub,
+            initial: Some(Bytes::from_static(b": ready\n\n")),
+            wait: None,
+        })
+    }
+
     /// Whether any SSE stream is currently listening to `project_id`.
     pub fn has_subscribers(&self, project_id: i64) -> bool {
-        self.by_project.lock().unwrap().get(&project_id).is_some_and(|v| !v.is_empty())
+        self.streams.by_project.lock().unwrap().get(&project_id).is_some_and(|v| !v.is_empty())
     }
 
     fn project_subscribers(&self, project_id: i64) -> Vec<Arc<Subscriber>> {
-        self.by_project.lock().unwrap().get(&project_id).cloned().unwrap_or_default()
+        self.streams.by_project.lock().unwrap().get(&project_id).cloned().unwrap_or_default()
     }
+
+    fn branch_subscribers(&self, project: i64, branch: &str, event: &str, state: &str) -> Vec<Arc<Subscriber>> {
+        self.project_subscribers(project)
+            .into_iter()
+            .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type(event, state))
+            .collect()
+    }
+
     /// Total bytes of unread event frames currently held in memory across all open streams.
     pub fn held_bytes(&self) -> usize {
-        self.total_bytes.load(Ordering::SeqCst)
+        self.streams.total_bytes.load(Ordering::SeqCst)
     }
 
     fn evict(&self, sub: &Arc<Subscriber>) {
-        self.subscribers.lock().unwrap().remove(&sub.id);
+        self.streams.subscribers.lock().unwrap().remove(&sub.id);
         {
-            let mut bp = self.by_project.lock().unwrap();
+            let mut bp = self.streams.by_project.lock().unwrap();
             if let Some(list) = bp.get_mut(&sub.project_id) {
                 list.retain(|s| s.id != sub.id);
                 if list.is_empty() {
@@ -138,7 +221,7 @@ impl Events {
         {
             let mut q = sub.queue.lock().unwrap();
             if q.bytes > 0 {
-                self.total_bytes.fetch_sub(q.bytes, Ordering::SeqCst);
+                self.streams.total_bytes.fetch_sub(q.bytes, Ordering::SeqCst);
                 q.bytes = 0;
             }
             q.frames.clear();
@@ -147,7 +230,7 @@ impl Events {
         }
         if !sub.released.swap(true, Ordering::SeqCst) {
             {
-                let mut pp = self.per_person.lock().unwrap();
+                let mut pp = self.streams.per_person.lock().unwrap();
                 if let Some(n) = pp.get_mut(&sub.person.id) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
@@ -156,7 +239,7 @@ impl Events {
                 }
             }
             {
-                let mut pc = self.per_conn.lock().unwrap();
+                let mut pc = self.streams.per_conn.lock().unwrap();
                 if let Some(n) = pc.get_mut(&sub.conn_key) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
@@ -179,7 +262,7 @@ impl Events {
                 true
             } else {
                 q.bytes += len;
-                self.total_bytes.fetch_add(len, Ordering::SeqCst);
+                self.streams.total_bytes.fetch_add(len, Ordering::SeqCst);
                 q.frames.push_back(frame);
                 false
             }
@@ -217,106 +300,20 @@ pub async fn open(
         return Err(Error::forbidden("you are not in this project"));
     }
     let ip = peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let conn_key = (ip, person.device_key.clone());
-
-    let sub = {
-        let mut pp = hub.events.per_person.lock().unwrap();
-        let mut pc = hub.events.per_conn.lock().unwrap();
-        let mut subs = hub.events.subscribers.lock().unwrap();
-        let mut bp = hub.events.by_project.lock().unwrap();
-        let person_count = pp.get(&person.id).copied().unwrap_or(0);
-        let conn_count = pc.get(&conn_key).copied().unwrap_or(0);
-        let proj_count = bp.get(&project.id).map_or(0, Vec::len);
-        if person_count >= MAX_STREAMS_PER_PERSON
-            || conn_count >= MAX_STREAMS_PER_CONNECTION
-            || proj_count >= MAX_STREAMS_PER_PROJECT
-            || subs.len() >= MAX_TOTAL_STREAMS
-        {
-            return Err(Error::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "too many event streams open",
-            ));
-        }
-        *pp.entry(person.id).or_default() += 1;
-        *pc.entry(conn_key.clone()).or_default() += 1;
-        let id = hub.events.next_id.fetch_add(1, Ordering::Relaxed);
-        let types = query
-            .types
-            .as_ref()
-            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
-            .filter(|v| !v.is_empty());
-        let session_hash = person
-            .agent
-            .as_ref()
-            .map(|a| a.session_hash.clone())
-            .or_else(crate::web::current_session_hash);
-        let sub = Arc::new(Subscriber {
-            id,
-            project_id: project.id,
-            project_name: project.name.clone(),
-            person: person.clone(),
-            session_hash,
-            conn_key,
-            ticket: query.ticket.clone(),
-            branch: query.branch.clone(),
-            types,
-            queue: Mutex::new(SubQueue {
-                frames: VecDeque::new(),
-                bytes: 0,
-                closed: false,
-            }),
-            wake: Notify::new(),
-            released: AtomicBool::new(false),
-        });
-        subs.insert(id, sub.clone());
-        bp.entry(project.id).or_default().push(sub.clone());
-        sub
-    };
-
-    struct SubGuard<'a> {
-        hub: &'a Arc<Hub>,
-        sub: Option<Arc<Subscriber>>,
-    }
-    impl Drop for SubGuard<'_> {
-        fn drop(&mut self) {
-            if let Some(sub) = self.sub.take() {
-                self.hub.events.evict(&sub);
-            }
-        }
-    }
-    let mut guard = SubGuard { hub, sub: Some(sub) };
-
-    if let Some(t) = &query.ticket {
-        if let Ok(Some((branch, r))) = crate::landing::read(hub, project.id, person.id, t).await {
-            if r.state != LandState::Queued {
+    let body = hub.events.subscribe(project.id, &project.name, person, ip, query)?;
+    let sub = &body.sub;
+    if let Some(t) = &sub.ticket {
+        if let Ok(Some((branch, r))) = crate::landing::read_event(hub, project.id, sub.person.id, t).await {
+            if let Some((ev, st)) = sub.replay_names(&branch, &r) {
                 if let Ok(seen) = crate::landing::seen(hub, &project, &viewer, r).await {
-                    let (ev, st) = match seen.state {
-                        LandState::Landed => ("land.landed", "landed"),
-                        LandState::Conflict => ("land.conflict", "conflict"),
-                        LandState::Rejected => ("land.rejected", "rejected"),
-                        LandState::Queued => ("land.queued", "queued"),
-                    };
-                    if let Some(sub) = guard.sub.as_ref() {
-                        if sub.wants_type(ev, st) {
-                            let frame = format_ticket_sse(ev, st, &branch, &seen);
-                            hub.events.push_frame(sub, frame);
-                        }
-                    }
+                    hub.events.push_frame(sub, format_ticket_sse(ev, st, &branch, &seen));
                 }
             }
         }
     }
 
     crate::limits::leave_gates();
-    let body = StreamBody {
-        hub: hub.clone(),
-        sub: guard.sub.take().expect("sub guard"),
-        initial: Some(Bytes::from_static(b": ready\n\n")),
-        wait: None,
-    };
     let mut resp = Response::new(Body::new(body));
-    *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
@@ -325,58 +322,31 @@ pub async fn open(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache"),
     );
-    Ok(resp.into_response())
+    Ok(resp)
+}
+
+pub(crate) fn ticket_names(state: LandState) -> (&'static str, &'static str) {
+    match state {
+        LandState::Landed => ("land.landed", "landed"),
+        LandState::Conflict => ("land.conflict", "conflict"),
+        LandState::Rejected => ("land.rejected", "rejected"),
+        LandState::Queued => ("land.queued", "queued"),
+    }
 }
 
 fn format_ticket_sse(event_name: &str, state_name: &str, branch: &str, r: &LandResult) -> Bytes {
+    // Only these fields belong on the event stream, even if the status API grows.
+    let mut result = serde_json::to_value(r).expect("a landing result serialises");
+    let fields = result.as_object_mut().expect("a landing result is an object");
     let mut obj = serde_json::Map::new();
-    obj.insert("event".into(), serde_json::Value::String(event_name.into()));
-    obj.insert("state".into(), serde_json::Value::String(state_name.into()));
-    obj.insert("ticket".into(), serde_json::Value::String(r.ticket.clone()));
-    obj.insert("branch".into(), serde_json::Value::String(branch.into()));
-    if let Some(cid) = &r.change_id {
-        obj.insert("change_id".into(), serde_json::Value::String(cid.to_string()));
-    }
-    if !r.landed.is_empty() {
-        obj.insert(
-            "landed".into(),
-            serde_json::Value::Array(r.landed.iter().map(|x| serde_json::Value::String(x.hex())).collect()),
-        );
-    }
-    if let Some(onto) = &r.onto {
-        obj.insert("onto".into(), serde_json::Value::String(onto.hex()));
-    }
-    if let Some(base) = &r.base {
-        obj.insert("base".into(), serde_json::Value::String(base.hex()));
-    }
-    if !r.paths.is_empty() {
-        obj.insert(
-            "paths".into(),
-            serde_json::Value::Array(r.paths.iter().map(|p| serde_json::Value::String(p.clone())).collect()),
-        );
-    }
-    if !r.conflicts.is_empty() {
-        if let Ok(v) = serde_json::to_value(&r.conflicts) {
-            obj.insert("conflicts".into(), v);
+    obj.insert("event".into(), event_name.into());
+    obj.insert("state".into(), state_name.into());
+    obj.insert("ticket".into(), fields.remove("ticket").expect("a landing result has a ticket"));
+    obj.insert("branch".into(), branch.into());
+    for key in ["change_id", "landed", "onto", "base", "paths", "conflicts", "landed_since", "merges", "message", "warnings"] {
+        if let Some(value) = fields.remove(key) {
+            obj.insert(key.into(), value);
         }
-    }
-    if !r.landed_since.is_empty() {
-        obj.insert(
-            "landed_since".into(),
-            serde_json::Value::Array(r.landed_since.iter().map(|x| serde_json::Value::String(x.hex())).collect()),
-        );
-    }
-    if r.merges > 0 {
-        obj.insert("merges".into(), serde_json::Value::Number(r.merges.into()));
-    }
-    if let Some(msg) = &r.message {
-        obj.insert("message".into(), serde_json::Value::String(msg.clone()));
-    }
-    if !r.warnings.is_empty() {
-        obj.insert(
-            "warnings".into(),
-            serde_json::Value::Array(r.warnings.iter().map(|w| serde_json::Value::String(w.clone())).collect()),
-        );
     }
     let data = serde_json::Value::Object(obj).to_string();
     Bytes::from(format!("event: {event_name}\ndata: {data}\n\n"))
@@ -396,12 +366,7 @@ pub async fn emit_ticket(
         .events
         .project_subscribers(project_id)
         .into_iter()
-        .filter(|s| {
-            s.person.id == person_id
-                && s.branch.as_deref().is_none_or(|b| b == branch)
-                && s.ticket.as_deref().is_none_or(|t| t == result.ticket)
-                && s.wants_type(event_name, state_name)
-        })
+        .filter(|s| s.person.id == person_id && s.wants_ticket(branch, &result.ticket, event_name, state_name))
         .collect();
     for sub in subs {
         let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
@@ -472,12 +437,7 @@ pub async fn emit_moved(
     new_tip: ObjectId,
     snapshots: &[ObjectId],
 ) {
-    let subs: Vec<Arc<Subscriber>> = hub
-        .events
-        .project_subscribers(project_id)
-        .into_iter()
-        .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type("main.moved", "moved"))
-        .collect();
+    let subs = hub.events.branch_subscribers(project_id, branch, "main.moved", "moved");
     for sub in subs {
         let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         let Ok(p_new) = crate::sync::projected(hub, &project, &viewer, new_tip).await else {
@@ -517,6 +477,27 @@ pub async fn emit_moved(
     }
 }
 
+/// Suppress a snapshot whose projection collapses into its first parent.
+/// Check requests can also name the universal root, which has no stored snapshot.
+async fn uncollapsed(
+    hub: &Arc<Hub>,
+    project: &crate::perm::Project,
+    viewer: &crate::perm::Viewer,
+    real: ObjectId,
+    allow_root: bool,
+) -> Option<ObjectId> {
+    let projected = crate::sync::projected(hub, project, viewer, real).await.ok()?;
+    if (!viewer.admin || project.view(viewer).is_narrowed()) && !(allow_root && real == crate::sync::root_snapshot_id()) {
+        let parent = crate::sync::blocking(hub, project.id, move |src| Ok(src.snapshot(&real)?.parents.first().copied())).await.ok()?;
+        if let Some(p) = parent {
+            if crate::sync::projected(hub, project, viewer, p).await.ok()? == projected {
+                return None;
+            }
+        }
+    }
+    Some(projected)
+}
+
 /// Emit `check.requested` to active streams on `project_id` whose viewer can see the requested check (`can_see_check`) and where `real_snapshot` did not collapse into its parent's projection (`docs/VISIBILITY.md`, S20).
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_check_requested(
@@ -529,12 +510,7 @@ pub async fn emit_check_requested(
     admin_only: bool,
     reason: &str,
 ) {
-    let subs: Vec<Arc<Subscriber>> = hub
-        .events
-        .project_subscribers(project_id)
-        .into_iter()
-        .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type("check.requested", "requested"))
-        .collect();
+    let subs = hub.events.branch_subscribers(project_id, branch, "check.requested", "requested");
     for sub in subs {
         let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         if !crate::ci::can_see_check(&project, &viewer, session_paths, admin_only) {
@@ -543,28 +519,7 @@ pub async fn emit_check_requested(
         if crate::embargo::is_withheld_from_viewer(hub, &project, &viewer, &real_snapshot).await.unwrap_or(true) {
             continue;
         }
-        let Ok(p_snap) = crate::sync::projected(hub, &project, &viewer, real_snapshot).await else {
-            continue;
-        };
-        if (!viewer.admin || project.view(&viewer).is_narrowed())
-            && real_snapshot != crate::sync::root_snapshot_id()
-        {
-            let Ok(parent) = crate::sync::blocking(hub, project.id, move |src| {
-                Ok(src.snapshot(&real_snapshot)?.parents.first().copied())
-            })
-            .await
-            else {
-                continue;
-            };
-            if let Some(p0) = parent {
-                let Ok(pp0) = crate::sync::projected(hub, &project, &viewer, p0).await else {
-                    continue;
-                };
-                if pp0 == p_snap {
-                    continue;
-                }
-            }
-        }
+        let Some(p_snap) = uncollapsed(hub, &project, &viewer, real_snapshot, true).await else { continue };
         let data = serde_json::json!({
             "event": "check.requested",
             "state": "requested",
@@ -592,38 +547,14 @@ pub async fn emit_reverted(
     session_paths: &[String],
     admin_only: bool,
 ) {
-    let subs: Vec<Arc<Subscriber>> = hub
-        .events
-        .project_subscribers(project_id)
-        .into_iter()
-        .filter(|s| s.ticket.is_none() && s.branch.as_deref().is_none_or(|b| b == branch) && s.wants_type("reverted", "reverted"))
-        .collect();
+    let subs = hub.events.branch_subscribers(project_id, branch, "reverted", "reverted");
     for sub in subs {
         let Some((project, viewer)) = open_subscriber(hub, project_id, &sub).await else { continue };
         if crate::embargo::is_withheld_from_viewer(hub, &project, &viewer, &culprit_real).await.unwrap_or(true) {
             continue;
         }
         let Some(p_revert) = visible_event_snapshot(hub, &project, &viewer, revert_real).await else { continue };
-        let Ok(p_culprit) = crate::sync::projected(hub, &project, &viewer, culprit_real).await else {
-            continue;
-        };
-        if !viewer.admin || project.view(&viewer).is_narrowed() {
-            let Ok(c_parent) = crate::sync::blocking(hub, project.id, move |src| {
-                Ok(src.snapshot(&culprit_real)?.parents.first().copied())
-            })
-            .await
-            else {
-                continue;
-            };
-            if let Some(cp0) = c_parent {
-                let Ok(p_cp0) = crate::sync::projected(hub, &project, &viewer, cp0).await else {
-                    continue;
-                };
-                if p_cp0 == p_culprit {
-                    continue;
-                }
-            }
-        }
+        let Some(p_culprit) = uncollapsed(hub, &project, &viewer, culprit_real, false).await else { continue };
         let mut obj = serde_json::Map::new();
         obj.insert("event".into(), serde_json::Value::String("reverted".into()));
         obj.insert("state".into(), serde_json::Value::String("reverted".into()));
@@ -731,41 +662,7 @@ async fn visible_event_snapshot(
     viewer: &crate::perm::Viewer,
     real: ObjectId,
 ) -> Option<ObjectId> {
-    if real == crate::sync::root_snapshot_id() {
-        return None;
-    }
-    if crate::embargo::is_withheld_from_viewer(hub, project, viewer, &real).await.unwrap_or(true) {
-        return None;
-    }
-    let p_snap = crate::sync::projected(hub, project, viewer, real).await.ok()?;
-    if !viewer.admin || project.view(viewer).is_narrowed() {
-        let (p, v) = (project.clone(), viewer.clone());
-        let (parent, touches_visible) = crate::sync::blocking(hub, project.id, move |src| {
-            let s = src.snapshot(&real)?;
-            let Some(p0) = s.parents.first().copied() else {
-                return Ok((None, false));
-            };
-            let ps = src.snapshot(&p0)?;
-            let view = p.view(&v);
-            let step = crate::landing::edits::edit_set(src, s.tree, ps.tree)?;
-            let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));
-            Ok((Some(p0), vis))
-        })
-        .await
-        .unwrap_or((None, false));
-        if !touches_visible {
-            return None;
-        }
-        if let Some(p0) = parent {
-            let Ok(pp0) = crate::sync::projected(hub, project, viewer, p0).await else {
-                return None;
-            };
-            if pp0 == p_snap {
-                return None;
-            }
-        }
-    }
-    Some(p_snap)
+    crate::bisect::visible_projection(hub, project, viewer, real).await.ok().flatten()
 }
 
 /// Emit `bisect.needs_person` (`state: "needs a person"`) when bisect names a server-made revert (`culprit_real`) of `original_real` as the culprit and stops without reverting (BUG-1884), filtered per viewer (`docs/VISIBILITY.md`).
@@ -825,7 +722,7 @@ pub async fn emit_needs_person(
 type WaitFut = Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 struct StreamBody {
-    hub: Arc<Hub>,
+    events: Events,
     sub: Arc<Subscriber>,
     initial: Option<Bytes>,
     wait: Option<WaitFut>,
@@ -833,7 +730,26 @@ struct StreamBody {
 
 impl Drop for StreamBody {
     fn drop(&mut self) {
-        self.hub.events.evict(&self.sub);
+        self.events.evict(&self.sub);
+    }
+}
+
+type FramePoll = Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, axum::Error>>>;
+
+impl StreamBody {
+    fn dequeue(&mut self) -> FramePoll {
+        let mut q = self.sub.queue.lock().unwrap();
+        if let Some(bytes) = q.frames.pop_front() {
+            q.bytes -= bytes.len();
+            self.events.streams.total_bytes.fetch_sub(bytes.len(), Ordering::SeqCst);
+            self.wait = None;
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
+        }
+        if q.closed {
+            self.wait = None;
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 }
 
@@ -841,28 +757,14 @@ impl hyper::body::Body for StreamBody {
     type Data = Bytes;
     type Error = axum::Error;
 
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> FramePoll {
         let this = self.get_mut();
         if let Some(init) = this.initial.take() {
             return Poll::Ready(Some(Ok(hyper::body::Frame::data(init))));
         }
         loop {
-            {
-                let mut q = this.sub.queue.lock().unwrap();
-                if let Some(bytes) = q.frames.pop_front() {
-                    let len = bytes.len();
-                    q.bytes = q.bytes.saturating_sub(len);
-                    this.hub.events.total_bytes.fetch_sub(len, Ordering::SeqCst);
-                    this.wait = None;
-                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
-                }
-                if q.closed {
-                    this.wait = None;
-                    return Poll::Ready(None);
-                }
+            if let Poll::Ready(frame) = this.dequeue() {
+                return Poll::Ready(frame);
             }
             if this.wait.is_none() {
                 let sub = this.sub.clone();
@@ -874,22 +776,121 @@ impl hyper::body::Body for StreamBody {
                 Poll::Ready(()) => {
                     this.wait = None;
                 }
-                Poll::Pending => {
-                    let mut q = this.sub.queue.lock().unwrap();
-                    if let Some(bytes) = q.frames.pop_front() {
-                        let len = bytes.len();
-                        q.bytes = q.bytes.saturating_sub(len);
-                        this.hub.events.total_bytes.fetch_sub(len, Ordering::SeqCst);
-                        this.wait = None;
-                        return Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))));
-                    }
-                    if q.closed {
-                        this.wait = None;
-                        return Poll::Ready(None);
-                    }
-                    return Poll::Pending;
-                }
+                // Eviction may have notified all waiters before ours was registered.
+                Poll::Pending => return this.dequeue(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::body::Body as _;
+    use std::task::{Wake, Waker};
+
+    fn stream(events: &Events, query: EventsQuery) -> StreamBody {
+        let person = Person { id: 2, name: "alice".into(), device_key: "d".into(), agent: None };
+        events.subscribe(1, "p", person, Ipv4Addr::LOCALHOST.into(), query).unwrap()
+    }
+
+    fn data(body: &mut StreamBody) -> Bytes {
+        let Poll::Ready(Some(Ok(frame))) = Pin::new(body).poll_frame(&mut Context::from_waker(Waker::noop())) else {
+            panic!("expected data");
+        };
+        frame.into_data().unwrap()
+    }
+
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn ready_then_ticket_frames_obey_replay_and_live_filters() {
+        let events = Events::default();
+        let mut body = stream(&events, EventsQuery {
+            ticket: Some("T".into()), branch: Some("main".into()), types: Some("landed, land.queued".into()),
+        });
+        let mut r = crate::landing::queued("T");
+        assert_eq!(body.sub.replay_names("main", &r), None, "queued results are not replayed");
+        r.state = LandState::Rejected;
+        assert_eq!(body.sub.replay_names("main", &r), None, "wrong type");
+        r.state = LandState::Landed;
+        r.change_id = Some(veil_core::ChangeId([1; 16]));
+        r.landed = vec![ObjectId([2; 32])];
+        r.onto = r.landed.last().copied();
+        r.deleted_branch = Some("private".into());
+        assert_eq!(body.sub.replay_names("other", &r), None, "wrong branch");
+        let (event, state) = body.sub.replay_names("main", &r).unwrap();
+        assert_eq!((event, state), ("land.landed", "landed"));
+        assert!(!body.sub.wants_ticket("other", "T", event, state));
+        assert!(!body.sub.wants_ticket("main", "U", event, state));
+        assert!(body.sub.wants_ticket("main", "T", event, state));
+        assert!(events.branch_subscribers(1, "main", event, state).is_empty());
+        let replay = format_ticket_sse(event, state, "main", &r);
+        events.push_frame(&body.sub, replay.clone());
+        assert_eq!(data(&mut body), ": ready\n\n");
+        let expected = serde_json::json!({
+            "event": "land.landed", "state": "landed", "ticket": "T", "branch": "main",
+            "change_id": r.change_id.unwrap().to_string(), "landed": [r.landed[0].hex()], "onto": r.landed[0].hex(),
+        });
+        assert_eq!(data(&mut body), Bytes::from(format!("event: land.landed\ndata: {expected}\n\n")));
+        assert_eq!(events.held_bytes(), 0);
+        let wake = Arc::new(Woken::default());
+        let waker = Waker::from(wake.clone());
+        assert!(Pin::new(&mut body).poll_frame(&mut Context::from_waker(&waker)).is_pending());
+        events.push_frame(&body.sub, format_ticket_sse("land.landed", "landed", "main", &r));
+        assert!(wake.0.load(Ordering::SeqCst));
+        assert_eq!(events.held_bytes(), replay.len());
+        assert_eq!(data(&mut body), replay);
+        assert_eq!(events.held_bytes(), 0);
+        let minimal = format_ticket_sse("land.requeued", "requeued", "main", &crate::landing::queued("T"));
+        let expected = serde_json::json!({"event":"land.requeued","state":"requeued","ticket":"T","branch":"main"});
+        assert_eq!(minimal, Bytes::from(format!("event: land.requeued\ndata: {expected}\n\n")));
+    }
+
+    #[test]
+    fn overflow_evicts_and_drop_releases_only_once() {
+        for (n, size) in [(MAX_QUEUE_PER_STREAM, 1), (1, MAX_BYTES_PER_STREAM)] {
+            let events = Events::default();
+            let mut body = stream(&events, EventsQuery::default());
+            assert!(events.has_subscribers(1));
+            assert_eq!(data(&mut body), ": ready\n\n");
+            for _ in 0..n {
+                events.push_frame(&body.sub, Bytes::from(vec![1; size]));
+            }
+            assert_eq!(events.held_bytes(), n * size);
+            events.push_frame(&body.sub, Bytes::from_static(b"x"));
+            assert_eq!(events.held_bytes(), 0);
+            assert!(!events.has_subscribers(1));
+            assert!(matches!(Pin::new(&mut body).poll_frame(&mut Context::from_waker(Waker::noop())), Poll::Ready(None)));
+            let other = stream(&events, EventsQuery::default());
+            drop(body);
+            assert_eq!(events.streams.per_person.lock().unwrap().get(&2), Some(&1));
+            events.push_frame(&other.sub, Bytes::from_static(b"unread"));
+            drop(other);
+            assert_eq!(events.held_bytes(), 0);
+            assert!(events.streams.per_person.lock().unwrap().is_empty());
+            assert!(events.streams.per_conn.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn closure_during_waiter_registration_is_observed() {
+        let events = Events::default();
+        let mut body = stream(&events, EventsQuery::default());
+        assert_eq!(data(&mut body), ": ready\n\n");
+        let sub = body.sub.clone();
+        body.wait = Some(Box::pin(async move {
+            events.evict(&sub);
+            std::future::pending::<()>().await;
+        }));
+        assert!(matches!(Pin::new(&mut body).poll_frame(&mut Context::from_waker(Waker::noop())), Poll::Ready(None)));
+        assert!(body.wait.is_none());
     }
 }

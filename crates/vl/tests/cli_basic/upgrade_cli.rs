@@ -1,20 +1,7 @@
 
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
+use std::{path::Path, process::Output};
 
-fn vl(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vl"))
-        .env("VEIL_TEST_PATH_REMOTES", "1")
-        .args(args)
-        .current_dir(cwd)
-        .env("VEIL_HOME", home)
-        .env("VEIL_USER", "alice")
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap()
-}
+use crate::{snapshot_dir, vl};
 
 fn ok(o: &Output) -> String {
     assert!(
@@ -34,18 +21,6 @@ fn format_of(repo: &Path) -> u64 {
 fn err(o: &Output) -> String {
     assert!(!o.status.success(), "unexpectedly succeeded: {}", String::from_utf8_lossy(&o.stdout));
     String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-fn snapshot_dir(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let e = e.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            snapshot_dir(&e.path(), out);
-        } else {
-            out.push((e.path(), std::fs::read(e.path()).unwrap()));
-        }
-    }
-    out.sort();
 }
 
 #[test]
@@ -72,7 +47,7 @@ fn upgrade_from_the_cli() {
     snapshot_dir(&alice, &mut after_dry);
     assert!(before == after_dry, "dry-run upgrade changed files");
     let out = ok(&vl(&home, &alice, &["upgrade"]));
-    assert!(out.contains("Upgraded") || out.contains("format"), "{out}");
+    assert!(out.contains(&format!("Upgraded this repository from format 7 to format {}", veil_core::repo::REPO_FORMAT)), "{out}");
     assert_eq!(format_of(&alice), veil_core::repo::REPO_FORMAT as u64);
     assert_eq!(ok(&vl(&home, &alice, &["cat", "README.md", "-r", "main"])), "hello upgrade\n");
 }
@@ -107,14 +82,7 @@ fn upgrade_refused_on_legacy_cloaked_file_leaves_repo_unchanged() {
     });
     let sub_id = repo.store().put_tree(&sub).unwrap();
     let mut root = Tree::default();
-    root.insert(TreeEntry {
-        name: "docs".into(),
-        kind: EntryKind::Dir,
-        id: sub_id,
-        size: 0,
-        executable: false,
-        visibility: Visibility::Public,
-    });
+    root.insert(TreeEntry::dir("docs", sub_id));
     let root_id = repo.store().put_tree(&root).unwrap();
     let snap = Snapshot {
         parents: vec![repo.root_id()],
@@ -169,4 +137,29 @@ fn new_identities_have_independent_keys() {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(home.join("identity.json")).unwrap()).unwrap();
     assert_eq!(v["format"], 2);
     assert!(v.get("secret").is_none() && v.get("signing_secret").is_some());
+}
+
+#[test]
+fn secret_upgrade_previews_do_not_record_pending_edits_or_change_the_checkout() {
+    use crate::adversarial_support::{text, write, Env};
+
+    let env = Env::new();
+    let proj = env.project("alice", "proj", &[("README", "original\n")]);
+    write(&proj, "README", "pending edit\n");
+    write(&proj, "new.txt", "new file\n");
+    let mut before = Vec::new();
+    snapshot_dir(&proj, &mut before);
+    for option in ["--sync-secrets", "--rule-keys"] {
+        let out = env.vl("alice", &proj, &["upgrade", option, "--dry-run"]);
+        if option == "--rule-keys" {
+            // Even the failed admin check must leave pending work alone.
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+            assert!(text(&out).contains("no remote named 'origin'"), "{}", text(&out));
+        } else {
+            assert!(out.status.success() && text(&out).contains("already"), "{}", text(&out));
+        }
+        let mut after = Vec::new();
+        snapshot_dir(&proj, &mut after);
+        assert!(before == after, "{option} --dry-run changed the project or repository state");
+    }
 }

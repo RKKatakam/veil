@@ -1,12 +1,10 @@
 
-use crate::adversarial_support;
-
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
-use adversarial_support::{write, Env};
+use crate::adversarial_support::{write, Env};
 
 const U: &str = "alice";
 
@@ -21,7 +19,7 @@ fn marker(env: &Env, name: &str) -> PathBuf {
 }
 
 fn marked(p: &Path) -> String {
-    std::fs::read_to_string(p).unwrap_or_default()
+    std::fs::read_to_string(p).unwrap()
 }
 
 fn project(env: &Env) -> PathBuf {
@@ -46,12 +44,12 @@ fn untrusted_veilhooks_never_run_and_every_command_warns() {
     write(&proj, "a.txt", "b\n");
     let out = env.ok(U, &proj, &["commit", "-m", "x"]);
     assert!(out.contains("has not trusted") && out.contains("vl hooks show") && out.contains("vl hooks trust"), "{out}");
-    assert_eq!(marked(&m), "", "an untrusted hook ran");
+    assert_eq!(std::fs::symlink_metadata(&m).unwrap_err().kind(), std::io::ErrorKind::NotFound);
     let show = env.ok(U, &proj, &["hooks", "show"]);
     assert!(show.contains("not trusted on this device") && show.contains("scripts/lint.sh"), "{show}");
     let out = env.ok(U, &proj, &["describe", "-m", "y"]);
     assert!(out.contains("has not trusted"), "{out}");
-    assert_eq!(marked(&m), "");
+    assert_eq!(std::fs::symlink_metadata(&m).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 
 #[test]

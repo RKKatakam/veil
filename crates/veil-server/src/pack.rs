@@ -1,6 +1,6 @@
-//! Packs (S28, `docs/design/server/storage-and-cost.md` §7, `docs/HUB.md`
-//! §13.20): many objects of a project in one storage object, so a push
-//! costs one storage write instead of one per object.
+//! Packs group many objects in a single temporary upload container. A
+//! successful push or API commit stores each object it keeps under its own
+//! key. Existing listed packs from the legacy layout remain readable.
 //!
 //! **Layout** (one storage object, `p/<project>/pack/<name>`, `name` 32
 //! random hex digits; never edited in place):
@@ -23,22 +23,19 @@
 //! merger's mistake, a boundary moved between neighbours) is an error,
 //! never another object's bytes (BUG-1154, BUG-1394, BUG-1497). Whole reads
 //! are also decoded and checked against the id like any object
-//! (`store::Objects`). A pack is self-describing: S29 merges packs by
-//! reading their indexes and copying entries into a new pack, and drops an
-//! object by writing a pack without it (`storage-and-cost.md` §8).
+//! (`store::Objects`).
 //! `veilpack2` (entries without their length, never merged: S28 before its
 //! cycle 4) is not a pack to this reader.
 //!
 //! **States** (the `packs` table, migration 13), one row per pack:
 //! * *staged* (0): an upload's pack, recorded with its uploader **before**
 //!   it is written, so the database knows every upload in storage; read by
-//!   nobody but a push or API commit of that person whose receipts name it;
-//! * *listed* (1): its objects are the project's, set in the transaction of
-//!   the push that lands it (a push's own pack is inserted there);
-//! * *discarded* (2): refused; its storage object is deleted after the row
-//!   says so. A staged row turns listed or discarded once, whichever comes
-//!   first (the row is locked by the update), so a listed pack is never
-//!   deleted and a discarded one is never listed.
+//!   the uploader's push or API commit using its name or receipts;
+//! * *listed* (1): a legacy pack whose objects belong to the project.
+//!   Upload cleanup never deletes it.
+//! * *discarded* (2): consumed, refused or abandoned. Only a staged row
+//!   can make this transition. Its storage object is deleted afterwards,
+//!   with [`crate::pack_gc`] cleaning up interrupted deletes.
 //!
 //! **Lookups.** Each server keeps, per project, the indexes of the listed
 //! packs it has read ([`Packs`]), bounded by bytes across projects
@@ -47,8 +44,8 @@
 //! they are stored, by ranged reads, and loads the one that holds it
 //! (BUG-2631: each was read whole and loaded, for an object none of them
 //! held too). A miss there and among loose objects reads the
-//! project's listing again (one statement) and the indexes of packs it
-//! does not know. **Every other index held in memory** (one being read, a
+//! project's newest listing page again and the indexes of packs it does
+//! not know. Older pages are searched on demand without retaining them. **Every other index held in memory** (one being read, a
 //! push's staged uploads', the staged-index cache's) holds a share of one
 //! server-wide bound ([`INDEXES_HELD`], [`Held`]) while it is held, taken
 //! before it is read (BUG-1496).
@@ -137,9 +134,6 @@ pub fn verify_staged_name(key: &[u8; 32], project: i64, person: i64, name: &str)
     let Ok(raw) = hex::decode(name) else {
         return false;
     };
-    if raw.len() != 16 {
-        return false;
-    }
     let mut nonce = [0u8; 8];
     nonce.copy_from_slice(&raw[..8]);
     let expected = staged_name_tag(key, project, person, &nonce);
@@ -232,6 +226,7 @@ pub fn build(mut objects: Vec<(ObjectId, Bytes)>) -> Result<(Bytes, Index)> {
     let mut entries = Vec::with_capacity(objects.len());
     let mut at = (HEAD + objects.len() * ENTRY) as u64;
     for (id, b) in &objects {
+        ensure!(!b.is_empty(), "an empty object encoding cannot be packed");
         let len = u32::try_from(ENTRY_HEAD as usize + b.len()).map_err(|_| anyhow!("an object of 4 GiB or more cannot be packed"))?;
         entries.push((*id, Slot { offset: at, len }));
         at += u64::from(len);
@@ -375,6 +370,15 @@ pub struct Bound {
     wait: Duration,
 }
 
+fn subtract(counts: &mut HashMap<i64, usize>, project: i64, amount: usize) {
+    if let Some(n) = counts.get_mut(&project) {
+        *n = n.saturating_sub(amount);
+        if *n == 0 {
+            counts.remove(&project);
+        }
+    }
+}
+
 impl Bound {
     pub fn new(total: usize) -> Bound {
         Bound {
@@ -411,12 +415,7 @@ impl Bound {
                 if self.registered {
                     if let Some(p) = self.project {
                         let mut s = self.state.lock().unwrap();
-                        if let Some(w) = s.waiting.get_mut(&p) {
-                            *w = w.saturating_sub(1);
-                            if *w == 0 {
-                                s.waiting.remove(&p);
-                            }
-                        }
+                        subtract(&mut s.waiting, p, 1);
                     }
                 }
             }
@@ -440,11 +439,10 @@ impl Bound {
                     if let Ok(permit) = self.sem.clone().try_acquire_many_owned(want as u32) {
                         if let Some(p) = project {
                             *s.held.entry(p).or_default() += want;
-                            if want > quarter || s.last_large != Some(p) {
-                                s.last_large = None;
-                            }
                             if want > quarter {
                                 s.last_large = Some(p);
+                            } else if s.last_large != Some(p) {
+                                s.last_large = None;
                             }
                         }
                         return Ok(Share {
@@ -462,12 +460,7 @@ impl Bound {
                     }
                 } else if guard.registered {
                     if let Some(p) = project {
-                        if let Some(w) = s.waiting.get_mut(&p) {
-                            *w = w.saturating_sub(1);
-                            if *w == 0 {
-                                s.waiting.remove(&p);
-                            }
-                        }
+                        subtract(&mut s.waiting, p, 1);
                     }
                     guard.registered = false;
                 }
@@ -508,12 +501,7 @@ impl Share {
             let give_back = n - keep;
             if let Some(p) = self.project {
                 let mut s = self.state.lock().unwrap();
-                if let Some(cur) = s.held.get_mut(&p) {
-                    *cur = cur.saturating_sub(give_back);
-                    if *cur == 0 {
-                        s.held.remove(&p);
-                    }
-                }
+                subtract(&mut s.held, p, give_back);
             }
             drop(permit.split(give_back));
             self.notify.notify_waiters();
@@ -524,12 +512,7 @@ impl Share {
         if let Some(p) = self.project.take() {
             let n = self.permit.as_ref().map_or(0, |p| p.num_permits());
             let mut s = self.state.lock().unwrap();
-            if let Some(cur) = s.held.get_mut(&p) {
-                *cur = cur.saturating_sub(n);
-                if *cur == 0 {
-                    s.held.remove(&p);
-                }
-            }
+            subtract(&mut s.held, p, n);
             drop(s);
             self.notify.notify_waiters();
         }
@@ -541,12 +524,7 @@ impl Drop for Share {
         let n = self.permit.as_ref().map_or(0, |p| p.num_permits());
         if let Some(p) = self.project.take() {
             let mut s = self.state.lock().unwrap();
-            if let Some(cur) = s.held.get_mut(&p) {
-                *cur = cur.saturating_sub(n);
-                if *cur == 0 {
-                    s.held.remove(&p);
-                }
-            }
+            subtract(&mut s.held, p, n);
         }
         drop(self.permit.take());
         self.notify.notify_waiters();
@@ -572,30 +550,54 @@ impl Held {
     }
 }
 
-/// Read the index of the pack at `key` (one read for most packs, two for a large index), holding a share of `bound` (BUG-1496, BUG-1621) taken before the first [`FIRST_READ`] bytes are read, then resized for the index bytes, the parsed index and the parse's working copy of the slots; kept, once parsed, for the index alone.
+/// Keep storage read accounting at the range request itself. One pack
+/// lookup can bisect many windows and then load the matching index.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexReader<'a>(pub &'a dyn BlobStore, pub &'a AtomicU64);
+
+impl IndexReader<'_> {
+    async fn range(self, key: &str, start: u64, end: u64) -> Result<Option<(Bytes, u64)>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.get_range(key, start, end).await
+    }
+}
+
+// The first response can include object bytes beyond the index. Keep room
+// for all of it alongside the largest parse that fits in this window.
+fn first_peak() -> u64 {
+    let count = (FIRST_READ as usize - HEAD) / ENTRY;
+    FIRST_READ + (Index::read_weight_of(count) - HEAD - count * ENTRY) as u64
+}
+
+/// Read the pack index under a share of `bound`. One request suffices for
+/// most packs. Drop both the first buffer and share before waiting for more.
 pub async fn read_index(store: &dyn BlobStore, key: &str, bound: &Bound) -> Result<Option<Held>> {
+    read_index_counted(IndexReader(store, &AtomicU64::new(0)), key, bound).await
+}
+
+async fn read_index_counted(reader: IndexReader<'_>, key: &str, bound: &Bound) -> Result<Option<Held>> {
     let project = project_of_key(key);
-    let first_share = bound.take_for(project, FIRST_READ.min(bound.most as u64)).await?;
-    let Some((first, size)) = store.get_range(key, 0, FIRST_READ - 1).await? else { return Ok(None) };
-    let hl = head_len(&first).with_context(|| format!("reading pack {key}"))?;
-    let count = (hl as usize - HEAD) / ENTRY;
-    let need = Index::read_weight_of(count) as u64;
-    let whole = (first.len() as u64) >= hl;
-    let first = if whole { Some(first) } else { None };
-    let share = if need <= FIRST_READ.min(bound.most as u64) {
-        first_share
+    let (probe, peak) = if first_peak() <= bound.most as u64 {
+        (FIRST_READ, first_peak())
     } else {
-        drop(first_share);
-        bound.take_for(project, need).await?
+        (HEAD as u64, Index::read_weight_of(0) as u64)
     };
-    let first = match first {
-        Some(b) => b,
-        None => match store.get_range(key, 0, hl - 1).await? {
-            Some((b, _)) => b,
-            None => return Ok(None),
-        },
+    let share = bound.take_for(project, peak).await?;
+    let Some((first, size)) = reader.range(key, 0, probe - 1).await? else { return Ok(None) };
+    let hl = head_len(&first).with_context(|| format!("reading pack {key}"))?;
+    let (bytes, share) = if hl <= probe {
+        (first, share)
+    } else {
+        drop(first);
+        drop(share);
+        let count = (hl as usize - HEAD) / ENTRY;
+        let share = bound.take_for(project, Index::read_weight_of(count) as u64).await?;
+        let Some((bytes, total)) = reader.range(key, 0, hl - 1).await? else { return Ok(None) };
+        ensure!(total == size, "pack {key} changed length");
+        (bytes, share)
     };
-    let index = parse_index(&first, Some(size)).with_context(|| format!("reading pack {key}"))?;
+    let index = parse_index(&bytes, Some(size)).with_context(|| format!("reading pack {key}"))?;
+    drop(bytes);
     Ok(Some(Held::new(Arc::new(index), size, share)))
 }
 
@@ -616,6 +618,8 @@ struct Map {
     /// The project's listing was read at least once.
     loaded: bool,
     names: HashSet<Arc<str>>,
+    /// Exclusive cursor for older listed packs not retained in memory.
+    older: Option<(i64, String)>,
     /// Oldest first. Changed only through [`Map::push`], [`Map::retain`], [`Map::set_index`] and [`Map::take_index`], which keep `held`.
     packs: Vec<Listed>,
     /// What `packs` weighs, kept as they change: every push and landing asks every project's weight ([`Packs::evict`]), under the lock all projects share, and summing it pack by pack made each of them walk every pack the server lists, one at a time (BUG-2461).
@@ -815,7 +819,7 @@ impl Packs {
 
     fn find_in(&self, p: &ProjectPacks, id: &ObjectId) -> Found {
         let m = p.map.read().unwrap();
-        let mut paged = false;
+        let mut paged = m.older.is_some();
         for l in m.packs.iter().rev() {
             match &l.index {
                 Some(index) => {
@@ -856,13 +860,13 @@ impl Packs {
         Ok(found)
     }
 
-    /// [`Packs::find`] in every listed pack of `project` this server knows: the loaded indexes are searched and the unloaded ones named **under one read of the map**, then those are read again from storage, one at a time, newest first, each loaded as it is read (BUG-1495: a lookup that only searched the indexes unloaded when it began missed one another lookup paged in meanwhile). So whatever pages in or out concurrently, every pack is searched: loaded ones then, unloaded ones from storage.
+    /// [`Packs::find`] in every listed pack of `project` this server knows: the loaded indexes are searched and the unloaded ones named **under one read of the map**, then those are read again from storage, one at a time, newest first, each bisected by range and only the matching index loaded (BUG-1495: a lookup that only searched the indexes unloaded when it began missed one another lookup paged in meanwhile). So whatever pages in or out concurrently, every pack is searched: loaded ones then, unloaded ones from storage.
     pub async fn find_paged(&self, store: &Arc<dyn BlobStore>, project: i64, id: &ObjectId, reads: &AtomicU64) -> Result<Option<(Arc<str>, Slot)>> {
         self.find_paged_in(&self.project(project), store, project, id, reads).await
     }
 
     async fn find_paged_in(&self, p: &Arc<ProjectPacks>, store: &Arc<dyn BlobStore>, project: i64, id: &ObjectId, reads: &AtomicU64) -> Result<Option<(Arc<str>, Slot)>> {
-        let unloaded: Vec<Arc<str>> = {
+        let (mut unloaded, mut older) = {
             let m = p.map.read().unwrap();
             let mut unloaded = Vec::new();
             for l in m.packs.iter().rev() {
@@ -876,22 +880,29 @@ impl Packs {
                     None => unloaded.push(l.name.clone()),
                 }
             }
-            unloaded
+            (unloaded, m.older.clone())
         };
-        for name in unloaded {
-            reads.fetch_add(1, Ordering::Relaxed);
-            let k = key(project, &name);
-            let Some(found) = self.stored_slots(&**store, project, &k, std::slice::from_ref(id), false).await? else {
-                self.forget(project, std::slice::from_ref(&name));
-                continue;
-            };
-            let Some((_, slot)) = found.slots.first().copied() else { continue };
-            if let Some(held) = read_index(&**store, &k, &self.bound).await? {
-                self.load(p, project, &name, &held.index);
+        let reader = IndexReader(&**store, reads);
+        let mut cached_page = true;
+        loop {
+            for name in unloaded {
+                let k = key(project, &name);
+                let Some(found) = self.stored_slots(reader, project, &k, std::slice::from_ref(id)).await? else {
+                    self.forget(project, std::slice::from_ref(&name));
+                    continue;
+                };
+                let Some((_, slot)) = found.slots.first().copied() else { continue };
+                if cached_page {
+                    if let Some(held) = read_index_counted(reader, &k, &self.bound).await? {
+                        self.load(p, project, &name, &held.index);
+                    }
+                }
+                return Ok(Some((name, slot)));
             }
-            return Ok(Some((name, slot)));
+            let Some(cursor) = older else { return Ok(None) };
+            (unloaded, older) = self.listing_page(project, Some(cursor)).await?;
+            cached_page = false;
         }
-        Ok(None)
     }
 
     fn load(&self, p: &Arc<ProjectPacks>, project: i64, name: &str, index: &Arc<Index>) {
@@ -912,6 +923,13 @@ impl Packs {
         let p = self.project(project);
         {
             let mut m = p.map.write().unwrap();
+            if self.db.is_some() && m.names.len().saturating_add(packs.len()) > self.listing_limit() {
+                // A transaction supplied new names without their ordering keys.
+                // Rebuild the page and cursor together on the next lookup.
+                drop(m);
+                self.invalidate_project(project);
+                return;
+            }
             for (name, index) in packs {
                 if !m.names.insert(name.clone()) {
                     continue;
@@ -1005,40 +1023,61 @@ impl Packs {
             return Ok(());
         }
         let began = (Instant::now(), gone);
-        let Some(db) = &self.db else {
+        if self.db.is_none() {
             p.map.write().unwrap().loaded = true;
             *last = Some(began);
             return Ok(());
-        };
-        const _: () = assert!(LISTED == 1);
-        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM packs WHERE project_id = $1 AND state = 1 ORDER BY created_at, name")
-            .bind(project)
-            .fetch_all(db)
-            .await?;
-        {
+        }
+        let (names, older) = self.listing_page(project, None).await?;
+        let new = {
             let mut m = p.map.write().unwrap();
-            let current: HashSet<Arc<str>> = names.iter().map(|n| Arc::<str>::from(n.as_str())).collect();
+            let current: HashSet<_> = names.iter().cloned().collect();
             m.names.retain(|n| current.contains(n));
             m.retain(|l| current.contains(&l.name));
-        }
-        self.load_listed(p, store, project, names, reads).await?;
-        *last = Some(began);
-        Ok(())
-    }
-
-    async fn load_listed(&self, p: &Arc<ProjectPacks>, store: &Arc<dyn BlobStore>, project: i64, names: Vec<String>, reads: &AtomicU64) -> Result<()> {
-        let new: Vec<Arc<str>> = {
-            let mut m = p.map.write().unwrap();
+            m.older = older;
             let mut new = Vec::new();
-            for n in names {
-                let n: Arc<str> = n.into();
-                if m.names.insert(n.clone()) {
-                    m.push(Listed { name: n.clone(), index: None, used: AtomicU64::new(self.now()) });
-                    new.push(n);
+            for name in names.into_iter().rev() {
+                if m.names.insert(name.clone()) {
+                    m.push(Listed { name: name.clone(), index: None, used: AtomicU64::new(self.now()) });
+                    new.push(name);
                 }
             }
             new
         };
+        self.evict_now(project);
+        self.load_listed(p, store, project, new, reads).await?;
+        *last = Some(began);
+        Ok(())
+    }
+
+    fn listing_limit(&self) -> usize {
+        // At most 1 MiB of names per page, even for a very large project.
+        (self.budget.saturating_sub(PROJECT_WEIGHT) / PACK_WEIGHT).clamp(1, 8192)
+    }
+
+    async fn listing_page(&self, project: i64, cursor: Option<(i64, String)>) -> Result<(Vec<Arc<str>>, Option<(i64, String)>)> {
+        const _: () = assert!(LISTED == 1);
+        let limit = self.listing_limit();
+        let mut rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT created_at, name FROM packs WHERE project_id = $1 AND state = 1 \
+             AND ($2::bigint IS NULL OR (created_at, name) < ($2, $3)) ORDER BY created_at DESC, name DESC LIMIT $4",
+        )
+        .bind(project)
+        .bind(cursor.as_ref().map(|(t, _)| *t))
+        .bind(cursor.map(|(_, name)| name))
+        .bind((limit + 1) as i64)
+        .fetch_all(self.db.as_ref().expect("database listing"))
+        .await?;
+        let older = if rows.len() > limit {
+            rows.pop();
+            rows.last().cloned()
+        } else {
+            None
+        };
+        Ok((rows.into_iter().map(|(_, n)| Arc::from(n)).collect(), older))
+    }
+
+    async fn load_listed(&self, p: &Arc<ProjectPacks>, store: &Arc<dyn BlobStore>, project: i64, new: Vec<Arc<str>>, reads: &AtomicU64) -> Result<()> {
         let bound = self.bound.now();
         let mut set = tokio::task::JoinSet::new();
         let mut it = new.into_iter();
@@ -1046,16 +1085,20 @@ impl Packs {
             while set.len() < 16 {
                 let Some(name) = it.next() else { break };
                 let (k, store, bound) = (key(project, &name), store.clone(), bound.clone());
-                reads.fetch_add(1, Ordering::Relaxed);
-                set.spawn(async move { (name, read_index(&*store, &k, &bound).await) });
+                set.spawn(async move {
+                    let count = AtomicU64::new(0);
+                    let index = read_index_counted(IndexReader(&*store, &count), &k, &bound).await;
+                    (name, index, count.into_inner())
+                });
             }
-            match set.join_next().await {
-                Some(Ok((name, Ok(Some(held))))) => self.load(p, project, &name, &held.index),
-                Some(Ok((name, Ok(None)))) => self.forget(project, &[name]),
-                Some(Ok((_, Err(e)))) if indexes_full(&e) => break,
-                Some(Ok((_, Err(e)))) => return Err(e),
-                Some(Err(e)) => return Err(e.into()),
-                None => break,
+            let Some(result) = set.join_next().await else { break };
+            let (name, index, count) = result?;
+            reads.fetch_add(count, Ordering::Relaxed);
+            match index {
+                Ok(Some(held)) => self.load(p, project, &name, &held.index),
+                Ok(None) => self.forget(project, &[name]),
+                Err(e) if indexes_full(&e) => it = Vec::new().into_iter(),
+                Err(e) => return Err(e),
             }
         }
         p.map.write().unwrap().loaded = true;
@@ -1105,16 +1148,9 @@ impl Packs {
     }
 
     /// Remember the index of a pack staged here, by `person`, with its share of the bound (given back when the cache drops it, or now if the cache does not keep it), and list it in `recent` for `person`.
-    pub fn staged_here(&self, project: i64, person: i64, name: &Arc<str>, mut held: Held) {
-        held.unproject();
-        let w = held.index.weight();
-        self.staged.insert_scoped(name_key(project, name), project, Some(Arc::new(held)), w);
-        let k = person_key(project, person);
-        let mut q = self.recent.get(&k).unwrap_or_default();
-        q.push_front(name.clone());
-        q.truncate(RECENT_UPLOADS);
-        let w = 96 + q.len() * 48;
-        self.recent.insert_scoped(k, project, q, w);
+    pub fn staged_here(&self, project: i64, person: i64, name: &Arc<str>, held: Held) {
+        self.staged_index_here(project, name, held);
+        self.release_recent(project, person, std::slice::from_ref(name));
     }
 
     /// Cache the index of a newly staged upload container without adding it to `recent` yet (`objects` layout: added to `recent` only if the request ends without discarding the container, `BUG-2661`).
@@ -1124,6 +1160,12 @@ impl Packs {
         self.staged.insert_scoped(name_key(project, name), project, Some(Arc::new(held)), w);
     }
 
+    pub(crate) fn tombstone(&self, project: i64, names: &[String]) {
+        for name in names {
+            self.staged.insert_scoped(name_key(project, name), project, None, 64);
+        }
+    }
+
     /// Whether `name` was marked discarded in this server's staged-index cache.
     pub fn is_discarded_here(&self, project: i64, name: &str) -> bool {
         matches!(self.staged.get(&name_key(project, name)), Some(None))
@@ -1131,18 +1173,34 @@ impl Packs {
 
     /// Remove `names` from `person`'s `recent` upload list so no concurrent upload is handed an in-flight container (`BUG-2661`).
     pub fn claim_recent(&self, project: i64, person: i64, names: &[Arc<str>]) {
+        self.take_recent(project, person, names);
+    }
+
+    /// Only return names actually removed, so a failed validation can restore
+    /// prior claims without putting unverified names into the cache.
+    pub(crate) fn take_recent(&self, project: i64, person: i64, names: &[Arc<str>]) -> Vec<Arc<str>> {
+        let mut taken = Vec::new();
         if names.is_empty() {
-            return;
+            return taken;
         }
         let _g = self.recent_lock.lock().unwrap();
         let k = person_key(project, person);
-        let Some(mut q) = self.recent.get(&k) else { return };
-        let before = q.len();
-        q.retain(|n| !names.iter().any(|m| m == n));
-        if q.len() != before {
+        let Some(mut q) = self.recent.get(&k) else { return taken };
+        q.retain(|n| {
+            if names.contains(n) {
+                taken.push(n.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !taken.is_empty() {
             let w = 96 + q.len() * 48;
             self.recent.insert_scoped(k, project, q, w);
+            // release_recent pushes at the front.
+            taken.reverse();
         }
+        taken
     }
 
     /// Return `names` (those not discarded here) to `person`'s `recent` upload list when a request ends without discarding them (`BUG-1157`, `BUG-2661`).
@@ -1197,8 +1255,14 @@ impl Packs {
                 picked
             };
             let Some(name) = candidate else { return Ok(None) };
-            if self.usable(project, person, std::slice::from_ref(&name)).await?.contains(&name) {
-                return Ok(Some(name));
+            let names = std::slice::from_ref(&name);
+            match self.usable(project, person, names).await {
+                Ok(usable) if usable.contains(&name) => return Ok(Some(name)),
+                Ok(_) => {}
+                Err(e) => {
+                    self.release_recent(project, person, names);
+                    return Err(e);
+                }
             }
         }
     }
@@ -1224,6 +1288,19 @@ impl Packs {
         Ok(names.iter().filter(|n| rows.contains(&***n)).cloned().collect())
     }
 
+    async fn owned_rows(db: &sqlx::PgPool, project: i64, person: i64, names: &[Arc<str>]) -> Result<HashMap<String, (i16, i64)>> {
+        let asked: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let rows: Vec<(String, i16, i64)> = sqlx::query_as(
+            "SELECT name, state, objects FROM packs WHERE project_id = $1 AND name = ANY($2) AND person_id = $3",
+        )
+        .bind(project)
+        .bind(&asked)
+        .bind(person)
+        .fetch_all(db)
+        .await?;
+        Ok(rows.into_iter().map(|(n, s, o)| (n, (s, o))).collect())
+    }
+
     /// Classify `names` (all verified by `sync::receipted` as issued to `person` in `project`): containers still `STAGED` or `LISTED` go into `usable`; containers discarded by an earlier check refusal (`state = DISCARDED` with `objects >= 0`, `BUG-930` / `BUG-1155`) are omitted from both sets so checks answer `400`; containers consumed by a committing request or swept (`objects < 0` or row deleted, `BUG-2661`) go into `vanished`.
     pub async fn usable_for_receipts(&self, project: i64, person: i64, names: &[Arc<str>]) -> Result<ReceiptPacks> {
         let Some(db) = &self.db else {
@@ -1238,16 +1315,7 @@ impl Packs {
                 vanished: HashSet::new(),
             });
         }
-        let asked: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        let rows: Vec<(String, i16, i64)> = sqlx::query_as(
-            "SELECT name, state, objects FROM packs WHERE project_id = $1 AND name = ANY($2) AND person_id = $3",
-        )
-        .bind(project)
-        .bind(&asked)
-        .bind(person)
-        .fetch_all(db)
-        .await?;
-        let by_name: HashMap<String, (i16, i64)> = rows.into_iter().map(|(n, s, o)| (n, (s, o))).collect();
+        let by_name = Self::owned_rows(db, project, person, names).await?;
         let mut usable = HashSet::with_capacity(names.len());
         let mut vanished = HashSet::new();
         for n in names {
@@ -1286,16 +1354,7 @@ impl Packs {
                 invalid: HashSet::new(),
             });
         }
-        let asked: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        let rows: Vec<(String, i16, i64)> = sqlx::query_as(
-            "SELECT name, state, objects FROM packs WHERE project_id = $1 AND name = ANY($2) AND person_id = $3",
-        )
-        .bind(project)
-        .bind(&asked)
-        .bind(person)
-        .fetch_all(db)
-        .await?;
-        let by_name: HashMap<String, (i16, i64)> = rows.into_iter().map(|(n, s, o)| (n, (s, o))).collect();
+        let by_name = Self::owned_rows(db, project, person, names).await?;
         let mut usable = HashSet::with_capacity(names.len());
         let mut consumed = HashSet::new();
         let mut invalid = HashSet::new();
@@ -1306,9 +1365,6 @@ impl Packs {
                 }
                 Some(&(s, objs)) if s == DISCARDED && objs < 0 => {
                     consumed.insert(n.clone());
-                }
-                Some(&(s, objs)) if s == DISCARDED && objs >= 0 => {
-                    invalid.insert(n.clone());
                 }
                 None if receipt_key.is_some_and(|k| verify_staged_name(k, project, person, n)) => {
                     consumed.insert(n.clone());
@@ -1323,23 +1379,22 @@ impl Packs {
 
     /// The index and length of staged pack `name`, with its share of the bound: from the staged-index cache, or read under a project-attributed share of its own (`BUG-2870`: never unprojected outside the bounded `self.staged` cache); `None` if it is not in the store (discarded).
     pub async fn staged_index(&self, store: &dyn BlobStore, project: i64, name: &str) -> Result<Option<Arc<Held>>> {
+        self.staged_index_counted(IndexReader(store, &AtomicU64::new(0)), project, name).await
+    }
+
+    pub(crate) async fn staged_index_counted(&self, reader: IndexReader<'_>, project: i64, name: &str) -> Result<Option<Arc<Held>>> {
         if let Some(i) = self.staged.get(&name_key(project, name)) {
             return Ok(i);
         }
-        Ok(read_index(store, &key(project, name), &self.bound).await?.map(Arc::new))
+        Ok(read_index_counted(reader, &key(project, name), &self.bound).await?.map(Arc::new))
     }
 
-    /// What a push or API commit keeps of staged pack `name` (BUG-1496, BUG-1620): its object count, its length and the slots of `ids` in it. If the staged-index cache holds the index, it is searched there; otherwise the sorted index on disk is bisected with ranged reads of at most [`FIRST_READ`] bytes, under a [`FIRST_READ`] share of the bound, never reading or holding the whole index. `None` if the pack is not in the store (discarded).
+    /// What a push or API commit keeps of staged pack `name` (BUG-1496, BUG-1620): its object count, its length and the slots of `ids` in it. If the staged-index cache holds the index, it is searched there; otherwise the sorted index on disk is bisected with ranged reads of at most [`FIRST_READ`] bytes, under a share covering the window and its parse, without loading large indexes. `None` if the pack is not in the store (discarded).
     pub async fn staged_slots(&self, store: &dyn BlobStore, project: i64, name: &str, ids: &[ObjectId]) -> Result<Option<StagedSlots>> {
-        if let Some(cached) = self.staged.get(&name_key(project, name)) {
-            let Some(held) = cached else { return Ok(None) };
-            let slots = ids.iter().filter_map(|id| Some((*id, held.index.get(id)?))).collect();
-            return Ok(Some(StagedSlots { objects: held.index.len(), size: held.size, slots }));
-        }
-        self.stored_slots(store, project, &key(project, name), ids, true).await
+        self.staged_slots_counted(IndexReader(store, &AtomicU64::new(0)), project, name, ids, true).await
     }
 
-    /// Like [`Packs::staged_slots`], without requiring every id in `ids` to exist in `name` (`PushRequest::packs`, `BUG-1150`, `BUG-2852`, `BUG-2870`). A hit in `self.staged` searches the cached index and drops its `Arc<Held>` at once; a miss bisects the stored index under one [`FIRST_READ`] share (dropped at once), preserving `Bound::take_for`'s deadlock-freedom and per-project fairness.
+    /// Like [`Packs::staged_slots`], without requiring every id in `ids` to exist in `name` (`PushRequest::packs`, `BUG-1150`, `BUG-2852`, `BUG-2870`). A hit in `self.staged` searches the cached index and drops its `Arc<Held>` at once; a miss bisects the stored index under one window share (dropped at once), preserving `Bound::take_for`'s deadlock-freedom and per-project fairness.
     pub async fn staged_slots_optional(
         &self,
         store: &dyn BlobStore,
@@ -1347,19 +1402,29 @@ impl Packs {
         name: &str,
         ids: &[ObjectId],
     ) -> Result<Option<StagedSlots>> {
-        if let Some(cached) = self.staged.get(&name_key(project, name)) {
-            let Some(held) = cached else { return Ok(None) };
-            let slots = ids.iter().filter_map(|id| Some((*id, held.index.get(id)?))).collect();
-            return Ok(Some(StagedSlots { objects: held.index.len(), size: held.size, slots }));
+        self.staged_slots_counted(IndexReader(store, &AtomicU64::new(0)), project, name, ids, false).await
+    }
+
+    pub(crate) async fn staged_slots_counted(
+        &self, reader: IndexReader<'_>, project: i64, name: &str, ids: &[ObjectId], every: bool,
+    ) -> Result<Option<StagedSlots>> {
+        let found = match self.staged.get(&name_key(project, name)) {
+            Some(Some(held)) => {
+                let slots = ids.iter().filter_map(|id| Some((*id, held.index.get(id)?))).collect();
+                Some(StagedSlots { objects: held.index.len(), size: held.size, slots })
+            }
+            Some(None) => None,
+            None => self.stored_slots(reader, project, &key(project, name), ids).await?,
+        };
+        if let Some(pack) = &found {
+            // Both paths reconstruct slots in request order, including duplicates.
+            ensure!(!every || pack.slots.len() == ids.len(), "staged pack {name} lacks a requested object");
         }
-        self.stored_slots(store, project, &key(project, name), ids, false).await
+        Ok(found)
     }
 
     /// Synchronous fast path for [`Packs::find_staged_slot`]: search every pack in `names` that is currently in `self.staged`, dropping each `Arc<Held>` immediately before moving on. Never touches `store` or `bound`.
     pub fn find_staged_slot_cached<'a>(&self, project: i64, names: &'a [Arc<str>], id: &ObjectId) -> CachedStagedLookup<'a> {
-        if names.is_empty() {
-            return CachedStagedLookup::Done(StagedLookup::NotFound);
-        }
         let mut uncached: Vec<&'a Arc<str>> = Vec::new();
         let mut gone = false;
         for n in names {
@@ -1384,17 +1449,23 @@ impl Packs {
         }
     }
 
-    /// Async slow path for [`Packs::find_staged_slot`]: bisect each uncached staged pack via `Packs::stored_slots` (`every = false`) under one [`FIRST_READ`] share at a time (dropped at once).
+    /// Async slow path for [`Packs::find_staged_slot`]: bisect each uncached staged pack via `Packs::stored_slots` under one window share at a time (dropped at once).
     pub async fn find_staged_slot_uncached(
         &self,
         store: &dyn BlobStore,
         project: i64,
         uncached: &[&Arc<str>],
-        mut gone: bool,
+        gone: bool,
         id: &ObjectId,
     ) -> Result<StagedLookup> {
+        self.find_uncached(IndexReader(store, &AtomicU64::new(0)), project, uncached, gone, id).await
+    }
+
+    pub(crate) async fn find_uncached(
+        &self, reader: IndexReader<'_>, project: i64, uncached: &[&Arc<str>], mut gone: bool, id: &ObjectId,
+    ) -> Result<StagedLookup> {
         for n in uncached {
-            match self.stored_slots(store, project, &key(project, n), std::slice::from_ref(id), false).await? {
+            match self.stored_slots(reader, project, &key(project, n), std::slice::from_ref(id)).await? {
                 Some(ss) => {
                     if let Some(&(_, slot)) = ss.slots.first() {
                         return Ok(StagedLookup::Found((*n).clone(), slot));
@@ -1408,7 +1479,7 @@ impl Packs {
         Ok(if gone { StagedLookup::PackGone } else { StagedLookup::NotFound })
     }
 
-    /// Look up `id` across `names` for `PushRequest::packs` (`BUG-2870`): checks `self.staged` hits first (dropping each `Arc<Held>` at once), then bisects misses via `Packs::stored_slots` under one [`FIRST_READ`] share at a time.
+    /// Look up `id` across `names` for `PushRequest::packs` (`BUG-2870`): checks `self.staged` hits first (dropping each `Arc<Held>` at once), then bisects misses via `Packs::stored_slots` under one window share at a time.
     pub async fn find_staged_slot(
         &self,
         store: &dyn BlobStore,
@@ -1416,17 +1487,23 @@ impl Packs {
         names: &[Arc<str>],
         id: &ObjectId,
     ) -> Result<StagedLookup> {
+        self.find_staged_counted(IndexReader(store, &AtomicU64::new(0)), project, names, id).await
+    }
+
+    pub(crate) async fn find_staged_counted(
+        &self, reader: IndexReader<'_>, project: i64, names: &[Arc<str>], id: &ObjectId,
+    ) -> Result<StagedLookup> {
         match self.find_staged_slot_cached(project, names, id) {
             CachedStagedLookup::Done(r) => Ok(r),
             CachedStagedLookup::Miss { uncached, gone } => {
-                self.find_staged_slot_uncached(store, project, &uncached, gone, id).await
+                self.find_uncached(reader, project, &uncached, gone, id).await
             }
         }
     }
 
-    async fn stored_slots(&self, store: &dyn BlobStore, project: i64, k: &str, ids: &[ObjectId], every: bool) -> Result<Option<StagedSlots>> {
-        let _share = self.bound.take_for(Some(project), FIRST_READ.min(self.bound.most as u64)).await?;
-        let Some((first, size)) = store.get_range(k, 0, FIRST_READ - 1).await? else { return Ok(None) };
+    async fn stored_slots(&self, reader: IndexReader<'_>, project: i64, k: &str, ids: &[ObjectId]) -> Result<Option<StagedSlots>> {
+        let _share = self.bound.take_for(Some(project), first_peak()).await?;
+        let Some((first, size)) = reader.range(k, 0, FIRST_READ - 1).await? else { return Ok(None) };
         let hl = head_len(&first).with_context(|| format!("reading pack {k}"))?;
         if size < hl {
             bail!("a pack's index is cut short");
@@ -1454,7 +1531,7 @@ impl Packs {
             None => 0,
         };
         if rem_start < wanted.len() {
-            let present = bisect_slots(store, k, hl, size, in_first, count, last_first, None, &wanted[rem_start..], every, &mut found)
+            let present = bisect_slots(reader, k, hl, size, in_first, count, last_first, &wanted[rem_start..], &mut found)
                 .await
                 .with_context(|| format!("reading pack {k}"))?;
             if !present {
@@ -1483,52 +1560,56 @@ impl Packs {
         (mark_consumed, purge_row): (bool, bool),
         (deletes, pack_rows): (&AtomicU64, &AtomicU64),
     ) -> Result<()> {
-        if names.is_empty() {
-            return Ok(());
-        }
-        let gone_rows: Vec<(String, Option<i64>, i64, i64)> = match &self.db {
-            Some(db) => {
-                let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-                sqlx::query_as(
-                    "UPDATE packs \
-                       SET state = $3, \
-                           discarded_at = $5, \
-                           objects = CASE WHEN $6 THEN -1 ELSE objects END \
-                     WHERE project_id = $1 AND name = ANY($2) AND state = $4 \
-                     RETURNING name, person_id, size, objects",
-                )
-                .bind(project)
-                .bind(&names)
-                .bind(DISCARDED)
-                .bind(STAGED)
-                .bind(veil_core::now_millis())
-                .bind(mark_consumed)
-                .fetch_all(db)
-                .await?
-            }
-            None => names.iter().map(|n| (n.to_string(), None, 0, 0)).collect(),
-        };
-        if !mark_consumed {
-            if let Some(db) = &self.db {
-                let mut released_bytes = 0i64;
-                let mut released_objects = 0i64;
-                for (_, person_id, size, objects) in &gone_rows {
-                    if person_id.is_some() && *objects > 0 {
-                        released_bytes = released_bytes.saturating_add(payload_bytes(*size, *objects));
-                        released_objects = released_objects.saturating_add(*objects);
-                    }
-                }
-                if released_bytes > 0 || released_objects > 0 {
-                    let db = db.clone();
-                    let _ = tokio::spawn(async move {
-                        crate::tenants::adjust_storage(&db, project, -released_bytes, -released_objects).await;
-                    })
-                    .await;
-                }
-            }
-        }
-        let gone: Vec<String> = gone_rows.into_iter().map(|(n, _, _, _)| n).collect();
+        let gone = self.mark_discarded(project, names, mark_consumed).await?;
         self.delete_discarded_objects(store, project, &gone, purge_row, deletes, pack_rows).await
+    }
+
+    /// The row and the quota it owns change in the same transaction. A retry
+    /// after an interrupted discard can only release rows it actually wins.
+    pub(crate) async fn mark_discarded(&self, project: i64, names: &[Arc<str>], mark_consumed: bool) -> Result<Vec<String>> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let Some(db) = &self.db else { return Ok(names) };
+        if names.is_empty() {
+            return Ok(names);
+        }
+        let mut tx = db.begin().await?;
+        let now = veil_core::now_millis();
+        let rows: Vec<(String, Option<i64>, i64, i64)> = sqlx::query_as(
+            "UPDATE packs SET state = $3, discarded_at = $5, objects = CASE WHEN $6 THEN -1 ELSE objects END \
+             WHERE project_id = $1 AND name = ANY($2) AND state = $4 RETURNING name, person_id, size, objects",
+        )
+        .bind(project)
+        .bind(&names)
+        .bind(DISCARDED)
+        .bind(STAGED)
+        .bind(now)
+        .bind(mark_consumed)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut bytes = 0i64;
+        let mut objects = 0i64;
+        let mut gone = Vec::with_capacity(rows.len());
+        for (name, owner, size, count) in rows {
+            if !mark_consumed && owner.is_some() && count > 0 {
+                bytes = bytes.saturating_add(payload_bytes(size, count));
+                objects = objects.saturating_add(count);
+            }
+            gone.push(name);
+        }
+        if objects > 0 {
+            sqlx::query(
+                "UPDATE project_usage SET stored_bytes = GREATEST(0, stored_bytes - $2), \
+                 object_count = GREATEST(0, object_count - $3), updated_at = $4 WHERE project_id = $1",
+            )
+            .bind(project)
+            .bind(bytes)
+            .bind(objects)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(gone)
     }
 
     /// Delete containers `names` (already marked `DISCARDED` in a push's transaction) from storage, then delete the `packs` rows of those whose storage delete succeeded.
@@ -1555,9 +1636,7 @@ impl Packs {
         if names.is_empty() {
             return Ok(());
         }
-        for n in names {
-            self.staged.insert_scoped(name_key(project, n), project, None, 64);
-        }
+        self.tombstone(project, names);
         let mut deleted = Vec::with_capacity(names.len());
         let (mut first, mut failed) = (None, 0);
         for n in names {
@@ -1625,23 +1704,18 @@ type BisectStep<'a> = (usize, usize, Option<ObjectId>, Option<ObjectId>, &'a [Ob
 
 #[allow(clippy::too_many_arguments)]
 async fn bisect_slots(
-    store: &dyn BlobStore,
+    reader: IndexReader<'_>,
     key: &str,
     hl: u64,
     size: u64,
     lo: usize,
     hi: usize,
     prev_before_lo: Option<ObjectId>,
-    next_after_hi: Option<ObjectId>,
     wanted: &[ObjectId],
-    every: bool,
     found: &mut HashMap<ObjectId, Slot>,
 ) -> Result<bool> {
-    let mut work: Vec<BisectStep<'_>> = vec![(lo, hi, prev_before_lo, next_after_hi, wanted)];
+    let mut work: Vec<BisectStep<'_>> = vec![(lo, hi, prev_before_lo, None, wanted)];
     while let Some((lo, hi, prev_lo, next_hi, sub)) = work.pop() {
-        if lo >= hi || sub.is_empty() {
-            continue;
-        }
         let span = hi - lo;
         let (w_lo, w_hi) = if span <= WINDOW_ENTRIES {
             (lo, hi)
@@ -1654,30 +1728,12 @@ async fn bisect_slots(
         let start = HEAD as u64 + (w_lo * ENTRY) as u64;
         let want_bytes = (w_hi - w_lo) * ENTRY;
         let end = start + want_bytes as u64 - 1;
-        let Some((bytes, total)) = store.get_range(key, start, end).await? else {
+        let Some((bytes, total)) = reader.range(key, start, end).await? else {
             return Ok(false);
         };
         ensure!(total == size && bytes.len() == want_bytes, "pack index truncated at {start}..={end}");
         let first_id = ObjectId(bytes[..32].try_into().unwrap());
-        if let Some(p) = prev_lo {
-            ensure!(first_id > p, "pack index is not sorted");
-        }
-        if let Some(n) = next_hi {
-            ensure!(first_id < n, "pack index is not sorted");
-        }
-        let last_id = lookup_slice(
-            &bytes,
-            hl,
-            size,
-            if w_lo == lo { prev_lo } else { None },
-            if w_hi == hi { next_hi } else { None },
-            sub,
-            found,
-        )?
-        .expect("window is non-empty");
-        if let Some(n) = next_hi {
-            ensure!(last_id < n, "pack index is not sorted");
-        }
+        let last_id = lookup_slice(&bytes, hl, size, prev_lo, next_hi, sub, found)?.expect("window is non-empty");
         if w_hi < hi {
             let right_start = sub.partition_point(|id| *id <= last_id);
             if right_start < sub.len() {
@@ -1691,13 +1747,13 @@ async fn bisect_slots(
             }
         }
     }
-    ensure!(!every || wanted.iter().all(|id| found.contains_key(id)), "a pack's index is not sorted");
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::Counting;
 
     fn obj(s: &str) -> (ObjectId, Bytes) {
         let raw = format!("veil:blob\n{s}");
@@ -1708,7 +1764,7 @@ mod tests {
     fn a_pack_round_trips_through_its_index() {
         let objects: Vec<_> = (0..300).map(|i| obj(&format!("object {i}"))).collect();
         let mut with_dup = objects.clone();
-        with_dup.push(objects[7].clone());
+        with_dup.push((objects[7].0, Bytes::from_static(b"second encoding")));
         let (pack, index) = build(with_dup).unwrap();
         assert_eq!(index.len(), 300);
         let parsed = parse_index(&pack, Some(pack.len() as u64)).unwrap();
@@ -1726,8 +1782,122 @@ mod tests {
         }
         assert!(parsed.get(&ObjectId::hash(b"absent")).is_none());
         assert_eq!(head_len(&pack[..HEAD]).unwrap(), (HEAD + 300 * ENTRY) as u64);
+        assert!(build(vec![(objects[0].0, Bytes::new())]).is_err());
         let (empty, i) = build(vec![]).unwrap();
         assert!(i.is_empty() && parse_index(&empty, Some(empty.len() as u64)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claiming_recent_only_returns_existing_entries_of_the_same_owner() {
+        let packs = Packs::new(None);
+        let a: Arc<str> = "a".into();
+        let b: Arc<str> = "b".into();
+        let asked = [a.clone(), a.clone(), Arc::from("unknown")];
+        packs.release_recent(1, 2, &[a.clone(), b.clone()]);
+        assert!(packs.take_recent(2, 2, &asked).is_empty());
+        assert!(packs.take_recent(1, 3, &asked).is_empty());
+        let taken = packs.take_recent(1, 2, &asked);
+        assert_eq!(taken, std::slice::from_ref(&a));
+        assert!(packs.take_recent(1, 2, &asked).is_empty());
+        packs.release_recent(1, 2, &taken);
+        assert_eq!(packs.take_recent(1, 2, &[a.clone(), b.clone(), "unknown".into()]), [b, a]);
+    }
+
+    #[tokio::test]
+    async fn staged_slots_require_all_ids_on_cached_small_and_bisected_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Counting::new(dir.path()));
+        let objects = crate::store::Objects::new(store.clone(), 1 << 20);
+        for count in [2, WINDOW_ENTRIES * 4] {
+            let (bytes, index) = build((0..count).map(|i| obj(&format!("entry {i}"))).collect()).unwrap();
+            let present = index.entries.last().unwrap().0;
+            let name: Arc<str> = new_name().into();
+            store.put(&key(7, &name), bytes).await.unwrap();
+            for cached in [false, true] {
+                if cached {
+                    let held = read_index(&*store, &key(7, &name), objects.index_bound()).await.unwrap().unwrap();
+                    objects.packs().staged_here(7, 8, &name, held);
+                }
+                let before = objects.reads.load(Ordering::Relaxed);
+                store.ranges.lock().unwrap().clear();
+                for missing in [ObjectId([0; 32]), ObjectId([255; 32])] {
+                    let ids = [present, missing, present];
+                    assert!(objects.staged_slots(7, &name, &ids).await.is_err());
+                    let partial = objects.staged_slots_optional(7, &name, &ids).await.unwrap().unwrap();
+                    assert_eq!(partial.slots.len(), 2);
+                    assert_eq!(partial.slots[0], *index.entries.last().unwrap());
+                    assert_eq!(partial.slots[0], partial.slots[1]);
+                }
+                let actual = store.ranges.lock().unwrap().len() as u64;
+                assert_eq!(actual == 0, cached);
+                assert_eq!(objects.reads.load(Ordering::Relaxed) - before, actual);
+            }
+        }
+    }
+
+    #[cfg(feature = "containers")]
+    async fn pack_test_db() -> sqlx::PgPool {
+        let url = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL for container tests");
+        let db = crate::db::connect(&url, 1).await.unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE packs (project_id bigint, name text, state smallint, person_id bigint, \
+             size bigint, objects bigint, created_at bigint, discarded_at bigint)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db
+    }
+
+    #[cfg(feature = "containers")]
+    #[tokio::test]
+    async fn discard_and_quota_release_commit_together_exactly_once() {
+        let db = pack_test_db().await;
+        sqlx::query(
+            "CREATE TEMP TABLE project_usage (project_id bigint, stored_bytes bigint CHECK (stored_bytes >= 100), \
+             object_count bigint, updated_at bigint)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO pg_temp.project_usage VALUES (1, 119, 7, 0)").execute(&db).await.unwrap();
+        let packs = Packs::new(Some(db.clone()));
+        let names: [Arc<str>; 1] = ["upload".into()];
+        packs.record_staged_by(1, Some(5), "upload", (HEAD + ENTRY) as u64 + ENTRY_HEAD + 20, 1).await.unwrap();
+        // A failed quota debit must leave the row eligible for another sweep.
+        assert!(packs.mark_discarded(1, &names, false).await.is_err());
+        let state: i16 = sqlx::query_scalar("SELECT state FROM pg_temp.packs").fetch_one(&db).await.unwrap();
+        assert_eq!(state, STAGED);
+        sqlx::query("UPDATE pg_temp.project_usage SET stored_bytes = 120").execute(&db).await.unwrap();
+        assert_eq!(packs.mark_discarded(1, &names, false).await.unwrap(), ["upload"]);
+        assert!(packs.mark_discarded(1, &names, false).await.unwrap().is_empty());
+        packs.record_staged_by(1, Some(5), "kept", (HEAD + ENTRY) as u64 + ENTRY_HEAD + 20, 1).await.unwrap();
+        assert_eq!(packs.mark_discarded(1, &["kept".into()], true).await.unwrap(), ["kept"]);
+        let usage: (i64, i64) = sqlx::query_as("SELECT stored_bytes, object_count FROM pg_temp.project_usage").fetch_one(&db).await.unwrap();
+        assert_eq!(usage, (100, 6));
+    }
+
+    #[cfg(feature = "containers")]
+    #[tokio::test]
+    async fn listed_names_beyond_the_budget_are_still_searched() {
+        let db = pack_test_db().await;
+        let packs = Packs { budget: PROJECT_WEIGHT + PACK_WEIGHT, ..Packs::new(Some(db.clone())) };
+        let dir = tempfile::tempdir().unwrap();
+        let counting = Arc::new(Counting::new(dir.path()));
+        let store: Arc<dyn BlobStore> = counting.clone();
+        for name in ["a", "b", "c"] {
+            sqlx::query("INSERT INTO pg_temp.packs (project_id, name, state, created_at) VALUES (7, $1, 1, 10)")
+                .bind(name)
+                .execute(&db)
+                .await
+                .unwrap();
+            store.put(&key(7, name), build(vec![obj(name)]).unwrap().0).await.unwrap();
+        }
+        let reads = AtomicU64::new(0);
+        let (name, _) = packs.locate(&store, 7, &obj("a").0, false, Instant::now(), &reads).await.unwrap().unwrap();
+        assert_eq!(&*name, "a");
+        assert!(total(&packs) <= packs.budget);
+        assert_eq!(reads.load(Ordering::Relaxed), counting.ranges.lock().unwrap().len() as u64);
     }
 
     #[test]
@@ -1812,43 +1982,19 @@ mod tests {
         let (b, _) = store.get_range(&key(7, &name), s.offset, s.last()).await.unwrap().unwrap();
         assert!(entry(&probe, s, &b).is_ok());
         let missing = ObjectId::hash(b"not in the pack");
-        if matches!(packs.find(7, &missing), Found::Paged) {
-            assert!(packs.find_paged(&store, 7, &missing, &reads).await.unwrap().is_none());
-        }
+        assert!(matches!(packs.find(7, &missing), Found::Paged));
+        assert!(packs.find_paged(&store, 7, &missing, &reads).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn bug_2631_a_lookup_past_the_budget_reads_whole_only_the_index_that_holds_its_object() {
-        struct Counting(crate::store::FsStore, Mutex<Vec<(u64, u64)>>);
-        #[async_trait::async_trait]
-        impl BlobStore for Counting {
-            async fn get(&self, key: &str) -> Result<Option<Bytes>> {
-                self.0.get(key).await
-            }
-            async fn put(&self, key: &str, data: Bytes) -> Result<()> {
-                self.0.put(key, data).await
-            }
-            async fn exists(&self, key: &str) -> Result<bool> {
-                self.0.exists(key).await
-            }
-            async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<(Bytes, u64)>> {
-                self.1.lock().unwrap().push((start, end));
-                self.0.get_range(key, start, end).await
-            }
-            async fn delete(&self, key: &str) -> Result<()> {
-                self.0.delete(key).await
-            }
-            async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-                self.0.list(prefix).await
-            }
-        }
         const PACKS: usize = 12;
         let per = 4_000;
         assert!((per * ENTRY) as u64 > 2 * FIRST_READ);
         let budget = 3 * per * 48;
         let packs = Packs { budget, ..Packs::new(None) };
         let dir = tempfile::tempdir().unwrap();
-        let counting = Arc::new(Counting(crate::store::FsStore::new(dir.path()), Mutex::new(Vec::new())));
+        let counting = Arc::new(Counting::new(dir.path()));
         let store: Arc<dyn BlobStore> = counting.clone();
         let (mut names, mut inside) = (Vec::new(), Vec::new());
         for k in 0..PACKS {
@@ -1873,18 +2019,26 @@ mod tests {
 
         let missing = ObjectId::hash(b"in no pack");
         assert!(matches!(packs.find(7, &missing), Found::Paged));
-        counting.1.lock().unwrap().clear();
+        counting.ranges.lock().unwrap().clear();
         assert!(packs.find_paged(&store, 7, &missing, &reads).await.unwrap().is_none(), "an object no pack holds is absent");
-        let asked = counting.1.lock().unwrap().clone();
-        assert!(asked.len() >= unloaded, "every unloaded index was searched: {} reads of {unloaded}", asked.len());
-        assert!(asked.iter().all(|(start, end)| end - start < FIRST_READ), "an index was read whole for an object it does not hold: {asked:?}");
+        let asked = counting.ranges.lock().unwrap().clone();
+        let expected: HashSet<_> = names.iter().filter(|n| !before.contains(n)).map(|n| key(7, n)).collect();
+        assert_eq!(asked.iter().map(|(k, _, _)| k.clone()).collect::<HashSet<_>>(), expected);
+        assert_eq!(reads.load(Ordering::Relaxed), asked.len() as u64);
+        assert!(asked.iter().all(|(_, start, end)| end - start < FIRST_READ), "an index was read whole for an object it does not hold: {asked:?}");
         assert!(asked.len() <= unloaded * 4, "a first read and a bisection of each: {} reads of {unloaded} indexes", asked.len());
         assert_eq!(loaded(&packs), before, "a lookup for an object no pack holds loaded or unloaded an index");
 
         let k = (0..PACKS).find(|k| !before.contains(&names[*k])).expect("an unloaded pack");
         assert!(matches!(packs.find(7, &inside[k]), Found::Paged));
+        counting.ranges.lock().unwrap().clear();
+        reads.store(0, Ordering::Relaxed);
         let (name, slot) = packs.find_paged(&store, 7, &inside[k], &reads).await.unwrap().expect("an object of an unloaded pack is found");
         assert_eq!(name, names[k]);
+        let asked = counting.ranges.lock().unwrap().clone();
+        assert_eq!(reads.load(Ordering::Relaxed), asked.len() as u64);
+        let whole: Vec<_> = asked.into_iter().filter(|(_, start, end)| end - start >= FIRST_READ).collect();
+        assert_eq!(whole, [(key(7, &name), 0, (HEAD + per * ENTRY) as u64 - 1)]);
         let (b, _) = store.get_range(&key(7, &name), slot.offset, slot.last()).await.unwrap().unwrap();
         assert!(entry(&inside[k], slot, &b).is_ok(), "at its slot");
         let after = loaded(&packs);
@@ -1923,30 +2077,9 @@ mod tests {
 
     #[tokio::test]
     async fn bug_1498_a_failed_delete_leaves_no_other_discarded_pack_stored() {
-        struct FailsOnce(crate::store::FsStore, std::sync::atomic::AtomicBool);
-        #[async_trait::async_trait]
-        impl BlobStore for FailsOnce {
-            async fn get(&self, key: &str) -> Result<Option<Bytes>> {
-                self.0.get(key).await
-            }
-            async fn put(&self, key: &str, data: Bytes) -> Result<()> {
-                self.0.put(key, data).await
-            }
-            async fn exists(&self, key: &str) -> Result<bool> {
-                self.0.exists(key).await
-            }
-            async fn delete(&self, key: &str) -> Result<()> {
-                if !self.1.swap(true, Ordering::SeqCst) {
-                    bail!("the store is unreachable");
-                }
-                self.0.delete(key).await
-            }
-            async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-                self.0.list(prefix).await
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
-        let store = FailsOnce(crate::store::FsStore::new(dir.path()), Default::default());
+        let store = Counting::new(dir.path());
+        store.fail_delete.store(true, Ordering::SeqCst);
         let packs = Packs::new(None);
         let names: Vec<Arc<str>> = (0..3).map(|_| Arc::from(new_name())).collect();
         for (i, n) in names.iter().enumerate() {
@@ -1956,6 +2089,6 @@ mod tests {
         assert!(r.is_err(), "the first delete fails");
         let left = store.list("p/1/pack/").await.unwrap();
         assert_eq!(left.len(), 1, "every other discarded pack is deleted whatever one delete answers: {left:?}");
-        assert!(store.1.load(Ordering::SeqCst));
+        assert!(!store.fail_delete.load(Ordering::SeqCst));
     }
 }

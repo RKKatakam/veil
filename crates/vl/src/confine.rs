@@ -1,5 +1,4 @@
-//! Confinement of `vl ws exec` on Linux, and its resource limits
-//! (`docs/design/scale/9-confinement.md`).
+//! Confinement of `vl ws exec` on Linux, and its resource limits.
 //!
 //! The command runs through **bubblewrap** (`bwrap`), which builds a
 //! confined view of the machine without root:
@@ -390,9 +389,6 @@ impl MountTable {
     fn parse(raw: &[u8], resolve_backing: impl Fn(&Path, bool) -> Option<PathBuf>) -> MountTable {
         let mut entries = Vec::new();
         for line in raw.split(|&b| b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
             let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
             let Some(sep) = fields.iter().position(|f| *f == b"-") else { continue };
             if sep < 6 || sep + 3 >= fields.len() {
@@ -458,7 +454,7 @@ impl MountTable {
                 continue;
             }
             let len = m.mount_point.as_os_str().len();
-            if best.is_none() || len >= best_len {
+            if len >= best_len {
                 best = Some(idx);
                 best_len = len;
             }
@@ -521,7 +517,7 @@ impl MountTable {
                                 next_used.push(m_idx);
                                 push(alias, is_sub, next_used);
                             }
-                        } else if eff_b != cur_full && eff_b.starts_with(&cur_full) {
+                        } else if eff_b.starts_with(&cur_full) {
                             let alias = m.mount_point.clone();
                             if self.active_mount_idx(&alias) == Some(m_idx) {
                                 let mut next_used = used_backing.clone();
@@ -546,7 +542,7 @@ impl MountTable {
                         if self.active_mount_idx(&alias) == Some(m_idx) {
                             push(alias, is_sub, used_backing.clone());
                         }
-                    } else if m.root != fs_path && m.root.starts_with(&fs_path) {
+                    } else if m.root.starts_with(&fs_path) {
                         let alias = m.mount_point.clone();
                         if self.active_mount_idx(&alias) == Some(m_idx) {
                             push(alias, true, used_backing.clone());
@@ -670,35 +666,20 @@ impl ProtectedDir {
         self.all_paths().any(|a| src.starts_with(a)) || self.self_id.is_some_and(|id| src_ancestors.contains(&id))
     }
 
-    fn held_by(&self, dest: &Path, src: &Path, src_id: Option<FileId>, include_subtrees: bool) -> Option<PathBuf> {
-        if let Some(a) = self.exact.iter().find(|a| a.starts_with(src)) {
-            return Some(a.clone());
-        }
-        if include_subtrees {
-            if let Some(a) = self.subtrees.iter().find(|a| a.starts_with(src)) {
-                return Some(a.clone());
-            }
-        }
-        if let Some(n) = &self.named {
-            if n.starts_with(dest) || n.starts_with(src) {
-                return Some(n.clone());
-            }
-        }
-        if src_id.is_some_and(|id| self.ancestors.contains(&id)) {
-            return Some(src.to_path_buf());
-        }
-        None
+    fn held_by(&self, dest: &Path, src: &Path, src_id: Option<FileId>, include_subtrees: bool) -> bool {
+        self.exact.iter().any(|a| a.starts_with(src))
+            || (include_subtrees && self.subtrees.iter().any(|a| a.starts_with(src)))
+            || self.named.as_ref().is_some_and(|n| n.starts_with(dest))
+            || src_id.is_some_and(|id| self.ancestors.contains(&id))
     }
 }
 
-/// Hard-link index of regular files in Veil's private dirs (`veil_home` and
-/// `daemon::run`) and masked credential files. Walking an allowed directory
-/// only runs when a protected file actually has `st_nlink > 1` on a reachable
-/// device (zero extra stat work in normal operation).
+/// Index of non-symlink leaves (including sockets) in the Veil home and
+/// daemon run and state directories, and of masked credentials. Walk an
+/// allowed directory only for multiply linked leaves on a reachable device.
 #[cfg(unix)]
 struct HardLinkedSecrets {
-    /// Every regular file in `veil_home()` and `daemon::run` (for O(1) checks
-    /// when `--allow` names a file directly).
+    /// Private leaves indexed by inode for direct `--allow` checks.
     veil_files: HashMap<FileId, PathBuf>,
     /// Subset of `veil_files` with `st_nlink > 1`.
     veil_hardlinked: HashMap<FileId, PathBuf>,
@@ -721,7 +702,7 @@ impl HardLinkedSecrets {
             .into_iter()
             .filter_map(|p| p.canonicalize().ok())
             .collect();
-        let is_in_store = |p: &Path| store_roots.iter().any(|s| p == s || p.starts_with(s));
+        let is_in_store = |p: &Path| store_roots.iter().any(|s| p.starts_with(s));
         let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
         for dir in veil_dirs.iter().chain([&vh, &dp.run, &dp.state]) {
             for alias in mounts.all_aliases(dir) {
@@ -729,7 +710,7 @@ impl HardLinkedSecrets {
                 if is_in_store(&real) {
                     continue;
                 }
-                if roots.iter().any(|(_, existing)| *existing == real || real.starts_with(existing)) {
+                if roots.iter().any(|(_, existing)| real.starts_with(existing)) {
                     continue;
                 }
                 roots.retain(|(_, existing)| !existing.starts_with(&real));
@@ -805,7 +786,7 @@ impl HardLinkedSecrets {
         visited: &mut HashSet<FileId>,
         mut on_link: impl FnMut(FileId, PathBuf) -> bool,
     ) {
-        if !visited.insert(root_id) || !self.device_reachable_under(src, root_id.dev, mounts, devs) {
+        if !visited.insert(root_id) {
             return;
         }
         let mut stack = vec![(src.to_path_buf(), root_id.dev)];
@@ -960,13 +941,13 @@ fn seed_with(
         let src_ancestors = ancestor_ids(&src);
         if let Some(h) = home {
             let ph = ProtectedDir::new(h, mounts);
-            if ph.held_by(&src, &src, src_id, false).is_some() {
+            if ph.held_by(&src, &src, src_id, false) {
                 bail!("--seed {shown}: SRC is your home, or holds it (keys, other projects); seed a directory of its own");
             }
         }
         for vh in private_dirs {
             let pv = ProtectedDir::new(vh, mounts);
-            if pv.contains_path(&src, &src_ancestors) || pv.held_by(&src, &src, src_id, true).is_some() {
+            if pv.contains_path(&src, &src_ancestors) || pv.held_by(&src, &src, src_id, true) {
                 bail!("--seed {shown}: SRC is the Veil home or the Veil daemon's folder, inside one, or holds one");
             }
         }
@@ -974,7 +955,7 @@ fn seed_with(
             bail!("--seed {shown}: SRC holds a hard link to a file in the Veil home or the Veil daemon's folder");
         }
         let pr = ProtectedDir::new(root, mounts);
-        if pr.contains_path(&src, &src_ancestors) || pr.held_by(&src, &src, src_id, true).is_some() {
+        if pr.contains_path(&src, &src_ancestors) || pr.held_by(&src, &src, src_id, true) {
             bail!("--seed {shown}: SRC is the project, inside it, or holds it; the sandbox already shows the project's files");
         }
     }
@@ -1046,7 +1027,8 @@ impl Limits {
         };
         Ok(Limits {
             memory: parsed(pick(&a.memory, "memory"), "memory", parse_size)?,
-            cpus: parsed(pick(&a.cpus, "cpus"), "cpus", parse_cpus)?,
+            cpus: parsed(pick(&a.cpus, "cpus"), "cpus", parse_cpus)
+                .context("--cpus must be a multiple of 0.01 from 0.01 to 4096")?,
             cpu_time: parsed(pick(&a.cpu_time, "cpu-time"), "cpu-time", parse_duration)?,
             pids: parsed(pick(&a.pids, "pids"), "pids", parse_pids)?,
             timeout: parsed(pick(&a.timeout, "timeout"), "timeout", parse_duration)?,
@@ -1064,21 +1046,13 @@ impl Limits {
 }
 
 fn parse_size(s: &str) -> Option<u64> {
-    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (n, unit) = s.split_at(digits);
-    let n: u64 = n.parse().ok()?;
-    let unit = unit.trim().to_ascii_lowercase();
-    let unit = unit.strip_suffix("ib").or_else(|| unit.strip_suffix('b')).unwrap_or(&unit);
-    let shift = match unit {
-        "" => 0,
-        "k" => 10,
-        "m" => 20,
-        "g" => 30,
-        "t" => 40,
-        _ => return None,
-    };
-    let v = n.checked_mul(1u64 << shift)?;
-    (v > 0).then_some(v)
+    veil_core::vfs::parse_size(s).or_else(|| {
+        // This CLI also historically accepted a bare `iB` suffix for bytes.
+        let (n, suffix) = s.split_at_checked(s.len().checked_sub(2)?)?;
+        let n = n.trim_end();
+        (suffix.eq_ignore_ascii_case("ib") && n.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| veil_core::vfs::parse_size(n))?
+    })
 }
 
 fn parse_duration(s: &str) -> Option<Duration> {
@@ -1092,12 +1066,14 @@ fn parse_duration(s: &str) -> Option<Duration> {
         "h" => Duration::from_secs(n.checked_mul(3600)?),
         _ => return None,
     };
+    std::time::Instant::now().checked_add(d)?;
     (!d.is_zero()).then_some(d)
 }
 
 fn parse_cpus(s: &str) -> Option<f64> {
     let v: f64 = s.parse().ok()?;
-    (v.is_finite() && v > 0.0 && v <= 4096.0).then_some(v)
+    // CPUQuota is emitted as a whole percent. Never silently raise a limit.
+    (v > 0.0 && v <= 4096.0 && v == (v * 100.0).round() / 100.0).then_some(v)
 }
 
 fn parse_pids(s: &str) -> Option<u64> {
@@ -1179,6 +1155,8 @@ impl Confine {
             .and_then(|d| d.canonicalize().ok())
             .and_then(|d| d.strip_prefix(&root).ok().map(Path::to_path_buf))
             .unwrap_or_default();
+        let backend = backend(&limits, &root)?;
+        check_limits(&limits, &backend)?;
         let mut allow = Vec::new();
         for user in &a.allow {
             let p = Path::new(user);
@@ -1221,22 +1199,6 @@ impl Confine {
             bail!("--seed needs overlayfs, which does not work here; nothing was run");
         }
         probe(&bwrap, &mounts.args(&Layers::ReadOnly)?)?;
-        let backend = backend(&limits, &root)?;
-        let (soft, unavailable) = weak_limits(&limits, &backend);
-        if !soft.is_empty() || !unavailable.is_empty() {
-            let mut parts = Vec::new();
-            if !soft.is_empty() {
-                parts.push(format!("{} soft (polled every 100 ms)", soft.join(", ")));
-            }
-            if !unavailable.is_empty() {
-                parts.push(format!("{} not available", unavailable.join(", ")));
-            }
-            let why = "without a systemd user scope";
-            if limits.strict {
-                bail!("--limits strict: {} ({why}); nothing was run", parts.join("; "));
-            }
-            warn(&format!("limits: {} ({why})", parts.join("; ")));
-        }
         Ok(Some(Confine { bwrap, mounts, root, rel, home, limits, backend, pasta }))
     }
 
@@ -1269,7 +1231,7 @@ impl Confine {
                     prop("OOMPolicy=kill".into());
                 }
                 if let Some(c) = &self.limits.cpus {
-                    prop(format!("CPUQuota={}%", (c.value * 100.0).round().max(1.0) as u64));
+                    prop(format!("CPUQuota={}%", (c.value * 100.0).round() as u64));
                 }
                 if let Some(p) = &self.limits.pids {
                     prop(format!("TasksMax={}", p.value + 2));
@@ -1381,7 +1343,7 @@ fn find_program(name: &str, root: Option<&Path>) -> Option<PathBuf> {
         .find(|p| !inside(p) && is_executable(p))
 }
 
-fn is_executable(p: &Path) -> bool {
+pub(crate) fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1404,7 +1366,7 @@ struct Mounts {
     masks: Vec<OsString>,
     /// Where the masks are.
     hidden: Vec<PathBuf>,
-    /// `--seed`: `(SRC, DEST)`, mounted last, each with a throwaway layer.
+    /// `--seed`: `(SRC, DEST)`, mounted before the masks, each with a throwaway layer.
     seeds: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -1675,7 +1637,7 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
                 }
             }
             for (v, pv) in &protected_veil {
-                if pv.held_by(&dest, &src, src_id, true).is_none() {
+                if !pv.held_by(&dest, &src, src_id, true) {
                     continue;
                 }
                 if !*explicit {
@@ -1805,7 +1767,7 @@ fn base_args(home: &Path, root: Option<&Path>, allow: &[(PathBuf, bool)], seeds:
         .into_iter()
         .map(|(dest, src)| {
             #[cfg(unix)]
-            let holds_project = protected_root.as_ref().is_some_and(|pr| pr.held_by(&dest, &src, file_id(&src), true).is_some());
+            let holds_project = protected_root.as_ref().is_some_and(|pr| pr.held_by(&dest, &src, file_id(&src), true));
             #[cfg(not(unix))]
             let holds_project = root.is_some_and(|r| r.starts_with(&src));
             let hidden_below = done.iter().any(|m| m.starts_with(&dest) && m.parent() != Some(dest.as_path()));
@@ -1835,24 +1797,14 @@ fn probe(bwrap: &Path, base: &[OsString]) -> Result<()> {
 }
 
 fn try_true(bwrap: &Path, args: &[OsString]) -> std::io::Result<std::result::Result<(), String>> {
-    use std::process::Stdio;
-    let mut child = std::process::Command::new(bwrap)
-        .args(args)
-        .args(["--", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let start = std::time::Instant::now();
-    while child.try_wait()?.is_none() {
-        if start.elapsed() >= SETUP_WAIT {
-            let _ = child.kill();
-            let _ = child.wait();
+    let mut cmd = std::process::Command::new(bwrap);
+    cmd.args(args).args(["--", "true"]);
+    let o = match probe_output(&mut cmd, SETUP_WAIT, true) {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             return Ok(Err(format!("bwrap did not finish within {} s", SETUP_WAIT.as_secs())));
         }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let o = child.wait_with_output()?;
+        other => other?,
+    };
     if o.status.success() {
         return Ok(Ok(()));
     }
@@ -1936,19 +1888,81 @@ fn backend(limits: &Limits, root: &Path) -> Result<Backend> {
 
 const SYSTEMD_WAIT: Duration = Duration::from_secs(5);
 
-fn output_within(cmd: &mut std::process::Command, limit: Duration) -> Option<std::process::Output> {
-    use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+const MAX_PROBE_OUTPUT: usize = 4 << 20;
+
+/// Drain the selected pipe while the probe runs. Nonblocking reads keep the
+/// deadline effective even when a grandchild inherits a pipe or a writer
+/// keeps producing data. Never act on a truncated list of scopes.
+fn probe_output(cmd: &mut std::process::Command, limit: Duration, stderr: bool) -> std::io::Result<std::process::Output> {
+    use std::{
+        io::{Error, ErrorKind, Read},
+        os::fd::{AsRawFd, OwnedFd},
+        process::{Output, Stdio},
+    };
+    cmd.stdin(Stdio::null());
+    if stderr {
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
     let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+    let fd = if stderr {
+        OwnedFd::from(child.stderr.take().expect("piped stderr"))
+    } else {
+        OwnedFd::from(child.stdout.take().expect("piped stdout"))
+    };
+    let result = (|| {
+        // SAFETY: fd owns the read end of a new pipe. F_SETFL changes only
+        // this end and the file takes ownership below.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(Error::last_os_error());
+        }
+        let mut pipe = std::fs::File::from(fd);
+        let mut buf = [0; 16384];
+        let mut data = Vec::new();
+        let mut eof = false;
+        while start.elapsed() < limit {
+            if !eof {
+                match pipe.read(&mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        if data.len() + n > MAX_PROBE_OUTPUT {
+                            return Err(Error::new(ErrorKind::InvalidData, "probe output exceeded 4 MiB"));
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
+                }
             }
+            if eof {
+                if let Some(status) = child.try_wait()? {
+                    let (stdout, stderr) = if stderr { (Vec::new(), data) } else { (data, Vec::new()) };
+                    return Ok(Output { status, stdout, stderr });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err(Error::new(ErrorKind::TimedOut, "probe timed out"))
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn output_within(cmd: &mut std::process::Command, limit: Duration) -> Option<std::process::Output> {
+    match probe_output(cmd, limit, false) {
+        Ok(out) => Some(out),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                warn(&e.to_string());
+            }
+            None
         }
     }
 }
@@ -1978,14 +1992,39 @@ fn weak_limits(l: &Limits, backend: &Backend) -> (Vec<&'static str>, Vec<&'stati
         if l.pids.is_some() {
             soft.push("pids");
         }
-        if l.cpu_time.is_some() {
-            soft.push("cpu-time");
-        }
         if l.cpus.is_some() {
             none.push("cpus");
         }
     }
+    if l.cpu_time.is_some() {
+        soft.push("cpu-time");
+    }
     (soft, none)
+}
+
+fn check_limits(limits: &Limits, backend: &Backend) -> Result<()> {
+    let (soft, unavailable) = weak_limits(limits, backend);
+    let mut parts = Vec::new();
+    if !soft.is_empty() {
+        parts.push(format!("{} soft (polled every 100 ms)", soft.join(", ")));
+    }
+    if !unavailable.is_empty() {
+        parts.push(format!("{} not available", unavailable.join(", ")));
+    }
+    if limits.timeout.is_some() {
+        parts.push("timeout enforced by vl, with a 10 s grace period".into());
+    }
+    if !parts.is_empty() {
+        let why = match backend {
+            Backend::Poll => "without a systemd user scope",
+            Backend::Systemd { .. } => "even with a systemd user scope",
+        };
+        if limits.strict {
+            bail!("--limits strict: {} ({why}); nothing was run", parts.join("; "));
+        }
+        warn(&format!("limits: {} ({why})", parts.join("; ")));
+    }
+    Ok(())
 }
 
 /// What `vl doctor` says about confinement here: `(works, line, detail)`.
@@ -2003,10 +2042,7 @@ pub fn doctor(root: Option<&Path>) -> Vec<(bool, String, Vec<String>)> {
             vec![format!("Fix: {INSTALL}")],
         )),
         Some(bwrap) => {
-            let version = std::process::Command::new(&bwrap)
-                .arg("--version")
-                .output()
-                .ok()
+            let version = output_within(std::process::Command::new(&bwrap).arg("--version"), SYSTEMD_WAIT)
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_default();
             let base = base_args(&home, None, &[], &[], false).and_then(|m| m.args(&Layers::ReadOnly));
@@ -2028,10 +2064,10 @@ pub fn doctor(root: Option<&Path>) -> Vec<(bool, String, Vec<String>)> {
         }
     }
     match systemd(root) {
-        Some(_) => out.push((true, "resource limits: a systemd user scope (enforced by the kernel)".into(), Vec::new())),
+        Some(_) => out.push((true, "resource limits: a systemd user scope enforces --memory, --pids and --cpus; --cpu-time is polled (soft), --timeout is enforced by vl".into(), Vec::new())),
         None => out.push((
             true,
-            "resource limits: no systemd user manager; --memory, --pids and --cpu-time are polled (soft), --cpus is not available".into(),
+            "resource limits: no systemd user manager; --memory, --pids and --cpu-time are polled (soft), --cpus is not available, --timeout is enforced by vl".into(),
             Vec::new(),
         )),
     }
@@ -2067,6 +2103,9 @@ pub fn clear_dead_scopes() {
     let mut c = std::process::Command::new(&ctl);
     c.args(["--user", "list-units", "--all", "--plain", "--no-legend", "--full", "veil-exec-*"]);
     let Some(out) = output_within(&mut c, SYSTEMD_WAIT) else { return };
+    if !out.status.success() {
+        return;
+    }
     let dead: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.split_whitespace().next())
@@ -2139,7 +2178,9 @@ mod run {
             SIGNAL_PIPE.store(fds[1], Ordering::SeqCst);
             let mut s = Signals { read: fds[0], write: fds[1], old: Vec::new(), child: Vec::new() };
             for sig in SIGNALS {
-                // SAFETY: plain sigaction(2) calls on zeroed structs; the
+                // SAFETY: sigaction initializes prev on success. The new action
+                // has an initialized mask and a handler that only uses an atomic
+                // and writes to the live non-blocking pipe owned by Signals.
                 unsafe {
                     let mut prev: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(sig, std::ptr::null(), &mut prev) != 0 {
@@ -2401,13 +2442,22 @@ mod run {
             cmd.env(k, v);
         }
         let child_dispositions = signals.child.clone();
-        let rlimit_cpu = match (&c.backend, &c.limits.cpu_time, scoped) {
-            (_, Some(t), false) => Some(t.value.as_secs().max(1)),
+        let rlimit_cpu = match (&c.limits.cpu_time, scoped) {
+            (Some(t), false) => {
+                // This per-process fallback has whole-second precision. Round
+                // up so a fractional budget is not cut short before polling.
+                let secs = libc::rlim_t::try_from(t.value.as_nanos().div_ceil(1_000_000_000))
+                    .context("--cpu-time is too large for this platform")?;
+                let max = secs.checked_add(1).context("--cpu-time is too large")?;
+                Some(libc::rlimit { rlim_cur: secs, rlim_max: max })
+            }
             _ => None,
         };
         let vl = std::process::id() as libc::pid_t;
         let keep: Vec<libc::c_int> = net.as_ref().map(|n| n.child_fds()).unwrap_or_default();
-        // SAFETY: only prctl(2), getppid(2), signal(2), setrlimit(2) and
+        // SAFETY: net owns the descriptors through spawn. The child only
+        // reads precomputed data and calls fcntl, prctl, getppid, signal
+        // and setrlimit without allocating or taking locks.
         unsafe {
             cmd.pre_exec(move || {
                 for fd in &keep {
@@ -2421,9 +2471,8 @@ mod run {
                 for (sig, d) in &child_dispositions {
                     libc::signal(*sig, *d);
                 }
-                if let Some(secs) = rlimit_cpu {
-                    let r = libc::rlimit { rlim_cur: secs, rlim_max: secs + 1 };
-                    libc::setrlimit(libc::RLIMIT_CPU, &r);
+                if let Some(r) = &rlimit_cpu {
+                    libc::setrlimit(libc::RLIMIT_CPU, r);
                 }
                 Ok(())
             });
@@ -2444,7 +2493,7 @@ mod run {
         let pidfd = Pinned::open(outer);
         let started = Instant::now();
         let l = &c.limits;
-        let polls = l.cpu_time.is_some() || (!scoped && (l.memory.is_some() || l.pids.is_some())) || (scoped && l.pids.is_some());
+        let polls = l.cpu_time.is_some() || l.pids.is_some() || (!scoped && l.memory.is_some());
         let mut target: Option<Pinned> = None;
         let mut pending: Vec<libc::c_int> = Vec::new();
         let mut cgroup: Option<std::path::PathBuf> = None;
@@ -2457,18 +2506,17 @@ mod run {
             }
             let now = Instant::now();
             let mut wait = if polls { Some(TICK) } else { None };
-            let mut at = |t: Instant| {
-                let d = t.saturating_duration_since(now);
+            let mut within = |d: Duration| {
                 wait = Some(wait.map_or(d, |w| w.min(d)));
             };
             if let (Some(t), None) = (&l.timeout, &stopped) {
-                at(started + t.value);
+                within(t.value.saturating_sub(now.saturating_duration_since(started)));
             }
             if let Some(k) = kill_at {
-                at(k);
+                within(k.saturating_duration_since(now));
             }
             if !pending.is_empty() {
-                at(now + Duration::from_millis(10));
+                within(Duration::from_millis(10));
             }
             let ms = wait.map_or(-1, |w| w.as_millis().min(i32::MAX as u128) as i32);
             let mut fds = vec![libc::pollfd { fd: signals.read, events: libc::POLLIN, revents: 0 }];
@@ -2515,14 +2563,14 @@ mod run {
                 let mut reason = None;
                 let mut hard = false;
                 if let Some(t) = &l.timeout {
-                    if now >= started + t.value {
+                    if now.saturating_duration_since(started) >= t.value {
                         reason = Some(format!("time limit ({})", t.shown));
                     }
                 }
                 if polls && reason.is_none() {
                     let u = usage(outer);
-                    let cpu = match (&cgroup, scoped) {
-                        (Some(dir), true) => cgroup_value(dir, "cpu.stat", "usage_usec").map(Duration::from_micros).unwrap_or(u.cpu),
+                    let cpu = match &cgroup {
+                        Some(dir) => cgroup_value(dir, "cpu.stat", "usage_usec").map(Duration::from_micros).unwrap_or(u.cpu),
                         _ => u.cpu,
                     };
                     if let Some(t) = l.cpu_time.as_ref().filter(|t| cpu >= t.value) {
@@ -2534,7 +2582,7 @@ mod run {
                         reason = Some(format!("process limit ({})", p.shown));
                         hard = true;
                     }
-                    if let (Some(dir), true) = (&cgroup, scoped) {
+                    if let Some(dir) = &cgroup {
                         forks_refused |= cgroup_value(dir, "pids.events", "max").is_some_and(|n| n > 0);
                     }
                 }
@@ -2594,12 +2642,8 @@ mod run {
                 }
             }
         }
-        let sig = status.signal().or_else(|| status.code().filter(|c| *c > 128).map(|c| c - 128));
-        if let (Some(t), None, Some(libc::SIGXCPU | libc::SIGKILL)) = (&l.cpu_time, &stopped, sig) {
-            if rlimit_cpu.is_some() {
-                stopped = Some(format!("CPU-time limit ({})", t.shown));
-            }
-        }
+        // A signal or shell-style exit code alone does not identify the
+        // reason for termination. Only report limits observed above.
         if let Some(r) = &stopped {
             eprintln!("{} {r} reached; everything in the sandbox was stopped", dim("stopped:"));
         }
@@ -2769,7 +2813,8 @@ mod net {
         let fd = owner.as_raw_fd();
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(super::HOLD_ARG).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        // SAFETY: setns(2) and prctl(2) are async-signal-safe; the forked
+        // SAFETY: owner keeps fd open through spawn. The forked child only
+        // makes prctl and setns system calls and reads errno on failure.
         unsafe {
             cmd.pre_exec(move || {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -2869,7 +2914,10 @@ mod tests {
         assert_eq!(parse_size("512M"), Some(512 << 20));
         assert_eq!(parse_size("64KiB"), Some(64 << 10));
         assert_eq!(parse_size("1048576"), Some(1 << 20));
-        for bad in ["", "0", "G", "4X", "-1G", "99999999999999999999G", "1.5G", "4 G G"] {
+        assert_eq!(parse_size("1iB"), Some(1));
+        assert_eq!(parse_size("2 IB"), Some(2));
+        assert_eq!(parse_size("16777215T"), Some(16777215 << 40));
+        for bad in ["", "0", "G", "4X", "-1G", "99999999999999999999G", "1.5G", "4 G G", "1KiBiB", "1BiB", "16777216T"] {
             assert_eq!(parse_size(bad), None, "{bad}");
         }
         assert_eq!(parse_duration("90s"), Some(Duration::from_secs(90)));
@@ -2877,17 +2925,109 @@ mod tests {
         assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
         assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(parse_duration("45"), Some(Duration::from_secs(45)));
-        for bad in ["", "0", "0s", "s", "1d", "-1s", "18446744073709551615h"] {
+        for bad in ["", "0", "0s", "s", "1d", "-1s", "18446744073709551615h", "18446744073709551615s"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
         }
         assert_eq!(parse_cpus("0.5"), Some(0.5));
-        for bad in ["0", "-1", "NaN", "inf", "x"] {
+        assert_eq!(parse_cpus("0.29"), Some(0.29));
+        assert_eq!(parse_cpus("0.01"), Some(0.01));
+        assert_eq!(parse_cpus("4096"), Some(4096.0));
+        for bad in ["0", "-1", "NaN", "inf", "x", "0.001", "0.125", "4097"] {
             assert_eq!(parse_cpus(bad), None, "{bad}");
         }
         assert_eq!(parse_pids("64"), Some(64));
-        for bad in ["0", "-1", "x", "99999999999"] {
+        assert_eq!(parse_pids("4194304"), Some(4194304));
+        for bad in ["0", "-1", "x", "99999999999", "4194305"] {
             assert_eq!(parse_pids(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn scoped_and_polled_limits_distinguish_kernel_limits_from_sampling() {
+        let args = ConfineArgs {
+            memory: Some("512M".into()),
+            pids: Some("10".into()),
+            cpus: Some("0.29".into()),
+            cpu_time: Some("90s".into()),
+            limits: Some("strict".into()),
+            ..Default::default()
+        };
+        let mut c = Confine {
+            bwrap: "/bin/bwrap".into(),
+            mounts: Mounts { head: vec![], allowed: vec![], masks: vec![], hidden: vec![], seeds: vec![] },
+            root: "/project".into(),
+            rel: PathBuf::new(),
+            home: "/home/user".into(),
+            limits: Limits::new(&args, &BTreeMap::new()).unwrap(),
+            backend: Backend::Poll,
+            pasta: None,
+        };
+        let command = ["cmd".into(), "$UNEXPANDED".into()];
+        assert_eq!(weak_limits(&c.limits, &c.backend), (vec!["memory", "pids", "cpu-time"], vec!["cpus"]));
+        let (program, argv) = c.argv(vec![], Path::new("/sandbox"), &command, "unit");
+        assert_eq!(program, c.bwrap);
+        assert_eq!(argv[0], "--bind");
+        assert!(!argv.iter().any(|a| a == "-p"));
+        c.backend = Backend::Systemd { run: "/bin/systemd-run".into(), ctl: "/bin/systemctl".into(), verbatim: true };
+        assert_eq!(weak_limits(&c.limits, &c.backend), (vec!["cpu-time"], vec![]));
+        let why = check_limits(&c.limits, &c.backend).unwrap_err().to_string();
+        assert!(why.contains("cpu-time soft") && why.contains("even with a systemd user scope"), "{why}");
+        let (program, argv) = c.argv(vec![], Path::new("/sandbox"), &command, "unit");
+        assert_eq!(program, Path::new("/bin/systemd-run"));
+        let expected = [
+            "--user", "--scope", "--quiet", "--unit", "unit", "--expand-environment=no",
+            "-p", "MemoryMax=536870912", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill",
+            "-p", "CPUQuota=29%", "-p", "TasksMax=12", "--", "/bin/bwrap", "--bind",
+        ];
+        assert!(argv.starts_with(&expected.map(OsString::from)), "{argv:?}");
+        assert_eq!(argv.last().unwrap(), "$UNEXPANDED");
+        c.limits.cpu_time = None;
+        check_limits(&c.limits, &c.backend).unwrap();
+        c.limits.timeout = Some(Limit { value: Duration::from_secs(1), shown: "1s".into() });
+        assert!(check_limits(&c.limits, &c.backend).unwrap_err().to_string().contains("timeout enforced by vl"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn strict_poll_refuses_before_launch() {
+        const CHILD: &str = "VEIL_TEST_STRICT_POLL_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let args = ConfineArgs { cpu_time: Some("1s".into()), limits: Some("strict".into()), ..Default::default() };
+            let refused = Confine::prepare(&root, &args).and_then(|_| {
+                std::fs::write(root.join("command-ran"), b"ran")?;
+                Ok(())
+            });
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains("--limits strict: cpu-time soft") && why.contains("nothing was run"), "{why}");
+            std::fs::write(root.join("refused"), why).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "confine::tests::strict_poll_refuses_before_launch"])
+            .env(CHILD, dir.path())
+            .env("VEIL_HOME", dir.path())
+            .env("VEIL_EXEC_LIMITS_BACKEND", "poll")
+            .status().unwrap();
+        assert!(status.success() && dir.path().join("refused").is_file());
+        assert!(!dir.path().join("command-ran").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_drain_both_pipes_and_reject_overflow_and_timeout() {
+        use std::process::Command;
+        for stderr in [false, true] {
+            let script = if stderr { "head -c 262144 /dev/zero >&2" } else { "head -c 262144 /dev/zero" };
+            let out = probe_output(Command::new("sh").args(["-c", script]), SYSTEMD_WAIT, stderr).unwrap();
+            assert!(out.status.success());
+            assert_eq!(if stderr { out.stderr.len() } else { out.stdout.len() }, 262144);
+        }
+        let err = probe_output(Command::new("cat").arg("/dev/zero"), SYSTEMD_WAIT, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let err = probe_output(Command::new("sleep").arg("10"), Duration::from_millis(20), false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -2910,11 +3050,18 @@ mod tests {
 
     #[test]
     fn the_defaults_never_include_keys() {
-        for d in DEFAULT_ALLOW {
+        let home = Path::new("/home/u");
+        let defaults = default_allow(Some(home));
+        for name in [".cargo", ".rustup", ".local/bin", ".claude", ".codex", ".gemini"] {
+            assert!(defaults.contains(&(home.join(name), false)), "{name}");
+        }
+        for (d, explicit) in defaults {
+            assert!(!explicit);
+            let rel = d.strip_prefix(home).unwrap();
             for k in [".ssh", ".gnupg", ".config", ".aws", ".kube", ".docker", ".netrc", ".npmrc", ".pki"] {
-                assert!(*d != k && !d.starts_with(&format!("{k}/")), "{d} shows {k}");
+                assert!(!rel.starts_with(k) && !Path::new(k).starts_with(rel), "{d:?} shows {k}");
             }
-            assert!(*d != ".local/share" && *d != ".local", "{d} shows keyrings");
+            assert!(rel != Path::new(".local/share") && rel != Path::new(".local"), "{d:?} shows keyrings");
         }
     }
 
@@ -3000,6 +3147,9 @@ mod tests {
         );
         let t4 = MountTable::parse(raw_cyc.as_bytes(), keep_ov);
         let (e4, _) = t4.aliases_for(Path::new("/mnt/a/veil"), Path::new(""));
+        for alias in ["/mnt/b/sub/veil", "/tmp/u1/veil"] {
+            assert!(e4.contains(&PathBuf::from(alias)), "{alias} missing from {e4:?}");
+        }
         assert!(e4.len() <= 8, "cyclic mounts should terminate cleanly: {e4:?}");
 
         // 5. Overlay root `/` backed by separate submounts under `/media/...`.
@@ -3146,11 +3296,13 @@ mod tests {
 
             base_args(&home, Some(&proj), &[(alias_pip.clone(), true)], &[], false).unwrap();
             seed(&format!("{}:/tmp/s", alias_pip.display()), &proj, Some(&home)).unwrap();
+            std::fs::write(base.join("assertions-complete"), b"ok").unwrap();
             return;
         }
 
         let Some(bwrap) = find_program("bwrap", None) else {
-            eprintln!("skipping: bubblewrap is not installed");
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "Linux CI must install bubblewrap");
+            eprintln!("skipping real bind-mount assertions: bubblewrap is not installed");
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -3208,8 +3360,8 @@ mod tests {
             .output()
             .unwrap();
         assert!(
-            out.status.success(),
-            "child failed ({}):\n{}\n{}",
+            out.status.success() && base.join("assertions-complete").is_file(),
+            "child failed or did not run the mount assertions ({}):\n{}\n{}",
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)

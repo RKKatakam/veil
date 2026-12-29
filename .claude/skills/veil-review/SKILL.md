@@ -52,7 +52,16 @@ Agent approvals never stand in for the owner's where the owner is required. The 
 
 ## Step 0.2: diff-triggered reliability checklist
 
-Run `bash scripts/reliability-triggers.sh <base>...<branch>`. Read only the matched `R-NN` items in `docs/RELIABILITY.md` (usually 3–10; 0 on pure doc edits) and answer each matched item's **Check** (`yes` or `no`) with `file:line` evidence in the review report. Any `no` is a candidate finding verified under Step 3.
+Use the base revision’s checklist and matcher. On branches where the simplification pass removed them, both are available at `c75ac931`. For example, with `base` and `branch` set to the refs under review, run the archived matcher on the current range.
+
+```sh
+git show c75ac931:scripts/reliability-triggers.sh | bash -s -- "$base...$branch"
+git show c75ac931:docs/RELIABILITY.md
+```
+
+Read only the matched `R-NN` items in `docs/RELIABILITY.md` (usually 3–10; 0 on pure doc edits) and answer each matched item's **Check** (`yes` or `no`) with `file:line` evidence in the review report. Any `no` is a candidate finding verified under Step 3.
+
+For archived architecture, threat model, server design and historical bug references, use the paths in `CLAUDE.md`.
 
 ## Step 0.5: design conformance (every tier)
 The diff must match `docs/OVERVIEW.md` and `docs/VISIBILITY.md`. Reject anything that:

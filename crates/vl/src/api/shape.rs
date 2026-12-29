@@ -5,8 +5,10 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use veil_core::{
+    attributes::{diff_strategy, DiffAttr},
+    commands::ChangeParts,
     selection::{self, HunkRef, Selection, Spec, Unit},
-    ObjectId, VPath,
+    Repo, VPath,
 };
 
 use super::{op_ref, snapshot_ref, OpRef, SnapshotRef};
@@ -29,14 +31,38 @@ impl Choice {
         self.paths.is_empty() && self.specs.is_empty()
     }
 
+    /// An explicit plan must never turn into the selector-free whole squash.
+    pub fn add_plan(&mut self, plan: Plan) -> Result<()> {
+        self.specs.extend(plan.specs()?);
+        if self.is_empty() {
+            bail!("the plan selects no files (omit --plan to squash the whole change)");
+        }
+        Ok(())
+    }
+
     fn reads_hunks(&self) -> bool {
         self.specs.iter().any(|s| s.hunks.is_some())
     }
 
-    fn all_specs(&self) -> Vec<Spec> {
-        let mut v: Vec<Spec> = self.paths.iter().map(|p| Spec { path: p.clone(), hunks: None }).collect();
-        v.extend(self.specs.iter().cloned());
-        v
+    fn select(&self, repo: &Repo, parts: &ChangeParts, picker: Option<PickFn<'_>>) -> Result<Selection> {
+        if let Some(pick) = picker {
+            return pick(&parts.units, &self.paths);
+        }
+        let mut specs: Vec<Spec> = self.paths.iter().map(|p| Spec { path: p.clone(), hunks: None }).collect();
+        specs.extend(self.specs.iter().cloned());
+        selection::check_hidden(&parts.hidden, &specs)?;
+        // A driver's displayed hunks need not correspond to the raw edits selected by the engine.
+        if self.reads_hunks() {
+            let attrs = super::diff_attrs(repo);
+            for s in &self.specs {
+                if s.hunks.as_ref().is_some_and(|h| h.iter().any(|r| !matches!(r, HunkRef::Mode)))
+                    && matches!(diff_strategy(repo.store(), &attrs, &s.path), DiffAttr::Driver(_))
+                {
+                    bail!("{}: a textconv driver may change hunk numbering; use -i to choose raw hunks or take the whole file", s.path);
+                }
+            }
+        }
+        Ok(selection::select(&parts.units, &specs)?)
     }
 }
 
@@ -107,10 +133,7 @@ impl Plan {
     pub fn specs(&self) -> Result<Vec<Spec>> {
         let mut out = Vec::new();
         for f in &self.files {
-            let path = match f.path.trim_matches('/') {
-                "" | "." => VPath::root(),
-                p => VPath::new(p).with_context(|| format!("plan: path {:?}", f.path))?,
-            };
+            let path = VPath::new(&f.path).with_context(|| format!("plan: path {:?}", f.path))?;
             let hunks = match &f.hunks {
                 None => None,
                 Some(list) => Some(
@@ -183,8 +206,6 @@ pub struct Split {
     /// What went into the first change.
     pub chosen: Vec<Taken>,
     pub operation: OpRef,
-    #[serde(skip)]
-    pub(crate) ids: (ObjectId, ObjectId),
 }
 
 pub fn split(ctx: &mut Ctx, rev: &str, choice: &Choice, message: Option<&str>, picker: Option<PickFn<'_>>) -> Result<Split> {
@@ -199,13 +220,7 @@ pub fn split(ctx: &mut Ctx, rev: &str, choice: &Choice, message: Option<&str>, p
     if parts.units.is_empty() {
         bail!("{} has no changes to split", id.short());
     }
-    let sel = match picker {
-        Some(pick) => pick(&parts.units, &choice.paths)?,
-        None => {
-            selection::check_hidden(&parts.hidden, &choice.all_specs())?;
-            selection::select(&parts.units, &choice.all_specs())?
-        }
-    };
+    let sel = choice.select(&ctx.repo, &parts, picker)?;
     let r = ctx.repo.split(&parts, &sel, message)?;
     let repo = &ctx.repo;
     Ok(Split {
@@ -214,7 +229,6 @@ pub fn split(ctx: &mut Ctx, rev: &str, choice: &Choice, message: Option<&str>, p
         second: snapshot_ref(repo, &r.second),
         chosen: taken(&parts.units, &sel),
         operation: op_ref(repo),
-        ids: (r.first, r.second),
     })
 }
 
@@ -230,32 +244,21 @@ pub struct Squash {
     /// What moved (every file, for a whole squash).
     pub moved: Vec<Taken>,
     pub operation: OpRef,
-    #[serde(skip)]
-    pub(crate) ids: (ObjectId, Option<ObjectId>),
 }
 
 pub fn squash(ctx: &mut Ctx, rev: &str, into: Option<&str>, choice: &Choice, picker: Option<PickFn<'_>>) -> Result<Squash> {
     let id = ctx.rev(rev)?;
     let into = into.map(|r| ctx.rev(r)).transpose()?;
     let partial = picker.is_some() || !choice.is_empty();
-    let r = if partial {
-        let parts = ctx.repo.change_parts(&id, picker.is_some() || choice.reads_hunks())?;
-        let sel = match picker {
-            Some(pick) => pick(&parts.units, &choice.paths)?,
-            None => {
-                selection::check_hidden(&parts.hidden, &choice.all_specs())?;
-                selection::select(&parts.units, &choice.all_specs())?
-            }
-        };
+    let parts = ctx.repo.change_parts(&id, picker.is_some() || choice.reads_hunks())?;
+    let (r, moved) = if partial {
+        let sel = choice.select(&ctx.repo, &parts, picker)?;
         let r = ctx.repo.squash_into(id, into, Some((&parts, &sel)))?;
         (r, taken(&parts.units, &sel))
     } else {
-        let units = ctx.repo.change_parts(&id, false).map(|p| p.units).unwrap_or_default();
-        let everything: Selection = units.iter().map(|u| (u.path.clone(), u.everything())).collect();
-        let r = ctx.repo.squash_into(id, into, None)?;
-        (r, taken(&units, &everything))
+        let moved = parts.units.into_iter().map(|u| Taken { path: u.path.to_string(), whole: true, hunks: vec![] }).collect();
+        (ctx.repo.squash_into(id, into, None)?, moved)
     };
-    let (r, moved) = r;
     let repo = &ctx.repo;
     Ok(Squash {
         schema: SQUASH_SCHEMA,
@@ -264,13 +267,44 @@ pub fn squash(ctx: &mut Ctx, rev: &str, into: Option<&str>, choice: &Choice, pic
         source_abandoned: r.source.is_none(),
         moved,
         operation: op_ref(repo),
-        ids: (r.destination, r.source),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn textconv_refuses_numbered_hunks_but_allows_whole_files_and_the_picker() {
+        let fs = veil_core::MemoryBackend::from_files([(".veilattributes", &b"*.txt diff=custom\n"[..])]).unwrap();
+        let mut repo = Repo::init(std::sync::Arc::new(fs), None, "test").unwrap();
+        let ws = repo.ephemeral_workspace(repo.root_id()).unwrap();
+        ws.write("a.txt", "hello\n").unwrap();
+        let (id, _) = repo.commit_ephemeral(&ws, "sample").unwrap();
+        let parts = repo.change_parts(&id, true).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join(".veil/local");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("config.toml"), "[diff.custom]\ntextconv = [\"cat\"]\n").unwrap();
+        crate::attr_cmd::register(&repo, temp.path());
+        let mut choice = Choice::default();
+        choice.add_plan(Plan::parse(r#"{"files":[{"path":"a.txt","hunks":[1]}]}"#).unwrap()).unwrap();
+        assert!(choice.select(&repo, &parts, None).unwrap_err().to_string().contains("textconv"));
+        choice.specs[0].hunks = None;
+        let whole = choice.select(&repo, &parts, None).unwrap();
+        assert!(whole[&VPath::new("a.txt").unwrap()].whole);
+        let picked = Choice::default().select(&repo, &parts, Some(&mut |_, _| Ok(whole.clone()))).unwrap();
+        assert_eq!(picked, whole);
+    }
+
+    #[test]
+    fn empty_plan_cannot_select_an_entire_change() {
+        let mut choice = Choice::default();
+        assert!(choice.add_plan(Plan::parse(r#"{"files":[]}"#).unwrap()).is_err());
+        choice.paths.push(VPath::new("a").unwrap());
+        choice.add_plan(Plan::parse(r#"{"files":[]}"#).unwrap()).unwrap();
+        assert_eq!(choice.paths, [VPath::new("a").unwrap()]);
+    }
 
     #[test]
     fn plans_and_hunk_args_parse() {

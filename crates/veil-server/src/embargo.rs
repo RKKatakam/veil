@@ -115,7 +115,7 @@ pub async fn can_see(hub: &Hub, project: &Project, viewer: &Viewer, embargo_id: 
         return Ok(true);
     }
     let mut c = hub.db.acquire().await?;
-    can_see_conn(&mut c, project, viewer, embargo_id).await
+    visible_line(&mut c, project, viewer, embargo_id).await
 }
 
 /// [`can_see`] on a connection (a landing batch counts an embargoed PR's approvals inside its transaction: BUG-1880).
@@ -123,6 +123,11 @@ pub async fn can_see_conn(c: &mut PgConnection, project: &Project, viewer: &View
     if viewer.admin {
         return Ok(true);
     }
+    visible_line(c, project, viewer, embargo_id).await
+}
+
+/// A manual release needs an existing line, including when an admin asks.
+async fn visible_line(c: &mut PgConnection, project: &Project, viewer: &Viewer, embargo_id: &str) -> Result<bool> {
     let row: Option<(Vec<String>, Option<i64>)> =
         sqlx::query_as("SELECT group_names, released_at FROM embargo_lines WHERE project_id = $1 AND embargo_id = $2")
             .bind(project.id)
@@ -252,7 +257,13 @@ pub async fn is_withheld_in(hub: &Hub, project: &Project, viewer: &Viewer, epoch
     is_withheld_from_viewer(hub, project, viewer, snapshot).await
 }
 
-/// What [`is_withheld_in`]'s "no embargo" cannot answer for: the snapshots a request found **after** it read that. `resolved` is every snapshot the request named with the real snapshot the server then found behind it (`sync::resolve_first`: for a projected id, the snapshot the viewer's own view projects to it, falling back across other views if their own view has none), and this is called after the last of them was found, before anything of them is read or projected. An embargoed snapshot committed in between can be what a named id now stands for (an embargo member of the same or another view pulled it and stored the row), and the flag read before it says nothing of it: the routes served it (BUG-1947's review). So a request that read "no unreleased line" reads it once more here, one statement for the request: still none, and nothing it found is withheld (a line and its snapshots commit together, `record_in_tx`, so one committed before the snapshot was found is seen); with one, every snapshot is asked about, named and real, as a request that read the line asks. A request that read a line, or none for `project`, asked about each already. The id named, of the first that is withheld.
+/// Return the first named snapshot withheld from this viewer after resolution (BUG-1947).
+/// A request whose epoch read found an unreleased line already checked each snapshot.
+/// Otherwise, a projection may have started naming an embargoed snapshot since that read.
+/// Check again after the final resolution, before reading or projecting any result.
+/// The push commits the line and snapshots together through `lock_and_upsert_lines_in_tx`
+/// and `record_branches_and_snaps_in_tx`. If a line is now active, check both the named
+/// and real IDs in `resolved`.
 pub async fn withheld_since(
     hub: &Hub,
     project: &Project,
@@ -349,12 +360,7 @@ impl EmbargoAncestry {
         project_id: i64,
         staged: Option<Arc<crate::sync::Staged>>,
     ) -> Result<Option<Arc<Self>>> {
-        let active_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT embargo_id FROM embargo_lines WHERE project_id = $1 AND released_at IS NULL",
-        )
-        .bind(project_id)
-        .fetch_all(&hub.db)
-        .await?;
+        let active_ids = active_embargo_ids(hub, project_id).await?;
         if active_ids.is_empty() {
             return Ok(None);
         }
@@ -506,7 +512,77 @@ pub async fn active_embargoes_of(
     Ok(per.into_values().flatten().collect())
 }
 
-/// Validate `req.embargoes` and any embargoed snapshots in `parents_of`, rewrite `req.updates` (when `divert_branches` is true) so pushes of embargoed changes divert to `embargo/<id>`, and return `(upserts, releases, diverted)` to apply in / after the push transaction.
+async fn embargo_flags(hub: &Hub, project: i64, ids: &[ObjectId]) -> Result<HashMap<ObjectId, bool>> {
+    let hexes: Vec<String> = ids.iter().map(ObjectId::hex).collect();
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT snapshot, flags FROM graph WHERE project_id = $1 AND snapshot = ANY($2)",
+    )
+    .bind(project)
+    .bind(&hexes)
+    .fetch_all(&hub.db)
+    .await?;
+    let mut flags = HashMap::with_capacity(rows.len());
+    for (hex, bits) in rows {
+        if let Ok(id) = ObjectId::from_hex(&hex) {
+            flags.insert(id, bits & i32::from(veil_core::graph_index::FLAG_EMBARGO_LINE) != 0);
+        }
+    }
+    Ok(flags)
+}
+
+/// Check parents and attempts outside the indexed graph. Push skips missing
+/// snapshots, while landing propagates every read failure.
+pub(crate) fn check_embargo_line(
+    src: &crate::sync::Source,
+    start: ObjectId,
+    clean: &mut HashSet<ObjectId>,
+    on_read_error: impl Fn(veil_core::VeilError) -> Result<()>,
+) -> Result<bool> {
+    let root = crate::sync::root_snapshot_id();
+    let mut seen = HashSet::new();
+    let mut frontier = std::collections::VecDeque::from([start]);
+    while !frontier.is_empty() {
+        let mut batch = Vec::with_capacity(128);
+        while batch.len() < 128 {
+            let Some(cur) = frontier.pop_front() else { break };
+            if cur == root || clean.contains(&cur) || !seen.insert(cur) {
+                continue;
+            }
+            if seen.len() > 8_192 {
+                return Ok(true);
+            }
+            batch.push(cur);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let flags = src.rt.block_on(embargo_flags(&src.hub, src.project, &batch))?;
+        for cur in batch {
+            if let Some(&has_line) = flags.get(&cur) {
+                if has_line {
+                    return Ok(true);
+                }
+                clean.insert(cur);
+                continue;
+            }
+            let s = match src.snapshot(&cur) {
+                Ok(s) => s,
+                Err(e) => {
+                    on_read_error(e)?;
+                    continue;
+                }
+            };
+            if s.embargo.is_some() {
+                return Ok(true);
+            }
+            frontier.extend(s.parents.iter().chain(&s.attempts).copied());
+        }
+    }
+    clean.extend(seen);
+    Ok(false)
+}
+
+/// Validate `req.embargoes` and any embargoed snapshots in `parents_of`, rewrite `req.updates` (when `divert_branches` is true) so pushes of embargoed changes divert to `embargo/<id>`, and return `(upserts, releases, diverted, ancestry)` to apply in / after the push transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_push(
     hub: &Arc<Hub>,
@@ -566,7 +642,7 @@ pub(crate) async fn prepare_push(
             }
             let stored_rec: EmbargoRecord =
                 serde_json::from_str(&stored_json).map_err(|e| Error::Other(e.into()))?;
-            if rec.groups() != stored_groups
+            if groups != stored_groups
                 || rec.scope != stored_rec.scope
                 || rec.until != stored_rec.until
                 || rec.created != stored_rec.created
@@ -611,9 +687,6 @@ pub(crate) async fn prepare_push(
             .check_each(hub, project.id, &boundary_reals, &HashMap::new(), staged.clone())
             .await?;
         for (pushed, real) in real_of {
-            if *real == root {
-                continue;
-            }
             let Some(eids) = per_real.get(real) else { continue };
             if eids.len() > 1 {
                 return Err(Error::bad_request("a snapshot cannot combine multiple active embargoes"));
@@ -640,96 +713,22 @@ pub(crate) async fn prepare_push(
             let mut uniq: Vec<ObjectId> = check_reals.iter().map(|(_, r)| *r).collect();
             uniq.sort_unstable();
             uniq.dedup();
-            let hexes: Vec<String> = uniq.iter().map(ObjectId::hex).collect();
-            let rows: Vec<(String, i32)> = sqlx::query_as(
-                "SELECT snapshot, flags FROM graph WHERE project_id = $1 AND snapshot = ANY($2)",
-            )
-            .bind(project.id)
-            .bind(&hexes)
-            .fetch_all(&hub.db)
-            .await?;
-            let mut known_flag: HashMap<ObjectId, bool> = HashMap::with_capacity(rows.len());
-            for (h, flags) in rows {
-                if let Ok(oid) = ObjectId::from_hex(&h) {
-                    known_flag.insert(oid, flags & i32::from(veil_core::graph_index::FLAG_EMBARGO_LINE) != 0);
-                }
-            }
+            let mut known_flag = embargo_flags(hub, project.id, &uniq).await?;
             let missing: Vec<ObjectId> = uniq.into_iter().filter(|id| !known_flag.contains_key(id)).collect();
             if !missing.is_empty() {
-                let hub2 = hub.clone();
-                let pid = project.id;
-                let extra: HashMap<ObjectId, bool> =
-                    crate::sync::blocking_staged(hub, pid, staged.clone(), move |src| {
-                        let mut out = HashMap::new();
-                        let mut clean: HashSet<ObjectId> = HashSet::new();
-                        for start in missing {
-                            let mut seen = HashSet::new();
-                            let mut frontier: std::collections::VecDeque<ObjectId> =
-                                std::collections::VecDeque::from([start]);
-                            let mut has_line = false;
-                            while !frontier.is_empty() && !has_line {
-                                let mut batch = Vec::with_capacity(128);
-                                while batch.len() < 128 {
-                                    let Some(cur) = frontier.pop_front() else { break };
-                                    if cur == root || clean.contains(&cur) || !seen.insert(cur) {
-                                        continue;
-                                    }
-                                    if seen.len() > 8_192 {
-                                        has_line = true;
-                                        break;
-                                    }
-                                    batch.push(cur);
-                                }
-                                if has_line || batch.is_empty() {
-                                    break;
-                                }
-                                let batch_hex: Vec<String> = batch.iter().map(ObjectId::hex).collect();
-                                let db_rows: Vec<(String, i32)> = src
-                                    .rt
-                                    .block_on(
-                                        sqlx::query_as(
-                                            "SELECT snapshot, flags FROM graph WHERE project_id = $1 AND snapshot = ANY($2)",
-                                        )
-                                        .bind(pid)
-                                        .bind(&batch_hex)
-                                        .fetch_all(&hub2.db),
-                                    )
-                                    .map_err(Error::from)?;
-                                let mut in_graph: HashMap<ObjectId, i32> = HashMap::with_capacity(db_rows.len());
-                                for (h, f) in db_rows {
-                                    if let Ok(oid) = ObjectId::from_hex(&h) {
-                                        in_graph.insert(oid, f);
-                                    }
-                                }
-                                for cur in batch {
-                                    if let Some(&f) = in_graph.get(&cur) {
-                                        if f & i32::from(veil_core::graph_index::FLAG_EMBARGO_LINE) != 0 {
-                                            has_line = true;
-                                            break;
-                                        }
-                                        clean.insert(cur);
-                                        continue;
-                                    }
-                                    let s = match src.snapshot(&cur) {
-                                        Ok(s) => s,
-                                        Err(veil_core::VeilError::Missing(_)) => continue,
-                                        Err(e) => return Err(Error::Other(e.into())),
-                                    };
-                                    if s.embargo.is_some() {
-                                        has_line = true;
-                                        break;
-                                    }
-                                    frontier.extend(s.parents.iter().chain(&s.attempts).copied());
-                                }
-                            }
-                            if !has_line {
-                                clean.extend(seen);
-                            }
-                            out.insert(start, has_line);
-                        }
-                        Ok(out)
-                    })
-                    .await?;
+                let extra = crate::sync::blocking_staged(hub, project.id, staged.clone(), move |src| {
+                    let mut out = HashMap::new();
+                    let mut clean = HashSet::new();
+                    for start in missing {
+                        let has_line = check_embargo_line(src, start, &mut clean, |e| match e {
+                            veil_core::VeilError::Missing(_) => Ok(()),
+                            other => Err(Error::Other(other.into())),
+                        })?;
+                        out.insert(start, has_line);
+                    }
+                    Ok(out)
+                })
+                .await?;
                 known_flag.extend(extra);
             }
             for (pushed, real) in check_reals.drain(..) {
@@ -774,28 +773,19 @@ pub(crate) async fn prepare_push(
                 .bind(eid)
                 .fetch_optional(&hub.db)
                 .await?;
-                match existing_row {
-                    Some((gs, released_at)) => {
-                        if !can_see_groups(hub, project, viewer, &gs).await? {
-                            return Err(Error::bad_request(format!(
-                                "snapshot {} carries embargo {}, which was not included in the push",
-                                id.short(),
-                                eid
-                            )));
-                        }
-                        if released_at.is_some() {
-                            return Err(Error::conflict(format!(
-                                "embargo {eid} has already been released; push a clean snapshot without the embargo tag"
-                            )));
-                        }
-                    }
-                    None => {
-                        return Err(Error::bad_request(format!(
-                            "snapshot {} carries embargo {}, which was not included in the push",
-                            id.short(),
-                            eid
-                        )));
-                    }
+                let missing = || Error::bad_request(format!(
+                    "snapshot {} carries embargo {}, which was not included in the push",
+                    id.short(),
+                    eid
+                ));
+                let (gs, released_at) = existing_row.ok_or_else(missing)?;
+                if !can_see_groups(hub, project, viewer, &gs).await? {
+                    return Err(missing());
+                }
+                if released_at.is_some() {
+                    return Err(Error::conflict(format!(
+                        "embargo {eid} has already been released; push a clean snapshot without the embargo tag"
+                    )));
                 }
             }
             if let Some(pe) = &parent_eid {
@@ -1111,50 +1101,36 @@ const RETRY_STUCK: Duration = Duration::from_secs(30);
 
 /// Background loop that releases embargoes at their deadlines ([`release_due`]), and tries the stuck ones again every `RETRY_STUCK`.
 pub async fn run_loop(hub: Arc<Hub>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut check_db = true;
     let mut retry_at = tokio::time::Instant::now() + RETRY_STUCK;
     loop {
-        let next_wait = if check_db {
-            match next_waits(&hub).await {
-                Ok((None, false)) => {
-                    check_db = false;
-                    None
-                }
-                Ok((fresh, stuck)) => {
-                    let fresh = fresh.map(|ms| Duration::from_millis(ms.clamp(100, 1_000) as u64));
-                    let stuck = stuck.then(|| {
-                        retry_at
-                            .saturating_duration_since(tokio::time::Instant::now())
-                            .max(Duration::from_millis(100))
-                    });
-                    fresh.into_iter().chain(stuck).min()
-                }
-                Err(_) => Some(Duration::from_secs(1)),
+        // Register before the scan so a push committing during it cannot be missed.
+        let wake = hub.embargo.wake.notified();
+        let next_wait = match next_waits(&hub).await {
+            Ok((deadline, stuck)) => {
+                let deadline = deadline.map(|ms| Duration::from_millis(ms.clamp(100, 1_000) as u64));
+                let stuck = stuck.then(|| {
+                    retry_at
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .max(Duration::from_millis(100))
+                });
+                deadline.into_iter().chain(stuck).min()
             }
-        } else {
-            None
+            Err(_) => Some(Duration::from_secs(1)),
         };
         tokio::select! {
-            _ = async {
-                match next_wait {
-                    Some(d) => tokio::time::sleep(d).await,
-                    None => std::future::pending::<()>().await,
+            _ = async { let _ = stop.wait_for(|s| *s).await; } => break,
+            _ = wake => {}
+            // Cross-server notices are best effort. Rescan even an idle database.
+            _ = tokio::time::sleep(next_wait.unwrap_or(Duration::from_secs(5))) => {
+                if next_wait.is_none() {
+                    continue;
                 }
-            } => {
                 let now = tokio::time::Instant::now();
                 let stuck = now >= retry_at;
                 if stuck {
                     retry_at = now + RETRY_STUCK;
                 }
                 let _ = release_pending(&hub, stuck).await;
-            }
-            _ = hub.embargo.wake.notified() => {
-                check_db = true;
-            }
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    break;
-                }
             }
         }
     }
@@ -1171,16 +1147,21 @@ async fn next_waits(hub: &Arc<Hub>) -> Result<(Option<i64>, bool)> {
     )
     .fetch_all(&hub.db)
     .await?;
-    let mut fresh: Option<i64> = None;
+    Ok(release_schedule(rows))
+}
+
+fn release_schedule(rows: Vec<(i64, String)>) -> (Option<i64>, bool) {
+    let mut deadline: Option<i64> = None;
     let mut stuck = false;
     for (ms, json) in rows {
-        if !is_stuck(&json) {
-            fresh = Some(fresh.map_or(ms, |f| f.min(ms)));
-        } else if ms <= 0 {
+        // A failed early release still has a future deadline. Space retries only once due.
+        if ms <= 0 && is_stuck(&json) {
             stuck = true;
+        } else {
+            deadline = Some(deadline.map_or(ms, |d| d.min(ms)));
         }
     }
-    Ok((fresh, stuck))
+    (deadline, stuck)
 }
 
 pub(crate) fn failure_reason(e: &Error) -> String {
@@ -1335,14 +1316,7 @@ pub(crate) async fn is_protected_branch(
     default_branch: &str,
     branch: &str,
 ) -> Result<bool> {
-    let tip_hex: Option<String> = sqlx::query_scalar(
-        "SELECT target FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL",
-    )
-    .bind(project_id)
-    .bind(default_branch)
-    .fetch_optional(&hub.db)
-    .await?;
-    let default_tip = tip_hex.map(|h| ObjectId::from_hex(&h)).transpose().map_err(|e| Error::Other(e.into()))?;
+    let default_tip = crate::branches::tip_of(hub, project_id, default_branch).await?.map(|(tip, _)| tip);
     let b = branch.to_string();
     crate::sync::blocking(hub, project_id, move |src| {
         Ok(crate::landing::protected(src, default_tip)?.contains(&b))
@@ -1417,37 +1391,8 @@ pub(crate) async fn choose_submitter(
             "only an admin may release an embargo that changes .veilpolicy or .veilrules",
         ));
     }
-    let (admin_id, admin_name, admin_key): (i64, String, String) = sqlx::query_as(
-        "SELECT p.id, p.name, COALESCE(( \
-             SELECT d.signing_key FROM devices d \
-             WHERE d.person_id = p.id \
-               AND d.removed_at IS NULL \
-               AND NOT (d.pending AND NOT d.browser) \
-               AND NOT EXISTS (SELECT 1 FROM device_bars b WHERE b.project_id = $1 AND b.device_id = d.id) \
-             ORDER BY d.signing_key LIMIT 1 \
-         ), '') \
-         FROM project_admins a JOIN people p ON p.id = a.person_id WHERE a.project_id = $1 ORDER BY p.id LIMIT 1",
-    )
-    .bind(project.id)
-    .fetch_one(&hub.db)
-    .await?;
-    let admin_person = Person {
-        id: admin_id,
-        name: admin_name,
-        device_key: admin_key,
-        agent: None,
-    };
-    let admin_req_epochs = crate::caches::read_epochs(&hub.db, admin_person.id, Some(project.id)).await?;
-    let (_, admin_viewer, admin_epochs) = perm::open_at(
-        hub,
-        &project.name,
-        &Caller {
-            person: Some(admin_person.clone()),
-            epochs: admin_req_epochs,
-        },
-    )
-    .await?;
-    let release_viewer = manual.map(|(v, _)| v.clone()).or(creator_viewer).unwrap_or(admin_viewer);
+    let (admin_person, admin_viewer, admin_epochs) = perm::landing_admin(hub, project).await?;
+    let release_viewer = creator_viewer.unwrap_or(admin_viewer);
     Ok((
         release_viewer,
         crate::landing::Submitter {
@@ -1484,7 +1429,10 @@ pub(crate) async fn read_embargo_ticket(
     Ok(Some((person_id, r)))
 }
 
-/// Queue a release's landing of `judged` on `branch` under the deterministic `ticket` (once, whichever server or retry asks: the embargo's row is locked while the ticket is looked for), through `landing::insert` like every landing (its submitter's outstanding-landing bounds, S24), and wait for the landing service (S17). A ticket that failed is queued again only when a person asks (`manual_retry`); a push to the line removes it (`record_in_tx`).
+/// Queue the release once under its deterministic `ticket` and wait for the landing service.
+/// The embargo row locks the ticket lookup across servers. The submitter's normal landing
+/// bounds apply. Only a manual retry may requeue a failed ticket. A push to the line
+/// removes it in `lock_and_upsert_lines_in_tx`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_and_wait_embargo_landing(
     hub: &Arc<Hub>,
@@ -1675,7 +1623,7 @@ async fn release_one_once(
         return Ok(false);
     };
     if let Some((v, _)) = submitter {
-        if !can_see_groups(hub, &project, v, &group_names).await? {
+        if !can_see_groups_conn(&mut c, &project, v, &group_names).await? {
             return Err(Error::not_found(format!("no embargo '{embargo_id}'")));
         }
     }
@@ -1819,7 +1767,7 @@ pub async fn release_route(
     if id.len() != 10 || !id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         return Err(not_found());
     }
-    if !can_see(&hub, &project, &viewer, &id).await? {
+    if !visible_line(&mut *hub.db.acquire().await?, &project, &viewer, &id).await? {
         return Err(not_found());
     }
     let who = crate::landing::Submitter {
@@ -1828,4 +1776,27 @@ pub async fn release_route(
     };
     release_one(&hub, project.id, &id, None, Some((&viewer, &who))).await?;
     Ok(Json(serde_json::json!({ "id": id, "released": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_early_release_keeps_its_deadline() {
+        let failed = serde_json::to_string(&EmbargoRecord {
+            format: veil_core::keychain::EMBARGO_FORMAT,
+            id: "0123456789".into(),
+            scope: "team".into(),
+            until: Some(100),
+            released_at: None,
+            created: 0,
+            state: Some("failed".into()),
+            reason: None,
+        }).unwrap();
+        assert_eq!(release_schedule(vec![(20, failed.clone())]), (Some(20), false));
+        assert_eq!(release_schedule(vec![(0, failed.clone())]), (None, true));
+        assert_eq!(release_schedule(vec![(-1, failed.clone()), (10, failed)]), (Some(10), true));
+        assert_eq!(release_schedule(vec![]), (None, false));
+    }
 }

@@ -188,11 +188,11 @@ pub fn binary_file(rng: &mut Rng, size: usize) -> Vec<u8> {
 pub fn edit_text(rng: &mut Rng, data: &[u8], ext: &str, needle: Option<&str>) -> Vec<u8> {
     let text = String::from_utf8_lossy(data);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
     let hunks = rng.range(1, 3);
     for h in 0..hunks {
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
         let at = rng.below(lines.len());
         let del = rng.below(4).min(lines.len() - at);
         let ins = match rng.below(3) {
@@ -210,7 +210,7 @@ pub fn edit_text(rng: &mut Rng, data: &[u8], ext: &str, needle: Option<&str>) ->
                 }
             })
             .collect();
-        if h == 0 {
+        if h + 1 == hunks {
             if let Some(n) = needle {
                 new.push(format!("// {n}"));
             }
@@ -237,6 +237,16 @@ mod tests {
         let e2 = edit_text(&mut Rng::new(1), &a, "rs", Some("NEEDLE"));
         assert_eq!(e1, e2);
         assert!(String::from_utf8(e1).unwrap().contains("NEEDLE"));
+    }
+
+    #[test]
+    fn later_hunks_can_edit_a_deleted_last_line_and_keep_the_marker() {
+        for seed in 0..100 {
+            let edited = edit_text(&mut Rng::new(seed), b"one\n", "rs", Some("NEEDLE"));
+            assert!(String::from_utf8(edited).unwrap().contains("NEEDLE"), "seed {seed}");
+        }
+        // The first hunk deletes the only line and the next one still needs an insertion point.
+        assert!(edit_text(&mut Rng::new(9), b"one\n", "rs", None).ends_with(b"\n"));
     }
 
     #[test]

@@ -2,12 +2,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
     id::ObjectId,
-    object::EntryKind,
+    object::{EntryKind, TreeEntry},
     store::ObjectStore,
     vfs::{NodeKind, StorageBackend},
     vpath::VPath,
@@ -118,7 +118,9 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool) -
                     }
                     p += 1;
                     let after = at(pat, p);
-                    if (prev_p < start as isize || at(pat, prev_p as usize) == b'/')
+                    if !pathname {
+                        match_slash = true;
+                    } else if (prev_p < start as isize || at(pat, prev_p as usize) == b'/')
                         && (after == 0 || after == b'/' || (after == b'\\' && at(pat, p + 1) == b'/'))
                     {
                         if after == b'/' {
@@ -238,35 +240,29 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize, pathname: bool) -
                             if t_ch == p_ch {
                                 matched = true;
                             }
-                            prev_ch = p_ch;
-                            p += 1;
-                            p_ch = at(pat, p);
-                            if p_ch == b']' {
-                                break;
+                        } else {
+                            let class = &pat[s..s + i as usize];
+                            let c = t_ch;
+                            let hit = match class {
+                                b"alnum" => c.is_ascii_alphanumeric(),
+                                b"alpha" => c.is_ascii_alphabetic(),
+                                b"blank" => c == b' ' || c == b'\t',
+                                b"cntrl" => c.is_ascii_control(),
+                                b"digit" => c.is_ascii_digit(),
+                                b"graph" => c.is_ascii_graphic(),
+                                b"lower" => c.is_ascii_lowercase(),
+                                b"print" => c.is_ascii_graphic() || c == b' ',
+                                b"punct" => c.is_ascii_punctuation(),
+                                b"space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
+                                b"upper" => c.is_ascii_uppercase(),
+                                b"xdigit" => c.is_ascii_hexdigit(),
+                                _ => return Wm::AbortAll,
+                            };
+                            if hit {
+                                matched = true;
                             }
-                            continue;
+                            p_ch = 0;
                         }
-                        let class = &pat[s..s + i as usize];
-                        let c = t_ch;
-                        let hit = match class {
-                            b"alnum" => c.is_ascii_alphanumeric(),
-                            b"alpha" => c.is_ascii_alphabetic(),
-                            b"blank" => c == b' ' || c == b'\t',
-                            b"cntrl" => c.is_ascii_control(),
-                            b"digit" => c.is_ascii_digit(),
-                            b"graph" => c.is_ascii_graphic(),
-                            b"lower" => c.is_ascii_lowercase(),
-                            b"print" => c.is_ascii_graphic() || c == b' ',
-                            b"punct" => c.is_ascii_punctuation(),
-                            b"space" => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c),
-                            b"upper" => c.is_ascii_uppercase(),
-                            b"xdigit" => c.is_ascii_hexdigit(),
-                            _ => return Wm::AbortAll,
-                        };
-                        if hit {
-                            matched = true;
-                        }
-                        p_ch = 0;
                     } else if t_ch == p_ch {
                         matched = true;
                     }
@@ -327,7 +323,7 @@ impl Pattern {
             mustbedir = true;
         }
         let nodir = !p.contains(&b'/');
-        let nowild = simple_length(p).min(p.len());
+        let nowild = simple_length(p);
         let endswith = p.first() == Some(&b'*') && simple_length(&p[1..]) == p.len() - 1;
         Some(Pattern {
             pat: p.to_vec(),
@@ -339,19 +335,9 @@ impl Pattern {
     }
 
     fn matches(&self, path: &[u8], name_at: usize, base: &[u8]) -> bool {
-        if self.mustbedir {
-            return false;
-        }
+        // The general index excludes directories, exact names and literal suffixes.
         if self.nodir {
-            let name = &path[name_at..];
-            let pat = &self.pat;
-            if self.nowild == pat.len() {
-                return name == pat.as_slice();
-            }
-            if self.endswith {
-                return name.len() + 1 >= pat.len() && name.ends_with(&pat[1..]);
-            }
-            return wildmatch(pat, name, false);
+            return wildmatch(&self.pat, &path[name_at..], false);
         }
         let mut pat: &[u8] = &self.pat;
         let mut prefix = self.nowild;
@@ -380,7 +366,7 @@ impl Pattern {
     }
 
     fn suffix(&self) -> Option<&[u8]> {
-        (self.nodir && !self.mustbedir && self.endswith && self.nowild != self.pat.len()).then(|| &self.pat[1..])
+        (self.nodir && !self.mustbedir && self.endswith).then(|| &self.pat[1..])
     }
 }
 
@@ -638,24 +624,27 @@ pub struct TreeSource<'a> {
     pub tree: ObjectId,
 }
 
+fn recorded_attributes(store: &ObjectStore, tree: &ObjectId, dir: &VPath) -> Result<Option<TreeEntry>, String> {
+    let path = dir.join(ATTRIBUTES_FILE);
+    let Some(e) = crate::tree::lookup(store, tree, &path).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if e.kind != EntryKind::File {
+        return Ok(None);
+    }
+    if e.size > MAX_FILE as u64 {
+        return Err(too_large());
+    }
+    crate::tree::prefetch_files(store, tree, [(&path, &e)]).map_err(|e| e.to_string())?;
+    Ok(Some(e))
+}
+
 impl AttrSource for TreeSource<'_> {
     fn read_attributes(&self, dir: &VPath) -> std::result::Result<Option<Vec<u8>>, String> {
-        let path = dir.join(ATTRIBUTES_FILE);
-        let e = match crate::tree::lookup(self.store, &self.tree, &path) {
-            Ok(Some(e)) => e,
-            Ok(None) => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        };
-        if e.kind != EntryKind::File {
+        let Some(e) = recorded_attributes(self.store, &self.tree, dir)? else {
             return Ok(None);
-        }
-        if e.size > MAX_FILE as u64 {
-            return Err(too_large());
-        }
-        match self.store.read_entry(&e) {
-            Ok(d) => Ok(Some(d)),
-            Err(err) => Err(err.to_string()),
-        }
+        };
+        self.store.read_entry(&e).map(Some).map_err(|e| e.to_string())
     }
 }
 
@@ -670,19 +659,9 @@ pub struct AudienceTreeSource<'a> {
 impl AttrSource for AudienceTreeSource<'_> {
     fn read_attributes(&self, dir: &VPath) -> std::result::Result<Option<Vec<u8>>, String> {
         use crate::blame::{readable_version, Readable, Reader};
-        let path = dir.join(ATTRIBUTES_FILE);
-        let e = match crate::tree::lookup(self.store, &self.tree, &path) {
-            Ok(Some(e)) => e,
-            Ok(None) => return Ok(None),
-            Err(e) => return Err(e.to_string()),
-        };
-        if e.kind != EntryKind::File {
+        let Some(e) = recorded_attributes(self.store, &self.tree, dir)? else {
             return Ok(None);
-        }
-        if e.size > MAX_FILE as u64 {
-            return Err(too_large());
-        }
-        crate::tree::prefetch_files(self.store, &self.tree, [(&path, &e)]).map_err(|e| e.to_string())?;
+        };
         let shown = |v: &crate::object::Visibility| match v {
             crate::object::Visibility::Public => true,
             v => *v == self.audience,
@@ -701,10 +680,17 @@ impl AttrSource for AudienceTreeSource<'_> {
     }
 }
 
+#[derive(Default)]
 struct DirFile {
     /// The bytes, or why they cannot be read; `None` when there is no file.
-    data: Option<std::result::Result<Vec<u8>, String>>,
-    parsed: std::sync::OnceLock<Option<Arc<AttrFile>>>,
+    data: OnceLock<Option<Result<Vec<u8>, String>>>,
+    parsed: OnceLock<Option<Arc<AttrFile>>>,
+}
+
+impl DirFile {
+    fn data(&self, source: &dyn AttrSource, dir: &VPath) -> &Option<Result<Vec<u8>, String>> {
+        self.data.get_or_init(|| source.read_attributes(dir).transpose())
+    }
 }
 
 /// A fingerprint of the attributes files a path is under (see [`Attrs::fingerprint`]).
@@ -781,20 +767,17 @@ impl<'a> Attrs<'a> {
         w
     }
 
-    fn raw(&self, dir: &VPath) -> Arc<DirFile> {
-        if let Some(f) = self.files.lock().expect("attrs files").get(dir) {
+    // Publish one cell per directory before doing any I/O, outside the map lock.
+    fn cached(&self, dir: &VPath) -> Arc<DirFile> {
+        let mut files = self.files.lock().expect("attrs files");
+        if let Some(f) = files.get(dir) {
             return f.clone();
         }
-        let f = Arc::new(DirFile {
-            data: self.source.read_attributes(dir).transpose(),
-            parsed: std::sync::OnceLock::new(),
-        });
-        self.files.lock().expect("attrs files").insert(dir.clone(), f.clone());
-        f
+        files.entry(dir.clone()).or_default().clone()
     }
 
     fn file(&self, dir: &VPath) -> Option<Arc<AttrFile>> {
-        let raw = self.raw(dir);
+        let raw = self.cached(dir);
         raw.parsed
             .get_or_init(|| {
                 let shown = if dir.is_root() {
@@ -802,7 +785,7 @@ impl<'a> Attrs<'a> {
                 } else {
                     format!("{dir}/{ATTRIBUTES_FILE}")
                 };
-                match &raw.data {
+                match raw.data(&*self.source, dir) {
                     Some(Ok(d)) => {
                         let f = AttrFile::parse(d, &shown, dir.is_root());
                         self.warnings.lock().expect("attrs warnings").extend(f.warnings.iter().cloned());
@@ -842,8 +825,8 @@ impl<'a> Attrs<'a> {
                 up = *c;
                 continue;
             }
-            let raw = self.raw(&d);
-            let c = match &raw.data {
+            let raw = self.cached(&d);
+            let c = match raw.data(&*self.source, &d) {
                 None => fingerprint_of(&[&up, b"\0none"]),
                 Some(Ok(data)) => fingerprint_of(&[&up, data]),
                 Some(Err(e)) => fingerprint_of(&[&up, b"\0unreadable", e.as_bytes()]),
@@ -889,19 +872,17 @@ impl<'a> Attrs<'a> {
         let bytes = path.as_str().as_bytes();
         let name_at = bytes.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
         let mut out: HashMap<Arc<str>, State> = HashMap::new();
-        let mut order: Vec<Arc<str>> = Vec::new();
         let mut hits = Vec::new();
         let local = self.local.clone().map(|l| (l, VPath::root()));
         for (f, dir) in local.iter().chain(stack.iter().rev()) {
             hits.clear();
             f.matching(bytes, name_at, dir.as_str().as_bytes(), &mut hits);
             hits.sort_unstable();
-            hits.dedup();
             for &i in hits.iter().rev() {
-                fill(&f.lines[i as usize].states, &macros, &mut out, &mut order);
+                fill(&f.lines[i as usize].states, &macros, &mut out);
             }
         }
-        let mut v: Assigned = order.into_iter().map(|n| (n.clone(), out.remove(&n).expect("filled"))).collect();
+        let mut v: Assigned = out.into_iter().collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
@@ -912,12 +893,7 @@ impl<'a> Attrs<'a> {
     }
 }
 
-fn fill(
-    states: &States,
-    macros: &HashMap<Arc<str>, States>,
-    out: &mut HashMap<Arc<str>, State>,
-    order: &mut Vec<Arc<str>>,
-) {
+fn fill(states: &States, macros: &HashMap<Arc<str>, States>, out: &mut HashMap<Arc<str>, State>) {
     let mut stack: Vec<(&States, usize)> = vec![(states, states.len())];
     while let Some((s, i)) = stack.last_mut() {
         if *i == 0 {
@@ -930,7 +906,6 @@ fn fill(
             continue;
         }
         out.insert(name.clone(), v.clone());
-        order.push(name.clone());
         if *v == State::Set {
             if let Some(m) = macros.get(name) {
                 stack.push((m, m.len()));
@@ -1021,13 +996,12 @@ impl PathAttrs {
             Undefined,
             Binary,
             Text,
-            Input,
             Auto,
         }
         let check = |s: Option<&State>| match s {
             Some(State::Set) => Crlf::Text,
             Some(State::Unset) => Crlf::Binary,
-            Some(State::Value(v)) if v == "input" => Crlf::Input,
+            Some(State::Value(v)) if v == "input" => Crlf::Text,
             Some(State::Value(v)) if v == "auto" => Crlf::Auto,
             _ => Crlf::Undefined,
         };
@@ -1044,7 +1018,7 @@ impl PathAttrs {
             (Crlf::Binary, _) => Conversion::None,
             (Crlf::Auto, e) => Conversion::Auto { crlf: e == Some(true) },
             (_, Some(crlf)) => Conversion::Text { crlf },
-            (Crlf::Text | Crlf::Input, None) => Conversion::Text { crlf: false },
+            (Crlf::Text, None) => Conversion::Text { crlf: false },
             (Crlf::Undefined, None) => Conversion::None,
         };
         let diff = match get("diff") {
@@ -1135,7 +1109,7 @@ pub enum ToOdb {
 
 /// The bytes recorded for working-copy content `data` under `conv`: CRLF normalised to LF where the attributes ask for it and the conversion is lossless (every line ending CRLF, no lone CR), as Git's `crlf_to_git`. `recorded_has_cr` says whether the recorded version of the path (the parent entry) holds a CR; under `text=auto` such a file is never normalised (Git's "safer autocrlf"). It is only called when needed.
 pub fn to_odb(data: &[u8], conv: Conversion, recorded_has_cr: impl FnOnce() -> bool) -> ToOdb {
-    if conv.is_none() || data.is_empty() || memchr::memchr(b'\r', data).is_none() {
+    if conv.is_none() || memchr::memchr(b'\r', data).is_none() {
         return ToOdb::Unchanged;
     }
     let st = TextStat::of(data);
@@ -1153,21 +1127,9 @@ pub fn to_odb(data: &[u8], conv: Conversion, recorded_has_cr: impl FnOnce() -> b
     if st.lonelf > 0 {
         return ToOdb::Lossy("its line endings are mixed (CRLF and LF)");
     }
-    ToOdb::Converted(strip_cr_before_lf(data))
-}
-
-fn strip_cr_before_lf(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-    while i < data.len() {
-        if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') {
-            i += 1;
-            continue;
-        }
-        out.push(data[i]);
-        i += 1;
-    }
-    out
+    let mut out = Vec::with_capacity(data.len() - st.crlf);
+    out.extend(data.iter().copied().filter(|&b| b != b'\r'));
+    ToOdb::Converted(out)
 }
 
 /// The bytes checkout writes for recorded content `data` under `conv` (Git's `crlf_to_worktree`), or `None` when they are `data` itself.
@@ -1180,7 +1142,7 @@ pub fn to_worktree(data: &[u8], conv: Conversion) -> Option<Vec<u8>> {
         return None;
     }
     if let Conversion::Auto { .. } = conv {
-        if st.lonecr > 0 || st.crlf > 0 || st.is_binary() {
+        if st.crlf > 0 || st.is_binary() {
             return None;
         }
     }
@@ -1255,10 +1217,7 @@ pub fn diff_strategy(store: &ObjectStore, attrs: &Attrs<'_>, path: &VPath) -> Di
     }
 }
 
-/// The union merge of `ours` and `theirs` over `base`: every clean hunk of the line merge, and for a conflicting one ours' lines then theirs' (Git's `merge=union`). Lines only the base holds never appear.
-pub fn union_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Vec<u8> {
-    crate::textmerge::merge_union(base, ours, theirs)
-}
+pub use crate::textmerge::merge_union as union_merge;
 
 #[cfg(test)]
 mod tests {
@@ -1284,6 +1243,12 @@ mod tests {
         assert!(wm("[a-c]x", "bx"));
         assert!(!wm("[!a-c]x", "bx"));
         assert!(wm("[[:digit:]]", "5"));
+        assert!(wm("[[:abc]", "["));
+        assert!(wm("[[:abc]", ":"));
+        assert!(wildmatch(b"a**", b"a/b", false));
+        assert!(wildmatch(b"a***b", b"a/b", false));
+        assert!(!wildmatch(b"**/foo", b"foo", false));
+        assert!(!wm("a**", "a/b"));
         assert!(wm("\\*", "*"));
         assert!(!wm("a?b", "a/b"));
         assert!(wm("*.txt", "x.txt"));
@@ -1312,6 +1277,87 @@ mod tests {
 
     fn check(a: &Attrs, p: &str) -> Vec<(String, String)> {
         a.assigned(&VPath::new(p).unwrap()).into_iter().map(|(n, v)| (n.to_string(), v.display().to_string())).collect()
+    }
+
+    #[test]
+    fn thin_tree_fetches_attributes_at_their_own_path() {
+        use crate::{
+            object::{Object, Snapshot, Tree, Visibility},
+            promisor::{Located, Promisor, CACHE_DIR},
+        };
+
+        const RULES: &[u8] = b"*.txt eol=crlf\n";
+        struct Server(ObjectId);
+        impl Promisor for Server {
+            fn fetch(&self, wants: &[Located]) -> crate::Result<Vec<Option<Vec<u8>>>> {
+                Ok(wants.iter().map(|w| {
+                    (w.snapshot == self.0 && w.path == "b/.veilattributes").then(|| Object::Blob(RULES.to_vec()).encode())
+                }).collect())
+            }
+
+            fn history(&self, _: &[ObjectId], _: usize) -> crate::Result<Vec<(ObjectId, Vec<u8>)>> {
+                Ok(Vec::new())
+            }
+
+            fn server_tips(&self) -> Vec<ObjectId> {
+                vec![self.0]
+            }
+        }
+
+        let repo = crate::Repo::init(Arc::new(crate::MemoryBackend::new()), None, "test").unwrap();
+        let store = repo.store();
+        let file = |name: &str| TreeEntry {
+            name: name.into(),
+            kind: EntryKind::File,
+            id: Object::blob_id(RULES),
+            size: RULES.len() as u64,
+            executable: false,
+            visibility: Visibility::Public,
+        };
+        let b = store.put_tree(&Tree { entries: vec![file(ATTRIBUTES_FILE)] }).unwrap();
+        let tree = store.put_tree(&Tree { entries: vec![file("a"), TreeEntry::dir("b", b)] }).unwrap();
+        let tip = store.put_snapshot(&Snapshot {
+            parents: vec![repo.root_id()],
+            change_id: crate::ChangeId::random(),
+            ..Snapshot::root(tree)
+        }).unwrap();
+        store.set_partial(VPath::new(CACHE_DIR).unwrap(), 1 << 20);
+        store.set_promisor(Arc::new(Server(tip)));
+        let root = repo.snapshot(&tip).unwrap().tree;
+        // Reading the root records the refused "a" as the blob's first location.
+        store.tree(&root).unwrap();
+        let attrs = Attrs::for_tree(store, root);
+        assert!(attrs.for_path(&VPath::new("b/x.txt").unwrap()).conversion.writes_crlf());
+        assert!(attrs.warnings().is_empty());
+    }
+
+    #[cfg(feature = "os")]
+    #[test]
+    fn concurrent_first_lookups_share_one_read_and_warning() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier};
+
+        struct Slow<'a>(&'a AtomicUsize);
+        impl AttrSource for Slow<'_> {
+            fn read_attributes(&self, _: &VPath) -> Result<Option<Vec<u8>>, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Ok(Some(b"!ignored text\n* eol=lf\n".to_vec()))
+            }
+        }
+
+        let reads = AtomicUsize::new(0);
+        let a = Attrs::with_source(Box::new(Slow(&reads)), None);
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(check(&a, "x"), vec![("eol".into(), "lf".into())]);
+                });
+            }
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(a.warnings().len(), 1);
     }
 
     #[test]

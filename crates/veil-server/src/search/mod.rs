@@ -5,7 +5,6 @@ pub mod pattern;
 pub mod segment;
 
 use std::{
-    cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
     sync::Arc,
@@ -28,11 +27,12 @@ use self::{
 };
 use crate::{
     auth::Caller,
-    derive::lines::Lines,
+    derive::{changes::join, lines::Lines},
     error::{Error, Result},
     query::{
         self,
         graph::{self, blocking, too_slow, G},
+        parse_id,
         trees::{clean_path, Trees},
         Ask,
     },
@@ -91,35 +91,16 @@ pub fn indexing() -> Error {
     )
 }
 
-fn parse_id(s: &str) -> Option<ObjectId> {
-    (s.len() == 64).then(|| ObjectId::from_hex(s).ok()).flatten()
-}
-
-struct Work {
-    n: Cell<u64>,
-    deadline: Instant,
-}
-
-impl Work {
-    fn tick(&self) -> Result<()> {
-        self.n.set(self.n.get() + 1);
-        if Instant::now() > self.deadline {
-            return Err(too_slow());
-        }
-        Ok(())
-    }
-}
-
-fn shown(line: &[u8], max: usize) -> String {
+fn shown(line: &[u8], max: usize) -> (String, bool) {
     let s = String::from_utf8_lossy(line);
     if s.len() <= max {
-        return s.into_owned();
+        return (s.into_owned(), false);
     }
     let mut end = max;
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_string()
+    (s[..end].to_string(), true)
 }
 
 struct Opened(Vec<(Shard, Vec<Arc<Segment>>)>);
@@ -170,6 +151,31 @@ impl Opened {
             }
         }
         Ok((docs, bytes))
+    }
+
+    // Large and binary files have no postings, even for a query with required trigrams.
+    fn skipped_files(&self, dir: &str, after: &str, viewer: &crate::perm::Viewer, b: &Budget) -> Result<bool> {
+        for (_, segs) in &self.0 {
+            for (i, seg) in segs.iter().enumerate() {
+                if seg.skipped.is_empty() {
+                    continue;
+                }
+                let (lo, hi) = seg.range(dir, after);
+                let start = seg.skipped.partition_point(|&o| o < lo);
+                for &o in &seg.skipped[start..] {
+                    if o >= hi {
+                        break;
+                    }
+                    let path = &seg.docs[o as usize].path;
+                    let newer = &segs[i + 1..];
+                    b.step(1 + newer.len() as u64)?;
+                    if viewer.within_narrowing(path) && !newer.iter().any(|s| s.shadows(path)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn count(&self, want: &[u32], keep: &dyn Fn(&Doc) -> bool, cap: u64, b: &Budget) -> Result<u64> {
@@ -427,15 +433,15 @@ pub async fn search(hub: &Arc<Hub>, ask: &Ask, q: SearchParams, limits: Limits) 
     let narrowing = ask.viewer.only.clone();
     blocking(hub, ask.project.id, move |cx| {
         let src = &cx.src;
-        let work = Work { n: Cell::new(0), deadline };
         let budget = Budget::new(deadline);
         let keep_lang = |p: &str| exts.is_none_or(|e| has_extension(p, e));
         let code = Opened::open(src, code, &budget)?;
         let only = narrowing.as_deref().map(|o| o.as_slice());
-        let (hits, files, complete) = match name_shards {
-            None => code_hits(src, &code, &terms, &dir, only, &keep_lang, &work, &budget, &limits)?,
-            Some(ns) => name_hits(&Opened::open(src, ns, &budget)?, &code, &terms, &dir, &keep_lang, &work, &budget, &limits)?,
+        let (hits, work, complete) = match name_shards {
+            None => code_hits(src, &code, &terms, &dir, only, &keep_lang, &budget, &limits)?,
+            Some(ns) => name_hits(&Opened::open(src, ns, &budget)?, &code, &terms, &dir, &keep_lang, &budget, &limits)?,
         };
+        let files = hits.len();
         let (results, next) = page(hits, after, n);
         Ok(json!({
             "schema": "veil.search/1",
@@ -451,7 +457,7 @@ pub async fn search(hub: &Arc<Hub>, ask: &Ask, q: SearchParams, limits: Limits) 
             "truncated": next.is_some(),
             "next": next,
             "policy_version": version,
-            "work": work.n.get(),
+            "work": work,
         }))
     })
     .await
@@ -465,7 +471,6 @@ fn code_hits(
     dir: &str,
     only: Option<&[String]>,
     keep_lang: &dyn Fn(&str) -> bool,
-    work: &Work,
     b: &Budget,
     limits: &Limits,
 ) -> Result<(Vec<Hit>, usize, bool)> {
@@ -487,7 +492,7 @@ fn code_hits(
             complete = false;
             break;
         }
-        work.tick()?;
+        b.check()?;
         read += 1;
         read_bytes += d.size;
         let Some(content) = text_of(src, &d.id)? else { continue };
@@ -512,7 +517,7 @@ fn code_hits(
             if terms.any(low) {
                 matches += 1;
                 if lines.len() < limits.lines {
-                    lines.push(json!({ "line": no + 1, "text": shown(line, limits.line_bytes) }));
+                    lines.push(json!({ "line": no + 1, "text": shown(line, limits.line_bytes).0 }));
                 }
             }
         }
@@ -523,18 +528,15 @@ fn code_hits(
             score: micro,
         });
     }
-    let files = hits.len();
-    Ok((hits, files, complete))
+    Ok((hits, read, complete))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn name_hits(
     names: &Opened,
     code: &Opened,
     terms: &Terms,
     dir: &str,
     keep_lang: &dyn Fn(&str) -> bool,
-    work: &Work,
     b: &Budget,
     limits: &Limits,
 ) -> Result<(Vec<Hit>, usize, bool)> {
@@ -548,7 +550,7 @@ fn name_hits(
             break;
         }
         checked += 1;
-        work.tick()?;
+        b.check()?;
         let lower = d.path.to_ascii_lowercase();
         if (0..terms.words.len()).any(|t| terms.count(t, lower.as_bytes()) == 0) {
             continue;
@@ -566,8 +568,7 @@ fn name_hits(
             score,
         });
     }
-    let files = hits.len();
-    Ok((hits, files, complete))
+    Ok((hits, checked, complete))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -591,24 +592,61 @@ struct GrepPage<'l> {
     bytes: usize,
     last: Option<String>,
     full: bool,
+    complete: bool,
 }
 
-impl GrepPage<'_> {
+impl<'l> GrepPage<'l> {
+    fn new(limits: &'l Limits, deadline: Instant, want: usize) -> Self {
+        Self {
+            limits,
+            deadline,
+            files: Vec::new(),
+            want,
+            read: 0,
+            sealed: 0,
+            read_bytes: 0,
+            bytes: 0,
+            last: None,
+            full: false,
+            complete: true,
+        }
+    }
+
     fn stop(&mut self, size: u64) -> bool {
-        if self.files.len() == self.want || self.bytes >= self.limits.page_bytes || self.read == self.limits.grep_files || self.read_bytes + size > self.limits.grep_bytes {
+        if self.files.len() == self.want
+            || self.bytes >= self.limits.page_bytes
+            || self.read >= self.limits.grep_files
+            || size > self.limits.grep_bytes.saturating_sub(self.read_bytes)
+        {
             self.full = true;
         }
         self.full
+    }
+
+    fn skip(&mut self, path: &str, flags: u8) {
+        if flags & segment::SEALED != 0 {
+            if !self.stop(0) {
+                self.read += 1;
+                self.sealed += 1;
+                self.last = Some(path.to_string());
+            }
+        } else if flags & segment::KIND_MASK == segment::KIND_FILE {
+            self.complete = false;
+        }
     }
 
     fn examine(&mut self, path: &str, content: Option<Vec<u8>>, size: u64, pat: &Pattern) -> Result<()> {
         self.read += 1;
         self.read_bytes += size;
         self.last = Some(path.to_string());
-        let Some(content) = content else { return Ok(()) };
+        let Some(content) = content else {
+            self.complete = false;
+            return Ok(());
+        };
         let (mut matches, mut long, mut lines) = (0u64, 0u64, Vec::new());
         let mut work_since_check = 0u64;
-        for (no, line) in content.split(|b| *b == b'\n').enumerate() {
+        for (no, line) in content.split_inclusive(|b| *b == b'\n').enumerate() {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
             if ((no & 0xff) == 0 || work_since_check >= (1 << 24)) && Instant::now() > self.deadline {
                 return Err(too_slow());
             }
@@ -623,7 +661,8 @@ impl GrepPage<'_> {
             if pat.regex.is_match(line) {
                 matches += 1;
                 if lines.len() < self.limits.grep_lines {
-                    let t = shown(line, self.limits.line_bytes);
+                    let (t, clipped) = shown(line, self.limits.line_bytes);
+                    self.complete &= !clipped;
                     self.bytes += t.len();
                     lines.push(json!({ "line": no + 1, "text": t }));
                 }
@@ -632,9 +671,11 @@ impl GrepPage<'_> {
         if matches > 0 || long > 0 {
             let mut f = json!({ "path": path, "matches": matches, "lines": lines });
             if matches as usize > self.limits.grep_lines {
+                self.complete = false;
                 f["lines_truncated"] = json!(true);
             }
             if long > 0 {
+                self.complete = false;
                 f["long_lines_skipped"] = json!(long);
             }
             self.files.push(f);
@@ -670,33 +711,22 @@ pub async fn grep(hub: &Arc<Hub>, ask: &Ask, q: GrepParams, limits: Limits) -> R
     let (vk, project, viewer, version) = (ask.project.view(&ask.viewer).key(), ask.project.clone(), ask.viewer.clone(), ask.policy_version);
     let pattern_text = q.pattern.clone();
     blocking(hub, project.id, move |cx| {
-        let mut page = GrepPage {
-            limits: &limits,
-            deadline,
-            files: Vec::new(),
-            want,
-            read: 0,
-            sealed: 0,
-            read_bytes: 0,
-            bytes: 0,
-            last: None,
-            full: false,
-        };
+        let mut page = GrepPage::new(&limits, deadline, want);
         let (snapshot, work) = match indexed {
             Some((snapshot, shards)) => {
-                let work = Work { n: Cell::new(0), deadline };
                 let budget = Budget::new(deadline);
                 let code = Opened::open(&cx.src, shards, &budget)?;
+                page.complete = !code.skipped_files(&dir, &after, &viewer, &budget)?;
                 let searchable = |d: &Doc| d.searchable() && viewer.within_narrowing(&d.path);
                 let mut cands = Merge::new(&code, &pat.grams, (&dir, &after), &searchable, &budget)?;
                 while let Some(d) = cands.next(&budget)? {
                     if page.stop(d.size) {
                         break;
                     }
-                    work.tick()?;
+                    budget.check()?;
                     page.examine(&d.path, text_of(&cx.src, &d.id)?, d.size, &pat)?;
                 }
-                (snapshot, work.n.get())
+                (snapshot, page.read as u64)
             }
             None => {
                 let view = project.view(&viewer);
@@ -711,7 +741,7 @@ pub async fn grep(hub: &Arc<Hub>, ask: &Ask, q: GrepParams, limits: Limits) -> R
                 if let Some((id, entry)) = start {
                     match entry {
                         Some(e) if e.kind != EntryKind::Dir => {
-                            if (after.is_empty() || tree_cmp(&dir, &after) == std::cmp::Ordering::Greater) && viewer.within_narrowing(&dir) {
+                            if scan_includes(&viewer, &dir, e.kind, &after) {
                                 scan_leaf(&t, &dir, &e, &mut page, &pat)?;
                             }
                         }
@@ -731,6 +761,7 @@ pub async fn grep(hub: &Arc<Hub>, ask: &Ask, q: GrepParams, limits: Limits) -> R
             "behind": snapshot != resolved,
             "pattern": pattern_text,
             "searched": page.read,
+            "complete": page.complete && (!page.full || next.is_some()),
             "sealed": page.sealed,
             "files": page.files,
             "truncated": next.is_some(),
@@ -742,21 +773,10 @@ pub async fn grep(hub: &Arc<Hub>, ask: &Ask, q: GrepParams, limits: Limits) -> R
     .await
 }
 
-fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 fn scan_leaf(t: &Trees, path: &str, e: &veil_core::TreeEntry, page: &mut GrepPage, pat: &Pattern) -> Result<()> {
     let f = flags_of(e);
     if f & TEXT == 0 {
-        if f & crate::search::segment::SEALED != 0 {
-            page.read += 1;
-            page.sealed += 1;
-        }
+        page.skip(path, f);
         return Ok(());
     }
     if page.stop(e.size) {
@@ -767,32 +787,32 @@ fn scan_leaf(t: &Trees, path: &str, e: &veil_core::TreeEntry, page: &mut GrepPag
     page.examine(path, text, e.size, pat)
 }
 
+fn scan_includes(viewer: &crate::perm::Viewer, path: &str, kind: EntryKind, after: &str) -> bool {
+    let later = after.is_empty() || tree_cmp(path, after).is_gt();
+    if kind == EntryKind::Dir {
+        (later || after.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))) && viewer.toward_narrowing(path)
+    } else {
+        later && viewer.within_narrowing(path)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn scan(t: &Trees, viewer: & crate::perm::Viewer, dir: &str, id: ObjectId, after: &str, page: &mut GrepPage, pat: &Pattern, depth: usize) -> Result<()> {
+fn scan(t: &Trees, viewer: &crate::perm::Viewer, dir: &str, id: ObjectId, after: &str, page: &mut GrepPage, pat: &Pattern, depth: usize) -> Result<()> {
     if depth > veil_core::tree::MAX_TREE_DEPTH {
         return Ok(());
     }
     let Some(tree) = t.tree(&id)? else { return Ok(()) };
-    let mut entries: Vec<&veil_core::TreeEntry> = tree.entries.iter().collect();
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    for e in entries {
+    for e in &tree.entries {
         if page.full {
             return Ok(());
         }
         let p = join(dir, &e.name);
-        let later = after.is_empty() || tree_cmp(&p, after) == std::cmp::Ordering::Greater;
+        if !scan_includes(viewer, &p, e.kind, after) {
+            continue;
+        }
         if e.kind == EntryKind::Dir {
-            let may_overlap = viewer.only.as_ref().is_none_or(|only| {
-                let prefix = format!("{p}/");
-                only.iter().any(|o| {
-                    let o = o.trim_end_matches('/');
-                    o == p || o.starts_with(&prefix) || p.starts_with(&format!("{o}/"))
-                })
-            });
-            if may_overlap && (later || after.starts_with(&format!("{p}/"))) {
-                scan(t, viewer, &p, e.id, after, page, pat, depth + 1)?;
-            }
-        } else if later && viewer.within_narrowing(&p) {
+            scan(t, viewer, &p, e.id, after, page, pat, depth + 1)?;
+        } else {
             scan_leaf(t, &p, e, page, pat)?;
         }
     }
@@ -807,4 +827,82 @@ pub async fn search_route(State(hub): State<HubState>, caller: Caller, Path(p): 
 pub async fn grep_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<GrepParams>) -> Result<Json<Value>> {
     let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(grep(&hub, &ask, q, Limits::default()).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_only_matches_real_blank_lines() {
+        let limits = Limits::default();
+        let mut page = GrepPage::new(&limits, Instant::now() + limits.deadline, 10);
+        let pat = Pattern::parse("^$", false).unwrap();
+        for (path, bytes) in [("empty", b"".as_slice()), ("one", b"x\n"), ("two", b"x\n\n")] {
+            page.examine(path, Some(bytes.to_vec()), bytes.len() as u64, &pat).unwrap();
+        }
+        assert_eq!(page.files, [json!({"path": "two", "matches": 1, "lines": [{"line": 2, "text": ""}]})]);
+        assert!(page.complete);
+    }
+
+    #[test]
+    fn grep_marks_skipped_or_clipped_content_incomplete() {
+        let limits = Limits { line_bytes: 4, grep_lines: 1, ..Limits::default() };
+        let mut pat = Pattern::parse("x", false).unwrap();
+        pat.max_line = 6;
+        let page = || GrepPage::new(&limits, Instant::now() + limits.deadline, 10);
+        let mut large = page();
+        large.skip("large", segment::KIND_FILE);
+        assert!(!large.complete);
+        for content in [None, Some(b"x1234".to_vec()), Some(b"x\nx".to_vec()), Some(b"1234567".to_vec())] {
+            let mut p = page();
+            p.examine("file", content, 7, &pat).unwrap();
+            assert!(!p.complete);
+        }
+        let mut exact = page();
+        exact.examine("file", Some(b"x123".to_vec()), 4, &pat).unwrap();
+        assert!(exact.complete);
+    }
+
+    #[test]
+    fn sealed_leaves_consume_slots_and_advance_the_cursor() {
+        let limits = Limits { grep_files: 2, ..Limits::default() };
+        let mut page = GrepPage::new(&limits, Instant::now() + limits.deadline, 10);
+        for path in ["a", "b", "c"] {
+            page.skip(path, segment::SEALED);
+        }
+        assert!(page.full && page.complete);
+        assert_eq!((page.read, page.sealed, page.read_bytes), (2, 2, 0));
+        assert_eq!(page.last.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn only_live_skipped_files_in_the_view_affect_coverage() {
+        let mut b = segment::Builder::default();
+        for (path, flags) in [
+            ("a", segment::KIND_FILE),
+            ("b", segment::TEXT | segment::BINARY),
+            ("c", segment::SEALED),
+            ("e\u{301}/nested/file", segment::KIND_FILE),
+        ] {
+            b.add(Doc { path: path.into(), flags, size: 0, id: ObjectId([0; 32]) }, &[]);
+        }
+        let mut newer = segment::Builder::default();
+        newer.delete("a".into());
+        let segs = [b, newer].map(|b| Arc::new(Segment::decode(&b.encode()).unwrap()));
+        let opened = Opened(vec![(Shard::default(), segs.into())]);
+        let budget = Budget::new(Instant::now() + Duration::from_secs(5));
+        let viewer = crate::perm::Viewer::default();
+        assert!(!opened.skipped_files("a", "", &viewer, &budget).unwrap());
+        assert!(opened.skipped_files("b", "", &viewer, &budget).unwrap());
+        assert!(!opened.skipped_files("b", "b", &viewer, &budget).unwrap());
+        assert!(!opened.skipped_files("c", "", &viewer, &budget).unwrap());
+        let viewer = crate::perm::Viewer { only: Some(Arc::new(vec!["é".into()])), ..viewer };
+        assert!(scan_includes(&viewer, "e\u{301}/nested", EntryKind::Dir, "e\u{301}/nested/a"));
+        assert!(scan_includes(&viewer, "e\u{301}/nested/file", EntryKind::File, "e\u{301}/nested/a"));
+        assert!(!scan_includes(&viewer, "e\u{301}/nested/file", EntryKind::File, "e\u{301}/nested/file"));
+        assert!(!scan_includes(&viewer, "b", EntryKind::File, ""));
+        assert!(!opened.skipped_files("b", "", &viewer, &budget).unwrap());
+        assert!(opened.skipped_files("e\u{301}", "", &viewer, &budget).unwrap());
+    }
 }

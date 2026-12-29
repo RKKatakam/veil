@@ -24,7 +24,7 @@ use veil_core::{
     object::EntryKind,
     sandbox::{dir_name, sealed_leaf, workspace_of, Guard, SandboxPaths},
     tree::{diff_trees, lookup},
-    vfs::{private_dir, remove_tree, walk_files, DiskBackend, NodeKind, SandboxLock, StorageBackend},
+    vfs::{private_dir, remove_tree, walk_leaves, DiskBackend, NodeKind, SandboxLock, StorageBackend},
     workspace::{mount_record_op_description, SnapshotOptions},
     ObjectId, Repo, VPath,
 };
@@ -129,30 +129,27 @@ impl Paths {
         Ok(())
     }
 
-    fn load_whiteouts(&self) -> Vec<VPath> {
-        load_paths(&self.whiteouts)
-    }
-
-    fn load_unseen(&self) -> Vec<VPath> {
-        load_paths(&self.unseen)
-    }
-}
-
-fn load_paths(file: &Path) -> Vec<VPath> {
-    let Ok(data) = std::fs::read_to_string(file) else { return Vec::new() };
-    data.lines()
-        .filter_map(|l| serde_json::from_str::<String>(l).ok())
-        .filter_map(|s| VPath::new(&s).ok().filter(|p| !p.is_root()))
-        .collect()
-}
-
-impl Paths {
-    fn upper_files(&self) -> Vec<VPath> {
-        if !self.upper.is_dir() {
-            return Vec::new();
+    fn upper_files(&self) -> Result<Vec<VPath>> {
+        match std::fs::symlink_metadata(&self.upper) {
+            Ok(m) if m.is_dir() => Ok(fs::upper_files(&DiskBackend::new(&self.upper))?),
+            Ok(_) => bail!("{} is not an overlay directory", self.upper.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
         }
-        veil_core::vfs::walk_files(&DiskBackend::new(&self.upper), &VPath::root(), &|_| false).unwrap_or_default()
     }
+}
+
+fn load_paths(file: &Path) -> Result<Vec<VPath>> {
+    let data = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    // A torn UTF-8 sequence in the last line must not invalidate earlier records.
+    Ok(data.split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<String>(line).ok())
+        .filter_map(|s| VPath::new(&s).ok().filter(|p| !p.is_root()))
+        .collect())
 }
 
 /// `state.json`: which snapshot the overlay is over, and who serves it.
@@ -172,9 +169,22 @@ pub struct State {
     /// The control socket of the serving process.
     #[serde(default)]
     pub socket: Option<PathBuf>,
+    /// Private parent created by `ws exec --mount`. Legacy and manual mounts have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exec_parent: Option<PathBuf>,
 }
 
 impl State {
+    fn exec_parent(&self) -> Option<&Path> {
+        let parent = self.exec_parent.as_deref()?;
+        let dir = self.mountpoint.as_deref()?;
+        if dir == parent.join("files") && parent.file_name()?.to_str()?.starts_with(EXEC_PREFIX) {
+            Some(parent)
+        } else {
+            None
+        }
+    }
+
     fn base(&self) -> Result<ObjectId> {
         Ok(ObjectId::from_hex(&self.base)?)
     }
@@ -186,8 +196,17 @@ struct DiskJournal {
 
 impl Journal for DiskJournal {
     fn whiteout(&mut self, path: &VPath) -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.paths.whiteouts)?;
+        use std::os::unix::fs::FileExt;
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&self.paths.whiteouts)?;
         let mut line = serde_json::to_string(path.as_str()).map_err(std::io::Error::other)?;
+        let len = f.metadata()?.len();
+        if len > 0 {
+            let mut last = [0];
+            f.read_exact_at(&mut last, len - 1)?;
+            if last[0] != b'\n' {
+                line.insert(0, '\n');
+            }
+        }
         line.push('\n');
         f.write_all(line.as_bytes())
     }
@@ -232,34 +251,13 @@ fn lower_of(repo: &Repo, snapshot: &ObjectId) -> Result<Arc<dyn Lower>> {
     Ok(Arc::new(ReaderView::new(repo.store().clone(), tree)))
 }
 
-fn shown_record(repo: &Repo, snapshot: &ObjectId, unseen: &[VPath]) -> Result<Materialised> {
-    if unseen.is_empty() {
-        return Ok(Materialised::default());
-    }
-    let tree = repo.snapshot(snapshot)?.tree;
-    let store = repo.store();
-    let mut hidden = Vec::new();
-    for u in unseen {
-        match lookup(store, &tree, u) {
-            Ok(Some(e)) if e.kind == EntryKind::Dir => {
-                if let Ok(files) = veil_core::tree::walk_files(store, &e.id) {
-                    hidden.extend(files.into_iter().filter_map(|(p, _)| VPath::new(&format!("{u}/{p}")).ok()));
-                }
-            }
-            Ok(Some(_)) => hidden.push(u.clone()),
-            Ok(None) | Err(_) => {}
-        }
-    }
-    Ok(Materialised::hiding(hidden))
-}
-
 fn agrees(ov: &dyn StorageBackend, tree: &dyn StorageBackend, p: &VPath) -> bool {
     match (ov.metadata(p), tree.metadata(p)) {
         (Ok(None), Ok(None)) => true,
-        (Ok(Some(a)), Ok(Some(b))) if a.kind == NodeKind::File && b.kind == NodeKind::File => same_file(ov, tree, p),
+        (Ok(Some(a)), Ok(Some(b))) if a.kind == b.kind && a.kind != NodeKind::Dir => same_file(ov, tree, p),
         (Ok(Some(a)), Ok(Some(b))) if a.kind == NodeKind::Dir && b.kind == NodeKind::Dir => {
-            match (walk_files(ov, p, &|_| false), walk_files(tree, p, &|_| false)) {
-                (Ok(x), Ok(y)) => x == y && x.iter().all(|f| same_file(ov, tree, f)),
+            match (walk_leaves(ov, p, &|_| false), walk_leaves(tree, p, &|_| false)) {
+                (Ok(x), Ok(y)) => x == y && x.iter().all(|(f, _)| same_file(ov, tree, f)),
                 _ => false,
             }
         }
@@ -269,7 +267,10 @@ fn agrees(ov: &dyn StorageBackend, tree: &dyn StorageBackend, p: &VPath) -> bool
 
 fn same_file(a: &dyn StorageBackend, b: &dyn StorageBackend, p: &VPath) -> bool {
     match (a.metadata(p), b.metadata(p)) {
-        (Ok(Some(ma)), Ok(Some(mb))) if ma.executable == mb.executable && ma.len == mb.len => {
+        (Ok(Some(ma)), Ok(Some(mb))) if ma.kind == NodeKind::Symlink && mb.kind == NodeKind::Symlink => {
+            matches!((a.read_link(p), b.read_link(p)), (Ok(x), Ok(y)) if x == y)
+        }
+        (Ok(Some(ma)), Ok(Some(mb))) if ma.kind == NodeKind::File && mb.kind == NodeKind::File && ma.executable == mb.executable && ma.len == mb.len => {
             matches!((a.read(p), b.read(p)), (Ok(x), Ok(y)) if x == y)
         }
         _ => false,
@@ -319,6 +320,7 @@ impl Recorder {
                     pid: None,
                     boot: None,
                     socket: None,
+                    exec_parent: None,
                 }
             }
         };
@@ -334,22 +336,10 @@ impl Recorder {
             }
         };
         let sp_guard = SandboxPaths::new(root, ws).load_guard(&repo)?;
-        let (mut guard, mut changed) = match paths.load_guard(&repo)? {
-            Some(mut mg) => {
-                let c = match &sp_guard {
-                    Some(sg) => mg.try_merge(sg)?,
-                    None => false,
-                };
-                (mg, c)
-            }
-            None => {
-                let mut g = Guard::default();
-                let c = match &sp_guard {
-                    Some(sg) => g.try_merge(sg)?,
-                    None => false,
-                };
-                (g, c)
-            }
+        let mut guard = paths.load_guard(&repo)?.unwrap_or_default();
+        let mut changed = match &sp_guard {
+            Some(sg) => guard.try_merge(sg)?,
+            None => false,
         };
         if let Ok(snap) = repo.snapshot(&shown_snap) {
             changed |= guard.absorb_tree(repo.store(), &snap.tree, None)?;
@@ -367,13 +357,12 @@ impl Recorder {
         let upper: Arc<dyn StorageBackend> = Arc::new(DiskBackend::new(&paths.upper));
         let spill = paths.dir.join("spill");
         private_dir(&spill)?;
-        let whiteouts = paths.load_whiteouts();
+        let whiteouts = load_paths(&paths.whiteouts)?;
         let fs = Arc::new(
             MountFs::new(lower, upper, whiteouts, Some(Box::new(DiskJournal { paths: paths.clone() })))
                 .with_files(Arc::new(DiskFiles::new(&paths.upper)))
                 .with_spill(spill)
-                .with_unseen(paths.load_unseen())
-                .with_links(repo.format() >= veil_core::object::GIT_PARITY_REPO_FORMAT),
+                .with_unseen(load_paths(&paths.unseen)?),
         );
         Ok(Recorder {
             root: root.to_path_buf(),
@@ -388,10 +377,6 @@ impl Recorder {
             cached_secrets,
             orphaned: false,
         })
-    }
-
-    fn base(&self) -> Result<ObjectId> {
-        self.state.base()
     }
 
     fn set_base(&mut self, id: ObjectId) -> Result<()> {
@@ -430,18 +415,35 @@ impl Recorder {
     }
 
     fn refresh(&self, repo: &Repo) -> Result<()> {
-        if let Ok(lower) = lower_of(repo, &self.base()?) {
+        if let Ok(lower) = lower_of(repo, &self.state.base()?) {
             self.fs.refresh_lower(lower);
         }
         Ok(())
     }
 
-    fn shown(&self, repo: &Repo, snapshot: &ObjectId) -> Result<Materialised> {
-        shown_record(repo, snapshot, &self.fs.unseen())
+    fn shown(repo: &Repo, snapshot: &ObjectId, unseen: &[VPath]) -> Result<Materialised> {
+        if unseen.is_empty() {
+            return Ok(Materialised::default());
+        }
+        let tree = repo.snapshot(snapshot)?.tree;
+        let store = repo.store();
+        let mut hidden = Vec::new();
+        for u in unseen {
+            match lookup(store, &tree, u) {
+                Ok(Some(e)) if e.kind == EntryKind::Dir => {
+                    if let Ok(files) = veil_core::tree::walk_files(store, &e.id) {
+                        hidden.extend(files.into_iter().filter_map(|(p, _)| VPath::new(&format!("{u}/{p}")).ok()));
+                    }
+                }
+                Ok(Some(_)) => hidden.push(u.clone()),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Ok(Materialised::hiding(hidden))
     }
 
     fn follow(&mut self, repo: &mut Repo, wc: ObjectId, notes: &mut Vec<String>) -> Result<()> {
-        let old = self.base()?;
+        let old = self.state.base()?;
         self.absorb_guard(repo, &old)?;
         self.refresh(repo)?;
         let new_tree = repo.snapshot(&wc)?.tree;
@@ -450,63 +452,60 @@ impl Recorder {
             Some(t) => diff_trees(repo.store(), Some(t), Some(&new_tree))?.into_iter().map(|c| c.path).collect(),
             None => Vec::new(),
         };
-        let mut drop = Vec::new();
-        if old_tree.is_some() && !changed.is_empty() {
-            let (_, whiteouts) = self.fs.region();
+        let target = lower_of(repo, &wc)?;
+        let fs = self.fs.clone();
+        fs.follow_with(target.clone(), &changed, |ov, unseen| {
+            if changed.is_empty() {
+                self.absorb_guard(repo, &wc)?;
+                return Ok(Vec::new());
+            }
+            let upper = fs::upper_files(&**ov.upper())?;
             let overlaps = |x: &VPath| changed.iter().any(|d| d.starts_with(x) || x.starts_with(d));
-            let target = lower_of(repo, &wc)?;
-            drop = self
-                .fs
-                .upper_files()
-                .into_iter()
-                .chain(whiteouts)
-                .filter(|x| overlaps(x) && !self.fs.with_view(|ov| agrees(ov, &*target, x)))
+            let mut drop: Vec<_> = upper.iter().cloned().chain(ov.whiteouts())
+                .filter(|x| overlaps(x) && !agrees(ov, &*target, x))
                 .collect();
             drop.sort();
             drop.dedup();
             let all = drop.clone();
             drop.retain(|p| !all.iter().any(|a| a != p && p.starts_with(a)));
-        }
-        if !drop.is_empty() {
-            self.fs.persist_all().map_err(fs_err)?;
-            let desc = format!("edits made in the mount of workspace {} (they conflicted with a change to the workspace)", self.ws);
-            let shown = self.shown(repo, &old)?;
-            let secrets = self.secrets(repo, &old)?;
-            let (id, _) = self.fs.with_view(|ov| repo.commit_fs_as_child_with(old, ov, &desc, secrets.as_deref(), Some(&shown), &[], true))?;
-            let change = repo.snapshot(&id)?.change_id.short();
-            let saved = lower_of(repo, &id)?;
-            let upper = self.fs.upper_files();
-            let (gone, kept): (Vec<VPath>, Vec<VPath>) = drop.into_iter().partition(|p| {
-                let files: Vec<&VPath> = upper.iter().filter(|f| f.starts_with(p)).collect();
-                files.iter().all(|f| self.fs.with_view(|ov| same_file(ov, &*saved, f)))
-            });
-            drop = gone;
-            let list = |v: &[VPath]| {
-                let mut shown: Vec<String> = v.iter().take(5).map(|p| safe(p.as_str()).into_owned()).collect();
-                if v.len() > 5 {
-                    shown.push("…".into());
-                }
-                shown.join(", ")
-            };
             if !drop.is_empty() {
-                notes.push(format!(
-                    "workspace '{}' changed under its mount where the mount had edits too ({}); the mount's version was saved as change \
-                     {change} on top of the snapshot it was over, and the mount now shows the workspace's. Merge or abandon {change}",
-                    safe(&self.ws),
-                    list(&drop)
-                ));
+                let desc = format!("edits made in the mount of workspace {} (they conflicted with a change to the workspace)", self.ws);
+                let shown = Self::shown(repo, &old, &unseen)?;
+                let secrets = self.secrets(repo, &old)?;
+                let (id, _) = repo.commit_fs_as_child_with(old, ov, &desc, secrets.as_deref(), Some(&shown), &[], true)?;
+                let change = repo.snapshot(&id)?.change_id.short();
+                let saved = lower_of(repo, &id)?;
+                let (gone, kept): (Vec<VPath>, Vec<VPath>) = drop.into_iter().partition(|p| {
+                    upper.iter().filter(|f| f.starts_with(p)).all(|f| same_file(ov, &*saved, f))
+                });
+                drop = gone;
+                let list = |v: &[VPath]| {
+                    let mut shown: Vec<String> = v.iter().take(5).map(|p| safe(p.as_str()).into_owned()).collect();
+                    if v.len() > 5 {
+                        shown.push("…".into());
+                    }
+                    shown.join(", ")
+                };
+                if !drop.is_empty() {
+                    notes.push(format!(
+                        "workspace '{}' changed under its mount where the mount had edits too ({}); the mount's version was saved as change \
+                         {change} on top of the snapshot it was over, and the mount now shows the workspace's. Merge or abandon {change}",
+                        safe(&self.ws),
+                        list(&drop)
+                    ));
+                }
+                if !kept.is_empty() {
+                    notes.push(format!(
+                        "workspace '{}' changed files under its mount that the mount holds unrecorded versions of ({}); the mount keeps \
+                         showing its own (they are not recorded: quarantined or held back)",
+                        safe(&self.ws),
+                        list(&kept)
+                    ));
+                }
             }
-            if !kept.is_empty() {
-                notes.push(format!(
-                    "workspace '{}' changed files under its mount that the mount holds unrecorded versions of ({}); the mount keeps \
-                     showing its own (they are not recorded: quarantined or held back)",
-                    safe(&self.ws),
-                    list(&kept)
-                ));
-            }
-        }
-        self.absorb_guard(repo, &wc)?;
-        self.fs.switch_lower(lower_of(repo, &wc)?, &changed, &drop).map_err(fs_err)?;
+            self.absorb_guard(repo, &wc)?;
+            Ok(drop)
+        })?;
         self.set_base(wc)
     }
 
@@ -525,10 +524,10 @@ impl Recorder {
             }
             repo.set_command_workspace(Some(self.ws.clone()));
             let Some(wc) = repo.view().workspaces.get(&self.ws).map(|w| w.wc) else {
-                self.orphan(&mut repo, &mut notes)?;
+                self.orphan(&mut repo, &mut notes);
                 return Ok(notes);
             };
-            if wc != self.base()? {
+            if wc != self.state.base()? {
                 self.follow(&mut repo, wc, &mut notes)?;
                 continue;
             }
@@ -542,9 +541,9 @@ impl Recorder {
             }
             self.fs.persist_all().map_err(fs_err)?;
             let ws = self.ws.clone();
-            let shown = self.shown(&repo, &wc)?;
             let secrets = self.secrets(&repo, &wc)?;
-            let out = self.fs.record_with(|ov| {
+            let out = self.fs.record_with(|ov, unseen| {
+                let shown = Self::shown(&repo, &wc, &unseen)?;
                 let out = repo.snapshot_workspace_with(
                     &ws,
                     ov,
@@ -598,14 +597,14 @@ impl Recorder {
         }
         self.fs.persist_all().map_err(fs_err)?;
         let repo = open_repo(&self.root)?;
-        let wc = self.base()?;
+        let wc = self.state.base()?;
         let Some(secrets) = self.secrets(&repo, &wc)? else { return Ok(Vec::new()) };
         if secrets.is_empty() {
             return Ok(Vec::new());
         }
         let wc_tree = repo.snapshot(&wc)?.tree;
         let mut drop = Vec::new();
-        for p in self.fs.upper_files() {
+        for p in self.fs.upper_files()? {
             let quarantined_injected = self
                 .report
                 .quarantined
@@ -664,14 +663,14 @@ impl Recorder {
         }
     }
 
-    fn orphan(&mut self, repo: &mut Repo, notes: &mut Vec<String>) -> Result<()> {
+    fn orphan(&mut self, repo: &mut Repo, notes: &mut Vec<String>) {
         if !self.orphaned && !self.fs.is_clean() {
             let desc = format!("edits made in the mount of workspace {} (the workspace was removed)", self.ws);
             let saved = (|| -> Result<String> {
                 self.fs.persist_all().map_err(fs_err)?;
-                let base = self.base()?;
+                let base = self.state.base()?;
                 self.refresh(repo)?;
-                let shown = self.shown(repo, &base)?;
+                let shown = Self::shown(repo, &base, &self.fs.unseen())?;
                 let secrets = self.secrets(repo, &base)?;
                 let (id, _) = self.fs.with_view(|ov| repo.commit_fs_as_child_with(base, ov, &desc, secrets.as_deref(), Some(&shown), &[], true))?;
                 Ok(repo.snapshot(&id)?.change_id.short())
@@ -690,20 +689,20 @@ impl Recorder {
             });
         }
         self.orphaned = true;
-        Ok(())
     }
 
     fn finish(&mut self, notes: &mut Vec<String>) -> Result<()> {
-        if self.fs.is_clean() || self.orphaned && self.fs.upper_files().is_empty() {
+        if self.fs.is_clean() || self.orphaned && self.fs.upper_files()?.is_empty() {
             remove_tree(&self.paths.dir).with_context(|| format!("removing {}", self.paths.dir.display()))?;
             return Ok(());
         }
         self.state.mountpoint = None;
         self.state.pid = None;
         self.state.socket = None;
+        self.state.exec_parent = None;
         self.state.boot = None;
         self.paths.save_state(&self.state)?;
-        let kept = self.fs.upper_files();
+        let kept = self.fs.upper_files()?;
         if !kept.is_empty() {
             let shown: Vec<String> = kept.iter().take(5).map(|p| safe(p.as_str()).into_owned()).collect();
             notes.push(format!(
@@ -746,15 +745,19 @@ fn request(state: &State, request: &str, timeout: Duration) -> Option<Result<Rep
     })())
 }
 
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn socket_path(paths: &Paths) -> Result<PathBuf> {
     let p = paths.dir.join("ctl");
     if p.as_os_str().len() < 100 {
         return Ok(p);
     }
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+    let base = runtime_dir();
     let dir = base.join(format!("veil-mount-{}-{}", std::process::id(), ObjectId::hash(format!("{:?}{}", std::time::SystemTime::now(), paths.dir.display()).as_bytes()).short()));
     private_dir(&dir)?;
     Ok(dir.join("ctl"))
@@ -782,7 +785,6 @@ impl Answer {
 fn serve_socket(listener: UnixListener, tx: mpsc::Sender<Msg>) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let tx = tx.clone();
         let _ = (|| -> Result<()> {
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             let mut line = String::new();
@@ -821,7 +823,7 @@ fn unescape_mountinfo(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() + 1 && b.len() >= i + 4 && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+        if b[i] == b'\\' && b.len() >= i + 4 && matches!(b[i + 1], b'0'..=b'3') && b[i + 2..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
             out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
             i += 4;
         } else {
@@ -877,7 +879,7 @@ fn mounts(root: &Path) -> Vec<(String, Paths)> {
     out
 }
 
-/// Before a command snapshots: have every live mount record what was written in it, so the command sees it (see the module documentation).
+/// Before a command snapshots: have every live mount record what was written in it, so the command sees it.
 pub fn record_live(root: &Path) {
     for (ws, paths) in mounts(root) {
         let Ok(Some(st)) = paths.load_state() else { continue };
@@ -922,15 +924,20 @@ pub fn refuse_if_mounted(root: &Path, ws: &str, what: &str) -> Result<()> {
 /// `vl ws rm`: refused while mounted, and without `force` while the overlay holds files no snapshot has. `Ok(true)`: there is mount state to remove afterwards ([`remove_state`]).
 pub fn check_removable(root: &Path, ws: &str, force: bool) -> Result<bool> {
     let paths = Paths::new(root, ws);
-    if std::fs::symlink_metadata(&paths.dir).is_err() {
-        return Ok(false);
+    match std::fs::symlink_metadata(&paths.dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
     }
     refuse_if_mounted(root, ws, "remove")?;
     if served(&paths) {
         bail!("a process is serving a mount of workspace '{}'; `vl ws unmount {}` first", safe(ws), safe(ws));
     }
-    let kept = paths.upper_files();
-    if !force && !kept.is_empty() {
+    if force {
+        return Ok(true);
+    }
+    let kept = paths.upper_files()?;
+    if !kept.is_empty() {
         let shown: Vec<String> = kept.iter().take(10).map(|p| safe(p.as_str()).into_owned()).collect();
         bail!(
             "the mount state of workspace '{n}' holds files no snapshot has (isolated, ignored or quarantined ones written in the mount): {}. \
@@ -963,7 +970,13 @@ pub fn doctor_status(root: &Path, repo: Option<&Repo>) -> Vec<(bool, String)> {
             }
         };
         let gone = repo.is_some_and(|r| !r.view().workspaces.contains_key(&ws));
-        let kept = paths.upper_files().len();
+        let kept = match paths.upper_files() {
+            Ok(files) => files.len(),
+            Err(e) => {
+                out.push((true, format!("{}: unreadable mount overlay: {e:#}", paths.upper.display())));
+                continue;
+            }
+        };
         let line = match (&st.mountpoint, served(&paths)) {
             (Some(mp), true) => (false, format!("workspace {} is mounted at {} (process {})", safe(&ws), mp.display(), st.pid.unwrap_or(0))),
             (Some(mp), false) => (
@@ -1038,9 +1051,12 @@ pub fn cmd_mount(repo_arg: Option<&Path>, snapshot: bool, a: &MountArgs<'_>) -> 
     }
     let dir = mountpoint(&root, a.dir)?;
     if a.foreground {
-        return serve(&root, ws, &dir, a.record_every, true);
+        return serve(&root, ws, &dir, a.record_every);
     }
-    spawn(&root, ws, &dir, a.record_every)
+    let pid = start(&root, ws, &dir, a.record_every, false)?;
+    println!("Mounted workspace {} at {} (process {pid})", bold(ws), dir.display());
+    println!("  `vl ws unmount {ws}` records it and unmounts; until then other vl commands record it before they run");
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 fn mountpoint(root: &Path, dir: &Path) -> Result<PathBuf> {
@@ -1092,14 +1108,7 @@ fn holds_veil(dir: &Path) -> bool {
     })
 }
 
-fn spawn(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<std::process::ExitCode> {
-    let pid = start(root, ws, dir, record_every)?;
-    println!("Mounted workspace {} at {} (process {pid})", bold(ws), dir.display());
-    println!("  `vl ws unmount {ws}` records it and unmounts; until then other vl commands record it before they run");
-    Ok(std::process::ExitCode::SUCCESS)
-}
-
-fn start(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<u32> {
+fn start(root: &Path, ws: &str, dir: &Path, record_every: u64, temporary: bool) -> Result<u32> {
     use std::os::unix::process::CommandExt;
     let paths = Paths::new(root, ws);
     private_dir(&paths.dir)?;
@@ -1118,7 +1127,7 @@ fn start(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<u32> {
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
-        .env("VEIL_MOUNT_DAEMON", "1");
+        .env("VEIL_MOUNT_DAEMON", if temporary { "exec" } else { "1" });
     crate::agent::apply_to_command(&mut cmd)?;
     // SAFETY: setsid is async-signal-safe; the child calls nothing else
     unsafe {
@@ -1194,9 +1203,9 @@ pub struct ExecMount {
 pub fn for_exec(root: &Path, ws: &str) -> Result<ExecMount> {
     let paths = Paths::new(root, ws);
     if let Some(st) = paths.load_state()? {
+        let ours = st.exec_parent().map(Path::to_path_buf);
         match (served(&paths), st.mountpoint) {
             (true, Some(mp)) => {
-                let ours = mp.parent().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(EXEC_PREFIX))).map(Path::to_path_buf);
                 let recovered = ours.is_some();
                 return Ok(ExecMount { root: root.to_path_buf(), ws: ws.to_string(), dir: mp, ours, recovered });
             }
@@ -1206,17 +1215,17 @@ pub fn for_exec(root: &Path, ws: &str) -> Result<ExecMount> {
             _ => {}
         }
     }
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+    let base = runtime_dir();
     let parent = base.join(format!("{EXEC_PREFIX}{}-{}", std::process::id(), hex::encode(veil_core::crypto::random_bytes::<6>())));
-    private_dir(&parent).with_context(|| format!("creating {}", parent.display()))?;
-    let made = mountpoint(root, &parent.join("files")).and_then(|dir| start(root, ws, &dir, 0).map(|_| dir));
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&parent).with_context(|| format!("creating {}", parent.display()))?;
+    let parent = std::fs::canonicalize(parent)?;
+    let made = mountpoint(root, &parent.join("files")).and_then(|dir| start(root, ws, &dir, 0, true).map(|_| dir));
     match made {
         Ok(dir) => Ok(ExecMount { root: root.to_path_buf(), ws: ws.to_string(), dir, ours: Some(parent), recovered: false }),
         Err(e) => {
-            let _ = remove_tree(&parent);
+            let _ = std::fs::remove_dir(parent.join("files"));
+            let _ = std::fs::remove_dir(&parent);
             Err(e)
         }
     }
@@ -1276,7 +1285,7 @@ impl ExecMount {
             bail!("the command's output was not recorded: {e}. It stays in the mount; `vl ws unmount {}` records it", safe(&self.ws));
         }
         let (mut notes, left) = (r.notes, r.left);
-        if let Some(parent) = &self.ours {
+        if let Some(parent) = self.ours.as_deref().filter(|p| st.exec_parent() == Some(*p) && st.mountpoint.as_ref() == Some(&self.dir)) {
             match request(&st, "unmount", Duration::from_secs(600)) {
                 Some(Ok(u)) => {
                     notes.extend(u.notes);
@@ -1302,7 +1311,7 @@ extern "C" fn on_signal(_: libc::c_int) {
     SIGNALS.fetch_add(1, Ordering::SeqCst);
 }
 
-fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> Result<std::process::ExitCode> {
+fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64) -> Result<std::process::ExitCode> {
     let paths = Paths::new(root, ws);
     private_dir(&paths.dir)?;
     let mut lock = None;
@@ -1332,6 +1341,9 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
         std::thread::spawn(move || serve_socket(listener, tx));
     }
     rec.state.mountpoint = Some(dir.to_path_buf());
+    rec.state.exec_parent = dir.parent()
+        .filter(|_| std::env::var_os("VEIL_MOUNT_DAEMON").as_deref() == Some(std::ffi::OsStr::new("exec")))
+        .map(Path::to_path_buf);
     rec.state.pid = Some(std::process::id());
     rec.state.boot = Some(veil_core::lock::boot_identity());
     rec.state.socket = Some(socket.clone());
@@ -1354,7 +1366,7 @@ fn serve(root: &Path, ws: &str, dir: &Path, record_every: u64, banner: bool) -> 
         libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGHUP, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
-    if banner && std::env::var_os("VEIL_MOUNT_DAEMON").is_none() {
+    if std::env::var_os("VEIL_MOUNT_DAEMON").is_none() {
         eprintln!(
             "Mounted workspace {} at {} (Ctrl-C or `vl ws unmount {ws}` records it and unmounts)",
             bold(ws),
@@ -1512,8 +1524,8 @@ fn follow_only(rec: &mut Recorder) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let mut repo = open_repo(&rec.root)?;
     match repo.view().workspaces.get(&rec.ws).map(|w| w.wc) {
-        None => rec.orphan(&mut repo, &mut notes)?,
-        Some(wc) if wc != rec.base()? => rec.follow(&mut repo, wc, &mut notes)?,
+        None => rec.orphan(&mut repo, &mut notes),
+        Some(wc) if wc != rec.state.base()? => rec.follow(&mut repo, wc, &mut notes)?,
         Some(_) => rec.refresh(&repo)?,
     }
     Ok(notes)
@@ -1590,7 +1602,7 @@ pub fn cmd_unmount(ctx: &mut Ctx, ws: &str) -> Result<()> {
         );
     };
     let Some(mp) = st.mountpoint.clone() else {
-        let kept = paths.upper_files().len();
+        let kept = paths.upper_files()?.len();
         bail!(
             "workspace '{}' is not mounted{}",
             safe(ws),
@@ -1605,9 +1617,7 @@ pub fn cmd_unmount(ctx: &mut Ctx, ws: &str) -> Result<()> {
         let _ = std::fs::remove_file(sock);
     }
     let mut rec = Recorder::open(&ctx.root, ws)?;
-    let from_exec = mp
-        .parent()
-        .is_some_and(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(EXEC_PREFIX)));
+    let from_exec = st.exec_parent().is_some();
     let mut notes = if from_exec { rec.record_exec(None)?.0 } else { rec.record()? };
     rec.finish(&mut notes)?;
     for n in &notes {
@@ -1641,19 +1651,75 @@ mod tests {
             base: ObjectId::hash(b"x").hex(),
             mountpoint: Some("/mnt/a".into()),
             pid: Some(7),
-            boot: None,
-            socket: None,
+            boot: Some("boot-id".into()),
+            socket: Some("/tmp/control".into()),
+            exec_parent: None,
         };
         paths.save_state(&st).unwrap();
         let back = paths.load_state().unwrap().unwrap();
-        assert_eq!((back.workspace.as_str(), back.pid), ("agent", Some(7)));
+        assert_eq!(back.version, STATE_VERSION);
+        assert_eq!(back.workspace, st.workspace);
+        assert_eq!(back.base().unwrap(), ObjectId::hash(b"x"));
+        assert_eq!(back.mountpoint, st.mountpoint);
+        assert_eq!(back.pid, st.pid);
+        assert_eq!(back.boot, st.boot);
+        assert_eq!(back.socket, st.socket);
+        assert!(back.exec_parent.is_none());
         let mut j = DiskJournal { paths: paths.clone() };
         j.whiteout(&VPath::new("a b/c").unwrap()).unwrap();
         j.whiteout(&VPath::new("new\nline").unwrap()).unwrap();
         std::fs::OpenOptions::new().append(true).open(&paths.whiteouts).unwrap().write_all(b"\"torn").unwrap();
-        assert_eq!(paths.load_whiteouts(), [VPath::new("a b/c").unwrap(), VPath::new("new\nline").unwrap()]);
+        assert_eq!(load_paths(&paths.whiteouts).unwrap(), [VPath::new("a b/c").unwrap(), VPath::new("new\nline").unwrap()]);
+        j.whiteout(&VPath::new("after").unwrap()).unwrap();
+        assert_eq!(load_paths(&paths.whiteouts).unwrap(), [VPath::new("a b/c").unwrap(), VPath::new("new\nline").unwrap(), VPath::new("after").unwrap()]);
         j.rewrite(&[VPath::new("only").unwrap()]).unwrap();
-        assert_eq!(paths.load_whiteouts(), [VPath::new("only").unwrap()]);
+        assert_eq!(load_paths(&paths.whiteouts).unwrap(), [VPath::new("only").unwrap()]);
+    }
+
+    #[test]
+    fn only_marked_exec_mounts_are_recovered_as_temporary() {
+        let parent = PathBuf::from("/tmp/veil-ws-mnt-personal");
+        let mut st: State = serde_json::from_value(serde_json::json!({
+            "version": 1, "workspace": "agent", "base": ObjectId::hash(b"x").hex(),
+            "mountpoint": parent.join("files"),
+        })).unwrap();
+        assert!(st.exec_parent().is_none(), "manual and legacy mounts have no marker");
+        st.exec_parent = Some(PathBuf::from("/tmp/veil-ws-mnt-other"));
+        assert!(st.exec_parent().is_none());
+        let parent = PathBuf::from("/tmp/veil-ws-mnt-42-0123456789ab");
+        st.mountpoint = Some(parent.join("files"));
+        st.exec_parent = Some(parent.clone());
+        let back: State = serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap();
+        assert_eq!(back.exec_parent(), Some(parent.as_path()));
+    }
+
+    #[test]
+    fn workspace_removal_checks_links_and_propagates_overlay_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path(), "agent");
+        private_dir(&paths.upper).unwrap();
+        std::os::unix::fs::symlink("missing", paths.upper.join("link")).unwrap();
+        assert!(check_removable(tmp.path(), "agent", false).unwrap_err().to_string().contains("link"));
+        assert!(check_removable(tmp.path(), "agent", true).unwrap());
+        std::fs::remove_file(paths.upper.join("link")).unwrap();
+        std::fs::remove_dir(&paths.upper).unwrap();
+        std::fs::write(&paths.upper, b"unexpected").unwrap();
+        assert!(check_removable(tmp.path(), "agent", false).is_err());
+    }
+
+    #[test]
+    fn link_conflicts_compare_targets_even_inside_directories() {
+        use veil_core::vfs::MemoryBackend;
+        let (a, b) = (MemoryBackend::new(), MemoryBackend::new());
+        let dir = VPath::new("d").unwrap();
+        let link = dir.join("link");
+        a.write_link(&link, b"old").unwrap();
+        b.write_link(&link, b"new").unwrap();
+        assert!(!agrees(&a, &b, &link));
+        assert!(!agrees(&a, &b, &dir));
+        b.write_link(&link, b"old").unwrap();
+        assert!(agrees(&a, &b, &link));
+        assert!(agrees(&a, &b, &dir));
     }
 
     #[test]
@@ -1663,7 +1729,8 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         assert!(mountpoint(&root, &root.join("sub")).is_err());
         assert!(mountpoint(&root, &root.join("new/dir")).is_err());
-        assert!(mountpoint(&root, tmp.path()).is_err(), "the project inside the mountpoint");
+        let err = mountpoint(&root, tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("project directory"), "the project inside the mountpoint: {err}");
         let ok = mountpoint(&root, &tmp.path().join("mnt")).unwrap();
         assert!(ok.is_absolute() && ok.is_dir());
         std::fs::write(ok.join("f"), "x").unwrap();
@@ -1675,6 +1742,25 @@ mod tests {
         std::fs::create_dir_all(nested.join(".VEIL")).unwrap();
         assert!(mountpoint(&root, &nested.join("mnt")).is_err());
         assert!(mountpoint(&root, &tmp.path().join("plain/mnt")).is_ok());
+    }
+
+    const CHILD_DONE: &str = "recorder child assertions completed";
+
+    fn run_recorder_child(home: &Path, env: &str, value: impl AsRef<std::ffi::OsStr>) {
+        let test = std::thread::current();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.name().unwrap(), "--nocapture"])
+            .env("VEIL_HOME", home)
+            .env(env, value)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stderr.lines().any(|line| line == CHILD_DONE),
+            "recorder child failed or did not run ({}):\n{}\n{stderr}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1693,33 +1779,9 @@ mod tests {
                 .unwrap()
                 / 1024
         };
-        let fs_ino = |fs: &MountFs, path: &str| -> u64 {
-            if path.is_empty() {
-                return fs::ROOT;
-            }
-            let mut ino = fs::ROOT;
-            for c in VPath::new(path).unwrap().components() {
-                ino = fs.lookup(ino, std::ffi::OsStr::new(c)).unwrap().ino;
-            }
-            ino
-        };
-        let fs_cat = |fs: &MountFs, path: &str| -> Vec<u8> {
-            let ino = fs_ino(fs, path);
-            let fh = fs.open(ino, false, false).unwrap();
-            let mut out = Vec::new();
-            loop {
-                let chunk = fs.read(fh, out.len() as u64, 64 << 10).unwrap();
-                if chunk.is_empty() {
-                    break;
-                }
-                out.extend_from_slice(&chunk);
-            }
-            fs.release(fh).unwrap();
-            out
-        };
         let fs_put = |fs: &MountFs, path: &str, data: &[u8]| {
             let vp = VPath::new(path).unwrap();
-            let parent = fs_ino(fs, vp.parent().unwrap().as_str());
+            let parent = fs.test_ino(vp.parent().unwrap().as_str()).unwrap();
             let name = std::ffi::OsStr::new(vp.file_name());
             let fh = match fs.lookup(parent, name) {
                 Ok(attr) => fs.open(attr.ino, true, true).unwrap(),
@@ -1746,8 +1808,8 @@ mod tests {
                 "recording edits beside a 4 MiB sealed file grew Recorder VmHWM from {start} to {peak} MiB"
             );
 
-            let plan = fs_cat(&rec.fs, "internal/.env.plan");
-            let extra = fs_cat(&rec.fs, "internal/.env.extra");
+            let plan = rec.fs.test_cat("internal/.env.plan", 64 << 10).unwrap();
+            let extra = rec.fs.test_cat("internal/.env.extra", 64 << 10).unwrap();
             let extra_str = std::str::from_utf8(&extra).unwrap();
             let long_line = extra_str.lines().next().unwrap();
             fs_put(&rec.fs, "leak_whole.txt", &plan);
@@ -1762,6 +1824,7 @@ mod tests {
             assert!(q.contains(&"leak_line.txt"), "2 KiB line secret copy missed: {q:?}");
             assert!(q.contains(&"leak_short.txt"), "short secret copy missed: {q:?}");
             assert!(!q.contains(&"internal/.env.plan"), "in-place edit of sealed file quarantined: {q:?}");
+            std::eprintln!("{CHILD_DONE}");
             return;
         }
 
@@ -1807,19 +1870,7 @@ mod tests {
         repo.create_workspace("view", vec![committed.committed]).unwrap();
         drop(repo);
 
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "mount::tests::bug_2650_recorder_keeps_memory_bounded_and_still_quarantines_copied_secrets", "--nocapture"])
-            .env("VEIL_HOME", &home)
-            .env(CHILD_ENV, &proj)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "child failed ({}):\n{}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        run_recorder_child(&home, CHILD_ENV, &proj);
     }
 
     #[test]
@@ -1829,25 +1880,14 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().join("veil-home");
             std::fs::create_dir_all(&home).unwrap();
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "mount::tests::bug_2650_recorder_fails_closed_at_16_mib_guard_limit", "--nocapture"])
-                .env("VEIL_HOME", &home)
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "child failed ({}):\n{}\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            run_recorder_child(&home, CHILD_ENV, "1");
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(proj.join("internal")).unwrap();
         std::fs::write(proj.join("README.md"), "hello\n").unwrap();
+        std::fs::write(proj.join("control.txt"), "lower only\n").unwrap();
 
         let id = crate::ctx::load_identity().unwrap();
         let user = crate::ctx::user_for(&id);
@@ -1884,8 +1924,10 @@ mod tests {
         repo.new_change("live", vec![over], "").unwrap();
         let follow_err = format!("{:#}", live.record().unwrap_err());
         assert!(follow_err.contains("16 MiB limit") && follow_err.contains("internal/.env.plan"), "{follow_err}");
-        assert!(
-            live.fs.lookup(1, std::ffi::OsStr::new("internal")).is_err(),
+        assert_eq!(live.fs.test_cat("control.txt", 64 << 10).unwrap(), b"lower only\n");
+        assert_eq!(
+            live.fs.lookup(1, std::ffi::OsStr::new("internal")),
+            Err(libc::ENOENT),
             "follow() must not switch the lower layer to an unguarded oversize secret"
         );
 
@@ -1900,5 +1942,6 @@ mod tests {
         let tree = repo.snapshot(&wc).unwrap().tree;
         let entry = lookup(repo.store(), &tree, &VPath::new("README.md").unwrap()).unwrap().unwrap();
         assert_eq!(repo.store().read_entry(&entry).unwrap(), b"live edit\n");
+        std::eprintln!("{CHILD_DONE}");
     }
 }

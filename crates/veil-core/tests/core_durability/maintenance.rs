@@ -29,8 +29,11 @@ use veil_core::{
 
 fn pack_names(fs: &dyn StorageBackend) -> BTreeSet<String> {
     fs.list_dir(&p(".veil/objects/pack"))
-        .map(|v| v.into_iter().filter(|e| e.name.ends_with(".idx")).map(|e| e.name).collect())
-        .unwrap_or_default()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.name.ends_with(".idx"))
+        .map(|e| e.name)
+        .collect()
 }
 
 fn loose_count(fs: &dyn StorageBackend) -> usize {
@@ -82,24 +85,61 @@ fn gc_never_rewrites_the_big_old_pack() {
     assert_fsck_clean(fs.clone(), &id, "after rounds of gc");
 }
 
+// Read the entry bytes directly from the documented VEILIDX1 offsets and lengths.
+// Normal pack reads decode the entry and would hide a rewrite as a full object.
+fn stored_entry(repo: &Repo, id: &ObjectId) -> Vec<u8> {
+    let packs = repo.store().packs().unwrap();
+    let pack = packs.iter().find(|p| p.contains(id)).unwrap();
+    let index = pack.index();
+    let i = index.find(id).unwrap();
+    let bytes = index.encode();
+    let offsets = 12 + 256 * 4 + 32 * index.len();
+    let field = |n| {
+        let at = offsets + 8 * n;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    };
+    repo.backend().read_range(pack.path(), field(i), field(index.len() + i) as usize).unwrap()
+}
+
 #[test]
 fn merging_copies_deltas_as_stored() {
     let (mut repo, fs, id) = new_repo("alice");
     let body: String = (0..400).map(|l| format!("line {l} of a long file\n")).collect();
     let mut snaps = Vec::new();
+    let mut original = None;
     for round in 0..3 {
         for v in 0..4 {
             let text = format!("{body}round {round} version {v}\n");
-            snaps.push(commit_files(&mut repo, &*fs, &[("long.txt", &text)], "edit"));
+            let snap = commit_files(&mut repo, &*fs, &[("long.txt", &text)], "edit");
+            snaps.push((snap, text));
         }
         let r = gc(&mut repo, &GcOptions::default()).unwrap();
-        assert!(r.pack_stats.deltas > 0 || r.merged > 0, "round {round}: {r:?}");
+        if !cfg!(feature = "zstd") {
+            assert!(r.pack_stats.stored > 0);
+            assert_eq!(r.pack_stats.stored, r.pack_stats.objects);
+        } else if round == 0 {
+            assert!(r.pack_stats.deltas > 0, "{r:?}");
+            let delta = snaps.iter()
+                .map(|(snap, _)| {
+                    let id = file_entry(&repo, snap, "long.txt").unwrap().id;
+                    (id, stored_entry(&repo, &id))
+                })
+                .find(|(_, bytes)| bytes[0] == veil_core::pack::EntryKind::Delta as u8)
+                .expect("no delta for long.txt");
+            original = Some((delta, pack_names(&*fs)));
+        } else if round == 1 {
+            let ((oid, bytes), names) = original.take().unwrap();
+            assert!(r.merged >= 2 && !names.is_empty() && names.is_disjoint(&pack_names(&*fs)), "{r:?}");
+            assert_eq!(stored_entry(&repo, &oid), bytes, "merge rewrote an eligible delta");
+        } else {
+            assert!(r.pack_stats.deltas > 0 || r.merged > 0, "round {round}: {r:?}");
+        }
     }
     let r = gc(&mut repo, &GcOptions::default()).unwrap();
     let stats = repo.store().stats().unwrap();
     assert!(stats.packs <= 2, "{stats:?} {r:?}");
-    for s in &snaps {
-        assert!(read_at(&repo, s, "long.txt").starts_with(body.as_bytes()));
+    for (s, text) in &snaps {
+        assert_eq!(read_at(&repo, s, "long.txt"), text.as_bytes());
     }
     assert!(repo.store().verify_packs().unwrap().is_empty());
     assert_fsck_clean(fs.clone(), &id, "after merging");

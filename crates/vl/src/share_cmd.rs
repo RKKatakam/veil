@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use veil_core::{
     identity::parse_public_identity,
-    policy::{valid_principal_name, Policy, Tier, DEFAULT_SCOPE, RULE_SCOPE, SYNCED_SECRETS_POLICY},
+    policy::{valid_principal_name, Policy, Tier, SYNCED_SECRETS_POLICY},
     secret_share::{shareable, ShareInfo, SharePut, ShareRecord, ShareTarget, MAX_SHARE_BYTES},
     StorageBackend, VPath,
 };
@@ -30,10 +30,16 @@ const HELD_DIR: &str = ".veil/local/secret-shares-held";
 struct State {
     #[serde(default)]
     received: BTreeMap<String, ShareRecord>,
+    /// Persisted before writing a delivery, until its receipt is durable. Keep
+    /// the previous receipt too so an interrupted update can safely be retried.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, ShareRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seen: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     made: BTreeMap<String, Made>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,12 +58,16 @@ fn made_key(path: &str, recipient: &str) -> String {
     format!("{path}\u{0}{recipient}")
 }
 
-fn load_state(ctx: &Ctx) -> State {
-    VPath::new(STATE_FILE)
-        .ok()
-        .and_then(|p| ctx.fs.read_opt(&p).ok().flatten())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn load_state(ctx: &Ctx) -> Result<State> {
+    let path = ctx.root.join(STATE_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(e).with_context(|| format!("checking {STATE_FILE}")),
+        Ok(m) if !m.is_file() => bail!("{STATE_FILE} must be a regular file"),
+        Ok(_) => {}
+    }
+    let bytes = ctx.fs.read(&VPath::new(STATE_FILE)?).with_context(|| format!("reading {STATE_FILE}"))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("reading {STATE_FILE}"))
 }
 
 fn with_state<T>(ctx: &Ctx, f: impl FnOnce(&mut State) -> T) -> Result<T> {
@@ -74,7 +84,7 @@ fn with_state<T>(ctx: &Ctx, f: impl FnOnce(&mut State) -> T) -> Result<T> {
             bail!("locking {}: {}", lock_path.display(), std::io::Error::last_os_error());
         }
     }
-    let mut st = load_state(ctx);
+    let mut st = load_state(ctx)?;
     let out = f(&mut st);
     ctx.fs.write(&VPath::new(STATE_FILE)?, &serde_json::to_vec(&st)?)?;
     drop(lock);
@@ -109,6 +119,9 @@ type Recipient = (Vec<(String, String)>, Vec<String>);
 
 fn recipient_devices(ctx: &Ctx, client: &Client, person: &str, confirm: &[String]) -> Result<Recipient> {
     let pd = person_devices(ctx, client, &[person.to_string()], confirm)?.pop().ok_or_else(|| anyhow!("no devices"))?;
+    if let Some(e) = pd.lookup_error {
+        return Err(e).with_context(|| format!("listing devices for {}", safe(person)));
+    }
     let rings = local_states(ctx);
     let mut ok = Vec::new();
     for (id, how) in &pd.confirmed {
@@ -170,13 +183,14 @@ pub fn share(ctx: &mut Ctx, path: &str, with: &str, confirm: &[String], json: bo
     let project = project_id(ctx)?;
     let (devices, unconfirmed) = recipient_devices(ctx, &client, with, confirm)?;
     if devices.is_empty() {
-        print_unconfirmed(with, vp.as_str(), &unconfirmed);
+        print_unconfirmed(with, vp.as_str(), &unconfirmed, json);
         bail!(
             "no device of {} is confirmed: nothing was shared. Compare a fingerprint above with what `vl identity show` \
              prints on their device, then run this again with `--confirm FINGERPRINT`",
             safe(with)
         );
     }
+    load_state(ctx)?;
     let mut ids: Vec<String> = devices.iter().map(|(m, _)| m.clone()).collect();
     ids.push(identity.public_hex());
     let mut version = 0;
@@ -240,27 +254,41 @@ pub fn share(ctx: &mut Ctx, path: &str, with: &str, confirm: &[String], json: bo
         "  {} run this again to send a new version; devices they add receive this one automatically, until you unshare it",
         dim("note:")
     );
-    print_unconfirmed(with, vp.as_str(), &unconfirmed);
+    print_unconfirmed(with, vp.as_str(), &unconfirmed, false);
     Ok(())
 }
 
-fn print_unconfirmed(person: &str, path: &str, fps: &[String]) {
+fn print_unconfirmed(person: &str, path: &str, fps: &[String], stderr: bool) {
     for fp in fps {
-        println!("  {} confirm {}'s device: {}", yellow("keys:"), safe(person), bold(fp));
-        println!(
-            "        compare it with `vl identity show` on their device, then: vl secret share {} --with {} --confirm {fp}",
-            safe(path),
-            safe(person)
+        let advice = format!(
+            "  {} confirm {}'s device: {}\n        compare it with `vl identity show` on their device, then: vl secret share {} --with {} --confirm {fp}",
+            yellow("keys:"), safe(person), bold(fp), safe(path), safe(person)
         );
+        if stderr {
+            eprintln!("{advice}");
+        } else {
+            println!("{advice}");
+        }
     }
 }
 
 /// `vl secret unshare PATH --from PERSON`.
 pub fn unshare(ctx: &mut Ctx, path: &str, from: &str, json: bool) -> Result<()> {
-    let (client, _) = client(ctx)?;
+    let (client, me) = client(ctx)?;
     let vp = ctx.repo_path(path)?;
-    with_state(ctx, |st| st.made.remove(&made_key(vp.as_str(), from)))?;
+    let key = made_key(vp.as_str(), from);
+    let observed = load_state(ctx)?.made.remove(&key);
     let info = client.remove_share(vp.as_str(), from)?;
+    if info.active || info.unshared_at.is_none() || info.sharer != me || info.recipient != from || info.path != vp.as_str() {
+        bail!("the server did not confirm that this share ended");
+    }
+    if let Some(old) = observed {
+        with_state(ctx, |st| {
+            if st.made.get(&key).is_some_and(|m| m.id == old.id && m.version == old.version && m.version < info.version) {
+                st.made.remove(&key);
+            }
+        })?;
+    }
     ctx.repo.record_outside_view(
         format!("unshare secret {} from {from}", vp.as_str()),
         format!("shares are not part of the operation log; share it again with `vl secret share {} --with {from}`", vp.as_str()),
@@ -309,13 +337,7 @@ struct ShareItem {
 pub fn list(ctx: &mut Ctx, json: bool) -> Result<()> {
     let (client, me) = client(ctx)?;
     let shares = client.shares()?;
-    if shares.iter().any(|s| s.recipient == me && s.active) {
-        if let Ok(server_rings) = client.rings() {
-            for w in crate::hub_keys::merge_server_rings(ctx.repo.keys(), &client.url, server_rings)? {
-                warn_untrusted(&w);
-            }
-        }
-    }
+    refresh_recipient_rings(ctx, &client, &me, &shares)?;
     let notes = receive(ctx, &me, &shares);
     let items: Vec<ShareItem> = shares
         .into_iter()
@@ -381,12 +403,21 @@ pub fn pass(ctx: &mut Ctx, client: &Client) -> Result<Vec<String>> {
     let Some(me) = hub::signed_in_servers()?.into_iter().find(|(a, _)| *a == client.url.authority).map(|(_, p)| p) else {
         return Ok(vec![]);
     };
-    let made = load_state(ctx).made;
+    let made = load_state(ctx)?.made;
     let shares = client.shares()?;
     let mut out = Vec::new();
     if !made.is_empty() {
         out.extend(rewrap(ctx, client, &me, made, &shares)?);
     }
+    refresh_recipient_rings(ctx, client, &me, &shares)?;
+    out.extend(receive(ctx, &me, &shares));
+    if !shares.is_empty() && !takes_part(ctx) {
+        with_state(ctx, |_| ())?;
+    }
+    Ok(out)
+}
+
+fn refresh_recipient_rings(ctx: &Ctx, client: &Client, me: &str, shares: &[ShareInfo]) -> Result<()> {
     if shares.iter().any(|s| s.recipient == me && s.active) {
         if let Ok(server_rings) = client.rings() {
             for w in crate::hub_keys::merge_server_rings(ctx.repo.keys(), &client.url, server_rings)? {
@@ -394,11 +425,7 @@ pub fn pass(ctx: &mut Ctx, client: &Client) -> Result<Vec<String>> {
             }
         }
     }
-    out.extend(receive(ctx, &me, &shares));
-    if !shares.is_empty() && !takes_part(ctx) {
-        with_state(ctx, |_| ())?;
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, Made>, shares: &[ShareInfo]) -> Result<Vec<String>> {
@@ -408,7 +435,7 @@ fn rewrap(ctx: &mut Ctx, client: &Client, me: &str, made_now: BTreeMap<String, M
     for (key, made) in made_now {
         let Some((path, recipient)) = key.split_once('\u{0}') else { continue };
         let label = format!("share of {path} with {recipient}");
-        let Some(s) = shares.iter().find(|s| s.sharer == me && s.path == path && s.recipient == recipient) else { continue };
+        let Some(s) = find(shares, me, path, recipient) else { continue };
         if s.version < made.version {
             continue;
         }
@@ -483,13 +510,13 @@ fn secret_path(ctx: &Ctx, path: &str) -> std::result::Result<VPath, String> {
 fn would_record(ctx: &Ctx, policy: Option<&Policy>, path: &VPath) -> bool {
     let Some(policy) = policy else { return true };
     match policy.classify(path, false).tier {
-        Tier::Cloaked(s) => ctx.repo.keys().is_member(if s == RULE_SCOPE { DEFAULT_SCOPE } else { &s }),
+        Tier::Cloaked(s) => ctx.repo.keys().is_member(&s),
         Tier::Isolated | Tier::Ignored => false,
         Tier::Public => true,
     }
 }
 
-fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
+fn receive(ctx: &mut Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
     let mine: Vec<&ShareInfo> = shares.iter().filter(|s| s.recipient == me && s.active).collect();
     if mine.is_empty() {
         return vec![];
@@ -502,10 +529,17 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
         Ok(p) => p,
         Err(e) => return vec![format!("{} secret share(s) for you not received: {e:#}", mine.len())],
     };
+    let _wc = match ctx.lock_dir(None) {
+        Ok(lock) => lock,
+        Err(e) => return vec![format!("not received: {e:#}")],
+    };
+    let state = match load_state(ctx) {
+        Ok(st) => st,
+        Err(e) => return vec![format!("not received: {e:#}")],
+    };
     let rings = local_states(ctx);
     let policy = ctx.repo.effective_policy(&*ctx.fs).ok();
     let only = ctx.repo.config().remotes.get("origin").and_then(|r| r.only.clone());
-    let state = load_state(ctx);
     let mut seen_now: Vec<(String, u64)> = Vec::new();
     let mut written: Vec<(String, ShareRecord)> = Vec::new();
     let mut out = Vec::new();
@@ -529,10 +563,13 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
         }
         let key = state_key(&rec.sharer, &rec.path);
         let last = state.received.get(&key).cloned();
+        let pending = state.pending.get(&key);
         if last.as_ref() == Some(rec) {
             continue;
         }
-        let seen = state.seen.get(&key).copied().unwrap_or(0).max(last.as_ref().map_or(0, |l| l.version));
+        let seen = state.seen.get(&key).copied().unwrap_or(0)
+            .max(last.as_ref().map_or(0, |l| l.version))
+            .max(pending.map_or(0, |r| r.version));
         if rec.version < seen || last.as_ref().is_some_and(|l| l.version >= rec.version) {
             warn_untrusted(&format!("secret share {from}: refused version {}, older than the one received", rec.version));
             continue;
@@ -576,17 +613,17 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
                 continue;
             }
         };
-        let previous = last.as_ref().and_then(|l| l.open(&identity).ok());
+        let previous = |c: &[u8]| {
+            pending.into_iter().chain(last.as_ref()).any(|r| r.open(&identity).is_ok_and(|bytes| bytes == c))
+        };
         let write = match &current {
             None => true,
             Some(c) if *c == content => false,
-            Some(c) => match &previous {
-                Some(p) if p == c => true,
-                _ => {
-                    out.push(format!("{from}: version {} not written over your own {}", rec.version, rec.path));
-                    continue;
-                }
-            },
+            Some(c) if previous(c) => true,
+            Some(_) => {
+                out.push(format!("{from}: version {} not written over your own {}", rec.version, rec.path));
+                continue;
+            }
         };
         if write {
             if would_record(ctx, policy.as_ref(), &vp) {
@@ -596,7 +633,7 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
                 ));
                 continue;
             }
-            if let Err(e) = ctx.fs.write_secret(&vp, &content, false) {
+            if let Err(e) = deliver(ctx, &key, rec, &vp, &content, current.as_deref()) {
                 out.push(format!("{from}: not written ({e})"));
                 continue;
             }
@@ -612,6 +649,9 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
             }
             for (k, rec) in written {
                 if st.received.get(&k).is_none_or(|l| l.version < rec.version) {
+                    if st.pending.get(&k).is_some_and(|r| r.version <= rec.version) {
+                        st.pending.remove(&k);
+                    }
                     st.received.insert(k, rec);
                 }
             }
@@ -623,27 +663,53 @@ fn receive(ctx: &Ctx, me: &str, shares: &[ShareInfo]) -> Vec<String> {
     out
 }
 
-/// Before a snapshot records this working copy: move every copy of a received share that this device would now record (it holds the key of the file's folder since, an admin's say) out of the working copy, into `.veil/local/secret-shares-held/`, so it never enters history for everyone in the folder. A file the project itself tracks there is left alone. Cheap when the clone received nothing.
-pub fn hold_back_received(ctx: &Ctx) {
-    if !takes_part(ctx) {
-        return;
+/// The caller holds the working-copy lock through the receipt update. If the
+/// process stops between writes, the next delivery can compare both versions
+/// and the next snapshot already knows to protect this path.
+fn deliver(ctx: &Ctx, key: &str, rec: &ShareRecord, vp: &VPath, content: &[u8], current: Option<&[u8]>) -> Result<()> {
+    let old = with_state(ctx, |st| st.pending.insert(key.to_string(), rec.clone()))?;
+    match current {
+        None if ctx.fs.create_new_secret(vp, content)? => return Ok(()),
+        Some(previous) if ctx.fs.read(vp)? == previous => return Ok(ctx.fs.write_secret(vp, content, false)?),
+        _ => {}
     }
-    let st = load_state(ctx);
-    if st.received.is_empty() {
-        return;
+    // An unrelated file appeared before we could write. We know no delivery
+    // happened. An I/O error above is ambiguous, so it keeps the pending copy.
+    with_state(ctx, |st| {
+        if st.pending.get(key) == Some(rec) {
+            match old {
+                Some(previous) => st.pending.insert(key.to_string(), previous),
+                None => st.pending.remove(key),
+            };
+        }
+    })?;
+    bail!("the file changed during delivery")
+}
+
+/// Under the working-copy lock, protect untracked deliveries before recording.
+/// A failure must stop the snapshot, including when the state cannot be read.
+pub fn hold_back_received(ctx: &Ctx) -> Result<()> {
+    let st = load_state(ctx)?;
+    if st.received.is_empty() && st.pending.is_empty() {
+        return Ok(());
     }
     let policy = ctx.repo.effective_policy(&*ctx.fs).ok();
-    let tree = ctx.repo.view().workspaces.get(&ctx.ws).and_then(|w| ctx.repo.snapshot(&w.wc).ok()).map(|s| s.tree);
-    for rec in st.received.values() {
-        let Ok(vp) = VPath::new(&rec.path) else { continue };
-        if !std::fs::symlink_metadata(ctx.root.join(vp.as_str())).is_ok_and(|m| m.file_type().is_file()) || !would_record(ctx, policy.as_ref(), &vp) {
+    let tree = ctx.repo.snapshot(&ctx.wc()?)?.tree;
+    for rec in st.pending.values().chain(st.received.values()) {
+        let vp = VPath::new(&rec.path)?;
+        if vp.as_str().split('/').any(veil_core::object::is_reserved_name) {
+            bail!("invalid path in {STATE_FILE}");
+        }
+        if !would_record(ctx, policy.as_ref(), &vp) {
             continue;
         }
-        let tracked = match &tree {
-            Some(t) => veil_core::tree::lookup(ctx.repo.store(), t, &vp).map(|e| e.is_some()).unwrap_or(true),
-            None => true,
-        };
-        if tracked {
+        match std::fs::symlink_metadata(ctx.root.join(vp.as_str())) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(m) if !m.is_file() => continue,
+            Ok(_) => {}
+        }
+        if veil_core::tree::lookup(ctx.repo.store(), &tree, &vp)?.is_some() {
             continue;
         }
         let id = veil_core::secret_share::share_id(&rec.project, &rec.path, &rec.sharer, &rec.recipient);
@@ -661,23 +727,104 @@ pub fn hold_back_received(ctx: &Ctx) {
                 }
                 n += 1;
             }
+            if ctx.fs.read(&vp)? != data {
+                bail!("the file changed while moving it to {held}");
+            }
             ctx.fs.remove_file(&vp)?;
             let key = state_key(&rec.sharer, &rec.path);
             with_state(ctx, |st| {
-                if st.received.get(&key).is_some_and(|r| r.version == rec.version) {
+                if st.pending.get(&key).is_some_and(|r| r.version <= rec.version) {
+                    st.pending.remove(&key);
+                }
+                if st.received.get(&key).is_some_and(|r| r.version <= rec.version) {
                     st.received.remove(&key);
                 }
             })?;
             Ok(())
         })();
-        match moved {
-            Ok(()) => warn(&format!(
-                "{}: the copy {} shared with you was moved to {held}: this device now holds the key of its folder's secrets \
-                 and would record it for everyone who may see that folder",
-                safe(&rec.path),
-                safe(&rec.sharer)
-            )),
-            Err(e) => warn(&format!("{}: the copy {} shared with you could not be moved out of the working copy: {e:#}", safe(&rec.path), safe(&rec.sharer))),
-        }
+        moved.with_context(|| format!("{}: could not move the copy shared by {} out of the working copy", safe(&rec.path), safe(&rec.sharer)))?;
+        warn(&format!(
+            "{}: the copy {} shared with you was moved to {held}: this device now holds the key of its folder's secrets \
+             and would record it for everyone who may see that folder",
+            safe(&rec.path),
+            safe(&rec.sharer)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, sync::Arc};
+    use veil_core::{DiskBackend, Identity, Repo};
+
+    fn clone_context(root: &std::path::Path, bob: &Identity) -> Ctx {
+        let repo = Repo::init_for_clone(Arc::new(DiskBackend::new(root)), Some(bob.clone()), "bob").unwrap();
+        let mut ctx = Ctx::open_policy_preview(Some(root), false).unwrap();
+        ctx.repo = repo;
+        ctx
+    }
+
+    #[test]
+    fn invalid_share_state_blocks_updates_and_recording_without_replacing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = clone_context(tmp.path(), &Identity::generate("bob"));
+        let path = tmp.path().join(STATE_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{broken").unwrap();
+        assert!(with_state(&ctx, |_| ()).is_err());
+        assert!(ctx.snapshot().is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn delivery_requires_durable_intent_and_pending_copies_are_held_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bob = Identity::generate("bob");
+        let mut ctx = clone_context(root, &bob);
+        let policy = SYNCED_SECRETS_POLICY.as_bytes();
+        fs::write(root.join(".veilpolicy"), policy).unwrap();
+        veil_core::policy::save_accepted(&*ctx.fs, policy).unwrap();
+        let target = ShareTarget {
+            project: "0123456789abcdef0123456789abcdef",
+            path: ".env",
+            sharer: "alice",
+            recipient: "bob",
+            version: 1,
+        };
+        let data = b"KEY=1\n";
+        let rec = ShareRecord::seal(&Identity::generate("alice"), &target, 1, data, &[bob.public_hex()]).unwrap();
+        let key = state_key("alice", ".env");
+        let vp = VPath::new(".env").unwrap();
+        let lock = root.join(STATE_LOCK);
+        fs::create_dir_all(&lock).unwrap();
+        assert!(deliver(&ctx, &key, &rec, &vp, data, None).is_err());
+        assert!(!root.join(".env").exists());
+        fs::remove_dir(lock).unwrap();
+
+        fs::write(root.join(".env"), b"my own edit").unwrap();
+        assert!(deliver(&ctx, &key, &rec, &vp, data, None).is_err());
+        assert_eq!(ctx.fs.read(&vp).unwrap(), b"my own edit");
+        assert!(load_state(&ctx).unwrap().pending.is_empty());
+        fs::remove_file(root.join(".env")).unwrap();
+        deliver(&ctx, &key, &rec, &vp, data, None).unwrap();
+        // Simulate stopping before the receipt is saved, then gaining the key.
+        assert_eq!(load_state(&ctx).unwrap().pending.get(&key), Some(&rec));
+        ctx.repo.keys().create_scope("team").unwrap();
+        fs::write(root.join(".env"), b"edited copy").unwrap();
+        fs::write(root.join(HELD_DIR), b"obstruction").unwrap();
+        let before = ctx.wc().unwrap();
+        assert!(ctx.snapshot().is_err());
+        assert_eq!(ctx.wc().unwrap(), before);
+        assert_eq!(ctx.fs.read(&vp).unwrap(), b"edited copy");
+
+        fs::remove_file(root.join(HELD_DIR)).unwrap();
+        hold_back_received(&ctx).unwrap();
+        let held = fs::read_dir(root.join(HELD_DIR)).unwrap().next().unwrap().unwrap();
+        assert_eq!(fs::read(held.path()).unwrap(), b"edited copy");
+        assert!(!root.join(".env").exists());
+        assert!(load_state(&ctx).unwrap().pending.is_empty());
     }
 }

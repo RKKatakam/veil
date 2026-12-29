@@ -45,52 +45,53 @@ pub struct CheckoutReport {
 
 /// What a working copy holds where it differs from its tree as this reader would read that tree *now*: the record of what was materialised from what. Device-local state, kept by whoever owns the working copy (the CLI stores it in `.veil/local/checkout.json`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "MaterialisedRaw", into = "MaterialisedRaw")]
+#[serde(try_from = "MaterialisedRaw", rename = "MaterialisedRaw")]
 pub struct Materialised {
+    #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<ObjectId>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     hidden: BTreeSet<VPath>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     fallback: BTreeMap<VPath, ObjectId>,
     /// Files checkout wrote with CRLF line endings for their LF version (`eol=crlf`). Whatever the attributes say later, such a file still holding exactly that rendering is the version, not an edit.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     crlf: BTreeSet<VPath>,
     /// Folders left out because the server refuses them, with the tree of the version the checkout left them from (when it could read it): what it may still find of that version on disk once the folder is readable again is its own copy (BUG-1531).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     left: BTreeMap<VPath, ObjectId>,
     /// Hidden folders the checkout left out because the server refused them (BUG-1508): only these are written once readable again. Any other hidden folder (a one-directory clone's) is never fetched or written by checkout (BUG-1566).
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     refused: BTreeSet<VPath>,
     /// Files below such a folder, written back once it was readable again, where the working copy held the person's own edit of the version left: kept, and a conflict for `vl status` until written over.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     kept_edits: BTreeSet<VPath>,
     /// For each kept edit, the version written back there (`None`: no file): the edit is a conflict only while `@` and its parents record exactly that (BUG-1558).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     kept_versions: BTreeMap<VPath, Option<ObjectId>>,
     /// Folders the working copy's change no longer names because its person lost access to them (the clone moved to their current view, BUG-1509): what the working copy holds there is theirs, never recorded, never touched.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     lost: BTreeSet<VPath>,
     /// Files a checkout removed a version of but had to leave on disk (a secret the policy keeps local) while they held exactly what it wrote: the plaintext id of that content, so a folder coming back writes over them without the old version's key, which its person may no longer hold, and keeps them if edited since (BUG-1509, BUG-1531).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     own: BTreeMap<VPath, ObjectId>,
     /// The paths a one-directory clone left out (`vl clone --only`, beside its folder and the folders on the way to it): never fetched, written or recorded by checkout or the builder, readable or not (BUG-1945). Only these: a file the checkout could not write, or a folder the server refused, is written once it can be.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     chosen: BTreeSet<VPath>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct MaterialisedRaw {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     view: Option<ObjectId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hidden: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     fallback: BTreeMap<String, ObjectId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     crlf: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     left: BTreeMap<String, ObjectId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     refused: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept_edits: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     kept_versions: BTreeMap<String, Option<ObjectId>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lost: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     own: BTreeMap<String, ObjectId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chosen: Vec<String>,
 }
 
@@ -121,21 +122,10 @@ impl TryFrom<MaterialisedRaw> for Materialised {
     }
 }
 
-impl From<Materialised> for MaterialisedRaw {
-    fn from(m: Materialised) -> Self {
-        MaterialisedRaw {
-            view: m.view,
-            hidden: m.hidden.into_iter().map(|p| p.as_str().to_string()).collect(),
-            fallback: m.fallback.into_iter().map(|(p, id)| (p.as_str().to_string(), id)).collect(),
-            crlf: m.crlf.into_iter().map(|p| p.as_str().to_string()).collect(),
-            left: m.left.into_iter().map(|(p, id)| (p.as_str().to_string(), id)).collect(),
-            refused: m.refused.into_iter().map(|p| p.as_str().to_string()).collect(),
-            kept_edits: m.kept_edits.into_iter().map(|p| p.as_str().to_string()).collect(),
-            kept_versions: m.kept_versions.into_iter().map(|(p, id)| (p.as_str().to_string(), id)).collect(),
-            lost: m.lost.into_iter().map(|p| p.as_str().to_string()).collect(),
-            own: m.own.into_iter().map(|(p, id)| (p.as_str().to_string(), id)).collect(),
-            chosen: m.chosen.into_iter().map(|p| p.as_str().to_string()).collect(),
-        }
+fn previous_files(store: &ObjectStore, tree: Option<ObjectId>) -> Result<BTreeMap<VPath, TreeEntry>> {
+    match tree {
+        Some(id) => Ok(walk_files_hiding(store, &id)?.0.into_iter().collect()),
+        None => Ok(BTreeMap::new()),
     }
 }
 
@@ -158,7 +148,6 @@ impl Materialised {
         }
     }
 
-    /// Nothing hidden, nothing from a fallback, nothing converted.
     pub(crate) fn tree_refs(&self) -> Vec<ObjectId> {
         self.view.into_iter().chain(self.left.values().copied()).collect()
     }
@@ -233,22 +222,22 @@ impl Materialised {
         }
     }
 
-    fn refill_lost(&mut self, store: &ObjectStore, fs: &dyn StorageBackend, changes: Vec<TreeChange>, cache: Option<&StatCache>) -> Result<Vec<TreeChange>> {
+    fn refill_lost(
+        &mut self,
+        store: &ObjectStore,
+        fs: &dyn StorageBackend,
+        changes: Vec<TreeChange>,
+        cache: Option<&StatCache>,
+        report: &mut CheckoutReport,
+    ) -> Result<Vec<TreeChange>> {
         let lost: Vec<VPath> = self.lost.iter().filter(|l| changes.iter().any(|c| c.new.is_some() && c.path.starts_with(l))).cloned().collect();
         if lost.is_empty() {
             return Ok(changes);
         }
-        let mut versions: Vec<(VPath, BTreeMap<VPath, TreeEntry>)> = Vec::new();
+        let mut guard = SpecialGuard::new(fs);
+        let mut versions = Vec::new();
         for l in &lost {
-            let old = match self.left.remove(l) {
-                Some(o) => match walk_files_hiding(store, &o) {
-                    Ok((files, _)) => files.into_iter().collect(),
-                    Err(err) if refused_tree(store, &err) => BTreeMap::new(),
-                    Err(err) => return Err(err),
-                },
-                None => BTreeMap::new(),
-            };
-            versions.push((l.clone(), old));
+            versions.push((l.clone(), previous_files(store, self.left.remove(l))?));
         }
         versions.sort_by_key(|a| std::cmp::Reverse(a.0.as_str().len()));
         let added_paths: BTreeSet<VPath> = changes
@@ -260,7 +249,7 @@ impl Materialised {
         for (l, old) in &versions {
             for (rel, old_e) in old {
                 let path = VPath::new(&format!("{l}/{rel}")).expect("a path below a lost folder");
-                if added_paths.contains(&path) || !cleaned.insert(path.clone()) {
+                if added_paths.contains(&path) || !cleaned.insert(path.clone()) || guard.skip(&path, report)? {
                     continue;
                 }
                 if let Some(meta) = fs.metadata(&path)? {
@@ -278,6 +267,9 @@ impl Materialised {
         for c in changes {
             let at = versions.iter().find(|(l, _)| c.path.starts_with(l));
             if let (Some((l, old)), Some(_), None) = (at, &c.new, &c.old) {
+                if guard.skip(&c.path, report)? {
+                    continue;
+                }
                 if let Some(meta) = fs.metadata(&c.path)? {
                     if meta.kind == NodeKind::Dir {
                         if is_empty_dir(fs, &c.path)? {
@@ -393,7 +385,7 @@ impl Materialised {
         Ok(())
     }
 
-    /// Materialise everything the record says is missing or redacted but that this reader can now read in `tree` (the tree the working copy was checked out from): files that were hidden, and conflicts written with a version that was unreadable. Local edits are never overwritten (they are reported as [`CheckoutReport::kept_local`] and dropped from the record: the file is the user's now). Cheap when nothing changed: one lookup per recorded path.
+    /// Materialise everything the record says is missing or redacted but that this reader can now read in `tree` (the tree the working copy was checked out from): files that were hidden, and conflicts written with a version that was unreadable. Local edits are never overwritten (they are reported as [`CheckoutReport::kept_local`] and dropped from the record: the file is the user's now). When nothing changed, work is limited to the recorded paths and their collision checks.
     pub fn fill_in(
         &mut self,
         store: &std::sync::Arc<ObjectStore>,
@@ -401,18 +393,34 @@ impl Materialised {
         tree: &ObjectId,
         mut cache: Option<&mut StatCache>,
     ) -> Result<CheckoutReport> {
+        let shown = self.view.filter(|shown| shown != tree);
+        let changes = match shown {
+            Some(id) => diff_trees(store, Some(&id), Some(tree))?,
+            None => Vec::new(),
+        };
+        preflight(store, fs, tree, &changes, Some(self))?;
         let mut total = CheckoutReport::default();
-        if let Some(shown) = self.view {
-            if *tree != shown {
-                let changes = diff_trees(store, Some(&shown), Some(tree))?;
-                let report = apply_changes(store, fs, Some(&shown), tree, &changes, cache.as_deref_mut(), Some(&self.crlf), Some(&self.fallback), None)?;
-                self.absorb(fs, &changes, &report)?;
-                self.view = None;
-                total.merge(report);
-            }
+        if let Some(shown) = shown {
+            let report = apply_changes(store, fs, Some(&shown), tree, &changes, cache.as_deref_mut(), Some(&self.crlf), Some(&self.fallback), None)?;
+            self.absorb(fs, &changes, &report)?;
+            self.view = None;
+            total.merge(report);
         }
+        self.fill_hidden(store, fs, tree, cache, &mut total)?;
+        Ok(total)
+    }
+
+    fn fill_hidden(
+        &mut self,
+        store: &std::sync::Arc<ObjectStore>,
+        fs: &dyn StorageBackend,
+        tree: &ObjectId,
+        cache: Option<&mut StatCache>,
+        total: &mut CheckoutReport,
+    ) -> Result<()> {
+        let mut guard = SpecialGuard::new(fs);
         let mut changes = Vec::new();
-        let mut hidden_paths: Vec<VPath> = self.hidden.iter().filter(|p| !self.chosen.contains(*p)).cloned().collect();
+        let mut hidden_paths: Vec<VPath> = self.hidden.difference(&self.chosen).cloned().collect();
         hidden_paths.sort_by_key(|p| std::cmp::Reverse(p.as_str().len()));
         let mut cleaned_paths: BTreeSet<VPath> = BTreeSet::new();
         let mut emitted_paths: BTreeSet<VPath> = BTreeSet::new();
@@ -421,14 +429,7 @@ impl Materialised {
                 Lookup::Unreadable => {}
                 Lookup::Entry(e) if e.kind == EntryKind::Dir && self.refused.contains(&p) => match store.tree(&e.id) {
                     Ok(_) => {
-                        let old: BTreeMap<VPath, TreeEntry> = match self.left.get(&p) {
-                            Some(o) => match walk_files_hiding(store, o) {
-                                Ok((files, _)) => files.into_iter().collect(),
-                                Err(err) if refused_tree(store, &err) => BTreeMap::new(),
-                                Err(err) => return Err(err),
-                            },
-                            None => BTreeMap::new(),
-                        };
+                        let old = previous_files(store, self.left.get(&p).copied())?;
                         let at = |rel: &VPath| VPath::new(&format!("{p}/{rel}")).expect("a path below a tree's path");
                         let (new_files, still_hidden) = walk_files_hiding(store, &e.id)?;
                         let new_rels: BTreeSet<VPath> = new_files.iter().map(|(rel, _)| rel.clone()).collect();
@@ -439,7 +440,7 @@ impl Materialised {
                             .filter(|(rel, _)| !new_rels.contains(*rel) && !still_hidden.iter().any(|h| rel.starts_with(h)))
                         {
                             let path = at(rel);
-                            if emitted_paths.contains(&path) || !cleaned_paths.insert(path.clone()) {
+                            if emitted_paths.contains(&path) || !cleaned_paths.insert(path.clone()) || guard.skip(&path, total)? {
                                 continue;
                             }
                             if let Some(meta) = fs.metadata(&path)? {
@@ -453,7 +454,7 @@ impl Materialised {
                         }
                         for (rel, f) in new_files {
                             let path = at(&rel);
-                            if !emitted_paths.insert(path.clone()) {
+                            if !emitted_paths.insert(path.clone()) || guard.skip(&path, total)? {
                                 continue;
                             }
                             if let Some(meta) = fs.metadata(&path)? {
@@ -497,10 +498,7 @@ impl Materialised {
                     Err(err) => return Err(err),
                 },
                 Lookup::Entry(e) if e.kind.holds_blob() || e.kind == EntryKind::Conflict => {
-                    if store.entry_readable(&e)
-                        && (e.kind != EntryKind::Conflict || Form::of(store, &e).entry().is_some_and(|f| store.entry_readable(f)))
-                        && emitted_paths.insert(p.clone())
-                    {
+                    if can_fill(store, &e) && emitted_paths.insert(p.clone()) {
                         changes.push(TreeChange {
                             path: p,
                             old: None,
@@ -517,7 +515,7 @@ impl Materialised {
             match lookup_opt(store, tree, &p)? {
                 Lookup::Unreadable => {}
                 Lookup::Entry(e) if e.kind == EntryKind::Conflict => {
-                    let (data, _) = match read_materialised(store, &e) {
+                    let MaterialisedFile { data, .. } = match read_materialised(store, &e) {
                         Ok(m) => m,
                         Err(err) if err.is_unreadable() => continue,
                         Err(err) => return Err(err),
@@ -540,7 +538,7 @@ impl Materialised {
             self.absorb(fs, &changes, &report)?;
             total.merge(report);
         }
-        Ok(total)
+        Ok(())
     }
 }
 
@@ -573,8 +571,10 @@ pub fn checkout_recorded(
     let target = record.with_left_out_as(store, to, shown.as_ref())?;
     let (changes, left_out) = checkout_changes(store, shown.as_ref(), &target)?;
     let changes: Vec<TreeChange> = changes.into_iter().filter(|c| !record.left_out_by_choice(&c.path)).collect();
-    let changes = record.refill_lost(store, fs, changes, cache.as_deref())?;
-    let mut report = apply_changes(store, fs, shown.as_ref(), to, &changes, cache.as_deref_mut(), Some(&record.crlf), Some(&record.fallback), None)?;
+    preflight(store, fs, to, &changes, Some(record))?;
+    let mut report = CheckoutReport::default();
+    let changes = record.refill_lost(store, fs, changes, cache.as_deref(), &mut report)?;
+    report.merge(apply_changes(store, fs, shown.as_ref(), to, &changes, cache.as_deref_mut(), Some(&record.crlf), Some(&record.fallback), None)?);
     for c in changes.iter().filter(|c| c.new.is_none()) {
         if let Some(o) = &c.old {
             if fs.metadata(&c.path)?.is_some() && holds_version(store, fs, &c.path, o, cache.as_deref(), &record.crlf, &record.fallback) {
@@ -595,7 +595,7 @@ pub fn checkout_recorded(
         }
     }
     record.view = None;
-    report.merge(record.fill_in(store, fs, to, cache)?);
+    record.fill_hidden(store, fs, to, cache, &mut report)?;
     Ok(report)
 }
 
@@ -630,6 +630,7 @@ pub fn restore_paths(
             }
         }
     }
+    preflight(store, fs, to, &changes, None)?;
     let report = apply_changes(
         store,
         fs,
@@ -709,6 +710,18 @@ impl<'a> SpecialGuard<'a> {
             }
         }
         Ok(None)
+    }
+
+    fn skip(&mut self, path: &VPath, report: &mut CheckoutReport) -> Result<bool> {
+        if self.blocks(path)? {
+            report.blocked.push(path.clone());
+            return Ok(true);
+        }
+        if let Some(repo) = self.nested_repository(path)? {
+            report.nested.push((path.clone(), repo));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn is_special(&mut self, path: &VPath) -> Result<bool> {
@@ -816,6 +829,7 @@ pub fn checkout_cached(
     cache: Option<&mut StatCache>,
 ) -> Result<CheckoutReport> {
     let (changes, left_out) = checkout_changes(store, from, to)?;
+    preflight(store, fs, to, &changes, None)?;
     let mut report = apply_changes(store, fs, from, to, &changes, cache, None, None, None)?;
     report.redacted.extend(left_out.into_iter().map(|(p, _)| p));
     Ok(report)
@@ -953,6 +967,57 @@ impl Eol<'_> {
     }
 }
 
+// NameCollision promises that nothing changed on disk. Include every
+// directory a later refill may write before even removing old copies.
+fn preflight(
+    store: &ObjectStore,
+    fs: &dyn StorageBackend,
+    to: &ObjectId,
+    changes: &[TreeChange],
+    record: Option<&Materialised>,
+) -> Result<()> {
+    let folding = fs.name_folding();
+    if !folding.folds() {
+        return Ok(());
+    }
+    let mut dirs = BTreeSet::new();
+    let mut include = |path: &VPath| {
+        dirs.insert(VPath::root());
+        dirs.extend(path.ancestors());
+    };
+    for c in changes.iter().filter(|c| c.new.is_some()) {
+        include(&c.path);
+    }
+    if let Some(record) = record {
+        for p in record.hidden.difference(&record.chosen) {
+            let Lookup::Entry(e) = lookup_opt(store, to, p)? else { continue };
+            if e.kind == EntryKind::Dir && record.refused.contains(p) {
+                for (rel, _) in walk_files_hiding(store, &e.id)?.0 {
+                    include(&VPath::new(&format!("{p}/{rel}"))?);
+                }
+            } else if can_fill(store, &e) {
+                include(p);
+            }
+        }
+        for p in record.fallback.keys() {
+            if matches!(lookup_opt(store, to, p)?, Lookup::Entry(e) if e.kind == EntryKind::Conflict) {
+                include(p);
+            }
+        }
+    }
+    let found = name_collisions(store, to, folding, Some(&dirs))?;
+    if !found.is_empty() {
+        return Err(collision_error(&found, folding));
+    }
+    Ok(())
+}
+
+fn can_fill(store: &ObjectStore, e: &TreeEntry) -> bool {
+    (e.kind.holds_blob() || e.kind == EntryKind::Conflict)
+        && store.entry_readable(e)
+        && (e.kind != EntryKind::Conflict || Form::of(store, e).entry().is_some_and(|f| store.entry_readable(f)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_changes(
     store: &std::sync::Arc<ObjectStore>,
@@ -976,40 +1041,17 @@ fn apply_changes(
         return Err(VeilError::InvalidPath(format!("{:?} is inside reserved .veil", c.path.as_str())));
     }
     let folding = fs.name_folding();
-    if folding.folds() {
-        let dirs: BTreeSet<VPath> = changes
-            .iter()
-            .filter(|c| c.new.is_some())
-            .flat_map(|c| {
-                let mut d = c.path.ancestors();
-                d.insert(0, VPath::root());
-                d
-            })
-            .collect();
-        let found = name_collisions(store, to, folding, Some(&dirs))?;
-        if !found.is_empty() {
-            return Err(collision_error(&found, folding));
-        }
-    }
     let accepted = crate::policy::load_accepted(fs).ok().flatten();
     let (policy, warning) = crate::policy::load_from_tree_or_accepted(store, to, folding, accepted.as_deref())?;
     report.warnings.extend(warning);
     let mut guard = SpecialGuard::new(fs);
-    let mut staging = Staging {
-        fs,
-        files: Vec::new(),
-    };
+    let mut staged = Vec::new();
 
     for c in changes.iter().filter(|c| c.new.is_none()) {
         if is_local_only(&policy, &c.path, folding) {
             continue;
         }
-        if guard.blocks(&c.path)? {
-            report.blocked.push(c.path.clone());
-            continue;
-        }
-        if let Some(repo) = guard.nested_repository(&c.path)? {
-            report.nested.push((c.path.clone(), repo));
+        if guard.skip(&c.path, &mut report)? {
             continue;
         }
         if let Some(NodeKind::File | NodeKind::Symlink) = fs.metadata(&c.path)?.map(|m| m.kind) {
@@ -1038,12 +1080,7 @@ fn apply_changes(
             report.protected.push(c.path.clone());
             continue;
         }
-        if guard.blocks(&c.path)? {
-            report.blocked.push(c.path.clone());
-            continue;
-        }
-        if let Some(repo) = guard.nested_repository(&c.path)? {
-            report.nested.push((c.path.clone(), repo));
+        if guard.skip(&c.path, &mut report)? {
             continue;
         }
         let form = Form::of(store, new);
@@ -1051,8 +1088,8 @@ fn apply_changes(
             continue;
         }
         let forced = force.is_some_and(|f| f.contains(&c.path));
-        if let Form::Symlink(_) = &form {
-            apply_special(store, fs, c, &form, &policy, &mut guard, &mut report, cache.as_deref_mut(), &eol, forced)?;
+        if let Form::Symlink(e) = &form {
+            apply_special(store, fs, c, e, &policy, &mut guard, &mut report, cache.as_deref_mut(), &eol, forced)?;
             continue;
         }
         let new = form.entry().expect("a form with an entry");
@@ -1120,7 +1157,7 @@ fn apply_changes(
         }
     })
     .into_iter();
-    let outcomes: Vec<Staging1> = jobs
+    let outcomes: Vec<Staging1<'_>> = jobs
         .iter()
         .map(|j| match small(j) {
             true => parallel.next().expect("one outcome per small file"),
@@ -1133,7 +1170,7 @@ fn apply_changes(
         match outcome {
             Staging1::Staged(s) => {
                 forget(&mut cache, path);
-                staging.files.push(s);
+                staged.push(s);
             }
             Staging1::KeptLocal => report.kept_local.push(path.clone()),
             Staging1::Failed(e) => {
@@ -1166,8 +1203,7 @@ fn apply_changes(
         return Err(e);
     }
     if !changes.is_empty() {
-        staging.publish(&mut report)?;
-
+        publish(fs, staged, &mut report)?;
     }
     for w in attrs.warnings().into_iter().chain(eol.from.iter().flat_map(|a| a.warnings())) {
         if !report.warnings.contains(&w) {
@@ -1187,8 +1223,8 @@ struct Job<'c> {
     had_file: bool,
 }
 
-enum Staging1 {
-    Staged(Staged),
+enum Staging1<'a> {
+    Staged(Staged<'a>),
     /// A local edit that differs from the new version: kept.
     KeptLocal,
     /// Writing it failed ([`per_file`] decides whether that is fatal).
@@ -1198,10 +1234,10 @@ enum Staging1 {
     Fatal(VeilError),
 }
 
-fn stage_one(store: &ObjectStore, fs: &dyn StorageBackend, j: &Job<'_>) -> Staging1 {
+fn stage_one<'a>(store: &ObjectStore, fs: &'a dyn StorageBackend, j: &Job<'_>) -> Staging1<'a> {
     let c = j.change;
     let new = &j.entry;
-    let (data, via_fallback) = match read_materialised(store, new) {
+    let MaterialisedFile { data, fallback, executable, secret } = match read_materialised(store, new) {
         Ok(r) => r,
         Err(e) if e.is_unreadable() => return Staging1::Unreadable,
         Err(e) => return Staging1::Fatal(e),
@@ -1213,13 +1249,6 @@ fn stage_one(store: &ObjectStore, fs: &dyn StorageBackend, j: &Job<'_>) -> Stagi
     if j.local_edit && fs.read(&c.path).map_or(true, |d| d != data) {
         return Staging1::KeptLocal;
     }
-    let (executable, secret) = match new.kind {
-        EntryKind::Conflict => match crate::conflict::inspect_entry(store, new, crate::conflict::Audience::Reader) {
-            Ok(i) => (i.executable, !i.visibility.is_public()),
-            Err(e) => return Staging1::Fatal(e),
-        },
-        _ => (new.executable, !new.visibility.is_public()),
-    };
     let staged = match secret {
         true => fs.write_secret_staged(&c.path, &data, executable),
         false => fs.write_staged(&c.path, &data).and_then(|at| match fs.set_executable(&at, executable) {
@@ -1234,11 +1263,12 @@ fn stage_one(store: &ObjectStore, fs: &dyn StorageBackend, j: &Job<'_>) -> Stagi
     };
     match staged {
         Ok(at) => Staging1::Staged(Staged {
-            at,
+            fs,
+            temp: (at != c.path).then_some(at),
             path: c.path.clone(),
             replaces: c.old.is_some() && !j.local_edit,
             crlf,
-            fallback: via_fallback,
+            fallback,
         }),
         Err(e) => Staging1::Failed(e),
     }
@@ -1280,9 +1310,11 @@ fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
     out.into_iter().map(|(_, r)| r).collect()
 }
 
-struct Staged {
-    /// Where its content is now: a temp file beside `path`, or `path` itself on a backend that writes in place.
-    at: VPath,
+// Each outcome owns its temp from the moment staging succeeds, including
+// while we process earlier outcomes that can still fail.
+struct Staged<'a> {
+    fs: &'a dyn StorageBackend,
+    temp: Option<VPath>,
     path: VPath,
     /// It replaces the version `from` put at `path` (not a local edit).
     replaces: bool,
@@ -1290,58 +1322,52 @@ struct Staged {
     fallback: Option<ObjectId>,
 }
 
-struct Staging<'a> {
-    fs: &'a dyn StorageBackend,
-    files: Vec<Staged>,
-}
-
-impl Staging<'_> {
-    fn publish(&mut self, report: &mut CheckoutReport) -> Result<()> {
-        let fs = self.fs;
-        fs.sync_barrier()?;
-        let renames = parallel_map(&self.files, |s| match s.at != s.path {
-            true => Some(fs.rename_unsynced(&s.at, &s.path)),
-            false => None,
-        });
-        let mut renamed = false;
-        let mut fatal = None;
-        for (s, r) in std::mem::take(&mut self.files).into_iter().zip(renames) {
-            match r {
-                Some(Err(e)) => {
-                    let _ = fs.remove_file(&s.at);
-                    drop_previous_version(fs, &s.path, s.replaces)?;
-                    if let Err(e) = per_file(report, &s.path, e) {
-                        fatal.get_or_insert(e);
-                    }
-                    continue;
-                }
-                Some(Ok(())) => renamed = true,
-                None => {}
-            }
-            report.written += 1;
-            if s.crlf {
-                report.crlf.push(s.path.clone());
-            }
-            if let Some(fb) = s.fallback {
-                report.from_fallback.push((s.path, fb));
-            }
-        }
-        if let Some(e) = fatal {
-            return Err(e);
-        }
-        if renamed {
-            fs.sync_barrier()?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Staging<'_> {
+impl Drop for Staged<'_> {
     fn drop(&mut self) {
-        for s in self.files.drain(..).filter(|s| s.at != s.path) {
-            let _ = self.fs.remove_file(&s.at);
+        if let Some(temp) = &self.temp {
+            let _ = self.fs.remove_file(temp);
         }
     }
+}
+
+fn publish(fs: &dyn StorageBackend, mut files: Vec<Staged<'_>>, report: &mut CheckoutReport) -> Result<()> {
+    fs.sync_barrier()?;
+    let renames = parallel_map(&files, |s| s.temp.as_ref().map(|at| fs.rename_unsynced(at, &s.path)));
+    // Disarm every successful rename before the first fallible cleanup.
+    for (s, r) in files.iter_mut().zip(&renames) {
+        if matches!(r, Some(Ok(()))) {
+            s.temp = None;
+        }
+    }
+    let mut renamed = false;
+    let mut fatal = None;
+    for (s, r) in files.into_iter().zip(renames) {
+        match r {
+            Some(Err(e)) => {
+                drop_previous_version(fs, &s.path, s.replaces)?;
+                if let Err(e) = per_file(report, &s.path, e) {
+                    fatal.get_or_insert(e);
+                }
+                continue;
+            }
+            Some(Ok(())) => renamed = true,
+            None => {}
+        }
+        report.written += 1;
+        if s.crlf {
+            report.crlf.push(s.path.clone());
+        }
+        if let Some(fb) = s.fallback {
+            report.from_fallback.push((s.path.clone(), fb));
+        }
+    }
+    if let Some(e) = fatal {
+        return Err(e);
+    }
+    if renamed {
+        fs.sync_barrier()?;
+    }
+    Ok(())
 }
 
 fn drop_previous_version(fs: &dyn StorageBackend, path: &VPath, replaces: bool) -> Result<()> {
@@ -1381,14 +1407,14 @@ fn apply_special(
     store: &ObjectStore,
     fs: &dyn StorageBackend,
     c: &TreeChange,
-    form: &Form,
+    e: &TreeEntry,
     policy: &Policy,
     guard: &mut SpecialGuard<'_>,
     report: &mut CheckoutReport,
     mut cache: Option<&mut StatCache>,
     eol: &Eol<'_>,
     forced: bool,
-) -> Result<Option<()>> {
+) -> Result<()> {
     let path = &c.path;
     let current = fs.metadata(path)?;
     let ours = |fs: &dyn StorageBackend| -> Result<bool> {
@@ -1397,94 +1423,73 @@ fn apply_special(
         }
         holds(store, fs, path, c.old.as_ref(), None, eol)
     };
-    match form {
-        Form::Symlink(e) => {
-            if policy.classify_link(path).builtin_vcs {
-                return Ok(None);
-            }
-            if crate::policy::is_policy_path(path, fs.name_folding()) {
-                report.failed.push((path.clone(), "a .veilpolicy symlink is never written; the policy must be a file".into()));
-                return Ok(None);
-            }
-            if let Some(obstacle) = guard.file_in_the_way(path)? {
-                report.obstructed.push((path.clone(), obstacle));
-                return Ok(None);
-            }
-            let target = match read_materialised(store, e) {
-                Ok((t, None)) => t,
-                Ok((_, Some(_))) => {
-                    remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
-                    report.redacted.push(path.clone());
-                    return Ok(None);
-                }
-                Err(err) if err.is_unreadable() => {
-                    remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
-                    report.redacted.push(path.clone());
-                    return Ok(None);
-                }
-                Err(err) => return Err(err),
-            };
-            if let Err(err) = crate::vfs::check_link_target(&target) {
-                remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
-                report.failed.push((path.clone(), err.to_string()));
-                return Ok(None);
-            }
-            if !fs.supports_links() {
-                remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
-                report.failed.push((
-                    path.clone(),
-                    format!("this working copy's storage ({}) cannot hold symlinks; the link stays recorded, untouched", fs.kind()),
-                ));
-                return Ok(None);
-            }
-            match current.as_ref().map(|m| m.kind) {
-                None => {}
-                Some(NodeKind::Symlink) => {
-                    if fs.read_link(path).is_ok_and(|t| t == target) {
-                        return Ok(Some(()));
-                    }
-                    if !ours(fs)? {
-                        report.kept_local.push(path.clone());
-                        return Ok(None);
-                    }
-                }
-                Some(NodeKind::File) => {
-                    if !ours(fs)? {
-                        report.kept_local.push(path.clone());
-                        return Ok(None);
-                    }
-                }
-                Some(NodeKind::Dir) => {
-                    if !is_empty_dir(fs, path)? {
-                        report.obstructed.push((path.clone(), path.clone()));
-                        return Ok(None);
-                    }
-                    fs.remove_dir_all(path)?;
-                    guard.forget(path);
-                }
-            }
-            if let Err(err) = fs.write_link(path, &target) {
-                forget(&mut cache, path);
-                if let VeilError::Policy(why) = err {
-                    if c.old.is_some() && current.as_ref().is_some_and(|m| m.kind != NodeKind::Dir) && ours(fs)? {
-                        let _ = fs.remove_file(path);
-                    }
-                    report.failed.push((path.clone(), why));
-                    return Ok(None);
-                }
-                if c.old.is_some() && current.as_ref().is_some_and(|m| m.kind != NodeKind::Dir) && ours(fs)? {
-                    let _ = fs.remove_file(path);
-                }
-                per_file(report, path, err)?;
-                return Ok(None);
-            }
-            forget(&mut cache, path);
-            guard.forget(path);
-            report.written += 1;
-            Ok(Some(()))
-        }
-        Form::File(_) | Form::Nothing => Ok(None),
+    if policy.classify_link(path).builtin_vcs {
+        return Ok(());
     }
+    if crate::policy::is_policy_path(path, fs.name_folding()) {
+        report.failed.push((path.clone(), "a .veilpolicy symlink is never written; the policy must be a file".into()));
+        return Ok(());
+    }
+    if let Some(obstacle) = guard.file_in_the_way(path)? {
+        report.obstructed.push((path.clone(), obstacle));
+        return Ok(());
+    }
+    let target = match store.read_blob(&e.id) {
+        Ok(target) => target,
+        Err(err) if err.is_unreadable() => {
+            remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
+            report.redacted.push(path.clone());
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = crate::vfs::check_link_target(&target) {
+        remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
+        report.failed.push((path.clone(), err.to_string()));
+        return Ok(());
+    }
+    if !fs.supports_links() {
+        remove_ours(store, fs, c, current.as_ref(), report, &mut cache, eol)?;
+        report.failed.push((
+            path.clone(),
+            format!("this working copy's storage ({}) cannot hold symlinks; the link stays recorded, untouched", fs.kind()),
+        ));
+        return Ok(());
+    }
+    match current.as_ref().map(|m| m.kind) {
+        None => {}
+        Some(NodeKind::Symlink) if fs.read_link(path).is_ok_and(|t| t == target) => return Ok(()),
+        Some(NodeKind::File | NodeKind::Symlink) => {
+            if !ours(fs)? {
+                report.kept_local.push(path.clone());
+                return Ok(());
+            }
+        }
+        Some(NodeKind::Dir) => {
+            if !is_empty_dir(fs, path)? {
+                report.obstructed.push((path.clone(), path.clone()));
+                return Ok(());
+            }
+            fs.remove_dir_all(path)?;
+            guard.forget(path);
+        }
+    }
+    if let Err(err) = fs.write_link(path, &target) {
+        forget(&mut cache, path);
+        if c.old.is_some() && current.as_ref().is_some_and(|m| m.kind != NodeKind::Dir) && ours(fs)? {
+            let _ = fs.remove_file(path);
+        }
+        if let VeilError::Policy(why) = err {
+            report.failed.push((path.clone(), why));
+            return Ok(());
+        }
+        per_file(report, path, err)?;
+        return Ok(());
+    }
+    forget(&mut cache, path);
+    guard.forget(path);
+    report.written += 1;
+    Ok(())
 }
 
 fn remove_ours(
@@ -1533,13 +1538,29 @@ fn whole_filesystem(e: &std::io::Error) -> bool {
     matches!(e.kind(), K::StorageFull | K::ReadOnlyFilesystem | K::QuotaExceeded)
 }
 
-fn read_materialised(store: &ObjectStore, e: &TreeEntry) -> Result<(Vec<u8>, Option<ObjectId>)> {
+struct MaterialisedFile {
+    data: Vec<u8>,
+    fallback: Option<ObjectId>,
+    executable: bool,
+    secret: bool,
+}
+
+fn read_materialised(store: &ObjectStore, e: &TreeEntry) -> Result<MaterialisedFile> {
     if e.kind == EntryKind::Conflict {
         let m = crate::conflict::materialize_entry(store, e, crate::conflict::Audience::Reader)?;
-        let shown = m.unreadable_side.then(|| Object::blob_id(&m.content));
-        return Ok((m.content, shown));
+        return Ok(MaterialisedFile {
+            fallback: m.unreadable_side.then(|| Object::blob_id(&m.content)),
+            data: m.content,
+            executable: m.executable,
+            secret: !m.visibility.is_public(),
+        });
     }
-    Ok((store.read_blob(&e.id)?, None))
+    Ok(MaterialisedFile {
+        data: store.read_blob(&e.id)?,
+        fallback: None,
+        executable: e.executable,
+        secret: !e.visibility.is_public(),
+    })
 }
 
 fn holds(
@@ -1563,11 +1584,8 @@ fn holds(
                 Err(err) => Err(err),
             };
         }
-        Some(Form::File(e)) => e,
+        Some(Form::File(e)) if e.kind.is_file_like() => e,
         _ => return Ok(false),
-    };
-    let Some(entry) = Some(entry).filter(|e| e.kind.is_file_like()) else {
-        return Ok(false);
     };
     if entry.kind == EntryKind::Conflict {
         let data = match fs.read_opt(path) {
@@ -1579,7 +1597,7 @@ fn holds(
             return Ok(true);
         }
         return match read_materialised(store, entry) {
-            Ok((expected, _)) => Ok(eol.stands_for(path, &data, &expected)),
+            Ok(expected) => Ok(eol.stands_for(path, &data, &expected.data)),
             Err(e) if e.is_unreadable() => Ok(false),
             Err(e) => Err(e),
         };
@@ -1708,4 +1726,149 @@ pub fn collision_error(found: &[(VPath, VPath)], folding: NameFolding) -> VeilEr
         folding.describe(),
         pairs.join("; ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{vfs::{DirEntry, Metadata}, MemoryBackend, Repo, Tree, Visibility};
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    fn files(store: &ObjectStore, names: &[&str], data: &[u8]) -> ObjectId {
+        let id = store.store_file(data, &Visibility::Public).unwrap();
+        let entries = names.iter().map(|name| TreeEntry {
+            kind: EntryKind::File,
+            size: data.len() as u64,
+            ..TreeEntry::dir(name, id)
+        }).collect();
+        store.put_tree(&Tree { entries }).unwrap()
+    }
+
+    fn folder(store: &ObjectStore, contents: ObjectId) -> ObjectId {
+        store.put_tree(&Tree { entries: vec![TreeEntry::dir("d", contents)] }).unwrap()
+    }
+
+    fn returning(old: ObjectId, lost: bool) -> Materialised {
+        if lost {
+            let mut record = Materialised::default();
+            record.mark_lost([(VPath::new("d").unwrap(), Some(old))]);
+            record
+        } else {
+            let saved = format!(r#"{{"hidden":["d"],"left":{{"d":"{old}"}},"refused":["d"]}}"#);
+            let record = serde_json::from_str(&saved).unwrap();
+            assert_eq!(serde_json::to_string(&record).unwrap(), saved);
+            record
+        }
+    }
+
+    #[test]
+    fn returning_folders_respect_a_new_nested_repository() {
+        let repo = Repo::init(Arc::new(MemoryBackend::new()), None, "user").unwrap();
+        let store = repo.store();
+        let old = files(store, &["old", "x"], b"old");
+        let to = folder(store, files(store, &["x"], b"new"));
+        for lost in [true, false] {
+            let fs = MemoryBackend::from_files([("d/old", &b"old"[..]), ("d/x", b"old")]).unwrap();
+            fs.create_dir_all(&VPath::new("d/.veil").unwrap()).unwrap();
+            let mut record = returning(old, lost);
+            let report = if lost {
+                checkout_recorded(store, &fs, None, &to, &mut record, None)
+            } else {
+                record.fill_in(store, &fs, &to, None)
+            }.unwrap();
+            assert_eq!(report.nested.len(), 2);
+            for name in ["d/old", "d/x"] {
+                let p = VPath::new(name).unwrap();
+                assert_eq!(fs.read(&p).unwrap(), b"old");
+                assert!(report.nested.contains(&(p, VPath::new("d").unwrap())));
+            }
+        }
+    }
+
+    // Advertise case folding and optionally fail staging or publication,
+    // then fail the previous-version metadata check for the first file.
+    #[derive(Debug, Default)]
+    struct TestFs {
+        inner: MemoryBackend,
+        fail_stage: bool,
+        failed: AtomicBool,
+    }
+
+    impl StorageBackend for TestFs {
+        fn kind(&self) -> &'static str { "test" }
+        fn name_folding(&self) -> NameFolding { NameFolding::MACOS }
+        fn read(&self, p: &VPath) -> Result<Vec<u8>> { self.inner.read(p) }
+        fn write(&self, p: &VPath, data: &[u8]) -> Result<()> { self.inner.write(p, data) }
+        fn create_new(&self, p: &VPath, data: &[u8]) -> Result<bool> { self.inner.create_new(p, data) }
+        fn remove_file(&self, p: &VPath) -> Result<()> { self.inner.remove_file(p) }
+        fn create_dir_all(&self, p: &VPath) -> Result<()> { self.inner.create_dir_all(p) }
+        fn remove_dir_all(&self, p: &VPath) -> Result<()> { self.inner.remove_dir_all(p) }
+        fn list_dir(&self, p: &VPath) -> Result<Vec<DirEntry>> { self.inner.list_dir(p) }
+        fn set_executable(&self, p: &VPath, x: bool) -> Result<()> { self.inner.set_executable(p, x) }
+        fn metadata(&self, p: &VPath) -> Result<Option<Metadata>> {
+            if self.failed.load(Ordering::Relaxed) && p.as_str() == "a" {
+                return Err(VeilError::repo("metadata failed"));
+            }
+            self.inner.metadata(p)
+        }
+        fn write_staged(&self, p: &VPath, data: &[u8]) -> Result<VPath> {
+            if self.fail_stage && p.as_str() == "a" {
+                self.failed.store(true, Ordering::Relaxed);
+                return Err(VeilError::repo("staging failed"));
+            }
+            let temp = VPath::new(&format!(".{p}.vltmp12345678"))?;
+            self.write(&temp, data)?;
+            Ok(temp)
+        }
+        fn rename_unsynced(&self, _: &VPath, _: &VPath) -> Result<()> {
+            self.failed.store(true, Ordering::Relaxed);
+            Err(VeilError::repo("rename failed"))
+        }
+    }
+
+    #[test]
+    fn collisions_in_returning_folders_precede_all_removals() {
+        let repo = Repo::init(Arc::new(MemoryBackend::new()), None, "user").unwrap();
+        let store = repo.store();
+        let old = files(store, &["old"], b"old");
+        let colliding = files(store, &["A", "a"], b"new");
+        let to = folder(store, colliding);
+        let from = store.put_tree(&Tree {
+            entries: vec![
+                TreeEntry::dir("d", colliding),
+                TreeEntry { kind: EntryKind::File, size: 3, ..TreeEntry::dir("other", Object::blob_id(b"old")) },
+            ],
+        }).unwrap();
+        for lost in [true, false] {
+            let fs = TestFs::default();
+            let path = VPath::new("d/old").unwrap();
+            let other = VPath::new("other").unwrap();
+            fs.write(&path, b"old").unwrap();
+            fs.write(&other, b"old").unwrap();
+            let mut record = returning(old, lost);
+            let before = record.clone();
+            let result = checkout_recorded(store, &fs, (!lost).then_some(&from), &to, &mut record, None);
+            assert!(matches!(result, Err(VeilError::NameCollision(_))), "{result:?}");
+            assert_eq!(record, before);
+            assert_eq!(fs.read(&path).unwrap(), b"old");
+            assert_eq!(fs.read(&other).unwrap(), b"old");
+        }
+    }
+
+    #[test]
+    fn early_cleanup_errors_leave_no_staged_files() {
+        let repo = Repo::init(Arc::new(MemoryBackend::new()), None, "user").unwrap();
+        let store = repo.store();
+        let from = files(store, &["a", "b"], b"old");
+        let to = files(store, &["a", "b"], b"new");
+        for fail_stage in [true, false] {
+            let fs = TestFs { fail_stage, ..TestFs::default() };
+            for name in ["a", "b"] {
+                fs.write(&VPath::new(name).unwrap(), b"old").unwrap();
+            }
+            let error = checkout(store, &fs, Some(&from), &to).unwrap_err();
+            assert!(error.to_string().contains("metadata failed"), "{error}");
+            assert_eq!(fs.inner.files(), [VPath::new("a").unwrap(), VPath::new("b").unwrap()]);
+        }
+    }
 }

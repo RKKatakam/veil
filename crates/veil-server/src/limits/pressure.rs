@@ -85,6 +85,17 @@ pub struct Gauges {
     by: Mutex<HashMap<Branch, Arc<Shared>>>,
 }
 
+impl Gauges {
+    fn branch(&self, key: Branch) -> Arc<Shared> {
+        let mut by = self.by.lock().unwrap();
+        if by.len() > 1024 {
+            // A first read has no timestamp until the database answers.
+            by.retain(|_, g| Arc::strong_count(g) > 1 || g.0.lock().unwrap().read.is_some_and(|t| t.elapsed() < FORGET));
+        }
+        by.entry(key).or_default().clone()
+    }
+}
+
 /// A refused submit: what to say, and when to come back.
 pub struct Refused {
     pub message: String,
@@ -104,14 +115,7 @@ pub async fn admit(hub: &Hub, project: i64, branch: &str, who: &crate::landing::
         "" => who.person.device_key.as_str(),
         s => s,
     };
-    let key: Branch = (project, branch.to_string());
-    let gauge = {
-        let mut by = hub.landing.pressure.by.lock().unwrap();
-        if by.len() > 1024 {
-            by.retain(|_, g| g.0.lock().unwrap().read.is_some_and(|t| t.elapsed() < FORGET));
-        }
-        by.entry(key).or_default().clone()
-    };
+    let gauge = hub.landing.pressure.branch((project, branch.to_string()));
     if !gauge.0.lock().unwrap().fresh() {
         let _reading = gauge.1.lock().await;
         if !gauge.0.lock().unwrap().fresh() {
@@ -161,6 +165,18 @@ pub async fn admit(hub: &Hub, project: i64, branch: &str, who: &crate::landing::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_keeps_the_gauge_while_its_first_read_is_in_flight() {
+        let gauges = Gauges::default();
+        let key = (1, "main".to_string());
+        let reading = gauges.branch(key.clone());
+        for n in 0..1024 {
+            gauges.branch((2, n.to_string()));
+        }
+        assert!(Arc::ptr_eq(&reading, &gauges.branch(key)));
+        assert_eq!(gauges.by.lock().unwrap().len(), 1);
+    }
 
     fn waiting(rows: &[(i64, &str, usize)]) -> Waiting {
         let mut w = Waiting::default();

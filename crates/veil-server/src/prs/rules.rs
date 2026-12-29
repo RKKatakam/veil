@@ -15,22 +15,24 @@
 //!   branch's tip, the real tree. The file is changed like any file at the
 //!   root: by admins (nobody else may write a path no access line names),
 //!   and S17's push check refuses anyone but an admin whatever the lines.
-//! * **The defaults** (no file, or no `[review]`; BUG-1325): low risk
-//!   needs one approval from someone other than the author, an agent's
-//!   counting; normal and high one person's. Only paths the admins list as
-//!   `checks_only` need none. **A file that does not parse** never weakens review:
+//! * **The defaults** (BUG-1325) require one approval from someone other
+//!   than the author. New agent approvals are refused. A stored agent
+//!   approval may count at low risk by default. Admins can set approval
+//!   counts to zero or list `checks_only` paths.
+//!   **A file that does not parse** never weakens review. In that case
 //!   the state recorded at the last landing on the default branch applies
 //!   (`state`: a file, its absence, or strict); with none, every risk needs
 //!   one person's approval. Only admins are told why.
 //! * **Risk** ([`classify`]): **high** if any file is `.veilpolicy`,
-//!   `.veilrules`, `CODEOWNERS`, CI or container configuration (anywhere),
+//!   `.veilrules`, `CODEOWNERS`, recognized CI or Compose configuration,
 //!   a dependency manifest or lock file, a secret, under a
 //!   `high_risk_paths` entry, or there are more than [`LARGE_FILES`]
 //!   files; else **low** only by an allow-list (documentation under the
 //!   top-level `docs/` and the root's `README`-like files; test source
 //!   code in test folders outside `src/`, Go's `*_test.go`); everything
-//!   else **normal**. Whitespace changes are rated like any other, and
-//!   agent instructions are code. Comment-only changes are not detected
+//!   else **normal**, including a plain root `Dockerfile`. Whitespace changes
+//!   are rated like any other, and agent instructions are code.
+//!   Comment-only changes are not detected
 //!   (phase-4 open question 4).
 
 use veil_core::hub::access::{covers, normalize_access_path};
@@ -278,7 +280,6 @@ fn is_docs(path: &str) -> bool {
     parts[0] == "docs"
         && !parts[1..parts.len() - 1].iter().any(|d| d.starts_with('.'))
         && !name.starts_with('.')
-        && !is_agent_instructions(path)
         && matches!(ext.as_str(), "md" | "markdown" | "rst" | "adoc" | "asciidoc" | "png" | "jpg" | "jpeg" | "gif" | "webp")
 }
 
@@ -292,7 +293,7 @@ fn is_agent_instructions(path: &str) -> bool {
 
 const SOURCE: &[&str] = &[
     "rs", "py", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "rb", "java", "kt", "scala", "swift", "c", "cc", "cpp", "cxx", "h",
-    "hpp", "cs", "fs", "php", "ex", "exs", "erl", "hs", "ml", "lua", "dart", "zig", "nim", "jl", "r", "clj", "go",
+    "hpp", "cs", "fs", "php", "ex", "exs", "erl", "hs", "ml", "lua", "dart", "zig", "nim", "jl", "r", "clj",
 ];
 
 fn is_test(path: &str) -> bool {
@@ -313,7 +314,7 @@ fn is_test(path: &str) -> bool {
 fn is_ci(path: &str) -> bool {
     let name = name_of(path);
     let first = path.split('/').next().unwrap_or(path);
-    matches!(first, ".ci" | ".github" | ".gitlab" | ".circleci" | ".buildkite" | ".woodpecker" | ".forgejo" | ".gitea" | ".azure-pipelines")
+    matches!(first, ".ci" | ".gitlab" | ".forgejo" | ".gitea" | ".azure-pipelines")
         || path.split('/').any(|c| matches!(c, ".github" | ".circleci" | ".buildkite" | ".woodpecker"))
         || name.starts_with(".gitlab-ci")
         || name.starts_with("docker-compose")
@@ -425,10 +426,10 @@ mod tests {
         let r = Review::parse(Some(b"[branches.main]\nprotected = true\n"));
         assert_eq!(r, Review::default(), "S17's keys are not ours");
         let r = Review::parse(Some(
-            b"[review]\nlow = { approvals = 1 }\nnormal = { approvals = 2, people_only = true }\nhigh = { approvals = 3, people_only = false }\nhigh_risk_paths = [\"src/auth/\", \"infra\"]\n",
+            b"[review]\nlow = { approvals = 0 }\nnormal = { approvals = 2, people_only = false }\nhigh = { approvals = 3, people_only = false }\nhigh_risk_paths = [\"src/auth/\", \"infra\"]\n",
         ));
-        assert_eq!(r.low, Need { approvals: 1, people_only: false });
-        assert_eq!(r.normal, Need { approvals: 2, people_only: true });
+        assert_eq!(r.low, Need { approvals: 0, people_only: false });
+        assert_eq!(r.normal, Need { approvals: 2, people_only: false });
         assert_eq!(r.high, Need { approvals: 3, people_only: true });
         assert_eq!(r.high_risk_paths, vec!["src/auth".to_string(), "infra".to_string()]);
         assert!(r.warnings.is_empty());
@@ -447,6 +448,7 @@ mod tests {
             b"review = 3\n",
         ] {
             let r = Review::parse(Some(bad));
+            assert!(r.broken, "{:?}", String::from_utf8_lossy(bad));
             for risk in [Risk::Low, Risk::Normal, Risk::High] {
                 assert_eq!(r.need(risk), Need { approvals: 1, people_only: true }, "{:?}", String::from_utf8_lossy(bad));
             }

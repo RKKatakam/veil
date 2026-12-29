@@ -1,4 +1,5 @@
-//! The commit graph (phase-3 design §3.2): per snapshot, its generation, first-parent depth, parents, change id, embargo flags and a first-parent jump table, so that ancestry, merge bases and "the first-parent ancestor at depth d" read tens of rows, not the history.
+//! Each commit graph row records generation, first-parent depth, parents, change ID,
+//! embargo flags and a first-parent jump table for ancestry and merge-base queries.
 
 use std::{
     collections::{BinaryHeap, HashMap, HashSet},
@@ -13,7 +14,7 @@ use crate::{error::Result, sync::root_snapshot_id};
 
 /// The snapshot carries an embargo (`embargo` set).
 pub const FLAG_EMBARGO: i32 = 1;
-/// The snapshot or one of its ancestors carries an embargo: its changes are not indexed or listed until release (design §6, row 8).
+/// The snapshot or one of its ancestors carries an embargo: its changes are not indexed or listed until release.
 pub const FLAG_EMBARGO_LINE: i32 = 2;
 
 /// The largest timestamp a generation takes from a snapshot (about 73 million years in milliseconds): far above any real clock, and far enough below `i64::MAX` that no history can count up to it. The clients' value too (`veil_core::graph_index::generation`, BUG-1316).
@@ -79,6 +80,33 @@ impl GraphRow {
     }
 }
 
+/// Shared by the real and projected graphs. Each projected lookup charges query work.
+pub(crate) fn at_depth<R>(
+    mut x: ObjectId,
+    d: i64,
+    get: impl Fn(&ObjectId) -> Result<Arc<R>>,
+    info: impl Fn(&R) -> (i64, &[ObjectId]),
+) -> Result<Option<ObjectId>> {
+    let mut row = get(&x)?;
+    if d > info(&row).0 || d < 0 {
+        return Ok(None);
+    }
+    loop {
+        let (depth, skip) = info(&row);
+        if depth <= d {
+            return Ok(Some(x));
+        }
+        x = skip[0];
+        for id in skip[1..].iter().rev() {
+            if info(get(id)?.as_ref()).0 >= d {
+                x = *id;
+                break;
+            }
+        }
+        row = get(&x)?;
+    }
+}
+
 /// Graph reads for one project: pending rows of the running batch, then the process-wide cache, then the database.
 pub struct Graph<'a> {
     pub cx: &'a Cx,
@@ -109,24 +137,7 @@ impl<'a> Graph<'a> {
 
     /// The first-parent ancestor of `x` (or `x`) at depth `d`; `None` when `d` is deeper than `x`.
     pub fn at_depth(&self, x: ObjectId, d: i64) -> Result<Option<ObjectId>> {
-        let mut x = x;
-        let mut row = self.get(&x)?;
-        if d > row.depth || d < 0 {
-            return Ok(None);
-        }
-        while row.depth > d {
-            let mut next = row.skip[0];
-            for i in (1..row.skip.len()).rev() {
-                let r = self.get(&row.skip[i])?;
-                if r.depth >= d {
-                    next = row.skip[i];
-                    break;
-                }
-            }
-            x = next;
-            row = self.get(&x)?;
-        }
-        Ok(Some(x))
+        at_depth(x, d, |id| self.get(id), |r| (r.depth, r.skip.as_slice()))
     }
 
     /// Is `a` an ancestor of `b`, or `b` itself? The walk stops below `a`'s generation; first parents are tried first through the jump table.
@@ -197,27 +208,7 @@ impl<'a> Graph<'a> {
         if self.is_ancestor(b, a)? {
             return Ok(vec![b]);
         }
-        let mut paint = Paint::default();
-        paint.push(self, a, A)?;
-        paint.push(self, b, B)?;
-        let mut found = Vec::new();
-        while paint.live > 0 {
-            let Some((_, x)) = paint.heap.pop() else { break };
-            paint.popped(x);
-            let mut f = paint.flags[&x];
-            if f & (A | B) == A | B && f & STALE == 0 {
-                found.push(x);
-                f |= STALE;
-                paint.set(x, f);
-            }
-            for p in self.get(&x)?.parents.clone() {
-                let pf = paint.flags.get(&p).copied().unwrap_or(0);
-                if pf & f != f {
-                    paint.set(p, pf | f);
-                    paint.push(self, p, 0)?;
-                }
-            }
-        }
+        let found = paint_down(a, b, |x| Ok(self.get(x)?.generation), |x| Ok(self.get(x)?.parents.clone()), |p, _| Ok(p))?;
         reduce(self, found)
     }
 }
@@ -269,6 +260,44 @@ impl Descent {
     }
 }
 
+/// Paint both lineages by descending generation. Only a single-sided walk
+/// can skip a run above the other tip. Real rows lack the viewer's run index.
+pub(crate) fn paint_down(
+    a: ObjectId,
+    b: ObjectId,
+    generation: impl Fn(&ObjectId) -> Result<i64>,
+    parents: impl Fn(&ObjectId) -> Result<Vec<ObjectId>>,
+    skip: impl Fn(ObjectId, i64) -> Result<ObjectId>,
+) -> Result<Vec<ObjectId>> {
+    let (ga, gb) = (generation(&a)?, generation(&b)?);
+    let mut paint = Paint::default();
+    paint.push(a, ga, A);
+    paint.push(b, gb, B);
+    let mut found = Vec::new();
+    while paint.live > 0 {
+        let Some((_, x)) = paint.heap.pop() else { break };
+        paint.popped(x);
+        let mut flags = paint.flags[&x];
+        if flags == A | B {
+            found.push(x);
+            flags |= STALE;
+            paint.set(x, flags);
+        }
+        for parent in parents(&x)? {
+            let p = match flags {
+                A => skip(parent, gb)?,
+                B => skip(parent, ga)?,
+                _ => parent,
+            };
+            let prev = paint.flags.get(&p).copied().unwrap_or(0);
+            if prev & flags != flags {
+                paint.push(p, generation(&p)?, prev | flags);
+            }
+        }
+    }
+    Ok(found)
+}
+
 const A: u8 = 1;
 const B: u8 = 2;
 const STALE: u8 = 4;
@@ -286,18 +315,14 @@ impl Paint {
         self.flags.get(x).copied().unwrap_or(0) & STALE != 0
     }
 
-    fn push(&mut self, g: &Graph, x: ObjectId, with: u8) -> Result<()> {
-        if with != 0 {
-            let f = self.flags.get(&x).copied().unwrap_or(0) | with;
-            self.set(x, f);
-        }
+    fn push(&mut self, x: ObjectId, generation: i64, flags: u8) {
+        self.set(x, flags);
         let q = self.queued.entry(x).or_default();
-        if *q == 0 && self.flags.get(&x).copied().unwrap_or(0) & STALE == 0 {
+        if *q == 0 && flags & STALE == 0 {
             self.live += 1;
         }
-        *self.queued.get_mut(&x).unwrap() += 1;
-        self.heap.push((g.get(&x)?.generation, x));
-        Ok(())
+        *q += 1;
+        self.heap.push((generation, x));
     }
 
     fn popped(&mut self, x: ObjectId) {
@@ -318,14 +343,18 @@ impl Paint {
 }
 
 /// `ids` without any that is an ancestor of another, sorted, deduplicated.
-pub fn reduce(g: &Graph, mut ids: Vec<ObjectId>) -> Result<Vec<ObjectId>> {
+pub fn reduce(g: &Graph, ids: Vec<ObjectId>) -> Result<Vec<ObjectId>> {
+    reduce_by(ids, |a, b| g.is_ancestor(a, b))
+}
+
+pub(crate) fn reduce_by(mut ids: Vec<ObjectId>, is_ancestor: impl Fn(ObjectId, ObjectId) -> Result<bool>) -> Result<Vec<ObjectId>> {
     ids.sort();
     ids.dedup();
     let mut out = Vec::new();
     for (i, x) in ids.iter().enumerate() {
         let mut below = false;
         for (j, y) in ids.iter().enumerate() {
-            if i != j && g.is_ancestor(*x, *y)? {
+            if i != j && is_ancestor(*x, *y)? {
                 below = true;
                 break;
             }

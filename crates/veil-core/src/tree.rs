@@ -11,6 +11,49 @@ use crate::{
     vpath::VPath,
 };
 
+pub(crate) fn same(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.same_content(y),
+        _ => false,
+    }
+}
+
+/// Rebuild the path bottom up after the caller has checked collisions.
+/// Empty directories disappear, except for the root.
+pub(crate) fn rebuild_path(
+    store: &ObjectStore,
+    mut chain: Vec<Tree>,
+    dirs: &[&str],
+    last: &str,
+    entry: Option<TreeEntry>,
+) -> Result<ObjectId> {
+    let mut leaf = chain.pop().expect("non-empty");
+    match entry {
+        Some(e) => leaf.insert(TreeEntry {
+            name: last.to_string(),
+            ..e
+        }),
+        None => {
+            leaf.remove(last);
+        }
+    }
+    let mut child: Option<ObjectId> = (!leaf.is_empty()).then(|| store.put_tree(&leaf)).transpose()?;
+    for (mut t, name) in chain.into_iter().rev().zip(dirs.iter().rev()) {
+        match child {
+            Some(id) => t.insert(TreeEntry::dir(name, id)),
+            None => {
+                t.remove(name);
+            }
+        }
+        child = (!t.is_empty()).then(|| store.put_tree(&t)).transpose()?;
+    }
+    match child {
+        Some(id) => Ok(id),
+        None => store.empty_tree(),
+    }
+}
+
 pub fn lookup(store: &ObjectStore, root: &ObjectId, path: &VPath) -> Result<Option<TreeEntry>> {
     if path.is_root() {
         return Ok(Some(TreeEntry::dir("", *root)));
@@ -77,7 +120,8 @@ pub fn lookup_to_read(store: &ObjectStore, root: &ObjectId, path: &VPath) -> Res
     Ok(e)
 }
 
-/// Deepest directory nesting accepted from a remote (see `remote::Transfer`). Every walk in this module is iterative and copes with any depth; the bound protects the remaining recursive algorithms (merge, embargo normalisation, the builder) and keeps paths well below the host's `PATH_MAX`. Git's `core.maxTreeDepth` serves the same purpose.
+/// Remote transfers bound directory nesting to protect recursive edits such as
+/// hunk selection. Host path length limits apply independently of this depth.
 pub const MAX_TREE_DEPTH: usize = 1024;
 
 /// All leaf entries below `root` (files and conflicts, and in format 5 symlinks), in tree order (depth first, entries sorted by name within a directory). Callers that read content check the kind: a symlink's blob is not file content.
@@ -151,11 +195,8 @@ impl TreeChange {
 /// Leaf-level differences between two trees (files, conflicts, and in format 5 symlinks). Identical subtrees are skipped by id without being loaded. For a writer: a folder whose tree the server refuses (a thin clone whose person lost access to it) is a clear refusal naming it ([`no_access`]), never "not present"; readers use [`diff_trees_hiding`].
 pub fn diff_trees(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&ObjectId>) -> Result<Vec<TreeChange>> {
     let mut out = Vec::new();
-    match diff_trees_in(store, from, to, &mut out, None) {
-        Err(Hit::Refused(path)) => Err(no_access(&path, "this command needs its content")),
-        Err(Hit::Error(e)) => Err(e),
-        Ok(()) => Ok(out),
-    }
+    diff_trees_in(store, from, to, &mut out, None)?;
+    Ok(out)
 }
 
 /// A folder [`diff_trees_hiding`] did not compare: the server refused the tree of one side (`old` in `from`, `new` in `to`; the directory entries, whose names the person could already see).
@@ -169,11 +210,8 @@ pub struct HiddenDir {
 /// [`diff_trees`] for a reader: a folder whose tree the server refuses is not compared, listed instead (BUG-1508); nothing inside it is read or shown. The root itself can be refused (a thin clone made before its person's access changed, whose root it never fetched): then it is the one hidden folder.
 pub fn diff_trees_hiding(store: &ObjectStore, from: Option<&ObjectId>, to: Option<&ObjectId>) -> Result<(Vec<TreeChange>, Vec<HiddenDir>)> {
     let (mut out, mut hidden) = (Vec::new(), Vec::new());
-    match diff_trees_in(store, from, to, &mut out, Some(&mut hidden)) {
-        Err(Hit::Refused(_)) => unreachable!("a hiding diff lists refusals"),
-        Err(Hit::Error(e)) => Err(e),
-        Ok(()) => Ok((out, hidden)),
-    }
+    diff_trees_in(store, from, to, &mut out, Some(&mut hidden))?;
+    Ok((out, hidden))
 }
 
 /// Did the server refuse this tree to this thin clone? `Missing` while fetching is the server's own "nothing there for you" (its person lost access to that folder since its name was met); with fetching off, or in a full clone, `Missing` is a gap and stays an error.
@@ -196,24 +234,13 @@ pub fn no_access(path: &VPath, why: &str) -> VeilError {
     ))
 }
 
-enum Hit {
-    Refused(VPath),
-    Error(VeilError),
-}
-
-impl From<VeilError> for Hit {
-    fn from(e: VeilError) -> Hit {
-        Hit::Error(e)
-    }
-}
-
 fn diff_trees_in(
     store: &ObjectStore,
     from: Option<&ObjectId>,
     to: Option<&ObjectId>,
     out: &mut Vec<TreeChange>,
     hidden: Option<&mut Vec<HiddenDir>>,
-) -> std::result::Result<(), Hit> {
+) -> Result<()> {
     if from == to {
         return Ok(());
     }
@@ -227,9 +254,9 @@ fn diff_trees_in(
                 h.push(HiddenDir { path: VPath::root(), old: from.map(root), new: to.map(root) });
                 Ok(())
             }
-            None => Err(Hit::Refused(VPath::root())),
+            None => Err(no_access(&VPath::root(), "this command needs its content")),
         },
-        (Err(e), _) | (_, Err(e)) => Err(Hit::Error(e)),
+        (Err(e), _) | (_, Err(e)) => Err(e),
     }
 }
 
@@ -260,7 +287,7 @@ fn diff_dir(
     b: Option<Arc<Tree>>,
     out: &mut Vec<TreeChange>,
     mut hidden: Option<&mut Vec<HiddenDir>>,
-) -> std::result::Result<(), Hit> {
+) -> Result<()> {
     let mut stack = vec![DiffFrame {
         dir: VPath::root(),
         a,
@@ -295,12 +322,12 @@ fn diff_dir(
         let (da, db) = match (load_dir(store, ea.as_ref()), load_dir(store, eb.as_ref())) {
             (Ok(da), Ok(db)) => (da, db),
             (Err(e), _) | (_, Err(e)) if refused_tree(store, &e) => {
-                let Some(h) = hidden.as_deref_mut() else { return Err(Hit::Refused(path)) };
+                let Some(h) = hidden.as_deref_mut() else { return Err(no_access(&path, "this command needs its content")) };
                 let dir = |e: &Option<TreeEntry>| e.clone().filter(|e| e.kind == EntryKind::Dir);
                 h.push(HiddenDir { path: path.clone(), old: dir(&ea), new: dir(&eb) });
                 (None, None)
             }
-            (Err(e), _) | (_, Err(e)) => return Err(Hit::Error(e)),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
         };
         let fa = ea.filter(|e| e.kind != EntryKind::Dir);
         let fb = eb.filter(|e| e.kind != EntryKind::Dir);

@@ -2,7 +2,7 @@
 members = ["cargo:."]
 
 # Config for 'dist' (https://github.com/axodotdev/cargo-dist).
-# See docs/RELEASING.md. After editing, run `dist generate` to refresh
+# After editing, run `dist generate` to refresh
 # .github/workflows/release.yml (CI fails if the two drift apart).
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
@@ -43,7 +43,7 @@ github-build-setup = "../build-setup.yml"
 # when pinned. Dependabot does not edit release.yml: to update, take the
 # new tag's commit (`git ls-remote https://github.com/<action> 'refs/tags/<tag>*'`,
 # the `^{}` line for an annotated tag), change it here and in the comment,
-# then run `dist generate` (docs/RELEASING.md, "Maintenance").
+# then run `dist generate`.
 [dist.github-action-commits]
 "actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803" # v6.1.0
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2

@@ -1,24 +1,14 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::Command,
+    time::Duration,
 };
 
+use crate::{adversarial_support::{text, wait_for}, alice_command};
+
 fn vl(home: &Path, cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_vl"))
-        .env("VEIL_TEST_PATH_REMOTES", "1")
-        .args(args)
-        .current_dir(cwd)
-        .env("VEIL_HOME", home)
-        .env("VEIL_USER", "alice")
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = crate::vl(home, cwd, args);
+    let text = text(&out);
     assert!(out.status.success(), "vl {args:?} failed:\n{text}");
     text
 }
@@ -27,7 +17,7 @@ fn loose_objects(proj: &Path) -> usize {
     let objects = proj.join(".veil/objects");
     std::fs::read_dir(&objects)
         .unwrap()
-        .flatten()
+        .map(Result::unwrap)
         .filter(|d| d.file_name().len() == 2)
         .map(|d| std::fs::read_dir(d.path()).unwrap().count())
         .sum()
@@ -45,7 +35,8 @@ fn gc_packs_prunes_and_keeps_the_repository_usable() {
     std::fs::create_dir_all(&proj).unwrap();
     vl(&home, &proj, &["init"]);
     for i in 0..5 {
-        let body: String = (0..200).map(|l| format!("line {l} of version {i}\n")).collect();
+        let mut body: String = (0..200).map(|l| format!("line {l} of stable text\n")).collect();
+        body.push_str(&format!("version {i}\n"));
         std::fs::write(proj.join("notes.txt"), body).unwrap();
         vl(&home, &proj, &["commit", "-m", &format!("v{i}")]);
     }
@@ -55,8 +46,12 @@ fn gc_packs_prunes_and_keeps_the_repository_usable() {
     assert!(loose_objects(&proj) > 10);
 
     let out = vl(&home, &proj, &["gc"]);
-    assert!(out.contains("0 deleted"), "{out}");
-    assert!(out.contains("delta"), "{out}");
+    let objects = out.lines().find(|l| l.starts_with("Objects: ")).unwrap();
+    let deleted = objects.split_once(" deleted,").unwrap().0.split_whitespace().last().unwrap();
+    assert_eq!(deleted, "0", "{out}");
+    let packed = out.lines().find(|l| l.starts_with("Packed ")).unwrap();
+    let deltas = packed.split_once(" delta,").unwrap().0.rsplit_once('(').unwrap().1;
+    assert!(deltas.parse::<usize>().unwrap() > 0, "{out}");
     assert_eq!(loose_objects(&proj), 0);
 
     let before_ops = ops(&proj);
@@ -90,8 +85,8 @@ fn background_maintenance_starts_only_where_allowed_and_once() {
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
     let run = |args: &[&str], ci: bool, auto: Option<&str>| {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_vl"));
-        c.env("VEIL_TEST_PATH_REMOTES", "1").args(args).current_dir(&proj).env("VEIL_HOME", &home).env("VEIL_USER", "alice").env("NO_COLOR", "1").env_remove("CI").env_remove("VEIL_GC_AUTO");
+        let mut c = alice_command(&home, &proj, args);
+        c.env_remove("CI").env_remove("VEIL_GC_AUTO");
         if ci {
             c.env("CI", "1");
         }
@@ -113,7 +108,7 @@ fn background_maintenance_starts_only_where_allowed_and_once() {
     run(&["status"], false, Some("0"));
     assert!(!log.exists(), "maintenance started with VEIL_GC_AUTO=0");
     run(&["status"], false, None);
-    assert!(wait_until(|| std::fs::read_to_string(&log).is_ok_and(|l| l.contains("packed"))), "no background run");
+    assert!(wait_for(Duration::from_secs(60), || std::fs::read_to_string(&log).is_ok_and(|l| l.contains("packed"))), "no background run");
     run(&["status"], false, None);
     let text = std::fs::read_to_string(&log).unwrap();
     assert_eq!(text.matches("vl gc --auto").count(), 1, "{text}");
@@ -122,15 +117,4 @@ fn background_maintenance_starts_only_where_allowed_and_once() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
     }
-}
-
-fn wait_until(mut f: impl FnMut() -> bool) -> bool {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while std::time::Instant::now() < until {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    false
 }

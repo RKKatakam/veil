@@ -1,6 +1,4 @@
 
-use std::collections::BTreeMap;
-
 use serde_json::{json, Value};
 use veil_core::{
     crypto::Envelope,
@@ -9,21 +7,15 @@ use veil_core::{
     ObjectId,
 };
 
-use crate::support::*;
+use crate::{embargo::{iso_utc, update_indexes}, support::*};
 
-struct WebReply {
-    status: u16,
-    headers: BTreeMap<String, Vec<String>>,
-    body: Vec<u8>,
-}
-
-impl WebReply {
+impl WebAnswer {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
     fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+        serde_json::from_slice(&self.body).expect("web JSON response")
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -49,43 +41,31 @@ impl WebReply {
 struct WebClient {
     transport: WebTransport,
     origin: String,
-    #[allow(dead_code)]
-    authority: String,
     cookie: Option<String>,
     csrf: Option<String>,
 }
 
 impl WebClient {
     fn new(hub: &TestHub) -> Self {
-        Self::at(&hub.authority(), &hub.cert_pem)
-    }
-
-    fn at(authority: &str, cert_pem: &str) -> Self {
-        Self::over(WebTransport::new(authority, cert_pem), authority)
-    }
-
-    fn over(transport: WebTransport, authority: &str) -> Self {
-        let origin = format!("https://{authority}");
+        let authority = hub.authority();
         Self {
-            transport,
-            origin,
-            authority: authority.to_string(),
+            transport: WebTransport::new(&authority, &hub.cert_pem),
+            origin: format!("https://{authority}"),
             cookie: None,
             csrf: None,
         }
     }
 
-    fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> WebReply {
+    fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> WebAnswer {
         let cookie = self.cookie.as_ref().map(|c| format!("__Host-veil_session={c}"));
         let mut all = headers.to_vec();
         if let Some(c) = &cookie {
             all.push(("cookie", c));
         }
-        let a = self.transport.send(method, path, &all, body);
-        WebReply { status: a.status, headers: a.headers, body: a.body }
+        self.transport.send(method, path, &all, body)
     }
 
-    fn capture_cookie(&mut self, r: &WebReply) {
+    fn capture_cookie(&mut self, r: &WebAnswer) {
         for sc in r.set_cookies() {
             if let Some(rest) = sc.strip_prefix("__Host-veil_session=") {
                 let val = rest.split(';').next().unwrap_or("");
@@ -98,39 +78,32 @@ impl WebClient {
         }
     }
 
-    fn get(&self, path: &str) -> WebReply {
+    fn get(&self, path: &str) -> WebAnswer {
         self.send("GET", path, &[("sec-fetch-dest", "document"), ("sec-fetch-mode", "navigate"), ("sec-fetch-site", "same-origin")], None)
     }
 
-    fn get_with(&self, path: &str, extra: &[(&str, &str)]) -> WebReply {
+    fn get_with(&self, path: &str, extra: &[(&str, &str)]) -> WebAnswer {
         self.send("GET", path, extra, None)
     }
 
-    fn post_form(&self, path: &str, fields: &[(&str, &str)], include_csrf: bool, origin: Option<&str>, fetch_site: Option<&str>) -> WebReply {
-        let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
-        if let Some(o) = origin {
-            headers.push(("origin", o));
-        }
-        if let Some(fs) = fetch_site {
-            headers.push(("sec-fetch-site", fs));
-        }
+    fn post_form(&self, path: &str, fields: &[(&str, &str)]) -> WebAnswer {
+        let headers = [
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", self.origin.as_str()),
+            ("sec-fetch-site", "same-origin"),
+        ];
         let mut pairs: Vec<String> = fields.iter().map(|(k, v)| format!("{}={}", url_enc(k), url_enc(v))).collect();
-        if include_csrf {
-            if let Some(csrf) = &self.csrf {
-                pairs.push(format!("_csrf={}", url_enc(csrf)));
-            }
-        }
+        pairs.push(format!("_csrf={}", url_enc(self.csrf.as_deref().expect("signed-in form"))));
         self.send("POST", path, &headers, Some(pairs.join("&").as_bytes()))
     }
 
-    fn post_json_web(&self, path: &str, body: &Value, csrf: Option<&str>, origin: Option<&str>, fetch_site: Option<&str>) -> WebReply {
-        let mut headers = vec![("content-type", "application/json"), ("accept", "application/json")];
-        if let Some(o) = origin {
-            headers.push(("origin", o));
-        }
-        if let Some(fs) = fetch_site {
-            headers.push(("sec-fetch-site", fs));
-        }
+    fn post_json_web(&self, path: &str, body: &Value, csrf: Option<&str>) -> WebAnswer {
+        let mut headers = vec![
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+            ("origin", self.origin.as_str()),
+            ("sec-fetch-site", "same-origin"),
+        ];
         if let Some(tok) = csrf {
             headers.push(("x-veil-csrf", tok));
         }
@@ -146,13 +119,7 @@ impl WebClient {
         assert!(web_tok.starts_with(WEB_TOKEN_PREFIX));
         let csrf = ws["csrf"].as_str().expect("csrf").to_string();
 
-        let adopt = self.post_json_web(
-            "/web/session",
-            &json!({ "token": web_tok }),
-            None,
-            Some(&self.origin.clone()),
-            Some("same-origin"),
-        );
+        let adopt = self.post_json_web("/web/session", &json!({ "token": web_tok }), None);
         assert_eq!(adopt.status, 200, "adopt web session failed: {}", adopt.text());
         assert_strict_session_cookie(&adopt);
         self.capture_cookie(&adopt);
@@ -173,7 +140,7 @@ fn url_enc(s: &str) -> String {
     out
 }
 
-fn assert_strict_session_cookie(r: &WebReply) {
+fn assert_strict_session_cookie(r: &WebAnswer) {
     let cookies = r.set_cookies();
     let sc = cookies
         .iter()
@@ -186,7 +153,7 @@ fn assert_strict_session_cookie(r: &WebReply) {
     assert!(low.contains("path=/"), "cookie missing Path=/: {sc}");
 }
 
-fn assert_strict_csp_and_headers(r: &WebReply, ctx: &str) {
+fn assert_strict_csp_and_headers(r: &WebAnswer, ctx: &str) {
     let csp = r.header("content-security-policy").unwrap_or_else(|| panic!("missing CSP on {ctx}"));
     assert!(csp.contains("default-src 'none'"), "CSP missing default-src 'none' on {ctx}: {csp}");
     assert!(csp.contains("frame-ancestors 'none'"), "CSP missing frame-ancestors 'none' on {ctx}: {csp}");
@@ -206,36 +173,6 @@ fn assert_absent(haystack: &str, forbidden: &[&str], where_: &str) {
     }
 }
 
-fn iso_utc(ms: i64) -> String {
-    let secs = ms.div_euclid(1000);
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-}
-
-fn catch_up(hub: &TestHub, project: &str) {
-    let h = hub.hub();
-    let pid: i64 = hub
-        .rt
-        .block_on(sqlx::query_scalar("SELECT id FROM projects WHERE name = $1").bind(project).fetch_one(&h.db))
-        .unwrap();
-    hub.rt.block_on(veil_server::derive::catch_up_project(&h, pid)).unwrap();
-    hub.rt.block_on(veil_server::search::index::catch_up_project(&h, pid)).unwrap();
-}
-
 #[test]
 fn guarantee_1_web_shows_exact_api_view_and_hides_private_embargoed_and_other_projects() {
     const PUB_MARK: &str = "PUBLIC_README_MARKER_1001";
@@ -252,13 +189,7 @@ fn guarantee_1_web_shows_exact_api_view_and_hides_private_embargoed_and_other_pr
     let mallory = hub.person("mallory");
 
     let other_proj = unique("secretproj");
-    let mdir = mallory.dir("m");
-    std::fs::create_dir_all(&mdir).unwrap();
-    mallory.ok(&mdir, &["init"]);
-    write_files(&mdir, &[("vault.txt", OTHER_MARK)]);
-    mallory.ok(&mdir, &["remote", "add", "origin", &hub.url(&other_proj)]);
-    mallory.commit_main(&mdir, "mallory vault");
-    mallory.ok(&mdir, &["push"]);
+    mallory.push_project(&hub, &other_proj, "vault.txt", OTHER_MARK, "mallory vault");
 
     let proj = unique("acmeweb");
     let adir = alice.dir("a");
@@ -310,7 +241,7 @@ fn guarantee_1_web_shows_exact_api_view_and_hides_private_embargoed_and_other_pr
         &json!({ "head": pub_snap, "onto": "main", "title": "Public feature PR", "body": "Visible to public" }),
     );
     assert_eq!(pub_pr_res.status, 200, "{}", String::from_utf8_lossy(&pub_pr_res.body));
-    let pub_pr_id = pub_pr_res.json()["id"].as_str().unwrap().to_string();
+    assert!(pub_pr_res.json()["id"].as_str().is_some_and(|id| !id.is_empty()));
 
     let fin_chg = api.post_json(
         Some(&alice.token()),
@@ -339,7 +270,7 @@ fn guarantee_1_web_shows_exact_api_view_and_hides_private_embargoed_and_other_pr
     sec.ok(&sdir, &["merge", "@-", "--into", "main", "--embargo-for", "security", "--until", &until, "-m", EMB_MSG]);
     sec.ok(&sdir, &["push"]);
 
-    catch_up(&hub, &proj);
+    update_indexes(&hub, &proj);
 
     let anon = WebClient::new(&hub);
     let home = anon.get("/");
@@ -454,20 +385,15 @@ fn guarantee_1_web_shows_exact_api_view_and_hides_private_embargoed_and_other_pr
     assert_eq!(alice_other.status, 404);
     assert_absent(&alice_other.text(), &[&other_proj, OTHER_MARK], "alice on mallory project");
 
-    let origin_a = alice_web.origin.clone();
     let rev = alice_web.post_form(
         &format!("/p/{proj}/admin/groups/finance/members"),
         &[("op", "remove"), ("person", &bob.name)],
-        true,
-        Some(&origin_a),
-        Some("same-origin"),
     );
     assert_eq!(rev.status, 303, "remove member via web failed: {}", rev.text());
 
     let after_rev = bob_on_b.get(&format!("/p/{proj}/file/billing/invoice.txt"));
     assert_eq!(after_rev.status, 404, "revoked member still read billing on server B: {}", after_rev.text());
     assert_absent(&after_rev.text(), &[FIN_MARK, "invoice.txt"], "bob after revocation on server B");
-    let _ = pub_pr_id;
 }
 
 #[test]
@@ -517,7 +443,9 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
     let env = Envelope::seal_deterministic(&[42u8; 32], "forged#0102030405060708", FORGED_SEC.as_bytes()).unwrap();
     let raw_sealed = Object::Sealed(env).encode();
     let sealed_id = ObjectId::hash(&raw_sealed);
-    let cipher_marker = hex::encode(&raw_sealed[raw_sealed.len().saturating_sub(16)..]);
+    let tag = std::str::from_utf8(raw_sealed.split(|b| *b == b'\n').next().unwrap()).unwrap();
+    let cipher = &raw_sealed[raw_sealed.len() - 16..];
+    let cipher_marker = hex::encode(cipher);
 
     let local_repo = veil_core::Repo::open(std::sync::Arc::new(veil_core::DiskBackend::new(&dir)), None, "test").unwrap();
     let local_main = local_repo.view().tags["main"].target;
@@ -590,7 +518,7 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
             .unwrap();
     });
 
-    catch_up(&hub, &proj);
+    update_indexes(&hub, &proj);
 
     let cli_q = api.get(Some(&alice.token()), &format!("/v1/projects/{proj}/q/file?path=private_sec/.env"));
     assert_eq!(cli_q.status, 200);
@@ -599,18 +527,17 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
     let ws = web.sign_in_derived(&hub, &alice);
     let web_tok = ws["token"].as_str().unwrap().to_string();
 
-    let forbidden = [SEC_ALPHA, SEC_BETA, FORGED_SEC, "veil:seal", "veil:siv2", &cipher_marker];
-    let check_no_bytes = |r: &WebReply, label: &str| {
-        assert_absent(&r.text(), &forbidden, label);
-        for vals in r.headers.values() {
-            for v in vals {
-                assert_absent(v, &forbidden, &format!("{label} header"));
-            }
+    let forbidden = [SEC_ALPHA, SEC_BETA, FORGED_SEC, "veil:seal", "veil:siv2", tag, &cipher_marker];
+    let leaks = |body: &[u8]| {
+        body.windows(cipher.len()).any(|w| w == cipher)
+            || forbidden.iter().any(|m| body.windows(m.len()).any(|w| w == m.as_bytes()))
+    };
+    assert!(leaks(&raw_sealed) && leaks(tag.as_bytes()) && leaks(cipher) && leaks(cipher_marker.as_bytes()));
+    let check_no_bytes = |r: &WebAnswer, label: &str| {
+        assert!(!leaks(&r.body), "secret or sealed bytes leaked on {label}");
+        for v in r.headers.values().flatten() {
+            assert!(!leaks(v.as_bytes()), "secret or sealed bytes leaked in a {label} header");
         }
-        assert!(
-            !r.body.windows(10).any(|w| w == b"veil:seal\n" || w == b"veil:siv2\n"),
-            "raw sealed header leaked on {label}"
-        );
     };
 
     for tree_path in [format!("/p/{proj}/tree/private_sec"), format!("/p/{proj}/tree/public/secrets")] {
@@ -645,11 +572,13 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
         let r_bearer = api.get(Some(&web_tok), &q_path);
         assert_eq!(r_bearer.status, 403);
         assert_eq!(r_bearer.json()["code"], "sealed_file");
+        assert!(!leaks(&r_bearer.body), "sealed bytes in r_bearer on {q_path}");
 
         let dev_auth = format!("Bearer {}", alice.token());
         let r_browser_hdr = api.get_with(&q_path, &[("authorization", &dev_auth), ("sec-fetch-dest", "empty")]);
         assert_eq!(r_browser_hdr.status, 403);
         assert_eq!(r_browser_hdr.json()["code"], "sealed_file");
+        assert!(!leaks(&r_browser_hdr.body), "sealed bytes in r_browser_hdr on {q_path}");
     }
 
     let plain_q = web.get(&format!("/v1/projects/{proj}/q/file?path=public/open.txt"));
@@ -676,11 +605,9 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
 
     let web_tips = web.get(&format!("/v1/projects/{proj}/tips"));
     assert_eq!(web_tips.status, 200);
-    assert!(
-        web_tips.json()["grants"].as_object().is_none_or(|m| m.is_empty()),
-        "web tips must omit read grants: {}",
-        web_tips.text()
-    );
+    let tips: veil_core::hub::wire::Tips = serde_json::from_slice(&web_tips.body).unwrap();
+    assert_eq!(tips.branches["forged-branch"], forged_snap_id);
+    assert!(tips.grants.is_empty(), "web tips must omit read grants");
 
     for get_secret_route in [
         format!("/v1/projects/{proj}/rings"),
@@ -698,12 +625,11 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
     }
 
     let csrf = web.csrf.clone().unwrap();
-    let orig = web.origin.clone();
     for (post_secret_route, payload) in [
         (format!("/v1/projects/{proj}/fetch"), json!({ "snapshot": main_tip.hex(), "objects": [] })),
         (format!("/v1/projects/{proj}/history"), json!({ "tips": [main_tip.hex()], "stop": [] })),
     ] {
-        let r1 = web.post_json_web(&post_secret_route, &payload, Some(&csrf), Some(&orig), Some("same-origin"));
+        let r1 = web.post_json_web(&post_secret_route, &payload, Some(&csrf));
         assert_eq!(r1.status, 403, "{post_secret_route} must refuse web session");
         assert_eq!(r1.json()["code"], "web_session");
 
@@ -712,22 +638,348 @@ fn guarantee_2_secrets_never_reach_browser_on_any_route() {
         assert_eq!(r2.json()["code"], "web_session");
     }
 
-    let cli_tips = api.get(Some(&alice.token()), &format!("/v1/projects/{proj}/tips")).json();
-    let stolen_grant = cli_tips["grants"]["forged-branch"].as_str().unwrap_or("");
-    let obj_get = web.get_with(
-        &format!("/v1/objects/{proj}/{}", sealed_id.hex()),
-        &[("veil-grant", stolen_grant), ("sec-fetch-mode", "cors")],
-    );
-    assert_eq!(obj_get.status, 403, "browser request to /v1/objects must be refused: {}", obj_get.text());
-    assert_eq!(obj_get.json()["code"], "web_session");
+    let cli_tips = api.tips(Some(&alice.token()), &proj).unwrap();
+    let token = &cli_tips.grants["forged-branch"];
+    let grant = veil_core::hub::grant::Grant::verify(token, cli_tips.grant_key.as_deref().unwrap()).unwrap();
+    assert_eq!(grant.body.root, new_root_id);
+    let ts = veil_core::now_millis();
+    let sig = veil_core::hub::grant::sign_request(&alice.identity(), &grant, ts, &[sealed_id]);
+    let chain = format!("{},{}", new_root_id.hex(), new_pub_id.hex());
+    let signature = format!("{ts}.{sig}");
+    let get = format!("/v1/objects/{proj}/{}", sealed_id.hex());
+    let headers = [("veil-grant", token.as_str()), ("veil-chain", chain.as_str()), ("veil-signature", signature.as_str())];
+    let device = api.get_with(&get, &headers);
+    assert_eq!(device.status, 200, "{device:?}");
+    assert_eq!(device.body, raw_sealed);
+    let batch = format!("/v1/objects/{proj}:batch");
+    let body = json!({
+        "grant": token, "ts": ts, "signature": sig,
+        "wants": [{"chain": [new_root_id, new_pub_id], "id": sealed_id}]
+    });
+    assert_eq!(api.post_json(None, &batch, &body).frames(), vec![(sealed_id, raw_sealed.clone())]);
 
-    let obj_batch = web.post_json_web(
-        &format!("/v1/objects/{proj}:batch"),
-        &json!({ "grant": stolen_grant, "wants": [], "skip": [] }),
-        None,
-        Some(&orig),
-        Some("same-origin"),
+    // Check both valid device requests and refusal before parsing incomplete requests.
+    let mut browser = headers.to_vec();
+    browser.push(("sec-fetch-mode", "cors"));
+    for r in [
+        web.get_with(&get, &browser),
+        web.post_json_web(&batch, &body, None),
+        web.get_with(&get, &[("veil-grant", token), ("sec-fetch-mode", "cors")]),
+        web.post_json_web(&batch, &json!({"grant": token, "wants": [], "skip": []}), None),
+    ] {
+        assert_eq!(r.status, 403, "{}", r.text());
+        assert_eq!(r.json()["code"], "web_session");
+        check_no_bytes(&r, "browser object request");
+    }
+}
+
+#[test]
+fn web_search_and_reviews_stay_on_the_selected_revision() {
+    let hub = TestHub::start();
+    let p = setup_project(&hub);
+    let api = hub.api();
+    let mut web = WebClient::new(&hub);
+    web.sign_in_derived(&hub, &p.dev);
+    let push_feature = |message: &str| {
+        p.admin.ok(&p.dir, &["commit", "-m", message]);
+        p.admin.ok(&p.dir, &["tag", "set", "feature", "-r", "@-", "--force"]);
+        p.admin.ok(&p.dir, &["push", "-t", "feature"]);
+    };
+    p.admin.ok(&p.dir, &["new", "main"]);
+    write_files(&p.dir, &[("src/feature.txt", "firstrevision\n"), ("src/retiredname.txt", "retired\n")]);
+    push_feature("first patch");
+    let prs = format!("/v1/projects/{}/prs", p.name);
+    let created = api.post_json(Some(&p.admin.token()), &prs, &json!({"head": "feature", "onto": "main", "title": "Feature"}));
+    assert_eq!(created.status, 200, "{created:?}");
+    let first = created.json();
+    let id = first["id"].as_str().unwrap();
+    let pr = format!("/p/{}/prs/{id}", p.name);
+    let first_patch = first["patch"].as_str().unwrap();
+
+    p.admin.ok(&p.dir, &["new", "feature"]);
+    std::fs::remove_file(p.dir.join("src/retiredname.txt")).unwrap();
+    let long = format!("clippedline {}\n", "long ".repeat(150));
+    write_files(&p.dir, &[("src/feature.txt", "secondrevision\n"), ("src/long.txt", &long)]);
+    push_feature("second patch");
+    let revision = api.post_json(Some(&p.admin.token()), &format!("{prs}/{id}/revisions"), &json!({"head": "feature"}));
+    assert_eq!(revision.status, 200, "{revision:?}");
+    let second = revision.json();
+    let patch = second["patch"].as_str().unwrap();
+    assert_ne!(first_patch, patch);
+    update_indexes(&hub, &p.name);
+
+    let old = web.get(&format!("{pr}?revision=1"));
+    assert_eq!(old.status, 200, "{}", old.text());
+    assert!(old.text().contains("Revision 1 of 2") && old.text().contains("firstrevision"));
+    assert_absent(&old.text(), &["secondrevision", "/reviews", "/land", "name=\"patch\""], "historical revision");
+    let current = web.get(&pr);
+    assert_eq!(current.status, 200, "{}", current.text());
+    let html = current.text();
+    assert!(html.contains("Revision 2 of 2") && html.contains("secondrevision"), "{html}");
+    assert!(!html.contains("firstrevision"));
+    let action = format!("{pr}/reviews");
+    assert!(html.contains(&format!("action=\"{action}\"")));
+    assert!(html.contains(&format!("name=\"patch\" value=\"{patch}\"")));
+    assert_eq!(web.post_form(&action, &[("patch", first_patch), ("verdict", "approve")]).status, 409);
+    let reviewed = web.post_form(&action, &[("patch", patch), ("verdict", "approve")]);
+    assert_eq!(reviewed.status, 303, "{}", reviewed.text());
+    let after = api.get(Some(&p.dev.token()), &format!("{prs}/{id}"));
+    assert_eq!(after.status, 200);
+    assert!(after.json()["review"]["reviews"].as_array().unwrap().iter()
+        .any(|r| r["by"] == p.dev.name && r["verdict"] == "approve" && r["current"] == true));
+
+    let feature = api.tips(Some(&p.dev.token()), &p.name).unwrap().branches["feature"];
+    let search = |mode: &str, q: &str| {
+        let page = web.get(&format!("/p/{}/search?rev=feature&mode={mode}&q={q}", p.name));
+        assert_eq!(page.status, 200, "{}", page.text());
+        let html = page.text();
+        assert!(html.contains("name=\"rev\" value=\"feature\""), "{html}");
+        html
+    };
+    for mode in ["search", "grep"] {
+        let html = search(mode, "secondrevision");
+        let link = html.split("href=\"").filter_map(|s| s.split_once('"').map(|(href, _)| href))
+            .find(|href| href.contains("/file/src/feature.txt")).expect("branch-only result link");
+        assert_eq!(link, format!("/p/{}/file/src/feature.txt?rev={}", p.name, feature.hex()));
+        let file = web.get(link);
+        assert_eq!(file.status, 200, "{}", file.text());
+        assert!(file.text().contains("secondrevision"));
+    }
+    let names = search("path", "retiredname");
+    assert!(names.contains("src/retiredname.txt") && names.contains("historical name"), "{names}");
+    assert!(!names.contains("/file/src/retiredname.txt"));
+    let clipped = search("grep", "clippedline");
+    assert!(clipped.contains("src/long.txt") && clipped.contains("Search incomplete"), "{clipped}");
+}
+
+#[test]
+fn concurrent_passkey_starts_share_the_last_pending_slot() {
+    let hub = TestHub::start_own();
+    let one = WebClient::new(&hub);
+    let two = WebClient::new(&hub);
+    let begin = |web: &WebClient| web.post_json_web("/web/passkey/login/begin", &json!({}), None);
+    for _ in 0..31 {
+        let r = begin(&one);
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(r.json()["challenge"].as_str().is_some_and(|value| !value.is_empty()));
+    }
+    let start = std::sync::Barrier::new(2);
+    let attempt = |web: &WebClient| {
+        start.wait();
+        begin(web)
+    };
+    let mut results = std::thread::scope(|s| {
+        let other = s.spawn(|| attempt(&two));
+        [attempt(&one), other.join().unwrap()]
+    });
+    results.sort_by_key(|r| r.status);
+    assert_eq!(
+        [results[0].status, results[1].status], [200, 429],
+        "concurrent sign-in responses: {} and {}", results[0].text(), results[1].text()
     );
-    assert_eq!(obj_batch.status, 403);
-    assert_eq!(obj_batch.json()["code"], "web_session");
+    assert!(results[0].json()["challenge"].is_string());
+    assert_eq!(results[1].json()["code"], "rate_limited");
+    assert!(results[1].json()["message"].as_str().unwrap().contains("too many sign-ins"));
+    let pending: i64 = hub.rt.block_on(
+        sqlx::query_scalar("SELECT COUNT(*) FROM webauthn_challenges WHERE kind = 'login'").fetch_one(&hub.hub().db),
+    ).unwrap();
+    assert_eq!(pending, 32);
+}
+
+// A virtual ES256 authenticator. The credential id and device are fresh per test.
+fn attestation(key: &rcgen::KeyPair, credential: &[u8], rp_hash: &[u8]) -> Vec<u8> {
+    let mut auth = rp_hash.to_vec();
+    auth.push(0x45); // Present, verified, attested credential data.
+    auth.extend_from_slice(&1u32.to_be_bytes());
+    auth.extend_from_slice(&[0; 16]); // AAGUID
+    auth.extend_from_slice(&(credential.len() as u16).to_be_bytes());
+    auth.extend_from_slice(credential);
+    // COSE key {1: EC2, 3: ES256, -1: P-256, -2: x, -3: y}.
+    let point = key.public_key_raw();
+    assert_eq!((point.len(), point[0]), (65, 4));
+    auth.extend_from_slice(&[0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]);
+    auth.extend_from_slice(&point[1..33]);
+    auth.extend_from_slice(&[0x22, 0x58, 32]);
+    auth.extend_from_slice(&point[33..]);
+    let mut cbor = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".to_vec();
+    cbor.push(auth.len().try_into().unwrap());
+    cbor.extend(auth);
+    cbor
+}
+
+#[test]
+fn passkey_sign_in_and_project_opt_in_gate_secret_opening() {
+    use rcgen::SigningKey as _;
+    use veil_core::hub::{web::{b64url_encode, seal_new_browser_device, sha256}, web_secrets::open_secret_in_worker};
+
+    let hub = TestHub::start();
+    let owner = hub.person("owner");
+    let project = unique("passkey");
+    let secret = "DEMO=browser-secret-8101\n";
+    let dir = owner.push_project(&hub, &project, ".env", secret, "a sealed file");
+    let mut web = WebClient::new(&hub);
+    let login = "/web/passkey/login/begin";
+    let named = json!({"person": owner.name});
+    assert_eq!(web.post_json_web(login, &named, None).status, 401);
+    let code: Value = serde_json::from_str(&owner.ok(&dir, &["web", "--json"])).unwrap();
+    let begin = web.post_json_web("/web/passkey/register/begin", &json!({"code": code["code"]}), None);
+    assert_eq!(begin.status, 200, "{}", begin.text());
+    let registration = begin.json();
+    assert_eq!(registration["person"], owner.name);
+    let rp_hash = sha256(b"127.0.0.1");
+    assert_eq!(registration["rp_id"], "127.0.0.1");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let credential = veil_core::crypto::random_bytes::<16>();
+    let cid = b64url_encode(&credential);
+    let prf = veil_core::crypto::random_bytes::<32>();
+    let bundle = seal_new_browser_device(&owner.name, &cid, &prf).unwrap();
+    let origin = web.origin.clone();
+    let client_data = |kind: &str, challenge: &Value| serde_json::to_vec(&json!({
+        "type": kind, "challenge": challenge, "origin": origin, "crossOrigin": false
+    })).unwrap();
+    let registered = web.post_json_web("/web/passkey/register/finish", &json!({
+        "code": code["code"], "credential_id": cid,
+        "client_data_json": b64url_encode(&client_data("webauthn.create", &registration["challenge"])),
+        "attestation_object": b64url_encode(&attestation(&key, &credential, &rp_hash)),
+        "prf_supported": true, "prf_salt": registration["prf_salt"], "public_identity": bundle.public_identity
+    }), None);
+    assert_eq!(registered.status, 200, "{}", registered.text());
+    assert_strict_session_cookie(&registered);
+    web.capture_cookie(&registered);
+    web.csrf = Some(registered.json()["csrf"].as_str().unwrap().to_owned());
+    assert_eq!(registered.json()["fingerprint"], bundle.fingerprint);
+    assert_eq!(registered.json()["confirmed"], false);
+
+    let rings = format!("/v1/projects/{project}/web/rings");
+    let ciphertext = format!("/v1/projects/{project}/web/ciphertext?rev=main&path=.env");
+    let worker = format!("/p/{project}/web/secret-worker.wasm");
+    let toggle = format!("/p/{project}/admin/web-secrets");
+    let disabled = |web: &WebClient| {
+        for url in [&rings, &ciphertext, &worker] {
+            let r = web.get_with(url, &[("accept", "application/json")]);
+            assert_eq!(r.status, 403, "{url}: {}", r.text());
+            assert_eq!(r.json()["code"], "web_secrets_disabled");
+        }
+    };
+    disabled(&web);
+    assert_eq!(web.post_form(&toggle, &[("enabled", "true")]).status, 400);
+    let enabled = web.post_form(&toggle, &[("enabled", "true"), ("acknowledge_limit", "1")]);
+    assert_eq!(enabled.status, 303, "{}", enabled.text());
+    let pending = web.get(&rings);
+    assert_eq!(pending.status, 403, "{}", pending.text());
+    assert_eq!(pending.json()["code"], "unconfirmed_browser_device");
+    owner.ok(&dir, &["identity", "confirm", &bundle.fingerprint]);
+    owner.ok(&dir, &["share-keys"]);
+
+    let logout = web.post_form("/web/logout", &[]);
+    assert_eq!(logout.status, 303);
+    assert_eq!(web.get(&rings).status, 401, "the old session is invalid");
+    web.capture_cookie(&logout);
+    assert!(web.cookie.is_none());
+    let start = web.post_json_web(login, &named, None);
+    assert_eq!(start.status, 200, "logout preserves the passkey: {}", start.text());
+    let options = start.json();
+    assert_eq!(options["allow_credentials"][0]["id"], cid);
+    assert_eq!(options["allow_credentials"][0]["prf_salt"], registration["prf_salt"]);
+    let client = client_data("webauthn.get", &options["challenge"]);
+    let mut auth = rp_hash.to_vec();
+    auth.push(0x05);
+    auth.extend_from_slice(&2u32.to_be_bytes());
+    let mut signed = auth.clone();
+    signed.extend_from_slice(&sha256(&client));
+    let signature = key.sign(&signed).unwrap();
+    let finish = web.post_json_web("/web/passkey/login/finish", &json!({
+        "credential_id": cid, "client_data_json": b64url_encode(&client),
+        "authenticator_data": b64url_encode(&auth), "signature": b64url_encode(&signature)
+    }), None);
+    assert_eq!(finish.status, 200, "{}", finish.text());
+    assert_eq!(finish.json()["confirmed"], true);
+    assert_strict_session_cookie(&finish);
+    web.capture_cookie(&finish);
+    web.csrf = Some(finish.json()["csrf"].as_str().unwrap().to_owned());
+
+    let granted = web.get(&rings);
+    assert_eq!(granted.status, 200, "{}", granted.text());
+    let sealed = web.get(&ciphertext);
+    assert_eq!(sealed.status, 200, "{}", sealed.text());
+    assert!(!sealed.text().contains(secret));
+    let opened = open_secret_in_worker(
+        &cid, &prf, &bundle.sealed_identity_hex, &granted.json()["rings"].to_string(),
+        Some(&owner.project_fingerprint(&dir)), Some(sealed.header("x-veil-object-id").unwrap()), &sealed.body,
+    ).unwrap();
+    assert_eq!(opened.text.as_deref(), Some(secret));
+    for (path, marker) in [
+        ("/static/enroll-worker.js".to_owned(), "/static/veil_web.wasm"),
+        (format!("/p/{project}/web/secrets.js"), "secret-worker.js"),
+        (format!("/p/{project}/web/secret-worker.js"), "secret-worker.wasm"),
+    ] {
+        let asset = web.get(&path);
+        assert_eq!(asset.status, 200, "{path}");
+        assert!(asset.header("content-type").unwrap().starts_with("text/javascript"));
+        assert!(asset.text().contains(marker), "{path} missing {marker}");
+    }
+    assert_eq!(web.post_form(&toggle, &[("enabled", "false")]).status, 303);
+    disabled(&web);
+    let removed = web.post_form("/web/devices/remove", &[("fingerprint", &bundle.fingerprint)]);
+    assert_eq!(removed.status, 303, "{}", removed.text());
+    assert_eq!(web.get(&rings).status, 401);
+    web.capture_cookie(&removed);
+    assert!(web.cookie.is_none());
+    assert_eq!(web.post_json_web(login, &named, None).status, 401, "removal revokes the passkey");
+}
+
+#[test]
+fn serves_the_enrollment_and_project_worker_wasm_assets() {
+    // Scope both path overrides to a single test process. Other hubs in the
+    // suite must never pick up these fixtures.
+    const CHILD: &str = "VEIL_TEST_WEB_ASSET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "web::serves_the_enrollment_and_project_worker_wasm_assets"])
+            .env(CHILD, "1")
+            .env("VEIL_WEB_WASM_PATH", dir.path().join("enrollment.wasm"))
+            .env("VEIL_WEB_SECRET_WORKER_WASM_PATH", dir.path().join("worker.wasm"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(dir.path().join("worker.wasm").is_file(), "child test did not run");
+        return;
+    }
+
+    let hub = TestHub::start();
+    let owner = hub.person("wasm");
+    let project = unique("worker");
+    owner.push_project(&hub, &project, "readme", "asset test", "init");
+    let mut web = WebClient::new(&hub);
+    web.sign_in_derived(&hub, &owner);
+    let enabled = hub.api().post_json(Some(&owner.token()), &format!("/v1/projects/{project}/web-secrets"), &json!({"enabled": true}));
+    assert_eq!(enabled.status, 200, "{enabled:?}");
+    let worker = format!("/p/{project}/web/secret-worker.wasm");
+    for (path, variable, file, tag) in [
+        ("/static/veil_web.wasm", "VEIL_WEB_WASM_PATH", "web_wasm.wasm", b'e'),
+        (worker.as_str(), "VEIL_WEB_SECRET_WORKER_WASM_PATH", "web_secret_worker.wasm", b'w'),
+    ] {
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let example = std::path::Path::new("wasm32-unknown-unknown/release/examples").join(file);
+        let built = [target.join("wasm-smoke").join(&example), target.join(example)].into_iter().find(|p| p.is_file());
+        let initial = web.get(path);
+        if let Some(built) = built {
+            assert_eq!(initial.status, 200, "{path}");
+            assert_eq!(initial.body, std::fs::read(built).unwrap());
+        } else {
+            assert_eq!(initial.status, 404, "missing {path}");
+        }
+        // Minimal WASM module with a distinct one-byte custom section name.
+        let mut module = b"\0asm\x01\0\0\0\0\x02\x01".to_vec();
+        module.push(tag);
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(std::env::var_os(variable).unwrap()).unwrap();
+        file.write_all(&module).unwrap();
+        drop(file);
+        let asset = web.get(path);
+        assert_eq!(asset.status, 200, "{path}");
+        assert_eq!(asset.header("content-type"), Some("application/wasm"));
+        assert_eq!(asset.body, module, "{path}");
+    }
 }

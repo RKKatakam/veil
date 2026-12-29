@@ -1,4 +1,4 @@
-//! Automatic bisect and revert (milestone S20; `docs/HUB.md` §13.36; `docs/design/server/phase-4-agent-scale.md` §3.2, §4.7, §4.10, §5.1, §5.2, §6 rows 9, 10, 14; product decision 11).
+//! Automatic bisect and revert of confirmed failures on protected branches.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -92,7 +92,7 @@ const REVERTED_KEYS: &str = "SELECT culprit_change_id AS k, branch FROM bisect_r
      WHERE project_id = $1 AND culprit_patch <> '' AND state = 'reverted'";
 
 /// Whether any of `ids` (the change ids of some changes, and what their edits are: `prs::edits_id`) names a change the server has automatically reverted at least twice in `project_id` (BUG-1884, BUG-1921). Counted across rebases and lineages, and never reset.
-pub async fn any_reverted_twice(hub: &Hub, project_id: i64, ids: &[String]) -> Result<bool> {
+pub async fn any_reverted_twice(hub: &Arc<Hub>, project_id: i64, ids: &[String]) -> Result<bool> {
     if ids.is_empty() {
         return Ok(false);
     }
@@ -129,7 +129,7 @@ pub async fn reverted_twice_among(c: &mut sqlx::PgConnection, project_id: i64, i
 }
 
 /// Record the outcome of every revert of `project_id` whose landing ended, before reverts are counted on a connection ([`any_reverted_twice_conn`]).
-pub async fn settle_queued_reverts(hub: &Hub, project_id: i64) -> Result<()> {
+pub async fn settle_queued_reverts(hub: &Arc<Hub>, project_id: i64) -> Result<()> {
     sync_queued_reverts(hub, project_id, None).await
 }
 
@@ -142,7 +142,7 @@ pub async fn has_reverted_twice(c: &mut sqlx::PgConnection, project_id: i64) -> 
 }
 
 /// Whether `branch` itself has any change reverted twice by the server (by change id or by its edits), so even a direct fast-forward onto an unprotected branch still checks changes reverted twice there while leaving topic branches free.
-pub async fn branch_has_reverted_twice(hub: &Hub, project_id: i64, branch: &str) -> Result<bool> {
+pub async fn branch_has_reverted_twice(hub: &Arc<Hub>, project_id: i64, branch: &str) -> Result<bool> {
     let (queued, hit): (bool, bool) = sqlx::query_as(&format!(
         "SELECT EXISTS (SELECT 1 FROM bisect_reverts WHERE project_id = $1 AND branch = $2 AND state = 'queued'), \
          EXISTS (SELECT k FROM ({REVERTED_KEYS}) r WHERE branch = $2 GROUP BY k HAVING COUNT(*) >= 2)"
@@ -222,17 +222,17 @@ async fn load_bisect(hub: &Hub, project_id: i64, branch: &str) -> Result<Option<
     let lo: i32 = r.get("lo");
     let hi: i32 = r.get("hi");
 
-    let cand_hexes: Vec<String> = serde_json::from_str(&candidates_json).unwrap_or_default();
-    let mut candidates = Vec::with_capacity(cand_hexes.len());
-    for h in cand_hexes {
-        candidates.push(parse_id(&h)?);
+    let parse_ids = |json: &str| serde_json::from_str::<Vec<ObjectId>>(json).map_err(|e| Error::Other(e.into()));
+    let candidates = parse_ids(&candidates_json)?;
+    let probes = parse_ids(&probes_json)?;
+    let phase: String = r.get("phase");
+    if lo < 0 || hi < lo || (matches!(phase.as_str(), "searching" | "confirming") && hi as usize >= candidates.len()) {
+        return Err(Error::Other(anyhow::anyhow!("invalid bisect interval for project {project_id} on {branch}")));
     }
-    let probe_hexes: Vec<String> = serde_json::from_str(&probes_json).unwrap_or_default();
-    let mut probes = Vec::with_capacity(probe_hexes.len());
-    for h in probe_hexes {
-        probes.push(parse_id(&h)?);
+    if phase == "confirming" && (culprit_opt.is_none() || culprit_parent_opt.is_none()) {
+        return Err(Error::Other(anyhow::anyhow!("missing bisect confirmation targets")));
     }
-    let session_paths: Vec<String> = serde_json::from_str(&session_paths_json).unwrap_or_default();
+    let session_paths = serde_json::from_str(&session_paths_json).map_err(|e| Error::Other(e.into()))?;
     Ok(Some(BisectRow {
         project_id: r.get("project_id"),
         branch: r.get("branch"),
@@ -241,9 +241,9 @@ async fn load_bisect(hub: &Hub, project_id: i64, branch: &str) -> Result<Option<
         good: parse_id(&good_str)?,
         bad: parse_id(&bad_str)?,
         candidates,
-        lo: lo.max(0) as usize,
-        hi: hi.max(0) as usize,
-        phase: r.get("phase"),
+        lo: lo as usize,
+        hi: hi as usize,
+        phase,
         probes,
         culprit: culprit_opt.as_deref().map(parse_id).transpose()?,
         culprit_parent: culprit_parent_opt.as_deref().map(parse_id).transpose()?,
@@ -259,134 +259,91 @@ async fn load_bisect(hub: &Hub, project_id: i64, branch: &str) -> Result<Option<
 }
 
 async fn save_bisect(hub: &Hub, b: &BisectRow, holder: &str, epoch: i64) -> Result<bool> {
-    let cand_json = serde_json::to_string(&b.candidates.iter().map(ObjectId::hex).collect::<Vec<_>>())
-        .map_err(|e| Error::Other(e.into()))?;
-    let probes_json = serde_json::to_string(&b.probes.iter().map(ObjectId::hex).collect::<Vec<_>>())
-        .map_err(|e| Error::Other(e.into()))?;
-    let paths_json = serde_json::to_string(&b.session_paths).map_err(|e| Error::Other(e.into()))?;
-    let now = veil_core::now_millis();
-    let pid = b.project_id;
-    let branch = b.branch.clone();
-    let lineage = b.lineage;
-    let check_name = b.check_name.clone();
-    let good = b.good.hex();
-    let bad = b.bad.hex();
-    let lo = b.lo as i32;
-    let hi = b.hi as i32;
-    let phase = b.phase.clone();
-    let culprit = b.culprit.map(|x| x.hex());
-    let culprit_parent = b.culprit_parent.map(|x| x.hex());
-    let culprit_fails = b.culprit_fails;
-    let parent_passes = b.parent_passes;
-    let confirm_requested_at = b.confirm_requested_at;
-    let admin_only = b.admin_only;
-    let revert_ticket = b.revert_ticket.clone();
-    let revert_snapshot = b.revert_snapshot.map(|x| x.hex());
+    let b = Arc::new(b.clone());
     let holder = holder.to_string();
-
     crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
-        let (
-            branch,
-            check_name,
-            good,
-            bad,
-            cand_json,
-            probes_json,
-            phase,
-            culprit,
-            culprit_parent,
-            paths_json,
-            revert_ticket,
-            revert_snapshot,
-            holder,
-        ) = (
-            branch.clone(),
-            check_name.clone(),
-            good.clone(),
-            bad.clone(),
-            cand_json.clone(),
-            probes_json.clone(),
-            phase.clone(),
-            culprit.clone(),
-            culprit_parent.clone(),
-            paths_json.clone(),
-            revert_ticket.clone(),
-            revert_snapshot.clone(),
-            holder.clone(),
-        );
-        Box::pin(async move {
-            let held = sqlx::query(&format!(
-                "UPDATE bisect_leases SET expires_at = {DB_NOW} + $5 \
-                 WHERE project_id = $1 AND branch = $2 AND holder = $3 AND epoch = $4"
-            ))
-            .bind(pid)
-            .bind(&branch)
-            .bind(&holder)
-            .bind(epoch)
-            .bind(BISECT_LEASE_MS)
-            .execute(&mut *c)
-            .await?
-            .rows_affected();
-            if held != 1 {
-                return Ok(false);
-            }
-            sqlx::query(
-                "INSERT INTO bisects ( \
-                    project_id, branch, lineage, check_name, good, bad, candidates, lo, hi, phase, probes, \
-                    culprit, culprit_parent, culprit_fails, parent_passes, confirm_requested_at, \
-                    session_paths, admin_only, revert_ticket, revert_snapshot, created_at, updated_at \
-                 ) VALUES ( \
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
-                    $12, $13, $14, $15, $16, \
-                    $17, $18, $19, $20, $21, $21 \
-                 ) ON CONFLICT (project_id, branch) DO UPDATE SET \
-                    lineage = EXCLUDED.lineage, \
-                    check_name = EXCLUDED.check_name, \
-                    good = EXCLUDED.good, \
-                    bad = EXCLUDED.bad, \
-                    candidates = EXCLUDED.candidates, \
-                    lo = EXCLUDED.lo, \
-                    hi = EXCLUDED.hi, \
-                    phase = EXCLUDED.phase, \
-                    probes = EXCLUDED.probes, \
-                    culprit = EXCLUDED.culprit, \
-                    culprit_parent = EXCLUDED.culprit_parent, \
-                    culprit_fails = EXCLUDED.culprit_fails, \
-                    parent_passes = EXCLUDED.parent_passes, \
-                    confirm_requested_at = EXCLUDED.confirm_requested_at, \
-                    session_paths = EXCLUDED.session_paths, \
-                    admin_only = EXCLUDED.admin_only, \
-                    revert_ticket = EXCLUDED.revert_ticket, \
-                    revert_snapshot = EXCLUDED.revert_snapshot, \
-                    updated_at = EXCLUDED.updated_at",
-            )
-            .bind(pid)
-            .bind(&branch)
-            .bind(lineage)
-            .bind(&check_name)
-            .bind(&good)
-            .bind(&bad)
-            .bind(&cand_json)
-            .bind(lo)
-            .bind(hi)
-            .bind(&phase)
-            .bind(&probes_json)
-            .bind(&culprit)
-            .bind(&culprit_parent)
-            .bind(culprit_fails)
-            .bind(parent_passes)
-            .bind(confirm_requested_at)
-            .bind(&paths_json)
-            .bind(admin_only)
-            .bind(&revert_ticket)
-            .bind(&revert_snapshot)
-            .bind(now)
-            .execute(&mut *c)
-            .await?;
-            Ok(true)
-        })
+        let b = b.clone();
+        let holder = holder.clone();
+        Box::pin(async move { save_bisect_in(c, &b, &holder, epoch).await })
     })
     .await
+}
+
+/// The lease update locks the epoch until commit. A revert must enqueue in
+/// this same transaction so a superseded worker cannot leave a live ticket.
+async fn save_bisect_in(c: &mut sqlx::PgConnection, b: &BisectRow, holder: &str, epoch: i64) -> Result<bool> {
+    let held = sqlx::query(&format!(
+        "UPDATE bisect_leases SET expires_at = {DB_NOW} + $5 \
+         WHERE project_id = $1 AND branch = $2 AND holder = $3 AND epoch = $4"
+    ))
+    .bind(b.project_id)
+    .bind(&b.branch)
+    .bind(holder)
+    .bind(epoch)
+    .bind(BISECT_LEASE_MS)
+    .execute(&mut *c)
+    .await?
+    .rows_affected();
+    if held != 1 {
+        return Ok(false);
+    }
+    let cand_json = serde_json::to_string(&b.candidates).map_err(|e| Error::Other(e.into()))?;
+    let probes_json = serde_json::to_string(&b.probes).map_err(|e| Error::Other(e.into()))?;
+    let paths_json = serde_json::to_string(&b.session_paths).map_err(|e| Error::Other(e.into()))?;
+    sqlx::query(
+        "INSERT INTO bisects ( \
+            project_id, branch, lineage, check_name, good, bad, candidates, lo, hi, phase, probes, \
+            culprit, culprit_parent, culprit_fails, parent_passes, confirm_requested_at, \
+            session_paths, admin_only, revert_ticket, revert_snapshot, created_at, updated_at \
+         ) VALUES ( \
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+            $12, $13, $14, $15, $16, \
+            $17, $18, $19, $20, $21, $21 \
+         ) ON CONFLICT (project_id, branch) DO UPDATE SET \
+            lineage = EXCLUDED.lineage, \
+            check_name = EXCLUDED.check_name, \
+            good = EXCLUDED.good, \
+            bad = EXCLUDED.bad, \
+            candidates = EXCLUDED.candidates, \
+            lo = EXCLUDED.lo, \
+            hi = EXCLUDED.hi, \
+            phase = EXCLUDED.phase, \
+            probes = EXCLUDED.probes, \
+            culprit = EXCLUDED.culprit, \
+            culprit_parent = EXCLUDED.culprit_parent, \
+            culprit_fails = EXCLUDED.culprit_fails, \
+            parent_passes = EXCLUDED.parent_passes, \
+            confirm_requested_at = EXCLUDED.confirm_requested_at, \
+            session_paths = EXCLUDED.session_paths, \
+            admin_only = EXCLUDED.admin_only, \
+            revert_ticket = EXCLUDED.revert_ticket, \
+            revert_snapshot = EXCLUDED.revert_snapshot, \
+            updated_at = EXCLUDED.updated_at",
+    )
+    .bind(b.project_id)
+    .bind(&b.branch)
+    .bind(b.lineage)
+    .bind(&b.check_name)
+    .bind(b.good.hex())
+    .bind(b.bad.hex())
+    .bind(cand_json)
+    .bind(b.lo as i32)
+    .bind(b.hi as i32)
+    .bind(&b.phase)
+    .bind(probes_json)
+    .bind(b.culprit.map(|x| x.hex()))
+    .bind(b.culprit_parent.map(|x| x.hex()))
+    .bind(b.culprit_fails)
+    .bind(b.parent_passes)
+    .bind(b.confirm_requested_at)
+    .bind(paths_json)
+    .bind(b.admin_only)
+    .bind(&b.revert_ticket)
+    .bind(b.revert_snapshot.map(|x| x.hex()))
+    .bind(veil_core::now_millis())
+    .execute(&mut *c)
+    .await?;
+    Ok(true)
 }
 
 /// Compute the evenly-spaced probe indices in `(lo..hi)` for `k`-way bisect. With `k == 1` (standard binary search), picks the midpoint `(lo + hi) / 2`. With `k > 1`, picks up to `k` interior points dividing `lo..=hi` into `k + 1` roughly equal segments.
@@ -398,8 +355,7 @@ pub fn probe_indices(lo: usize, hi: usize, k: usize) -> Vec<usize> {
     let k = k.clamp(1, 8).min(count);
     let mut out = Vec::with_capacity(k);
     for i in 1..=k {
-        let idx = lo + (i * count) / (k + 1);
-        let idx = idx.min(hi - 1);
+        let idx = lo + (i as u128 * count as u128 / (k + 1) as u128) as usize;
         if out.last().copied() != Some(idx) {
             out.push(idx);
         }
@@ -428,7 +384,7 @@ pub async fn resume(hub: Arc<Hub>) {
         if phase == "reverting" || ticket.is_some() {
             crate::landing::ensure(&hub, pid, &branch);
             let _ = sync_revert_outcome(&hub, pid, &branch).await;
-        } else if matches!(phase.as_str(), "searching" | "confirming") {
+        } else {
             if let Ok(Some(name)) = sqlx::query_scalar::<_, String>("SELECT name FROM projects WHERE id = $1")
                 .bind(pid)
                 .fetch_optional(&hub.db)
@@ -472,18 +428,19 @@ pub async fn reconcile_branch(hub: &Arc<Hub>, project: &Project, branch: &str) -
         .bind(project.id)
         .fetch_all(&hub.db)
         .await?;
-        let Some((_, _, lineage)) = branches.iter().find(|(n, _, _)| n == branch) else {
-            return Ok(());
-        };
-        if b.lineage != *lineage {
-            return Ok(());
+        if !branches.iter().any(|(n, _, lineage)| n == branch && b.lineage == *lineage) {
+            return finish_search(hub, &mut b, "unconfirmed", &holder, epoch).await;
         }
         let default_tip = branches
             .iter()
             .find(|(n, _, _)| n == &project.default_branch)
             .and_then(|(_, t, _)| ObjectId::from_hex(t).ok());
         let rules = sync::blocking(hub, project.id, move |src| crate::landing::rules(src, default_tip)).await?;
-        drive_bisect(hub, project, &rules, &mut b, true, &holder, epoch).await
+        let tested = tested_snapshot(hub, project.id, branch, b.lineage).await?;
+        if search_is_current(hub, &rules, &mut b, tested, &holder, epoch).await? {
+            drive_bisect(hub, project, &rules, &mut b, true, &holder, epoch).await?;
+        }
+        Ok(())
     };
     let res = step().await;
     release_lease(hub, project.id, branch, &holder, epoch).await;
@@ -500,7 +457,7 @@ pub async fn on_check_recorded(
     state: CheckState,
     session_paths: &[String],
     admin_only: bool,
-    recorded_at: i64,
+    _recorded_at: i64,
 ) -> Result<()> {
     let branches: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT name, target, lineage FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL ORDER BY name",
@@ -522,11 +479,7 @@ pub async fn on_check_recorded(
             continue;
         }
         let Ok(target) = ObjectId::from_hex(&target_hex) else { continue };
-        let is_required = rules
-            .required_checks
-            .get(&branch)
-            .is_some_and(|reqs| reqs.iter().any(|r| r == check_name));
-        if !is_required || !rules.allows_auto_revert(&branch) {
+        if !rules.allows_bisect(&branch, check_name) {
             continue;
         }
         step_branch(
@@ -541,7 +494,6 @@ pub async fn on_check_recorded(
             state,
             session_paths,
             admin_only,
-            recorded_at,
         )
         .await?;
     }
@@ -561,7 +513,6 @@ async fn step_branch(
     state: CheckState,
     session_paths: &[String],
     admin_only: bool,
-    recorded_at: i64,
 ) -> Result<()> {
     let Some((holder, epoch)) = acquire_lease(hub, project.id, branch).await? else {
         spawn_step_after_lease(
@@ -573,7 +524,6 @@ async fn step_branch(
             state,
             session_paths.to_vec(),
             admin_only,
-            recorded_at,
         );
         return Ok(());
     };
@@ -589,7 +539,6 @@ async fn step_branch(
         state,
         session_paths,
         admin_only,
-        recorded_at,
         &holder,
         epoch,
     )
@@ -608,7 +557,6 @@ fn spawn_step_after_lease(
     state: CheckState,
     session_paths: Vec<String>,
     admin_only: bool,
-    recorded_at: i64,
 ) {
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now()
@@ -651,11 +599,7 @@ fn spawn_step_after_lease(
                 .find(|(n, _, _)| n == &project.default_branch)
                 .and_then(|(_, t, _)| ObjectId::from_hex(t).ok());
             let rules = sync::blocking(&hub, project.id, move |src| crate::landing::rules(src, default_tip)).await?;
-            let is_required = rules
-                .required_checks
-                .get(&branch)
-                .is_some_and(|reqs| reqs.iter().any(|r| r == &check_name));
-            if !is_required || !rules.allows_auto_revert(&branch) {
+            if !rules.allows_bisect(&branch, &check_name) {
                 return Ok(());
             }
             step_branch_leased(
@@ -670,7 +614,6 @@ fn spawn_step_after_lease(
                 state,
                 &session_paths,
                 admin_only,
-                recorded_at,
                 &holder,
                 epoch,
             )
@@ -695,59 +638,32 @@ async fn step_branch_leased(
     state: CheckState,
     session_paths: &[String],
     admin_only: bool,
-    _recorded_at: i64,
     holder: &str,
     epoch: i64,
 ) -> Result<()> {
-    let tested_row: Option<String> = sqlx::query_scalar(
-        "SELECT snapshot FROM tested WHERE project_id = $1 AND branch = $2 AND lineage = $3",
-    )
-    .bind(project.id)
-    .bind(branch)
-    .bind(lineage)
-    .fetch_optional(&hub.db)
-    .await?;
-    let tested_snap = tested_row
-        .and_then(|h| ObjectId::from_hex(&h).ok())
-        .unwrap_or_else(sync::root_snapshot_id);
-
-    let mut cur = load_bisect(hub, project.id, branch).await?;
-
-    if let Some(b) = &mut cur {
-        if b.lineage == lineage
-            && matches!(b.phase.as_str(), "searching" | "confirming")
-            && b.check_name == check_name
-            && (b.probes.contains(&reported_snap)
-                || b.candidates.contains(&reported_snap)
-                || b.culprit == Some(reported_snap)
-                || b.culprit_parent == Some(reported_snap))
-        {
-            drive_bisect(hub, project, rules, b, true, holder, epoch).await?;
-            return Ok(());
-        }
-    }
-
-    if let Some(b) = &cur {
-        if b.lineage != lineage || b.bad == tested_snap {
-            cur = None;
-        } else if matches!(b.phase.as_str(), "searching" | "confirming") {
-            let bad = b.bad;
-            let t = tested_snap;
-            let still_ahead = sync::blocking(hub, project.id, move |src| {
-                is_first_parent_above(src, bad, t)
-            })
-            .await?;
-            if !still_ahead {
-                cur = None;
+    let tested_snap = tested_snapshot(hub, project.id, branch, lineage).await?;
+    if let Some(mut b) = load_bisect(hub, project.id, branch).await? {
+        if b.lineage == lineage && b.phase == "reverting" {
+            // The request that enqueued this may have ended while the landing
+            // callback was still fenced out. Reconcile with our existing lease.
+            settle_revert_leased(hub, &mut b, holder, epoch).await?;
+            if b.phase == "reverting" {
+                return Ok(());
             }
         }
-    }
-
-    if let Some(mut b) = cur {
         if matches!(b.phase.as_str(), "searching" | "confirming") {
-            drive_bisect(hub, project, rules, &mut b, true, holder, epoch).await?;
-            if matches!(b.phase.as_str(), "searching" | "confirming" | "reverting") {
-                return Ok(());
+            if b.lineage != lineage {
+                finish_search(hub, &mut b, "unconfirmed", holder, epoch).await?;
+            } else if search_is_current(hub, rules, &mut b, tested_snap, holder, epoch).await? {
+                let related = b.check_name == check_name
+                    && (b.probes.contains(&reported_snap)
+                        || b.candidates.contains(&reported_snap)
+                        || b.culprit == Some(reported_snap)
+                        || b.culprit_parent == Some(reported_snap));
+                drive_bisect(hub, project, rules, &mut b, true, holder, epoch).await?;
+                if related || matches!(b.phase.as_str(), "searching" | "confirming" | "reverting") {
+                    return Ok(());
+                }
             }
         }
     }
@@ -821,26 +737,60 @@ async fn step_branch_leased(
     drive_bisect(hub, project, rules, &mut b, false, holder, epoch).await
 }
 
-fn is_first_parent_above(src: &sync::Source, top: ObjectId, bottom: ObjectId) -> Result<bool> {
-    if top == bottom {
-        return Ok(false);
+async fn tested_snapshot(hub: &Hub, project_id: i64, branch: &str, lineage: i64) -> Result<ObjectId> {
+    let tested_row: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot FROM tested WHERE project_id = $1 AND branch = $2 AND lineage = $3",
+    )
+    .bind(project_id)
+    .bind(branch)
+    .bind(lineage)
+    .fetch_optional(&hub.db)
+    .await?;
+    tested_row.map_or_else(|| Ok(sync::root_snapshot_id()), |h| ObjectId::from_hex(&h).map_err(|e| Error::Other(e.into())))
+}
+
+async fn finish_search(hub: &Hub, b: &mut BisectRow, phase: &str, holder: &str, epoch: i64) -> Result<()> {
+    b.phase = phase.to_string();
+    b.probes.clear();
+    save_bisect(hub, b, holder, epoch).await?;
+    Ok(())
+}
+
+/// Check the persisted search itself, even if a different check woke it up.
+async fn search_is_current(
+    hub: &Arc<Hub>,
+    rules: &Rules,
+    b: &mut BisectRow,
+    tested: ObjectId,
+    holder: &str,
+    epoch: i64,
+) -> Result<bool> {
+    let upper = b.culprit.unwrap_or(b.bad);
+    if rules.allows_bisect(&b.branch, &b.check_name)
+        && sync::blocking(hub, b.project_id, move |src| {
+            is_first_parent_above(upper, tested, |id| {
+                let s = src.snapshot(&id)?;
+                Ok(s.parents.first().copied().unwrap_or_else(sync::root_snapshot_id))
+            })
+        }).await?
+    {
+        return Ok(true);
     }
+    let phase = if tested == upper { "flaky" } else { "unconfirmed" };
+    finish_search(hub, b, phase, holder, epoch).await?;
+    Ok(false)
+}
+
+fn is_first_parent_above(top: ObjectId, bottom: ObjectId, mut parent: impl FnMut(ObjectId) -> Result<ObjectId>) -> Result<bool> {
     let root = sync::root_snapshot_id();
     let mut cur = top;
     for _ in 0..MAX_BISECT_LANDINGS {
-        if cur == bottom {
-            return Ok(true);
+        if cur == root || cur == bottom {
+            break;
         }
-        if cur == root {
-            return Ok(false);
-        }
-        let Ok(s) = src.snapshot(&cur) else { return Ok(false) };
-        match s.parents.first().copied() {
-            Some(p) => cur = p,
-            None => return Ok(bottom == root),
-        }
+        cur = parent(cur)?;
     }
-    Ok(false)
+    Ok(top != bottom && cur == bottom)
 }
 
 fn collect_candidates(
@@ -879,16 +829,8 @@ fn collect_candidates(
 
     let mut chain = Vec::new();
     let mut x = bad;
-    let mut reached_good = false;
     for _ in 0..MAX_BISECT_LANDINGS {
-        if x == good {
-            reached_good = true;
-            break;
-        }
         if x == root {
-            if good == root {
-                reached_good = true;
-            }
             break;
         }
         let Ok(s) = src.snapshot(&x) else { break };
@@ -899,11 +841,10 @@ fn collect_candidates(
         chain.push((x, s, parent));
         x = parent;
         if x == good {
-            reached_good = true;
             break;
         }
     }
-    if !reached_good || chain.is_empty() {
+    if x != good {
         return Ok(None);
     }
 
@@ -937,9 +878,6 @@ async fn load_known_checks(
     check_name: &str,
     snaps: &[String],
 ) -> Result<HashMap<ObjectId, (CheckState, i64)>> {
-    if snaps.is_empty() {
-        return Ok(HashMap::new());
-    }
     type BisectCheckRow = (String, String, i64, i64, String, bool);
     let rows: Vec<BisectCheckRow> = sqlx::query_as(
         "SELECT snapshot, state, run_count, runner_id, session_paths, admin_only \
@@ -1015,19 +953,13 @@ async fn drive_bisect(
                 if let Some((st, _)) = known.get(&cand).copied() {
                     match st {
                         CheckState::Pass => {
-                            if idx >= b.lo {
-                                b.good = cand;
-                                if idx < b.hi {
-                                    b.lo = idx + 1;
-                                    progressed = true;
-                                    break;
-                                } else {
-                                    b.phase = "flaky".to_string();
-                                    b.probes.clear();
-                                    save_bisect(hub, b, holder, epoch).await?;
-                                    return Ok(());
-                                }
+                            b.good = cand;
+                            if idx == b.hi {
+                                return finish_search(hub, b, "flaky", holder, epoch).await;
                             }
+                            b.lo = idx + 1;
+                            progressed = true;
+                            break;
                         }
                         CheckState::Fail if idx < b.hi => {
                             b.hi = idx;
@@ -1107,38 +1039,25 @@ async fn drive_bisect(
         let parent_target = b.culprit_parent.unwrap_or_else(sync::root_snapshot_id);
         let prev_confirm = (b.culprit_fails, b.parent_passes, b.probes.clone());
 
-        match known.get(&culprit).copied() {
-            Some((CheckState::Pass, _)) => {
-                b.phase = "flaky".to_string();
-                b.probes.clear();
-                save_bisect(hub, b, holder, epoch).await?;
-                return Ok(());
-            }
-            Some((CheckState::Fail, count)) => {
-                b.culprit_fails = b.culprit_fails.max(count.min(i32::MAX as i64) as i32);
-            }
-            _ => {}
-        }
-
-        if parent_target == sync::root_snapshot_id() {
-            b.parent_passes = b.parent_passes.max(2);
+        // Saved counts describe the previous request. Only currently authoritative
+        // rows count towards confirmation, including after permission changes.
+        b.culprit_fails = match known.get(&culprit).copied() {
+            Some((CheckState::Pass, _)) => return finish_search(hub, b, "flaky", holder, epoch).await,
+            Some((CheckState::Fail, count)) => count.min(i32::MAX as i64) as i32,
+            _ => 0,
+        };
+        b.parent_passes = if parent_target == sync::root_snapshot_id() {
+            2
         } else {
             match known.get(&parent_target).copied() {
-                Some((CheckState::Fail, _)) => {
-                    b.phase = "flaky".to_string();
-                    b.probes.clear();
-                    save_bisect(hub, b, holder, epoch).await?;
-                    return Ok(());
-                }
-                Some((CheckState::Pass, count)) => {
-                    b.parent_passes = b.parent_passes.max(count.min(i32::MAX as i64) as i32);
-                }
-                _ => {}
+                Some((CheckState::Fail, _)) => return finish_search(hub, b, "flaky", holder, epoch).await,
+                Some((CheckState::Pass, count)) => count.min(i32::MAX as i64) as i32,
+                _ => 0,
             }
-        }
+        };
 
         let mut needed_probes = Vec::new();
-        if b.parent_passes < 1 && parent_target != sync::root_snapshot_id() {
+        if b.parent_passes < 1 {
             needed_probes.push(parent_target);
         }
         if b.culprit_fails < 2 {
@@ -1149,7 +1068,7 @@ async fn drive_bisect(
             let to_request: Vec<ObjectId> = needed_probes
                 .iter()
                 .copied()
-                .filter(|p| !b.probes.contains(p))
+                .filter(|p| !b.probes.contains(p) || (*p == culprit && b.culprit_fails != prev_confirm.0))
                 .collect();
             b.probes = needed_probes;
             let changed = !persisted
@@ -1178,12 +1097,6 @@ async fn drive_bisect(
         }
 
         b.probes.clear();
-        if !rules.allows_auto_revert(&b.branch) {
-            b.phase = "confirmed".to_string();
-            save_bisect(hub, b, holder, epoch).await?;
-            return Ok(());
-        }
-
         revert_confirmed_culprit(hub, project, b, culprit, holder, epoch).await?;
     }
     Ok(())
@@ -1222,47 +1135,29 @@ async fn choose_confirm_parent(
     .await
 }
 
-async fn sync_queued_reverts(hub: &Hub, project_id: i64, branch: Option<&str>) -> Result<()> {
-    let pending: Vec<(String, i64, String, String)> = match branch {
-        Some(br) => {
-            sqlx::query_as(
-                "SELECT branch, lineage, culprit, ticket FROM bisect_reverts \
-                 WHERE project_id = $1 AND branch = $2 AND state = 'queued'",
-            )
-            .bind(project_id)
-            .bind(br)
-            .fetch_all(&hub.db)
-            .await?
-        }
-        None => {
-            sqlx::query_as(
-                "SELECT branch, lineage, culprit, ticket FROM bisect_reverts \
-                 WHERE project_id = $1 AND state = 'queued'",
-            )
-            .bind(project_id)
-            .fetch_all(&hub.db)
-            .await?
-        }
+async fn sync_queued_reverts(hub: &Arc<Hub>, project_id: i64, branch: Option<&str>) -> Result<()> {
+    let sql = if branch.is_some() {
+        "SELECT r.branch, r.lineage, r.culprit, q.result FROM bisect_reverts r \
+         JOIN landing_queue q ON q.ticket = r.ticket AND q.project_id = r.project_id \
+         WHERE r.project_id = $1 AND r.branch = $2 AND r.state = 'queued' \
+         AND q.state NOT IN ('queued', 'merging') AND q.result IS NOT NULL"
+    } else {
+        "SELECT r.branch, r.lineage, r.culprit, q.result FROM bisect_reverts r \
+         JOIN landing_queue q ON q.ticket = r.ticket AND q.project_id = r.project_id \
+         WHERE r.project_id = $1 AND r.state = 'queued' \
+         AND q.state NOT IN ('queued', 'merging') AND q.result IS NOT NULL"
     };
-    for (br, lin, culprit_hex, ticket) in pending {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT state, result FROM landing_queue WHERE project_id = $1 AND ticket = $2",
-        )
-        .bind(project_id)
-        .bind(&ticket)
-        .fetch_optional(&hub.db)
-        .await?;
-        let Some((st, Some(res_json))) = row else { continue };
-        if st == "queued" || st == "merging" {
-            continue;
-        }
+    let mut pending = sqlx::query_as::<_, (String, i64, String, String)>(sql).bind(project_id);
+    if let Some(branch) = branch {
+        pending = pending.bind(branch);
+    }
+    for (br, lin, culprit_hex, res_json) in pending.fetch_all(&hub.db).await? {
         let Ok(outcome) = serde_json::from_str::<veil_core::hub::land::LandResult>(&res_json) else {
             continue;
         };
         if outcome.state == LandState::Landed {
-            let landed_hex = outcome.landed.first().map(ObjectId::hex);
-            record_revert_landed(hub, project_id, &br, lin, &culprit_hex, landed_hex.as_deref(), "", true).await?;
-            clear_reverted_landing_marks(hub, project_id, &br, lin, &culprit_hex).await?;
+            let culprit = ObjectId::from_hex(&culprit_hex).map_err(|e| Error::Other(e.into()))?;
+            record_revert_landed(hub, project_id, &br, lin, culprit, outcome.landed.first().copied(), "").await?;
         } else if matches!(outcome.state, LandState::Conflict | LandState::Rejected) {
             sqlx::query(
                 "UPDATE bisect_reverts SET state = 'conflict' \
@@ -1279,70 +1174,75 @@ async fn sync_queued_reverts(hub: &Hub, project_id: i64, branch: Option<&str>) -
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The waiter and a review reading the queue can observe the same completed
+/// revert. Only the transaction that changes its state publishes the event.
 async fn record_revert_landed(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     project_id: i64,
     branch: &str,
     lineage: i64,
-    culprit_hex: &str,
-    landed_hex: Option<&str>,
+    culprit: ObjectId,
+    landed: Option<ObjectId>,
     culprit_cid: &str,
-    only_queued: bool,
-) -> Result<u64> {
-    let (branch, culprit_hex, landed_hex, culprit_cid) =
-        (branch.to_string(), culprit_hex.to_string(), landed_hex.map(str::to_string), culprit_cid.to_string());
-    crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
-        let (branch, culprit_hex, landed_hex, culprit_cid) = (branch.clone(), culprit_hex.clone(), landed_hex.clone(), culprit_cid.clone());
+) -> Result<()> {
+    let branch_name = branch.to_string();
+    let culprit_cid = culprit_cid.to_string();
+    let event = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+        let branch = branch_name.clone();
+        let culprit_cid = culprit_cid.clone();
         Box::pin(async move {
             crate::prs::close_review_gate(&mut *c, project_id).await?;
-            Ok(sqlx::query(
-                "UPDATE bisect_reverts \
-                 SET state = 'reverted', revert_snapshot = $5, \
-                     culprit_change_id = CASE WHEN culprit_change_id = '' THEN $6 ELSE culprit_change_id END \
-                 WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND culprit = $4 \
-                   AND CASE WHEN $7 THEN state = 'queued' ELSE state <> 'reverted' END",
+            let row: Option<(String, String, String)> = sqlx::query_as(
+                "UPDATE bisect_reverts SET state = 'reverted', revert_snapshot = $5, \
+                 culprit_change_id = CASE WHEN culprit_change_id = '' THEN $6 ELSE culprit_change_id END \
+                 WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND culprit = $4 AND state <> 'reverted' \
+                 RETURNING culprit_change_id, check_name, ticket",
             )
             .bind(project_id)
             .bind(&branch)
             .bind(lineage)
-            .bind(&culprit_hex)
-            .bind(&landed_hex)
+            .bind(culprit.hex())
+            .bind(landed.map(|id| id.hex()))
             .bind(&culprit_cid)
-            .bind(only_queued)
-            .execute(&mut *c)
-            .await?
-            .rows_affected())
+            .fetch_optional(&mut *c)
+            .await?;
+            let Some((cid, name, ticket)) = row else { return Ok(None) };
+            for sql in [
+                "DELETE FROM landed_changes WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND landed = $4",
+                "DELETE FROM landings WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND landed = $4 AND submitted <> landed",
+            ] {
+                sqlx::query(sql)
+                    .bind(project_id)
+                    .bind(&branch)
+                    .bind(lineage)
+                    .bind(culprit.hex())
+                    .execute(&mut *c)
+                    .await?;
+            }
+            let visibility: Option<(String, bool)> = sqlx::query_as(
+                "SELECT session_paths, admin_only FROM bisects WHERE project_id = $1 AND branch = $2 \
+                 AND lineage = $3 AND culprit = $4 AND revert_ticket = $5 AND check_name = $6",
+            )
+            .bind(project_id)
+            .bind(&branch)
+            .bind(lineage)
+            .bind(culprit.hex())
+            .bind(ticket)
+            .bind(&name)
+            .fetch_optional(&mut *c)
+            .await?;
+            Ok(Some((cid, name, visibility)))
         })
     })
-    .await
-}
-
-async fn clear_reverted_landing_marks(
-    hub: &Hub,
-    project_id: i64,
-    branch: &str,
-    lineage: i64,
-    culprit_hex: &str,
-) -> Result<()> {
-    sqlx::query(
-        "DELETE FROM landed_changes WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND landed = $4",
-    )
-    .bind(project_id)
-    .bind(branch)
-    .bind(lineage)
-    .bind(culprit_hex)
-    .execute(&hub.db)
     .await?;
-    sqlx::query(
-        "DELETE FROM landings WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND landed = $4 AND submitted <> landed",
-    )
-    .bind(project_id)
-    .bind(branch)
-    .bind(lineage)
-    .bind(culprit_hex)
-    .execute(&hub.db)
-    .await?;
+    if let (Some((cid, name, visibility)), Some(rev)) = (event, landed) {
+        // Older, superseded searches may have no surviving visibility data.
+        // In that case never disclose the check name to non-admins.
+        let (paths, admin_only) = visibility
+            .and_then(|(json, admin)| serde_json::from_str::<Vec<String>>(&json).ok().map(|paths| (paths, admin)))
+            .unwrap_or_else(|| (Vec::new(), true));
+        crate::events::emit_reverted(hub, project_id, branch, culprit, &cid, rev, &name, &paths, admin_only).await;
+    }
     Ok(())
 }
 
@@ -1395,7 +1295,6 @@ async fn revert_confirmed_culprit(
         })
         .await?;
         b.phase = "needs a person".to_string();
-        b.probes.clear();
         if save_bisect(hub, b, holder, epoch).await? {
             crate::events::emit_needs_person(
                 hub,
@@ -1414,7 +1313,7 @@ async fn revert_confirmed_culprit(
         return Ok(());
     }
 
-    let (culprit_parent, culprit_cid, culprit_patch, touches_policy_or_rules, revert_snap_id, revert_raw) =
+    let (culprit_cid, culprit_patch, touches_policy_or_rules, revert_snap_id, revert_raw) =
         sync::blocking(hub, project.id, {
             let identity = hub.identity.clone();
             move |src| {
@@ -1426,11 +1325,7 @@ async fn revert_confirmed_culprit(
                     .unwrap_or_else(sync::root_snapshot_id);
                 let ps = src.snapshot(&p0)?;
                 let set = edits::edit_set(src, cs.tree, ps.tree)?;
-                let touches_special = set.iter().any(|c| {
-                    c.path == veil_core::policy::POLICY_FILE
-                        || c.path == crate::landing::rules::RULES_FILE
-                        || veil_core::hub::agent::decides_access(&c.path)
-                });
+                let touches_special = set.iter().any(|c| veil_core::hub::agent::decides_access(&c.path));
                 let cid_str = cs.change_id.to_string();
                 let patch = crate::prs::edits_id(src, culprit, p0)?.unwrap_or_default();
                 let mut h = blake3::Hasher::new();
@@ -1461,11 +1356,10 @@ async fn revert_confirmed_culprit(
                 rev_snap.sign(&identity);
                 let raw = Bytes::from(Object::Snapshot(rev_snap).encode());
                 let id = ObjectId::hash(&raw);
-                Ok((p0, cid_str, patch, touches_special, id, raw))
+                Ok((cid_str, patch, touches_special, id, raw))
             }
         })
         .await?;
-    let _ = culprit_parent;
 
     if touches_policy_or_rules {
         b.phase = "conflict".to_string();
@@ -1475,36 +1369,8 @@ async fn revert_confirmed_culprit(
 
     hub.objects.put(project.id, &revert_snap_id, revert_raw).await?;
 
-    let (admin_id, admin_name, admin_device_key): (i64, String, String) = sqlx::query_as(
-        "SELECT p.id, p.name, COALESCE(( \
-             SELECT d.signing_key FROM devices d \
-             WHERE d.person_id = p.id \
-               AND d.removed_at IS NULL \
-               AND NOT (d.pending AND NOT d.browser) \
-               AND NOT EXISTS (SELECT 1 FROM device_bars b WHERE b.project_id = $1 AND b.device_id = d.id) \
-             ORDER BY d.signing_key LIMIT 1 \
-         ), '') \
-         FROM project_admins a JOIN people p ON p.id = a.person_id WHERE a.project_id = $1 ORDER BY a.person_id LIMIT 1",
-    )
-    .bind(project.id)
-    .fetch_one(&hub.db)
-    .await?;
-
-    let admin_req_epochs = crate::caches::read_epochs(&hub.db, admin_id, Some(project.id)).await?;
-    let (_, _, epochs) = perm::open_at(
-        hub,
-        &project.name,
-        &Caller {
-            person: Some(Person {
-                id: admin_id,
-                name: admin_name.clone(),
-                device_key: admin_device_key.clone(),
-                agent: None,
-            }),
-            epochs: admin_req_epochs,
-        },
-    )
-    .await?;
+    let (admin, _, epochs) = perm::landing_admin(hub, project).await?;
+    let Person { id: admin_id, name: admin_name, device_key: admin_device_key, .. } = admin;
 
     let ticket = format!(
         "revert-{}-{}-{}-{}",
@@ -1517,35 +1383,38 @@ async fn revert_confirmed_culprit(
     let stack_json = crate::landing::encode_stack(&stack);
 
     let pid = project.id;
-    let branch_name = b.branch.clone();
-    let lineage = b.lineage;
-    let culprit_hex = culprit.hex();
-    let check_name = b.check_name.clone();
-    let rev_hex = revert_snap_id.hex();
-    let ticket2 = ticket.clone();
+    // Object storage and permission checks can outlive the original lease or
+    // the check requirement. Re-read the rules and tested bound before enqueue.
+    let rules = crate::ci::default_branch_rules(hub, project).await?;
+    let tested = tested_snapshot(hub, pid, &b.branch, b.lineage).await?;
+    if !search_is_current(hub, &rules, b, tested, holder, epoch).await? {
+        return Ok(());
+    }
+    b.phase = "reverting".to_string();
+    b.revert_ticket = Some(ticket.clone());
+    let reverting = Arc::new(b.clone());
+    let lease_holder = holder.to_string();
     let p_epoch = epochs.person;
     let j_epoch = epochs.project.map_or(0, |(_, e)| e);
-
-    let culprit_cid2 = culprit_cid.clone();
-    crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+    let cid = culprit_cid.clone();
+    let enqueued = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+        let reverting = reverting.clone();
+        let lease_holder = lease_holder.clone();
         let culprit_patch = culprit_patch.clone();
-        let (branch_name, culprit_hex, culprit_cid2, check_name, rev_hex, ticket2, admin_name, admin_device_key, stack_json) = (
-            branch_name.clone(),
-            culprit_hex.clone(),
-            culprit_cid2.clone(),
-            check_name.clone(),
-            rev_hex.clone(),
-            ticket2.clone(),
-            admin_name.clone(),
-            admin_device_key.clone(),
-            stack_json.clone(),
-        );
+        let cid = cid.clone();
+        let admin_name = admin_name.clone();
+        let admin_device_key = admin_device_key.clone();
+        let stack_json = stack_json.clone();
         Box::pin(async move {
+            if !save_bisect_in(&mut *c, &reverting, &lease_holder, epoch).await? {
+                return Ok(false);
+            }
+            let ticket = reverting.revert_ticket.as_deref().expect("reverting with a ticket");
             sqlx::query(
                 "INSERT INTO snapshots (project_id, id, author) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             )
             .bind(pid)
-            .bind(&rev_hex)
+            .bind(revert_snap_id.hex())
             .bind(admin_id)
             .execute(&mut *c)
             .await?;
@@ -1556,12 +1425,12 @@ async fn revert_confirmed_culprit(
                  ON CONFLICT (project_id, branch, lineage, culprit) DO NOTHING",
             )
             .bind(pid)
-            .bind(&branch_name)
-            .bind(lineage)
-            .bind(&culprit_hex)
-            .bind(&culprit_cid2)
-            .bind(&check_name)
-            .bind(&ticket2)
+            .bind(&reverting.branch)
+            .bind(reverting.lineage)
+            .bind(culprit.hex())
+            .bind(&cid)
+            .bind(&reverting.check_name)
+            .bind(ticket)
             .bind(&culprit_patch)
             .execute(&mut *c)
             .await?
@@ -1575,30 +1444,29 @@ async fn revert_confirmed_culprit(
                      ) VALUES ( \
                         $1, $2, $3, $4, $5, $6, $7, $8, \
                         $9, $10, 1, 'queued', (extract(epoch FROM clock_timestamp()) * 1000000)::BIGINT \
-                     ) ON CONFLICT (ticket) DO NOTHING",
+                     )",
                 )
                 .bind(pid)
-                .bind(&branch_name)
-                .bind(&ticket2)
+                .bind(&reverting.branch)
+                .bind(ticket)
                 .bind(admin_id)
                 .bind(&admin_name)
                 .bind(&admin_device_key)
                 .bind(&stack_json)
-                .bind(lineage)
+                .bind(reverting.lineage)
                 .bind(p_epoch)
                 .bind(j_epoch)
                 .execute(&mut *c)
                 .await?;
             }
-            Ok(())
+            Ok(true)
         })
     })
     .await?;
-
+    if !enqueued {
+        return Ok(());
+    }
     hub.caches.put_committed(project.id, &revert_snap_id);
-    b.phase = "reverting".to_string();
-    b.revert_ticket = Some(ticket.clone());
-    save_bisect(hub, b, holder, epoch).await?;
 
     let w = hub.landing.register(hub, &ticket);
     if let Some((_, cur)) = crate::landing::read(hub, project.id, admin_id, &ticket).await? {
@@ -1610,7 +1478,7 @@ async fn revert_confirmed_culprit(
             crate::landing::abandon(hub, w);
             cur
         };
-        apply_revert_outcome(hub, project.id, b, culprit, &culprit_cid, &ticket, outcome, holder, epoch).await?;
+        apply_revert_outcome(hub, b, culprit, &culprit_cid, outcome, holder, epoch).await?;
     } else {
         crate::landing::abandon(hub, w);
     }
@@ -1618,45 +1486,23 @@ async fn revert_confirmed_culprit(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply_revert_outcome(
     hub: &Arc<Hub>,
-    project_id: i64,
     b: &mut BisectRow,
     culprit: ObjectId,
     culprit_cid: &str,
-    ticket: &str,
     outcome: veil_core::hub::land::LandResult,
     holder: &str,
     epoch: i64,
 ) -> Result<()> {
+    let project_id = b.project_id;
     match outcome.state {
         LandState::Landed => {
-            let landed_snap = outcome.landed.first().copied();
+            let landed = outcome.landed.first().copied();
+            record_revert_landed(hub, project_id, &b.branch, b.lineage, culprit, landed, culprit_cid).await?;
             b.phase = "reverted".to_string();
-            b.revert_snapshot = landed_snap;
+            b.revert_snapshot = landed;
             save_bisect(hub, b, holder, epoch).await?;
-            let landed_hex = landed_snap.map(|x| x.hex());
-            let culprit_hex = culprit.hex();
-            let notified =
-                record_revert_landed(hub, project_id, &b.branch, b.lineage, &culprit_hex, landed_hex.as_deref(), culprit_cid, false).await?;
-            clear_reverted_landing_marks(hub, project_id, &b.branch, b.lineage, &culprit_hex).await?;
-            if notified == 1 {
-                if let Some(rev_real) = landed_snap {
-                    crate::events::emit_reverted(
-                        hub,
-                        project_id,
-                        &b.branch,
-                        culprit,
-                        culprit_cid,
-                        rev_real,
-                        &b.check_name,
-                        &b.session_paths,
-                        b.admin_only,
-                    )
-                    .await;
-                }
-            }
         }
         LandState::Conflict | LandState::Rejected => {
             b.phase = "conflict".to_string();
@@ -1674,20 +1520,14 @@ async fn apply_revert_outcome(
         }
         LandState::Queued => {}
     }
-    let _ = ticket;
     Ok(())
 }
 
-/// Synchronize a `reverting` bisect row with its `landing_queue` outcome if it finished after `revert_confirmed_culprit` returned.
-pub async fn sync_revert_outcome(hub: &Arc<Hub>, project_id: i64, branch: &str) -> Result<()> {
-    let Some(mut b) = load_bisect(hub, project_id, branch).await? else {
-        return Ok(());
-    };
-    if b.phase != "reverting" {
-        return Ok(());
-    };
+async fn settle_revert_leased(hub: &Arc<Hub>, b: &mut BisectRow, holder: &str, epoch: i64) -> Result<()> {
+    let project_id = b.project_id;
+    let branch = b.branch.as_str();
     let (Some(ticket), Some(culprit)) = (b.revert_ticket.clone(), b.culprit) else {
-        return Ok(());
+        return finish_search(hub, b, "unconfirmed", holder, epoch).await;
     };
     let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT state, result FROM landing_queue WHERE project_id = $1 AND ticket = $2",
@@ -1697,26 +1537,65 @@ pub async fn sync_revert_outcome(hub: &Arc<Hub>, project_id: i64, branch: &str) 
     .fetch_optional(&hub.db)
     .await?;
     let Some((state, res_opt)) = row else {
-        return Ok(());
+        // Completed queue rows expire. Recover a settled outcome from the
+        // durable revert record without treating a missing ticket as pending.
+        let archived: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT state, revert_snapshot FROM bisect_reverts \
+             WHERE project_id = $1 AND branch = $2 AND lineage = $3 AND culprit = $4 AND ticket = $5",
+        )
+        .bind(project_id)
+        .bind(branch)
+        .bind(b.lineage)
+        .bind(culprit.hex())
+        .bind(&ticket)
+        .fetch_optional(&hub.db)
+        .await?;
+        let phase = match archived {
+            Some((state, snapshot)) if state == "reverted" => {
+                b.revert_snapshot = snapshot.map(|s| ObjectId::from_hex(&s).map_err(|e| Error::Other(e.into()))).transpose()?;
+                "reverted"
+            }
+            Some((state, _)) if state == "conflict" => "conflict",
+            _ => "unconfirmed",
+        };
+        return finish_search(hub, b, phase, holder, epoch).await;
     };
     if state == "queued" || state == "merging" {
         crate::landing::ensure(hub, project_id, branch);
         return Ok(());
     }
-    let Some(res_json) = res_opt else {
-        return Ok(());
-    };
-    let Ok(outcome) = serde_json::from_str::<veil_core::hub::land::LandResult>(&res_json) else {
-        return Ok(());
-    };
+    let res_json = res_opt.ok_or_else(|| Error::Other(anyhow::anyhow!("missing completed revert outcome")))?;
+    let outcome = serde_json::from_str(&res_json).map_err(|e| Error::Other(e.into()))?;
     let culprit_cid = sync::blocking(hub, project_id, move |src| {
         Ok(src.snapshot(&culprit)?.change_id.to_string())
     })
     .await?;
+    apply_revert_outcome(hub, b, culprit, &culprit_cid, outcome, holder, epoch).await
+}
+
+/// Synchronize a `reverting` bisect row with its `landing_queue` outcome if it finished after `revert_confirmed_culprit` returned.
+pub async fn sync_revert_outcome(hub: &Arc<Hub>, project_id: i64, branch: &str) -> Result<()> {
+    let Some(b) = load_bisect(hub, project_id, branch).await? else {
+        return Ok(());
+    };
+    if b.phase != "reverting" {
+        return Ok(());
+    };
     let Some((holder, epoch)) = acquire_lease(hub, project_id, branch).await? else {
         return Ok(());
     };
-    let r = apply_revert_outcome(hub, project_id, &mut b, culprit, &culprit_cid, &ticket, outcome, &holder, epoch).await;
+    let r = async {
+        let Some(mut current) = load_bisect(hub, project_id, branch).await? else { return Ok(()) };
+        if current.phase != "reverting"
+            || current.lineage != b.lineage
+            || current.culprit != b.culprit
+            || current.revert_ticket != b.revert_ticket
+        {
+            return Ok(());
+        }
+        settle_revert_leased(hub, &mut current, &holder, epoch).await
+    }
+    .await;
     release_lease(hub, project_id, branch, &holder, epoch).await;
     r
 }
@@ -1737,26 +1616,23 @@ pub async fn status_route(
 
     let sees_check = crate::ci::can_see_check(&project, &viewer, &b.session_paths, b.admin_only);
 
-    let mut vis_candidates = Vec::new();
-    for &c in &b.candidates {
-        if let Some(pc) = visible_projection(&hub, &project, &viewer, c).await? {
-            if !vis_candidates.contains(&pc) {
-                vis_candidates.push(pc);
+    let project_visible = async |ids: &[ObjectId]| -> Result<Vec<ObjectId>> {
+        let mut visible = Vec::new();
+        for &id in ids {
+            if let Some(projected) = visible_projection(&hub, &project, &viewer, id).await? {
+                if !visible.contains(&projected) {
+                    visible.push(projected);
+                }
             }
         }
-    }
+        Ok(visible)
+    };
+    let vis_candidates = project_visible(&b.candidates).await?;
     if vis_candidates.is_empty() {
         return Err(Error::not_found(format!("no bisect on branch '{branch}'")));
     }
 
-    let mut vis_probes = Vec::new();
-    for &pr in &b.probes {
-        if let Some(ppr) = visible_projection(&hub, &project, &viewer, pr).await? {
-            if !vis_probes.contains(&ppr) {
-                vis_probes.push(ppr);
-            }
-        }
-    }
+    let vis_probes = project_visible(&b.probes).await?;
 
     let mut vis_culprit = None;
     let mut vis_culprit_cid = None;
@@ -1786,10 +1662,7 @@ pub async fn status_route(
         vis_revert = visible_projection(&hub, &project, &viewer, r).await?;
     }
 
-    if !sees_check && vis_culprit.is_none() && vis_revert.is_none() && vis_original.is_none() {
-        return Err(Error::not_found(format!("no bisect on branch '{branch}'")));
-    }
-    if b.culprit.is_some() && vis_culprit.is_none() && vis_revert.is_none() && vis_original.is_none() {
+    if (!sees_check || b.culprit.is_some()) && vis_culprit.is_none() && vis_revert.is_none() && vis_original.is_none() {
         return Err(Error::not_found(format!("no bisect on branch '{branch}'")));
     }
 
@@ -1822,7 +1695,7 @@ pub async fn status_route(
     }))
 }
 
-async fn visible_projection(
+pub(crate) async fn visible_projection(
     hub: &Arc<Hub>,
     project: &Project,
     viewer: &Viewer,
@@ -1834,31 +1707,36 @@ async fn visible_projection(
     if crate::embargo::is_withheld_from_viewer(hub, project, viewer, &real).await? {
         return Ok(None);
     }
-    let proj = sync::projected(hub, project, viewer, real).await?;
-    if viewer.admin && viewer.only.is_none() {
-        return Ok(Some(proj));
-    }
-    let (p, v) = (project.clone(), viewer.clone());
-    let (parent, touches_visible) = sync::blocking(hub, project.id, move |src| {
-        let s = src.snapshot(&real)?;
-        let Some(p0) = s.parents.first().copied() else {
-            return Ok((None, false));
-        };
-        let ps = src.snapshot(&p0)?;
-        let view = p.view(&v);
-        let step = edits::edit_set(src, s.tree, ps.tree)?;
-        let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));
-        Ok((Some(p0), vis))
-    })
-    .await?;
-    if !touches_visible {
-        return Ok(None);
-    }
-    if let Some(p0) = parent {
-        let pp0 = sync::projected(hub, project, viewer, p0).await?;
-        if pp0 == proj {
-            return Ok(None);
+    crate::landing::visible_change(hub, project, viewer, real).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestry_walk_includes_the_last_step_and_preserves_read_errors() {
+        let id = |i: usize| ObjectId::hash(&i.to_le_bytes());
+        for distance in [1023, 1024, 1025] {
+            let mut remaining = distance;
+            let above = is_first_parent_above(id(distance), id(0), |_| {
+                remaining -= 1;
+                Ok(id(remaining))
+            }).unwrap();
+            assert_eq!(above, distance <= MAX_BISECT_LANDINGS);
         }
+        assert!(!is_first_parent_above(id(0), id(0), |_| unreachable!()).unwrap());
+        assert!(is_first_parent_above(id(1), id(0), |_| Err(Error::busy())).is_err());
     }
-    Ok(Some(proj))
+
+    #[test]
+    fn probes_are_ordered_and_bounded() {
+        assert!(probe_indices(5, 5, 2).is_empty());
+        assert_eq!(probe_indices(1, 2, 8), [1]);
+        assert_eq!(probe_indices(1, 9, 3), [3, 5, 7]);
+        let probes = probe_indices(1, usize::MAX, 9);
+        assert_eq!(probes.len(), 8);
+        assert!(probes.windows(2).all(|p| p[0] < p[1]));
+        assert!(probes[7] < usize::MAX);
+    }
 }

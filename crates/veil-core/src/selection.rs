@@ -1,4 +1,4 @@
-//! Choosing part of a change: the files, hunks and executable-bit changes `vl split` and `vl squash` move (ARCHITECTURE §5, "Shaping history").
+//! Choosing part of a change: the files, hunks and executable-bit changes `vl split` and `vl squash` move.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -170,19 +170,10 @@ pub fn units(store: &ObjectStore, from: &ObjectId, to: &ObjectId) -> Result<(Vec
     let (changes, hidden) = crate::tree::diff_trees_hiding(store, Some(from), Some(to))?;
     let hidden: Vec<VPath> = hidden.into_iter().map(|h| h.path).collect();
     let file_paths: BTreeSet<VPath> = changes.iter().map(|c| c.path.clone()).collect();
-    let swap_of = |p: &VPath| -> Option<VPath> {
-        let mut cur = p.parent();
-        let mut found = None;
-        while let Some(a) = cur {
-            if a.is_root() {
-                break;
-            }
-            if file_paths.contains(&a) {
-                found = Some(a.clone());
-            }
-            cur = a.parent();
-        }
-        found
+    let swap_of = |p: &VPath| {
+        std::iter::successors(p.parent(), VPath::parent)
+            .filter(|a| !a.is_root() && file_paths.contains(a))
+            .last()
     };
     let mut out: Vec<Unit> = Vec::new();
     let mut index: HashMap<VPath, usize> = HashMap::new();
@@ -197,11 +188,6 @@ pub fn units(store: &ObjectStore, from: &ObjectId, to: &ObjectId) -> Result<(Vec
                 index.insert(key.clone(), out.len());
                 out.push(Unit { path: key, changes: vec![c], content: Content::Pending });
             }
-        }
-    }
-    for u in &mut out {
-        if u.changes.len() > 1 || u.changes[0].path != u.path {
-            u.content = Content::Whole(Whole::TypeChange);
         }
     }
     Ok((out, hidden))
@@ -286,7 +272,11 @@ fn classify_change(store: &ObjectStore, c: &TreeChange, conflicted: &[String]) -
     };
     let diff = diff_text(&old, &new);
     if diff.is_empty() {
-        return whole(if mode.is_some() { Whole::ModeOnly } else { Whole::Empty });
+        return whole(match (&c.old, &c.new) {
+            (Some(o), Some(n)) if o.visibility != n.visibility => Whole::Audience,
+            _ if mode.is_some() => Whole::ModeOnly,
+            _ => Whole::Empty,
+        });
     }
     Ok(Content::Text(TextUnit { old, new, diff, mode }))
 }
@@ -349,7 +339,7 @@ pub fn halves_hiding(store: &ObjectStore, base: &ObjectId, tree: &ObjectId, unit
                 }
                 chosen.push((c.path.clone(), c.new.clone()));
             }
-            if to_rest && !hidden.iter().any(|h| c.path == *h || c.path.starts_with(h)) {
+            if to_rest && !hidden.iter().any(|h| c.path.starts_with(h)) {
                 rest.push((c.path.clone(), c.new.clone()));
             }
         }
@@ -524,24 +514,24 @@ pub fn select(units: &[Unit], specs: &[Spec]) -> Result<Selection> {
             }
         };
         let pick = sel.entry(u.path.clone()).or_default();
-        if pick.whole {
-            continue;
-        }
         for h in hunks {
             let missing = || VeilError::repo(format!("{} has no hunk {h} (it has {} hunks)", u.path, t.diff.hunks.len()));
             match *h {
-                HunkRef::Mode if t.mode.is_some() => pick.mode = true,
+                HunkRef::Mode if t.mode.is_some() => pick.mode = !pick.whole,
                 HunkRef::Mode => return Err(VeilError::repo(format!("{}: its executable bit does not change", u.path))),
-                HunkRef::Hunk(n) => {
-                    let hunk = t.diff.hunks.get(n - 1).ok_or_else(missing)?;
-                    pick.blocks.extend((0..hunk.blocks.len()).map(|b| (n - 1, b)));
-                }
-                HunkRef::Block(n, m) => {
-                    let hunk = t.diff.hunks.get(n - 1).ok_or_else(missing)?;
-                    if m > hunk.blocks.len() {
-                        return Err(VeilError::repo(format!("{}: hunk {n} has no block {m} (it has {})", u.path, hunk.blocks.len())));
+                HunkRef::Hunk(n) | HunkRef::Block(n, _) => {
+                    let index = n.checked_sub(1).ok_or_else(missing)?;
+                    let hunk = t.diff.hunks.get(index).ok_or_else(missing)?;
+                    if let HunkRef::Block(_, m) = *h {
+                        if !(1..=hunk.blocks.len()).contains(&m) {
+                            return Err(VeilError::repo(format!("{}: hunk {n} has no block {m} (it has {})", u.path, hunk.blocks.len())));
+                        }
+                        if !pick.whole {
+                            pick.blocks.insert((index, m - 1));
+                        }
+                    } else if !pick.whole {
+                        pick.blocks.extend((0..hunk.blocks.len()).map(|b| (index, b)));
                     }
-                    pick.blocks.insert((n - 1, m - 1));
                 }
             }
         }
@@ -560,6 +550,53 @@ fn display(p: &VPath) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_hunks_are_checked_even_when_the_file_is_already_selected() {
+        let path = VPath::new("src/f").unwrap();
+        let unit = Unit {
+            path: path.clone(),
+            changes: vec![],
+            content: Content::Text(TextUnit {
+                old: "a\n".into(),
+                new: "b\n".into(),
+                diff: diff_text("a\n", "b\n"),
+                mode: None,
+            }),
+        };
+        let units = [unit];
+        let spec = |h| Spec { path: path.clone(), hunks: Some(vec![h]) };
+        for parent in [VPath::new("src").unwrap(), path.clone()] {
+            let whole = Spec { path: parent, hunks: None };
+            let valid = select(&units, &[whole.clone(), spec(HunkRef::Block(1, 1))]).unwrap();
+            assert_eq!(valid[&path], Pick { whole: true, ..Pick::default() });
+            for h in [HunkRef::Hunk(0), HunkRef::Block(0, 1), HunkRef::Block(1, 0), HunkRef::Hunk(99), HunkRef::Mode] {
+                let error = select(&units, &[spec(h)]).unwrap_err().to_string();
+                for specs in [[whole.clone(), spec(h)], [spec(h), whole.clone()]] {
+                    assert_eq!(select(&units, &specs).unwrap_err().to_string(), error);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_text_moving_to_a_secret_scope_is_an_audience_change() {
+        let repo = crate::Repo::init(std::sync::Arc::new(crate::MemoryBackend::new()), Some(crate::Identity::generate("user")), "user").unwrap();
+        let store = repo.store();
+        let scope = crate::policy::DEFAULT_SCOPE.to_string();
+        let entry = |data: &[u8], visibility: Visibility| {
+            let id = store.store_file(data, &visibility).unwrap();
+            TreeEntry { kind: EntryKind::File, size: data.len() as u64, visibility, ..TreeEntry::dir(".env", id) }
+        };
+        let mut change = TreeChange {
+            path: VPath::new(".env").unwrap(),
+            old: Some(entry(b"text\n", Visibility::Public)),
+            new: Some(entry(b"text\n", Visibility::Cloaked { scope: scope.clone() })),
+        };
+        assert!(matches!(classify_change(store, &change, &[]).unwrap(), Content::Whole(Whole::Audience)));
+        change.new = Some(entry(b"edit\n", Visibility::Cloaked { scope }));
+        assert!(matches!(classify_change(store, &change, &[]).unwrap(), Content::Text(_)));
+    }
 
     #[test]
     fn hunk_refs_parse() {

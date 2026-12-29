@@ -77,7 +77,7 @@ use veil_core::{
 
 use crate::{
     cli::*,
-    ctx::{load_identity, save_checkout, user_for, CheckoutState, Ctx},
+    ctx::{load_identity, user_for, CheckoutState, Ctx},
     render::*,
 };
 
@@ -133,7 +133,11 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     let json = cli.cmd.wants_json();
-    render::exit_status(match run(cli) {
+    command_status(run(cli), json)
+}
+
+fn command_status(result: Result<ExitCode>, json: bool) -> ExitCode {
+    render::exit_status(match result {
         Ok(code) => code,
         Err(e) => {
             let message = format!("{e:#}");
@@ -151,20 +155,28 @@ fn main() -> ExitCode {
 }
 
 fn run_in_workspace(args: Vec<std::ffi::OsString>) -> ExitCode {
+    let (root, ws, cli) = match ws_socket::parse_command(args) {
+        Ok(parsed) => parsed,
+        Err(e) => return command_status(Err(e), false),
+    };
     let run = || -> Result<ExitCode> {
-        let (root, ws, cli) = ws_socket::parse_command(args)?;
         let mut ctx = ws_socket::open(&root, &ws, &cli)?;
         let code = dispatch(&mut ctx, &cli)?;
         ctx.finish()?;
         Ok(code)
     };
-    render::exit_status(match run() {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("{} {}", red("error:"), safe(&format!("{e:#}")));
-            ExitCode::FAILURE
+    command_status(run(), cli.cmd.wants_json())
+}
+
+fn child_exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
         }
-    })
+    }
+    status.code().unwrap_or(1)
 }
 
 fn error_hint(e: &anyhow::Error) -> Option<&'static str> {
@@ -204,7 +216,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Login { url, name, ca } => hub_cmd::login(url, name.as_deref(), ca.as_deref()),
         Cmd::Web { server, label, json } => hub_cmd::web(server.as_deref(), label.as_deref(), *json),
         Cmd::Change(c) => hub_cmd::change(cli.repository.as_deref(), c),
-        Cmd::Identity(c) => cmd_identity(c),
+        Cmd::Identity(c) => cmd_identity(cli.repository.as_deref(), c),
         Cmd::Fsck { verbose } => cmd_fsck(cli.repository.as_deref(), *verbose),
         Cmd::Doctor => doctor::run(cli.repository.as_deref()),
         Cmd::Daemon(c) => daemon::run(c),
@@ -214,17 +226,26 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Man { out_dir } => cmd_man(out_dir.as_deref()),
         Cmd::Join { link } => hub_keys::join(link).map(|()| ExitCode::SUCCESS),
-        Cmd::Upgrade { dry_run, rule_keys: true, .. } => {
-            let mut ctx = open(&cli)?;
-            let code = hub_keys::upgrade_rule_keys(&mut ctx, *dry_run)?;
-            ctx.finish()?;
+        Cmd::Upgrade { dry_run, rule_keys, sync_secrets, .. } if *rule_keys || *sync_secrets => {
+            let mut ctx = if *dry_run {
+                Ctx::open_policy_preview(cli.repository.as_deref(), *rule_keys)?
+            } else {
+                open(&cli)?
+            };
+            let code = if *rule_keys {
+                hub_keys::upgrade_rule_keys(&mut ctx, *dry_run)?
+            } else {
+                cmd_sync_secrets(&mut ctx, *dry_run)?
+            };
+            if !dry_run {
+                ctx.finish()?;
+            }
             Ok(code)
         }
-        Cmd::Upgrade { dry_run, sync_secrets: true, .. } => {
-            let mut ctx = open(&cli)?;
-            let code = cmd_sync_secrets(&mut ctx, *dry_run)?;
-            ctx.finish()?;
-            Ok(code)
+        Cmd::Bisect(c @ history::BisectCmd::Run { .. }) => {
+            let mut ctx = Ctx::open(cli.repository.as_deref(), false)?;
+            refuse_bare(&ctx, false)?;
+            history::bisect(&mut ctx, c)
         }
         Cmd::Upgrade { dry_run, force, .. } => cmd_upgrade(cli.repository.as_deref(), *dry_run, *force),
         Cmd::Scan { policy_from: Some(file), out } => cmd_scan_gate(cli.repository.as_deref(), file, out.json),
@@ -246,6 +267,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             },
         ),
         _ => {
+            if let Cmd::Workspace(WsCmd::Exec { attribution, .. }) = &cli.cmd {
+                agent::prepare_override(attribution)?;
+            }
             let mut ctx = open(&cli)?;
             refuse_bare(&ctx, runs_in_a_bare_repository(&cli.cmd))?;
             let before = hooks::checkout_point(&ctx);
@@ -535,14 +559,7 @@ fn dispatch(ctx: &mut Ctx, cli: &Cli) -> Result<ExitCode> {
         Cmd::Policy(c) => cmd_policy(ctx, c)?,
         Cmd::Attr(a) => return attr_cmd::attr(ctx, a),
         Cmd::Renormalize(a) => return attr_cmd::renormalize(ctx, a),
-        Cmd::Scan { out, .. } => {
-            let scan = api::scan(ctx)?;
-            match out.json {
-                true => api::emit_json(&scan)?,
-                false => api::text::scan(&scan),
-            }
-            return Ok(scan_status(&scan));
-        }
+        Cmd::Scan { out, .. } => return scan_status(&api::scan(ctx)?, out.json),
         Cmd::Secret(c) => cmd_secret(ctx, c)?,
         Cmd::Run {
             command,
@@ -736,7 +753,7 @@ fn cmd_init(path: Option<&Path>) -> Result<ExitCode> {
     }
     let out = repo.snapshot_workspace(DEFAULT_WORKSPACE, &*fs)?;
     repo.capture_local_files(&*fs, &out.report)?;
-    save_checkout(&fs, &CheckoutState::new(DEFAULT_WORKSPACE, out.snapshot, Materialised::default()))?;
+    CheckoutState::new(DEFAULT_WORKSPACE, out.snapshot, Materialised::default()).save(&*fs)?;
     println!("Initialized Veil repository in {}", root.join(".veil").display());
     println!("  identity   {} ({})", identity.name, dim(&identity.public_hex()));
     println!("  scope      team (you are the only member)");
@@ -745,14 +762,14 @@ fn cmd_init(path: Option<&Path>) -> Result<ExitCode> {
     if !local.is_empty() {
         println!(
             "  local-only {}",
-            local.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+            local.iter().map(|p| safe(p.as_str())).collect::<Vec<_>>().join(", ")
         );
     }
     print_build_warnings(&out.report);
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
+fn cmd_identity(repo_arg: Option<&Path>, c: &IdentityCmd) -> Result<ExitCode> {
     match c {
         IdentityCmd::Show => {
             let id = load_identity()?;
@@ -765,17 +782,20 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
                 println!("            (legacy: derived from the encryption key; `vl identity new` creates independent keys)");
             }
             println!("stored at   {}", ctx::identity_path().display());
-            if let Some(line) = hub_keys::clone_here().as_ref().and_then(hub_keys::project_line) {
+            if let Some(line) = Ctx::open(repo_arg, false).ok().as_ref().and_then(hub_keys::project_line) {
                 println!("project     {line}");
             }
         }
         IdentityCmd::New { name, force } => {
             let path = ctx::identity_path();
+            let root = ctx::repo_start(repo_arg).ok().and_then(|start| ctx::find_root(&start));
             let previous = if path.exists() {
                 if !force {
                     bail!("an identity already exists (use --force to replace it; you will lose access to scopes granted to it)");
                 }
-                warn_sole_admin_scopes();
+                if let Some(root) = &root {
+                    warn_sole_admin_scopes(root);
+                }
                 Some(retire_identity(&path)?)
             } else {
                 None
@@ -792,7 +812,7 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
                     "The replaced identity was kept at {} (delete it once no vault needs it)",
                     kept.display()
                 );
-                if let (Some(old), Some(root)) = (old, std::env::current_dir().ok().and_then(|d| ctx::find_root(&d))) {
+                if let (Some(old), Some(root)) = (old, root) {
                     let repo = Repo::open(Arc::new(DiskBackend::new(&root)), Some(id.clone()), &user_for(&id))?;
                     if repo.vault_rekey(&old)? {
                         println!("Re-keyed the local vault of {}", root.display());
@@ -811,9 +831,7 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
         IdentityCmd::RecoverAdmin { from, revoke_old } => {
             use veil_core::keychain::AdminRecovery;
             let id = load_identity()?;
-            let cwd = std::env::current_dir()?;
-            let root = ctx::find_root(&cwd)
-                .ok_or_else(|| anyhow!("no Veil repository found in {} or its parents", cwd.display()))?;
+            let root = ctx::repo_root(repo_arg)?;
             let repo = Repo::open(Arc::new(DiskBackend::new(&root)), Some(id.clone()), &user_for(&id))?;
             let candidates: Vec<PathBuf> = match from {
                 Some(f) => vec![f.clone()],
@@ -823,12 +841,7 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
             let mut not_admin = Vec::new();
             let mut tried = 0;
             for path in &candidates {
-                let Some(old) = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|s| Identity::from_json(&s).ok())
-                else {
-                    continue;
-                };
+                let Some(old) = retired_identity(path) else { continue };
                 if old.public_hex() == id.public_hex() {
                     continue;
                 }
@@ -874,9 +887,7 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
         }
         IdentityCmd::RecoverVault { from } => {
             let id = load_identity()?;
-            let cwd = std::env::current_dir()?;
-            let root = ctx::find_root(&cwd)
-                .ok_or_else(|| anyhow!("no Veil repository found in {} or its parents", cwd.display()))?;
+            let root = ctx::repo_root(repo_arg)?;
             let repo = Repo::open(Arc::new(DiskBackend::new(&root)), Some(id.clone()), &user_for(&id))?;
             if !repo.vault_unreadable()? {
                 println!("The local vault already opens with the current identity; nothing to do");
@@ -887,12 +898,7 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
                 None => retired_identities()?,
             };
             for path in &candidates {
-                let Some(old) = std::fs::read_to_string(path)
-                    .ok()
-                    .and_then(|s| Identity::from_json(&s).ok())
-                else {
-                    continue;
-                };
+                let Some(old) = retired_identity(path) else { continue };
                 if repo.vault_rekey(&old)? {
                     println!("Re-keyed the local vault with the identity in {}", path.display());
                     return Ok(ExitCode::SUCCESS);
@@ -912,11 +918,10 @@ fn cmd_identity(c: &IdentityCmd) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn warn_sole_admin_scopes() {
+fn warn_sole_admin_scopes(root: &Path) {
     use veil_core::keychain::Role;
     let Ok(id) = load_identity() else { return };
-    let Some(root) = std::env::current_dir().ok().and_then(|d| ctx::find_root(&d)) else { return };
-    let Ok(repo) = Repo::open(Arc::new(DiskBackend::new(&root)), Some(id.clone()), &user_for(&id)) else { return };
+    let Ok(repo) = Repo::open(Arc::new(DiskBackend::new(root)), Some(id.clone()), &user_for(&id)) else { return };
     let mut sole = Vec::new();
     for ring in repo.keys().rings().unwrap_or_default() {
         let Ok(st) = ring.verify() else { continue };
@@ -934,6 +939,10 @@ fn warn_sole_admin_scopes() {
             retired_dir().display()
         ));
     }
+}
+
+fn retired_identity(path: &Path) -> Option<Identity> {
+    Identity::from_json(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 fn retired_dir() -> PathBuf {
@@ -957,22 +966,8 @@ fn retired_identities() -> Result<Vec<PathBuf>> {
 fn retire_identity(path: &Path) -> Result<(PathBuf, Option<Identity>)> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let dir = retired_dir();
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let opts = ctx::private_file_options(&dir)?;
     let dest = dir.join(format!("identity-{}.json", now_millis()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     let mut f = opts.open(&dest).with_context(|| format!("creating {}", dest.display()))?;
     f.write_all(&raw)?;
     f.sync_all()?;
@@ -981,9 +976,8 @@ fn retire_identity(path: &Path) -> Result<(PathBuf, Option<Identity>)> {
 }
 
 fn print_tags_kept(r: &CommitResult) {
-    let plain: Vec<_> = r.kept.iter().collect();
     let names = |v: &[&(String, TagKept)]| v.iter().map(|(n, _)| safe(n).into_owned()).collect::<Vec<_>>().join(", ");
-    let (release, plain): (Vec<_>, Vec<_>) = plain.into_iter().partition(|(_, why)| matches!(why, TagKept::Release));
+    let (release, plain): (Vec<_>, Vec<_>) = r.kept.iter().partition(|(_, why)| matches!(why, TagKept::Release));
     if !plain.is_empty() {
         eprintln!("{} {} not moved (--no-advance)", dim("note:"), names(&plain));
     }
@@ -1034,9 +1028,10 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
         eprintln!("  {} {} (unreadable here; not restored)", render::yellow("redacted"), safe(p.as_str()));
     }
     let wanted = |p: &VPath| wanted(p) && !unreadable.contains(p);
+    // Checkout also handles kept edits that are absent from the tree diff.
+    // Do not try to restore those a second time from quarantine.
+    done.extend(ctx.materialised().kept_edits().filter(|p| wanted(p)).cloned());
     let r = ctx.restore(&wc_tree, &src_tree, &wanted)?;
-    let skipped: usize =
-        r.kept_local.len() + r.blocked.len() + r.obstructed.len() + r.nested.len() + r.failed.len() + r.redacted.len() + unreadable.len();
     let not_written = |p: &VPath| {
         r.kept_local.contains(p)
             || r.blocked.contains(p)
@@ -1054,7 +1049,7 @@ fn cmd_restore(ctx: &mut Ctx, paths: &[String], from: Option<&str>) -> Result<()
             }
         }
     }
-    let mut n = done.len().saturating_sub(skipped);
+    let mut n = r.written + r.removed;
     for p in ctx.report.quarantine_kept.clone() {
         if done.contains(&p) || !wanted(&p) {
             continue;
@@ -1134,7 +1129,7 @@ fn parse_time(s: &str) -> Result<i64> {
 fn parse_time_at(s: &str, now: i64) -> Result<i64> {
     use chrono::{Local, NaiveDate};
     let t = if let Some(rest) = s.strip_prefix('+') {
-        let (num, unit) = rest.split_at(rest.len().saturating_sub(1));
+        let (num, unit) = rest.split_at(rest.char_indices().next_back().map_or(0, |(i, _)| i));
         let mult: i64 = match unit {
             "s" => 1_000,
             "m" => 60_000,
@@ -1336,7 +1331,6 @@ fn cmd_embargo_release(ctx: &mut Ctx, id: &str, yes: bool) -> Result<()> {
         bail!("no embargo '{}' (see `vl embargo list`)", safe(id));
     };
     let (standing, _) = ctx.repo.staged_release_standing()?;
-    let keys = ctx.repo.keys();
     match keys.release_state(id) {
         ReleaseState::Released => {
             println!("Embargo {} is already released.", safe(id));
@@ -1662,6 +1656,12 @@ fn held_policy_edit(ctx: &Ctx, ws: &str) -> Result<Vec<u8>> {
     }
 }
 
+fn print_policy_changes(held: &[veil_core::policy::HeldBack]) {
+    for h in held {
+        println!("  {}: {} → {}", safe(&h.shown_path()), safe(&h.accepted), yellow(&safe(&h.wanted)));
+    }
+}
+
 fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
     let policy = ctx.repo.effective_policy(&*ctx.fs)?;
     match c {
@@ -1680,10 +1680,10 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
             );
             for r in policy.rules() {
                 let origin = if r.builtin { dim("built-in") } else { cyan(".veilpolicy") };
-                println!("{origin:<12}  {}", r.to_line());
+                println!("{origin:<12}  {}", safe(&r.to_line()));
             }
             for w in &policy.warnings {
-                warn(w);
+                warn_untrusted(w);
             }
             let held = ctx.repo.policy_held_back(&*ctx.fs)?;
             if !held.is_empty() {
@@ -1692,9 +1692,7 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
                     "{} (they keep the protection you accepted on this device):",
                     bold("Not yet accepted: .veilpolicy would weaken the protection of local files")
                 );
-                for h in &held {
-                    println!("  {}: {} → {}", safe(&h.shown_path()), h.accepted, yellow(&h.wanted));
-                }
+                print_policy_changes(&held);
                 println!("Run `vl policy accept` to apply .veilpolicy in full.");
             }
         }
@@ -1713,9 +1711,7 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
                     safe(ws),
                     held.len()
                 );
-                for h in &held {
-                    println!("  {}: {} → {}", safe(&h.shown_path()), h.accepted, yellow(&h.wanted));
-                }
+                print_policy_changes(&held);
             }
             if out.changed {
                 println!("Recorded {}", one_line(&ctx.repo, &out.snapshot));
@@ -1734,9 +1730,7 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
                 println!("Accepted {POLICY_FILE}; it weakens the protection of no local file");
             } else {
                 println!("Accepted {POLICY_FILE}. Protection weakened for {} local file(s):", held.len());
-                for h in &held {
-                    println!("  {}: {} → {}", safe(&h.shown_path()), h.accepted, yellow(&h.wanted));
-                }
+                print_policy_changes(&held);
             }
             ctx.snapshot()?;
         }
@@ -1747,7 +1741,7 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
                 for a in vp.ancestors() {
                     let c = policy.classify(&a, true);
                     if c.tier == Tier::Ignored {
-                        let via = c.rule.map(|r| format!("rule '{r}'")).unwrap_or_else(|| "default".into());
+                        let via = c.rule.map(|r| format!("rule '{}'", safe(&r))).unwrap_or_else(|| "default".into());
                         skipped = Some(format!(
                             "{} via {via} (on its directory {}/: a snapshot never looks inside it, so no later rule can \
                              re-include a file below it)",
@@ -1793,35 +1787,28 @@ fn cmd_policy(ctx: &mut Ctx, c: &PolicyCmd) -> Result<()> {
                 if let Some((tier, force)) = &c.held_back {
                     extra.push_str(&format!(
                         " (accepted on this device; {POLICY_FILE} says '{}', not yet accepted: `vl policy accept`)",
-                        veil_core::policy::tier_keyword(tier, *force)
+                        safe(&veil_core::policy::tier_keyword(tier, *force))
                     ));
                 }
-                println!("{vp}: {} via {why}{extra}", bold(&c.tier.label()));
+                println!("{}: {} via {}{extra}", safe(vp.as_str()), bold(&safe(&c.tier.label())), safe(&why));
             }
         }
     }
     Ok(())
 }
 
-fn scan_status(scan: &api::Scan) -> ExitCode {
-    match scan.clean {
-        true => ExitCode::SUCCESS,
-        false => ExitCode::from(1),
+fn scan_status(scan: &api::Scan, json: bool) -> Result<ExitCode> {
+    match json {
+        true => api::emit_json(scan)?,
+        false => api::text::scan(scan),
     }
+    Ok(if scan.clean { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn cmd_scan_gate(repo_arg: Option<&Path>, file: &Path, json: bool) -> Result<ExitCode> {
-    let start = match repo_arg {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir()?,
-    };
+    let start = ctx::repo_start(repo_arg)?;
     let root = ctx::find_root(&start).unwrap_or(start);
-    let scan = scan_gate(&root, file, &file.display().to_string())?;
-    match json {
-        true => api::emit_json(&scan)?,
-        false => api::text::scan(&scan),
-    }
-    Ok(scan_status(&scan))
+    scan_status(&scan_gate(&root, file, &file.display().to_string())?, json)
 }
 
 fn scan_gate(root: &Path, file: &Path, shown: &str) -> Result<api::Scan> {
@@ -2144,7 +2131,7 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
         WsCmd::New { name, rev } => {
             let bases = match rev {
                 Some(r) => vec![ctx.rev(r)?],
-                None => match ci_cmd::default_ws_base(ctx)? {
+                None => match ci_cmd::default_ws_base(ctx) {
                     Some(tested) => vec![tested],
                     None => ctx.repo.snapshot(&ctx.wc()?)?.parents.clone(),
                 },
@@ -2204,6 +2191,10 @@ fn cmd_ws(ctx: &mut Ctx, c: &WsCmd) -> Result<ExitCode> {
             let mut data = Vec::new();
             std::io::stdin().read_to_end(&mut data)?;
             let _wc = veil_core::lock::WcLock::acquire(&veil_core::repo::state_dir(&ctx.root), name)?;
+            ctx.refresh()?;
+            if *name == ctx.ws {
+                bail!("workspace '{}' became attached to the project directory; edit the file directly", safe(name));
+            }
             let vp = VPath::new(path)?;
             let mut attempts = 0;
             let (overlay, out) = loop {
@@ -2351,12 +2342,7 @@ fn cmd_remote(ctx: &mut Ctx, c: &RemoteCmd) -> Result<()> {
 
 fn cmd_fsck(repo_arg: Option<&Path>, verbose: bool) -> Result<ExitCode> {
     use veil_core::fsck::{fsck, Severity};
-    let start = match repo_arg {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir()?,
-    };
-    let root = ctx::find_root(&start)
-        .ok_or_else(|| anyhow!("no Veil repository found in {} or its parents", start.display()))?;
+    let root = ctx::repo_root(repo_arg)?;
     let identity = load_identity()?;
     let report = fsck(Arc::new(DiskBackend::new(&root)), Some(identity))?;
     for f in &report.findings {
@@ -2395,46 +2381,89 @@ fn cmd_fsck(repo_arg: Option<&Path>, verbose: bool) -> Result<ExitCode> {
     }
 }
 
-fn cmd_sync_secrets(ctx: &mut Ctx, dry_run: bool) -> Result<ExitCode> {
-    use veil_core::policy::{Policy, Tier, SYNCED_SECRETS_POLICY};
-    let _wc = ctx.lock_dir(None)?;
-    if ctx.repo.effective_policy(&*ctx.fs)?.accepted().is_some() {
+/// Read the on-disk policy even when the repository is opened on the preview overlay.
+fn upgrade_policy_text(ctx: &Ctx) -> Result<String> {
+    use veil_core::policy::{read_policy_file, working_copy_policy, PolicyFile};
+    let text = match read_policy_file(&*ctx.fs)? {
+        PolicyFile::File(bytes) => String::from_utf8(bytes).with_context(|| format!("{POLICY_FILE} is not valid UTF-8"))?,
+        PolicyFile::Absent => String::new(),
+        PolicyFile::Linked(_) => bail!("{POLICY_FILE} is a symlink; replace it with a copy before upgrading"),
+        PolicyFile::Unavailable(why) => bail!("cannot read {POLICY_FILE} ({why}); fix it first"),
+    };
+    if working_copy_policy(&*ctx.fs, &*ctx.fs, None)?.policy.accepted().is_some() {
         bail!(
             "{POLICY_FILE} has unaccepted changes (`vl policy show`): run `vl policy accept` or restore {POLICY_FILE} before upgrading"
         );
     }
-    let file = VPath::new(POLICY_FILE)?;
-    let text = String::from_utf8_lossy(&ctx.fs.read(&file).unwrap_or_default()).into_owned();
-    let current = Policy::parse(&text);
-    let wanted = Policy::parse(&format!("{text}\n{SYNCED_SECRETS_POLICY}"));
-    if matches!(current.classify(&VPath::new(".env")?, false).tier, Tier::Cloaked(_)) {
-        println!("Shared secrets already sync in this repository ({POLICY_FILE} seals .env).");
-        return Ok(ExitCode::SUCCESS);
+    Ok(text)
+}
+
+/// Add only missing defaults, before user rules so more specific exclusions,
+/// explicit scopes and deliberately public files keep their precedence.
+fn sync_policy(text: &str, current: &Policy) -> Option<String> {
+    use veil_core::policy::{SHARED_SECRETS, SYNCED_SECRETS_POLICY};
+    let missing: Vec<_> = SHARED_SECRETS
+        .iter()
+        .copied()
+        .filter(|&pattern| {
+            !current.rules().iter().any(|r| !r.builtin && r.pattern == pattern && (r.tier != Tier::Public || r.force))
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
     }
+    let mut out = String::new();
+    if text.starts_with('\u{feff}') {
+        out.push('\u{feff}');
+    }
+    for line in SYNCED_SECRETS_POLICY.lines() {
+        if line.starts_with('#') || line.split_whitespace().next().is_some_and(|p| missing.contains(&p)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(text.strip_prefix('\u{feff}').unwrap_or(text));
+    Some(out)
+}
+
+/// Walk the same components as a snapshot, including literal backslashes on Unix.
+fn secret_files(ctx: &Ctx, policy: &Policy, include: impl Fn(&VPath) -> bool) -> Result<Vec<String>> {
+    use veil_core::{object::is_reserved_name, vfs::{holds_repository, is_temp_name}};
     let mut files = Vec::new();
-    let mut stack = vec![ctx.root.clone()];
+    let mut stack = vec![VPath::root()];
     while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir)?.flatten() {
-            let p = e.path();
-            let rel = p.strip_prefix(&ctx.root)?.to_string_lossy().replace('\\', "/");
-            if rel == ".veil" {
+        let listing = ctx.fs.list_dir_full(&dir)?;
+        if !dir.is_root() && holds_repository(&listing) {
+            continue;
+        }
+        for child in listing.entries {
+            if is_reserved_name(&child.name) || is_temp_name(&child.name) {
                 continue;
             }
-            let Ok(vp) = VPath::new(&rel) else { continue };
-            let ft = e.file_type()?;
-            if ft.is_dir() {
-                if !matches!(current.classify(&vp, true).tier, Tier::Ignored) {
-                    stack.push(p);
+            let path = dir.join(&child.name);
+            match child.kind {
+                NodeKind::Dir if policy.classify(&path, true).tier != Tier::Ignored => stack.push(path),
+                NodeKind::File if matches!(policy.classify(&path, false).tier, Tier::Cloaked(_)) && include(&path) => {
+                    files.push(path.as_str().to_string());
                 }
-            } else if ft.is_file()
-                && current.classify(&vp, false).tier == Tier::Isolated
-                && matches!(wanted.classify(&vp, false).tier, Tier::Cloaked(_))
-            {
-                files.push(rel);
+                _ => {}
             }
         }
     }
     files.sort();
+    Ok(files)
+}
+
+fn cmd_sync_secrets(ctx: &mut Ctx, dry_run: bool) -> Result<ExitCode> {
+    let _wc = if dry_run { Vec::new() } else { ctx.lock_dir(None)? };
+    let text = upgrade_policy_text(ctx)?;
+    let current = Policy::parse(&text);
+    let Some(out) = sync_policy(&text, &current) else {
+        println!("Shared secrets already have rules in {POLICY_FILE}.");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let wanted = Policy::parse(&out);
+    let files = secret_files(ctx, &wanted, |path| matches!(current.classify(path, false).tier, Tier::Isolated | Tier::Ignored))?;
     println!(
         "These files would start syncing, encrypted under the key of the access line that gives their folder (the admins' \
          'team' key where no line names anyone); only devices holding it open them:"
@@ -2443,7 +2472,7 @@ fn cmd_sync_secrets(ctx: &mut Ctx, dry_run: bool) -> Result<ExitCode> {
         println!("  {}", safe(f));
     }
     if files.is_empty() {
-        println!("  (none today; new .env files would)");
+        println!("  (none today)");
     }
     if dry_run {
         println!("Dry run: nothing changed. Run without --dry-run to add the rules to {POLICY_FILE}.");
@@ -2453,25 +2482,17 @@ fn cmd_sync_secrets(ctx: &mut Ctx, dry_run: bool) -> Result<ExitCode> {
     if keys.ring_state(veil_core::policy::DEFAULT_SCOPE)?.is_none() {
         keys.create_scope(veil_core::policy::DEFAULT_SCOPE)?;
     }
-    let mut out = text;
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    if upgrade_policy_text(ctx)? != text {
+        bail!("{POLICY_FILE} changed during the upgrade; try again");
     }
-    out.push('\n');
-    out.push_str(SYNCED_SECRETS_POLICY);
-    ctx.fs.write(&file, out.as_bytes())?;
+    ctx.fs.write(&VPath::new(POLICY_FILE)?, out.as_bytes())?;
     println!("Added the rules to {POLICY_FILE}; the next snapshot seals these files. Push to share them.");
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_upgrade(repo_arg: Option<&Path>, dry_run: bool, force: bool) -> Result<ExitCode> {
     use veil_core::upgrade::{upgrade, UpgradeOptions};
-    let start = match repo_arg {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir()?,
-    };
-    let root = ctx::find_root(&start)
-        .ok_or_else(|| anyhow!("no Veil repository found in {} or its parents", start.display()))?;
+    let root = ctx::repo_root(repo_arg)?;
     let backend = Arc::new(DiskBackend::new(&root)) as Arc<dyn StorageBackend>;
     let bare = Repo::open_remote(backend.clone()).is_ok_and(|r| r.view().workspaces.is_empty());
     let (label, identity) = match bare {
@@ -2621,7 +2642,114 @@ mod tests {
     const DAY: i64 = 86_400_000;
 
     #[test]
+    fn sync_fills_missing_classes_without_overriding_local_rules() {
+        let old = "\u{feff}.env cloak finance\n*.tfstate ignore\nprivate/.envrc isolate\n.env.sample public!\n";
+        let text = sync_policy(old, &Policy::parse(old)).unwrap();
+        let policy = Policy::parse(&text);
+        let tier = |p| policy.classify(&VPath::new(p).unwrap(), false).tier;
+        assert_eq!(tier(".env"), Tier::Cloaked("finance".into()));
+        assert_eq!(tier("state.tfstate"), Tier::Ignored);
+        assert_eq!(tier("state.tfstate.backup"), Tier::Ignored);
+        assert_eq!(tier("private/.envrc"), Tier::Isolated);
+        assert_eq!(tier(".env.sample"), Tier::Public);
+        for path in [".envrc", "nested/.env.dev", "state.tfstate.json"] {
+            assert_eq!(tier(path), Tier::Cloaked("team".into()), "{path}");
+        }
+        assert!(sync_policy(&text, &policy).is_none());
+    }
+
+    #[test]
+    fn policy_previews_leave_a_pending_checkout_and_edits_untouched() -> Result<()> {
+        // Isolate the working directory and identity from concurrent tests.
+        const CHILD: &str = "VEIL_TEST_POLICY_PREVIEW_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for arg in [".", ".."] {
+                let ctx = Ctx::open_policy_preview(Some(Path::new(arg)), false)?;
+                assert_eq!(ctx.repo_path("a")?.as_str(), "sub/a");
+                for p in ["sub/a", "other/b", "-name"] {
+                    let path = VPath::new(p)?;
+                    assert_eq!(ctx.repo_path(&ctx.only_arg(&path))?, path);
+                }
+            }
+            for flag in ["--sync-secrets", "--rule-keys"] {
+                let cli = Cli::try_parse_from(["vl", "-R", "..", "upgrade", flag, "--dry-run"])?;
+                if flag == "--rule-keys" {
+                    // The local fixture has no server. Even a failing admin check must leave it intact.
+                    assert!(run(cli).unwrap_err().to_string().contains("no remote named"));
+                } else {
+                    assert_eq!(run(cli)?, ExitCode::SUCCESS);
+                }
+            }
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&home)?;
+        std::fs::create_dir_all(project.join("sub"))?;
+        let identity = Identity::generate("test");
+        std::fs::write(home.join("identity.json"), identity.to_json())?;
+        let fs = Arc::new(DiskBackend::new(&project));
+        let repo = Repo::init(fs.clone(), Some(identity), "test")?;
+        let mut checkout = CheckoutState::new(DEFAULT_WORKSPACE, repo.root_id(), Materialised::default());
+        checkout.pending = Some(veil_core::working_copy::PendingCheckout {
+            workspace: DEFAULT_WORKSPACE.into(),
+            snapshot: repo.workspace_wc(DEFAULT_WORKSPACE)?,
+        });
+        checkout.save(&*fs)?;
+        ctx::mark_clone_incomplete(&fs)?;
+        fs.write(&VPath::new(POLICY_FILE)?, b".env cloak team\n")?;
+        fs.write(&VPath::new("sub/a")?, b"unrecorded")?;
+        fs.write(&VPath::new(".envrc")?, b"local")?;
+        let disk = DiskBackend::new(tmp.path());
+        let contents = || -> Result<Vec<_>> {
+            veil_core::vfs::walk_leaves(&disk, &VPath::root(), &|_| false)?
+                .into_iter()
+                .map(|(path, _)| Ok((disk.read(&path)?, path)))
+                .collect()
+        };
+        let before = contents()?;
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::policy_previews_leave_a_pending_checkout_and_edits_untouched", "--nocapture"])
+            .current_dir(project.join("sub"))
+            .env(CHILD, "1")
+            .env("VEIL_HOME", home)
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("  .envrc"));
+        assert_eq!(contents()?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_preserves_literal_names_and_refuses_linked_policy() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project");
+        let alias = tmp.path().join("alias");
+        std::fs::create_dir_all(root.join("inner/.veil"))?;
+        symlink(&root, &alias)?;
+        Repo::init(Arc::new(DiskBackend::new(&root)), None, "test")?;
+        let mut ctx = Ctx::open_policy_preview(Some(&alias), false)?;
+        for path in [alias.join("a"), root.join("a")] {
+            assert_eq!(ctx.repo_path(path.to_str().unwrap())?.as_str(), "a");
+        }
+        let literal = r"name\with-slash.tfstate";
+        std::fs::write(root.join(literal), b"local")?;
+        std::fs::write(root.join("inner/.env"), b"nested")?;
+        let policy = Policy::parse(veil_core::policy::SYNCED_SECRETS_POLICY);
+        assert_eq!(secret_files(&ctx, &policy, |_| true)?, [literal]);
+        std::fs::write(root.join("shared.veilpolicy"), b"custom/ ignore\n")?;
+        symlink("shared.veilpolicy", root.join(POLICY_FILE))?;
+        assert!(cmd_sync_secrets(&mut ctx, false).unwrap_err().to_string().contains("symlink"));
+        assert!(root.join(POLICY_FILE).is_symlink());
+        Ok(())
+    }
+
+    #[test]
     fn durations_are_checked() {
+        assert!(parse_time_at("+7日", NOW).unwrap_err().to_string().contains("bad duration unit"));
         assert_eq!(parse_time_at("+7d", NOW).unwrap(), NOW + 7 * DAY);
         assert_eq!(parse_time_at("+90m", NOW).unwrap(), NOW + 90 * 60_000);
         assert_eq!(parse_time_at("+36500d", NOW).unwrap(), NOW + 36_500 * DAY);
@@ -2648,6 +2776,7 @@ mod tests {
         assert!(parse_time_at(&past, NOW).is_err());
         assert!(parse_time_at("1954-01-01", NOW).is_err());
         assert!(parse_time_at("9999-12-31", NOW).is_err());
-        assert!(parse_time_at("+262143-12-31T00:00:00Z", NOW).is_err());
+        let err = parse_time_at("9999-12-31T00:00:00Z", NOW).unwrap_err();
+        assert!(err.to_string().contains("too far in the future (at most 100 years)"));
     }
 }

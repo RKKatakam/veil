@@ -3,7 +3,7 @@
 
 # `vl hooks`
 
-Hooks run before commits and pushes; repository-suggested ones only once this device trusts them (not implemented yet)
+Hooks run before commits and pushes; repository-suggested ones only once this device trusts them
 
 Subcommands:
 

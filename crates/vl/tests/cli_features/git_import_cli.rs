@@ -3,10 +3,6 @@ use std::{path::Path, process::{Command, Output}};
 
 use crate::adversarial_support::Env;
 
-fn stdout_of(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
 fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -59,14 +55,7 @@ fn cli_import_fresh_checks_out_translates_gitignore_and_passes_fsck() {
     git(&src, &["tag", "-a", "v1.0", "-m", "first release"]);
 
     let out_parent = env.dir("out");
-    let out = env.vl("alice", &out_parent, &["import", "git", src.to_str().unwrap()]);
-    assert!(
-        out.status.success(),
-        "vl import git failed:\nstdout: {}\nstderr: {}",
-        stdout_of(&out),
-        stderr_of(&out)
-    );
-    let stdout = stdout_of(&out);
+    let stdout = env.stdout("alice", &out_parent, &["import", "git", src.to_str().unwrap()]);
     assert!(stdout.contains("1 commit(s)"), "{stdout}");
     assert!(stdout.contains("1 branch(es)"), "{stdout}");
     assert!(stdout.contains("1 tag(s)"), "{stdout}");
@@ -87,28 +76,16 @@ fn cli_import_fresh_checks_out_translates_gitignore_and_passes_fsck() {
 
     std::fs::create_dir_all(dst.join("build")).unwrap();
     std::fs::write(dst.join("build/out.bin"), "ignored").unwrap();
-    let st = env.vl("alice", &dst, &["status"]);
-    assert!(st.status.success(), "status failed: {}", stderr_of(&st));
-    let st_out = stdout_of(&st);
+    let st_out = env.stdout("alice", &dst, &["status"]);
     assert!(!st_out.contains("build/out.bin"), "build/out.bin should be ignored:\n{st_out}");
     assert!(!st_out.contains("D tracked.log"), "tracked.log must not look deleted:\n{st_out}");
 
-    let log = env.vl("alice", &dst, &["log"]);
-    assert!(log.status.success(), "log failed: {}", stderr_of(&log));
-    assert!(stdout_of(&log).contains("initial import test"));
-
-    let tags = env.vl("alice", &dst, &["tag", "list"]);
-    assert!(tags.status.success(), "tag list failed: {}", stderr_of(&tags));
-    assert!(stdout_of(&tags).contains("main"));
-    assert!(stdout_of(&tags).contains("v1.0"));
-
-    let fsck = env.vl("alice", &dst, &["fsck"]);
-    assert!(fsck.status.success(), "fsck failed: {}", stderr_of(&fsck));
-
-    let gc = env.vl("alice", &dst, &["gc"]);
-    assert!(gc.status.success(), "gc failed: {}", stderr_of(&gc));
-    let fsck2 = env.vl("alice", &dst, &["fsck"]);
-    assert!(fsck2.status.success(), "fsck after gc failed: {}", stderr_of(&fsck2));
+    assert!(env.stdout("alice", &dst, &["log"]).contains("initial import test"));
+    let tags = env.stdout("alice", &dst, &["tag", "list"]);
+    assert!(tags.contains("main") && tags.contains("v1.0"), "{tags}");
+    env.ok("alice", &dst, &["fsck"]);
+    env.ok("alice", &dst, &["gc"]);
+    env.ok("alice", &dst, &["fsck"]);
 }
 
 #[test]
@@ -122,12 +99,9 @@ fn cli_repeatable_pull_undo_and_no_args_rerun() {
     git(&src, &["add", "."]);
     git(&src, &["commit", "-m", "commit one"]);
 
-    let out1 = env.vl("alice", &env.root, &["import", "git", src.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert!(out1.status.success(), "first import failed: {}", stderr_of(&out1));
-
-    let noop = env.vl("alice", &dst, &["import", "git"]);
-    assert!(noop.status.success(), "noop import failed: {}", stderr_of(&noop));
-    assert!(stdout_of(&noop).contains("Already up to date"), "{}", stdout_of(&noop));
+    env.ok("alice", &env.root, &["import", "git", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    let noop = env.stdout("alice", &dst, &["import", "git"]);
+    assert!(noop.contains("Already up to date"), "{noop}");
 
     std::fs::write(dst.join("local-work.txt"), "wip\n").unwrap();
 
@@ -140,33 +114,21 @@ fn cli_repeatable_pull_undo_and_no_args_rerun() {
     git(&src, &["commit", "-m", "release commit"]);
     git(&src, &["checkout", "main"]);
 
-    let out2 = env.vl("alice", &dst, &["import", "git"]);
-    assert!(out2.status.success(), "incremental import failed: {}", stderr_of(&out2));
-    let s2 = stdout_of(&out2);
+    let s2 = env.stdout("alice", &dst, &["import", "git"]);
     assert!(s2.contains("2 new commit(s)"), "{s2}");
     assert!(s2.contains("main"), "{s2}");
     assert!(s2.contains("release-a"), "{s2}");
 
     assert_eq!(std::fs::read_to_string(dst.join("local-work.txt")).unwrap(), "wip\n");
 
-    let cat = env.vl("alice", &dst, &["cat", "-r", "main", "f.txt"]);
-    assert!(cat.status.success(), "cat failed: {}", stderr_of(&cat));
-    assert_eq!(stdout_of(&cat), "two\n");
-
-    let undo = env.vl("alice", &dst, &["undo"]);
-    assert!(undo.status.success(), "undo failed: {}", stderr_of(&undo));
-    let tags_after_undo = env.vl("alice", &dst, &["tag", "list"]);
-    assert!(tags_after_undo.status.success());
-    assert!(!stdout_of(&tags_after_undo).contains("release-a"));
-
-    let out3 = env.vl("alice", &dst, &["import", "git"]);
-    assert!(out3.status.success(), "re-import after undo failed: {}", stderr_of(&out3));
-    let tags_after_reimport = env.vl("alice", &dst, &["tag", "list"]);
-    assert!(tags_after_reimport.status.success());
-    assert!(stdout_of(&tags_after_reimport).contains("release-a"));
-
-    let fsck = env.vl("alice", &dst, &["fsck"]);
-    assert!(fsck.status.success(), "fsck failed: {}", stderr_of(&fsck));
+    assert_eq!(env.stdout("alice", &dst, &["cat", "-r", "main", "f.txt"]), "two\n");
+    assert_eq!(env.stdout("alice", &dst, &["cat", "-r", "release-a", "rel.txt"]), "r\n");
+    env.ok("alice", &dst, &["undo"]);
+    assert!(!env.stdout("alice", &dst, &["tag", "list"]).contains("release-a"));
+    assert_eq!(env.stdout("alice", &dst, &["cat", "-r", "main", "f.txt"]), "one\n");
+    env.ok("alice", &dst, &["import", "git"]);
+    assert!(env.stdout("alice", &dst, &["tag", "list"]).contains("release-a"));
+    env.ok("alice", &dst, &["fsck"]);
 }
 
 #[test]
@@ -193,7 +155,7 @@ fn cli_branch_filter_no_tags_bundle_and_push_flag() {
     veil_core::Repo::init_bare(std::sync::Arc::new(veil_core::DiskBackend::new(&remote_dir))).unwrap();
 
     let dst = env.root.join("from-bundle");
-    let out = env.vl(
+    env.ok(
         "alice",
         &env.root,
         &[
@@ -208,27 +170,14 @@ fn cli_branch_filter_no_tags_bundle_and_push_flag() {
             remote_dir.to_str().unwrap(),
         ],
     );
-    assert!(
-        out.status.success(),
-        "bundle import + --push failed:\nstdout: {}\nstderr: {}",
-        stdout_of(&out),
-        stderr_of(&out)
-    );
 
-    let tags = env.vl("alice", &dst, &["tag", "list"]);
-    assert!(tags.status.success());
-    let tags_out = stdout_of(&tags);
+    let tags_out = env.stdout("alice", &dst, &["tag", "list"]);
     assert!(tags_out.contains("main"), "{tags_out}");
     assert!(!tags_out.contains("other-branch"), "{tags_out}");
     assert!(!tags_out.contains("v0.1"), "{tags_out}");
 
     let cloned = env.root.join("cloned-veil");
-    let cl = env.vl(
-        "alice",
-        &env.root,
-        &["clone", remote_dir.to_str().unwrap(), cloned.to_str().unwrap()],
-    );
-    assert!(cl.status.success(), "clone after --push failed: {}", stderr_of(&cl));
+    env.ok("alice", &env.root, &["clone", remote_dir.to_str().unwrap(), cloned.to_str().unwrap()]);
     assert_eq!(std::fs::read_to_string(cloned.join("base.txt")).unwrap(), "base\n");
 }
 
@@ -240,8 +189,9 @@ fn cli_refuses_unsafe_sources_non_empty_dest_and_bad_push_url() {
     assert!(!ext.status.success());
     assert!(stderr_of(&ext).contains("unsafe Git remote helper"), "{}", stderr_of(&ext));
 
-    let dash = env.vl("alice", &env.root, &["import", "git", "--upload-pack=evil", "out-dash"]);
-    assert!(!dash.status.success());
+    let dash = env.vl("alice", &env.root, &["import", "git", "--", "--upload-pack=evil", "out-dash"]);
+    assert_eq!(dash.status.code(), Some(1), "{}", stderr_of(&dash));
+    assert!(stderr_of(&dash).contains("invalid Git source"), "{}", stderr_of(&dash));
 
     let src = env.root.join("ok-git");
     init_git(&src);

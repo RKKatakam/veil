@@ -1,4 +1,4 @@
-//! S25: The Veil web client, first version, with no secrets (`docs/HUB.md` §13.39).
+//! The Veil web client, with project opt-in for local browser secret decryption.
 
 pub mod assets;
 pub mod devices;
@@ -55,8 +55,50 @@ fn you_name(caller: &Caller) -> Option<&str> {
     caller.person.as_ref().map(|p| p.name.as_str())
 }
 
-fn can_admin_tab(caller: &Caller, ask: &Ask) -> bool {
-    caller.person.as_ref().is_some_and(|p| p.agent.is_none()) && ask.project.participant(&ask.viewer)
+fn public_page(caller: &Caller, title: &str, body: &str) -> Response {
+    page_shell(
+        PageCtx {
+            title,
+            project: None,
+            active_tab: "",
+            you: you_name(caller),
+            csrf: current_csrf().as_deref(),
+            admin_link: false,
+        },
+        body,
+    )
+}
+
+// A manager may see a public project without belonging to the group they manage.
+async fn can_admin_tab(hub: &HubState, caller: &Caller, project: &perm::Project, viewer: &perm::Viewer) -> Result<bool> {
+    let Some(me) = caller.person.as_ref().filter(|p| p.agent.is_none()) else {
+        return Ok(false);
+    };
+    if project.participant(viewer) {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM groups g JOIN group_managers m ON m.group_id = g.id \
+         WHERE g.project_id = $1 AND m.person_id = $2)",
+    )
+    .bind(project.id)
+    .bind(me.id)
+    .fetch_one(&hub.db)
+    .await?)
+}
+
+async fn project_page(hub: &HubState, caller: &Caller, ask: &Ask, title: &str, active_tab: &str, csrf: Option<&str>, body: &str) -> Result<Response> {
+    Ok(page_shell(
+        PageCtx {
+            title,
+            project: Some(&ask.project.name),
+            active_tab,
+            you: you_name(caller),
+            csrf,
+            admin_link: can_admin_tab(hub, caller, &ask.project, &ask.viewer).await?,
+        },
+        body,
+    ))
 }
 
 fn format_breadcrumbs(project: &str, path: &str, rev: Option<&str>, leaf_is_file: bool) -> String {
@@ -91,11 +133,10 @@ pub async fn guarded_file_route(
         let ask = Ask::open(&hub, &p, &caller).await?;
         let (meta, bytes) = query::file(&hub, &ask, q, query::Limits::default()).await?;
         if meta["sealed"].as_bool() == Some(true) || meta["encoding"].as_str() != Some("content") {
-            drop(bytes);
             return Err(Error::new(
                 StatusCode::FORBIDDEN,
                 SEALED_FILE_CODE,
-                "sealed secret files are never served to the web client; open with vl",
+                "This endpoint cannot serve sealed files to browsers. Open them with vl.",
             ));
         }
         return Ok((
@@ -109,7 +150,6 @@ pub async fn guarded_file_route(
 
 /// `GET /`: home page. Never enumerates projects across the database (matching the API, which has no global project list).
 pub async fn home_route(caller: Caller) -> Result<Response> {
-    let csrf = current_csrf();
     let mut body = String::new();
     body.push_str("<div class=\"card\"><div class=\"card-header\">Veil Hub</div><div class=\"card-body\">");
     body.push_str("<p>Server-centric version control with path-scoped visibility and end-to-end sealed secrets.</p>");
@@ -117,44 +157,23 @@ pub async fn home_route(caller: Caller) -> Result<Response> {
     body.push_str("<label for=\"veil-project-input\">Open project:</label>");
     body.push_str("<input id=\"veil-project-input\" type=\"text\" placeholder=\"project-name\" autocomplete=\"off\">");
     body.push_str("<button type=\"submit\">Go</button></div></form>");
-    body.push_str("<p class=\"muted\">Enter the exact name of a project you participate in or that publishes public folders. Secret files remain sealed on your devices — open them with <code>vl</code>.</p>");
+    body.push_str("<p class=\"muted\">Enter the exact name of a project you participate in or that publishes public folders. Open secrets with <code>vl</code> or, if the project allows it, in a confirmed browser.</p>");
     body.push_str("</div></div>");
 
-    Ok(page_shell(
-        PageCtx {
-            title: "Veil",
-            project: None,
-            active_tab: "",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: false,
-        },
-        &body,
-    ))
+    Ok(public_page(&caller, "Veil", &body))
 }
 
 /// `GET /about`: About Veil (includes credit to okpom from README).
 pub async fn about_route(caller: Caller) -> Result<Response> {
-    let csrf = current_csrf();
     let body = r#"<div class="card">
   <div class="card-header">About Veil</div>
   <div class="card-body">
     <p>Veil is a server-centric version control system where visibility is private by default, folder access is enforced by the Hub, and secret files (<code>.env</code>, keys) are encrypted end-to-end on trusted devices.</p>
-    <p>In this web client, you see exactly what your account (or anonymous public access) is permitted to see. Sealed secret files are shown as sealed and their bytes never reach the browser; use <code>vl</code> locally to read or edit secrets.</p>
+    <p>In this web client, you see exactly what your account (or anonymous public access) is permitted to see. Secrets stay sealed by default. If a project enables browser secrets, you can use a confirmed browser and your passkey to decrypt them locally. Use <code>vl</code> to read or edit them on a trusted device.</p>
     <p>Thanks to okpom, who helped with the idea for Veil.</p>
   </div>
 </div>"#;
-    Ok(page_shell(
-        PageCtx {
-            title: "About — Veil",
-            project: None,
-            active_tab: "",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: false,
-        },
-        body,
-    ))
+    Ok(public_page(&caller, "About — Veil", body))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -316,23 +335,11 @@ pub async fn project_overview_route(
     }
 
     let title = format!("{pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "overview",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "overview", csrf.as_deref(), &body).await
 }
 
 fn render_tree_table(tr: &Value, project: &str, dir_path: &str, rev: Option<&str>) -> String {
-    let Some(entries) = tr["entries"].as_array() else {
-        return "<div class=\"card-body\"><p class=\"muted\">Empty directory.</p></div>".into();
-    };
+    let entries = tr["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     if entries.is_empty() {
         return "<div class=\"card-body\"><p class=\"muted\">Empty directory.</p></div>".into();
     }
@@ -440,20 +447,28 @@ async fn tree_common(hub: HubState, caller: Caller, p: String, raw_path: String,
     } else {
         format!("{clean} · {pname} — Veil")
     };
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "files",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "files", csrf.as_deref(), &body).await
 }
 
-/// `GET /p/{p}/file/{*path}`: View a file. Sealed files (by visibility label OR object authority `encoding != "content"`) never expose bytes; plain files are HTML-escaped and paged at 200 lines / 60 KiB per page.
+// Measure only the characters that fit. The extra byte on overflow forces a
+// page break even if the next line is empty.
+fn escaped_prefix(line: &str, limit: usize) -> (&str, usize) {
+    let mut used = 0;
+    for (i, ch) in line.char_indices() {
+        used += match ch {
+            '&' => 5,
+            '<' | '>' => 4,
+            '"' | '\'' => 6,
+            _ => ch.len_utf8(),
+        };
+        if used > limit {
+            return (&line[..i], limit + 1);
+        }
+    }
+    (line, used)
+}
+
+/// `GET /p/{p}/file/{*path}`: View a file. The HTML omits sealed file bytes. Plain files are HTML-escaped and paged at 200 lines / 60 KiB per page.
 pub async fn file_route(
     State(hub): State<HubState>,
     caller: Caller,
@@ -538,7 +553,7 @@ pub async fn file_route(
                 _ => {
                     let _ = writeln!(
                         body,
-                        "<p><span class=\"badge badge-sealed\">sealed</span> <strong>Sealed secret file — open with vl or an enrolled passkey browser device.</strong></p><p class=\"muted\">{}</p>",
+                        "<p><span class=\"badge badge-sealed\">sealed</span> <strong>Sealed secret file — open with vl or a confirmed passkey browser device.</strong></p><p class=\"muted\">{}</p>",
                         esc(secrets::HONEST_LIMIT_NOTICE)
                     );
                 }
@@ -557,34 +572,20 @@ pub async fn file_route(
             }
             Ok(text) => {
                 let total_bytes = bytes.len();
-                let line_cost = |s: &str| -> usize {
-                    if s.len() > WEB_FILE_BYTES_PER_PAGE {
-                        return WEB_FILE_BYTES_PER_PAGE + 1;
-                    }
-                    let mut n = 0usize;
-                    for b in s.bytes() {
-                        n += match b {
-                            b'&' => 5,
-                            b'<' | b'>' => 4,
-                            b'"' | b'\'' => 6,
-                            _ => 1,
-                        };
-                        if n > WEB_FILE_BYTES_PER_PAGE {
-                            return n;
-                        }
-                    }
-                    n
-                };
                 let page = q.page.unwrap_or(1).max(1);
                 let mut total = 0usize;
                 let mut cur_page = 1usize;
                 let mut page_start = 0usize;
-                let mut target_start = 0usize;
+                let mut start = 0usize;
                 let mut used_bytes = 0usize;
                 let mut page_lines: Vec<&str> = Vec::new();
                 for line in text.lines() {
                     if cur_page <= page {
-                        let cost = line_cost(line);
+                        let cost = if line.len() > WEB_FILE_BYTES_PER_PAGE {
+                            WEB_FILE_BYTES_PER_PAGE + 1
+                        } else {
+                            escaped_prefix(line, WEB_FILE_BYTES_PER_PAGE).1
+                        };
                         let count_on_page = total - page_start;
                         if count_on_page >= WEB_FILE_LINES_PER_PAGE
                             || (count_on_page > 0 && used_bytes + cost > WEB_FILE_BYTES_PER_PAGE)
@@ -593,7 +594,7 @@ pub async fn file_route(
                             page_start = total;
                             used_bytes = 0;
                             if cur_page == page {
-                                target_start = total;
+                                start = total;
                             }
                         }
                         if cur_page == page {
@@ -605,49 +606,27 @@ pub async fn file_route(
                     }
                     total += 1;
                 }
-                let (start, end) = if cur_page < page || page_lines.is_empty() {
-                    (total, total)
+                let end = start + page_lines.len();
+                let missing_page = cur_page < page;
+                if missing_page {
+                    let _ = writeln!(body, "<p class=\"muted\">No lines on this page ({total} total).</p>");
                 } else {
-                    (target_start, target_start + page_lines.len())
-                };
-
-                let _ = writeln!(
-                    body,
-                    "<p class=\"muted\">Showing lines {}–{} of {} ({total_bytes} bytes total)</p>",
-                    if total == 0 { 0 } else { start + 1 },
-                    end,
-                    total,
-                );
+                    let _ = writeln!(
+                        body,
+                        "<p class=\"muted\">Showing lines {}–{end} of {total} ({total_bytes} bytes total)</p>",
+                        if total == 0 { 0 } else { start + 1 },
+                    );
+                }
                 body.push_str("<table class=\"code-table mono\"><tbody>");
                 let mut remaining = WEB_FILE_BYTES_PER_PAGE;
                 let mut any_truncated = false;
                 for (idx, line) in page_lines.iter().enumerate() {
                     let ln = start + idx + 1;
                     let _ = write!(body, "<tr id=\"L{ln}\"><td class=\"ln\">{ln}</td><td>");
-                    let mut written = 0usize;
-                    let mut cut = false;
-                    for ch in line.chars() {
-                        let rep: Option<&str> = match ch {
-                            '&' => Some("&amp;"),
-                            '<' => Some("&lt;"),
-                            '>' => Some("&gt;"),
-                            '"' => Some("&quot;"),
-                            '\'' => Some("&#x27;"),
-                            _ => None,
-                        };
-                        let need = rep.map_or_else(|| ch.len_utf8(), str::len);
-                        if written + need > remaining {
-                            cut = true;
-                            break;
-                        }
-                        match rep {
-                            Some(r) => body.push_str(r),
-                            None => body.push(ch),
-                        }
-                        written += need;
-                    }
-                    remaining = remaining.saturating_sub(written);
-                    if cut {
+                    let (prefix, cost) = escaped_prefix(line, remaining);
+                    body.push_str(&esc(prefix));
+                    remaining = remaining.saturating_sub(cost);
+                    if prefix.len() < line.len() {
                         any_truncated = true;
                         let _ = write!(body, " <span class=\"muted\">… (line truncated; {} bytes)</span>", line.len());
                     }
@@ -668,7 +647,7 @@ pub async fn file_route(
                     body.push_str("<div class=\"pager\">");
                     let rev_amp = q.rev.as_deref().map(|r| format!("&amp;rev={}", url_part(r))).unwrap_or_default();
                     if page > 1 {
-                        let prev = page - 1;
+                        let prev = (page - 1).min(cur_page);
                         let _ = write!(
                             body,
                             "<a class=\"btn\" href=\"/p/{up}/file/{}?page={prev}{rev_amp}\">← Previous</a>",
@@ -676,7 +655,7 @@ pub async fn file_route(
                         );
                     }
                     let _ = write!(body, "<span class=\"muted\">Page {page}</span>");
-                    if end < total {
+                    if !missing_page && end < total {
                         let next = page + 1;
                         let _ = write!(
                             body,
@@ -692,17 +671,7 @@ pub async fn file_route(
 
     body.push_str("</div></div>");
     let title = format!("{clean} · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "files",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "files", csrf.as_deref(), &body).await
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -775,32 +744,21 @@ pub async fn blame_route(
     body.push_str("</tbody></table></div>");
 
     if let Some(next) = bl["next"].as_u64() {
+        let follow = if bl["follow"].as_bool() == Some(true) { "&amp;follow=true" } else { "" };
         let rev_amp = q.rev.as_deref().map(|r| format!("&amp;rev={}", url_part(r))).unwrap_or_default();
         let _ = writeln!(
             body,
-            "<div class=\"pager\"><a class=\"btn\" href=\"/p/{up}/blame/{}?after={next}{rev_amp}\">Next lines →</a></div>",
+            "<div class=\"pager\"><a class=\"btn\" href=\"/p/{up}/blame/{}?after={next}{rev_amp}{follow}\">Next lines →</a></div>",
             url_repo_path(&clean)
         );
     }
 
     let title = format!("Blame {clean} · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "files",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "files", csrf.as_deref(), &body).await
 }
 
 fn render_log_table(lg: &Value, project: &str) -> String {
-    let Some(entries) = lg["entries"].as_array() else {
-        return "<div class=\"card-body\"><p class=\"muted\">No commits.</p></div>".into();
-    };
+    let entries = lg["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
     if entries.is_empty() {
         return "<div class=\"card-body\"><p class=\"muted\">No commits.</p></div>".into();
     }
@@ -871,17 +829,7 @@ pub async fn file_history_route(
     }
 
     let title = format!("History {clean} · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "commits",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "commits", csrf.as_deref(), &body).await
 }
 
 /// `GET /p/{p}/log`: Project commit log (`n = 50`, cursor-paged).
@@ -924,17 +872,7 @@ pub async fn log_route(
     }
 
     let title = format!("Commits · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "commits",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "commits", csrf.as_deref(), &body).await
 }
 
 /// `GET /p/{p}/commit/{rev}`: Single commit metadata + projected diff.
@@ -975,17 +913,7 @@ pub async fn commit_route(
     body.push_str(&render_diff_files(&shown["diff"], pname, Some(sid), WEB_DIFF_MAX_LINES));
 
     let title = format!("{short} · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "commits",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "commits", csrf.as_deref(), &body).await
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -995,6 +923,52 @@ pub struct WebSearchQuery {
     pub rev: Option<String>,
     pub path: Option<String>,
     pub after: Option<String>,
+}
+
+fn render_search_results(body: &mut String, project: &str, val: &Value, continued: bool) {
+    let incomplete = val["complete"].as_bool() == Some(false);
+    let behind = val["behind"].as_bool() == Some(true);
+    if incomplete {
+        body.push_str("<p>Search incomplete. Some files could not be searched. Try a narrower query.</p>");
+    }
+    if behind {
+        body.push_str("<p>Search index is behind the requested revision. Results may be out of date.</p>");
+    }
+    let items = val["results"].as_array().or_else(|| val["files"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() {
+        let message = if incomplete || behind || continued || val["next"].is_string() {
+            "No matching files on this page."
+        } else {
+            "No matching files in your visible tree."
+        };
+        let _ = writeln!(body, "<div class=\"card\"><div class=\"card-body\"><p class=\"muted\">{message}</p></div></div>");
+    }
+    let up = url_part(project);
+    let snapshot = val["snapshot_id"].as_str().map(url_part);
+    for item in items {
+        let fpath = item["path"].as_str().unwrap_or("");
+        body.push_str("<div class=\"card\"><div class=\"card-header\">");
+        if item["at_rev"].as_bool() == Some(false) {
+            let _ = write!(body, "<span class=\"mono\">{}</span> <span class=\"badge\">historical name</span>", esc(fpath));
+        } else if let Some(rev) = &snapshot {
+            let _ = write!(body, "<a class=\"mono\" href=\"/p/{up}/file/{}?rev={rev}\">{}</a>", url_repo_path(fpath), esc(fpath));
+        } else {
+            body.push_str(&esc(fpath));
+        }
+        body.push_str("</div>");
+        if let Some(lines) = item["lines"].as_array() {
+            if !lines.is_empty() {
+                body.push_str("<table class=\"code-table mono\"><tbody>");
+                for l in lines {
+                    let ln = l["line"].as_u64().unwrap_or(0);
+                    let txt = l["text"].as_str().unwrap_or("");
+                    let _ = writeln!(body, "<tr><td class=\"ln\">{ln}</td><td>{}</td></tr>", esc(txt));
+                }
+                body.push_str("</tbody></table>");
+            }
+        }
+        body.push_str("</div>");
+    }
 }
 
 /// `GET /p/{p}/search`: Bounded code/path search (`search`) and regex/literal `grep`.
@@ -1018,16 +992,20 @@ pub async fn search_route(
 
     let mut body = String::new();
     body.push_str("<div class=\"card\"><div class=\"card-header\">Search code &amp; paths</div><div class=\"card-body\">");
+    let _ = write!(body, "<form method=\"get\" action=\"/p/{up}/search\">");
+    if let Some(rev) = &q.rev {
+        let _ = write!(body, "<input type=\"hidden\" name=\"rev\" value=\"{}\">", esc(rev));
+    }
     let _ = writeln!(
         body,
-        "<form method=\"get\" action=\"/p/{up}/search\"><div class=\"form-row\"><input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search terms or pattern…\"><select name=\"mode\"><option value=\"search\"{}>Ranked search</option><option value=\"grep\"{}>Exact / regex grep</option><option value=\"path\"{}>File names</option></select><input type=\"text\" name=\"path\" value=\"{}\" placeholder=\"Optional folder filter\"><button type=\"submit\">Search</button></div></form>",
+        "<div class=\"form-row\"><input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"Search terms or pattern…\"><select name=\"mode\"><option value=\"search\"{}>Ranked search</option><option value=\"grep\"{}>Exact / regex grep</option><option value=\"path\"{}>File names</option></select><input type=\"text\" name=\"path\" value=\"{}\" placeholder=\"Optional folder filter\"><button type=\"submit\">Search</button></div></form>",
         esc(&query_text),
         if mode == "search" { " selected" } else { "" },
         if mode == "grep" { " selected" } else { "" },
         if mode == "path" { " selected" } else { "" },
         esc(&clean_filter)
     );
-    body.push_str("<p class=\"muted\">Sealed secret files are never indexed or searched.</p></div></div>");
+    body.push_str("<p class=\"muted\">Search can include visible names of sealed files. Their contents are never indexed or searched.</p></div></div>");
 
     if !query_text.trim().is_empty() {
         let val = if mode == "grep" {
@@ -1063,34 +1041,7 @@ pub async fn search_route(
             .await?
         };
 
-        let items = val["results"].as_array().or_else(|| val["files"].as_array());
-        if let Some(arr) = items {
-            if arr.is_empty() {
-                body.push_str("<div class=\"card\"><div class=\"card-body\"><p class=\"muted\">No matching files in your visible tree.</p></div></div>");
-            } else {
-                for item in arr {
-                    let fpath = item["path"].as_str().unwrap_or("");
-                    let _ = writeln!(
-                        body,
-                        "<div class=\"card\"><div class=\"card-header\"><a class=\"mono\" href=\"/p/{up}/file/{}\">{}</a></div>",
-                        url_repo_path(fpath),
-                        esc(fpath)
-                    );
-                    if let Some(lines) = item["lines"].as_array() {
-                        if !lines.is_empty() {
-                            body.push_str("<table class=\"code-table mono\"><tbody>");
-                            for l in lines {
-                                let ln = l["line"].as_u64().unwrap_or(0);
-                                let txt = l["text"].as_str().unwrap_or("");
-                                let _ = writeln!(body, "<tr><td class=\"ln\">{ln}</td><td>{}</td></tr>", esc(txt));
-                            }
-                            body.push_str("</tbody></table>");
-                        }
-                    }
-                    body.push_str("</div>");
-                }
-            }
-        }
+        render_search_results(&mut body, pname, &val, q.after.is_some());
 
         if let Some(next) = val["next"].as_str() {
             let mut qs = format!("mode={}&amp;q={}&amp;after={}", url_part(mode), url_part(&query_text), url_part(next));
@@ -1105,17 +1056,7 @@ pub async fn search_route(
     }
 
     let title = format!("Search · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "search",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "search", csrf.as_deref(), &body).await
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1205,17 +1146,7 @@ pub async fn prs_list_route(
     }
 
     let title = format!("Pull requests · {pname} — Veil");
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "prs",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "prs", csrf.as_deref(), &body).await
 }
 
 /// `POST /p/{p}/prs`: Create a PR (CSRF-protected; refuses CI runners & non-participants).
@@ -1247,6 +1178,8 @@ pub async fn prs_create_route(
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct PrShowQuery {
+    pub thread: Option<String>,
+    pub comments_after: Option<String>,
     pub after: Option<String>,
     pub revision: Option<i32>,
 }
@@ -1261,22 +1194,30 @@ pub async fn pr_show_route(
     let ask = Ask::open(&hub, &p, &caller).await?;
     let csrf = current_csrf();
     let pr = prs::show(&hub, &ask, &id).await?;
+    // Pin the diff to this metadata read even if a new revision arrives before the diff query.
+    let current = pr["revision"].as_i64().and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("missing PR revision")))?;
+    let revision = q.revision.unwrap_or(current);
     let diff = prs::diff(
         &hub,
         &ask,
         &id,
         PrDiffParams {
-            revision: q.revision,
+            revision: Some(revision),
             change: None,
             stat: Some(false),
         },
     )
     .await?;
-    let threads = prs::threads_json(&hub, &ask, &id, q.after.as_deref()).await?;
+    let threads = match &q.thread {
+        Some(thread) => prs::thread_json(&hub, &ask, &id, thread, q.comments_after.as_deref()).await?,
+        None => prs::threads_json(&hub, &ask, &id, q.after.as_deref()).await?,
+    };
 
     let pname = &ask.project.name;
     let up = url_part(pname);
     let pr_id = pr["id"].as_str().unwrap_or(&id);
+    let pr_url = format!("/p/{up}/prs/{}", url_part(pr_id));
     let pr_title = pr["title"].as_str().unwrap_or("");
     let pr_body = pr["body"].as_str().unwrap_or("");
     let pr_state = pr["state"].as_str().unwrap_or("open");
@@ -1297,11 +1238,16 @@ pub async fn pr_show_route(
     );
     let _ = writeln!(
         body,
-        "<p class=\"muted\">By <strong>{}</strong> onto <code>{}</code> · Gate: <strong>{}</strong></p>",
+        "<p class=\"muted\">By <strong>{}</strong> onto <code>{}</code> · Current gate: <strong>{}</strong></p>",
         esc(pr_author),
         esc(pr_target),
         if ready { "ready to land" } else { "needs review / checks" }
     );
+    let _ = write!(body, "<p>Revision {revision} of {current}");
+    if revision != current {
+        let _ = write!(body, " · Historical diff. <a href=\"{pr_url}\">View the current revision</a> to review or land this PR.");
+    }
+    body.push_str("</p>");
     if !pr_body.is_empty() {
         let _ = writeln!(body, "<pre>{}</pre>", esc(pr_body));
     }
@@ -1321,110 +1267,113 @@ pub async fn pr_show_route(
         }
     }
 
-    let is_runner = caller.person.as_ref().and_then(|u| u.agent.as_ref()).is_some_and(|a| a.runner);
-    if pr_state == "open" && caller.person.is_some() && !is_runner && ask.project.participant(&ask.viewer) {
-        if let Some(tok) = &csrf {
-            body.push_str("<div class=\"form-row\">");
-            if ready {
-                let _ = writeln!(
-                    body,
-                    "<form method=\"post\" action=\"/p/{up}/prs/{}/land\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><button type=\"submit\">Land PR</button></form>",
-                    url_part(pr_id),
-                    esc(tok)
-                );
-            }
+    let action_token = csrf.as_deref().filter(|_| caller.not_runner().is_ok() && ask.project.participant(&ask.viewer));
+    let author = you_name(&caller) == Some(pr_author);
+    let embargoed = pr["embargo"].is_string();
+    let current_open = revision == current && pr_state == "open";
+    let writes_all = if current_open && action_token.is_some() && (!author || embargoed) {
+        let paths = prs::review::paths_of(&hub, ask.project.id, pr_id).await?;
+        prs::review::writes_all(&ask.project, &ask.viewer, &paths)
+    } else {
+        false
+    };
+    if let Some(tok) = action_token.filter(|_| pr_state == "open") {
+        if current_open && ready && (writes_all || (author && !embargoed)) {
             let _ = writeln!(
                 body,
-                "<form method=\"post\" action=\"/p/{up}/prs/{}/close\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><button type=\"submit\">Close PR</button></form>",
-                url_part(pr_id),
+                "<form method=\"post\" action=\"{pr_url}/land\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><button type=\"submit\">Land PR</button></form>",
                 esc(tok)
             );
-            body.push_str("</div>");
+        }
+        if author || ask.viewer.admin {
+            let _ = writeln!(
+                body,
+                "<form method=\"post\" action=\"{pr_url}/close\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><button type=\"submit\">Close PR</button></form>",
+                esc(tok)
+            );
         }
     }
     body.push_str("</div></div>");
 
-    body.push_str(&render_diff_files(&diff, pname, None, WEB_DIFF_MAX_LINES));
+    let target = diff["to"].as_str().filter(|_| !embargoed);
+    body.push_str(&render_diff_files(&diff, pname, target, WEB_DIFF_MAX_LINES));
 
     body.push_str("<div class=\"card\"><div class=\"card-header\">Discussion threads</div><div class=\"card-body\">");
-    if let Some(tarr) = threads["threads"].as_array() {
-        if tarr.is_empty() {
-            body.push_str("<p class=\"muted\">No comments yet.</p>");
-        } else {
-            for t in tarr {
-                let tid = t["id"].as_str().unwrap_or("");
-                let tstate = t["state"].as_str().unwrap_or("open");
-                let _ = writeln!(
-                    body,
-                    "<div class=\"card\"><div class=\"card-header\"><span class=\"mono\">Thread {}</span><span class=\"badge\">{}</span></div><div class=\"card-body\">",
-                    esc(tid),
-                    esc(tstate)
-                );
-                if let Some(carr) = t["comments"].as_array() {
-                    for c in carr {
-                        let cauthor = c["author"].as_str().unwrap_or("");
-                        let cbody = c["body"].as_str().unwrap_or("");
-                        let _ = writeln!(body, "<p><strong>{}:</strong></p><pre>{}</pre>", esc(cauthor), esc(cbody));
-                    }
-                }
-                if caller.person.is_some() && !is_runner && ask.project.participant(&ask.viewer) {
-                    if let Some(tok) = &csrf {
-                        let toggle = if tstate == "open" { "resolved" } else { "open" };
-                        let _ = writeln!(
-                            body,
-                            "<form method=\"post\" action=\"/p/{up}/prs/{}/threads/{}\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{toggle}\"><div class=\"form-row\"><input type=\"text\" name=\"body\" placeholder=\"Reply (optional)\"><button type=\"submit\">Reply / mark {toggle}</button></div></form>",
-                            url_part(pr_id),
-                            url_part(tid),
-                            esc(tok)
-                        );
-                    }
-                }
-                body.push_str("</div></div>");
+    let mut thread_page = format!("{pr_url}?revision={revision}");
+    if let Some(after) = &q.after {
+        let _ = write!(thread_page, "&amp;after={}", url_part(after));
+    }
+    let tarr = if q.thread.is_some() {
+        let _ = writeln!(body, "<p><a href=\"{thread_page}\">Back to discussion threads</a></p>");
+        std::slice::from_ref(&threads)
+    } else {
+        threads["threads"].as_array().map(Vec::as_slice).unwrap_or_default()
+    };
+    if tarr.is_empty() {
+        body.push_str("<p class=\"muted\">No comments yet.</p>");
+    }
+    for t in tarr {
+        let tid = t["id"].as_str().unwrap_or("");
+        let tstate = t["state"].as_str().unwrap_or("open");
+        let _ = writeln!(
+            body,
+            "<div class=\"card\"><div class=\"card-header\"><span class=\"mono\">Thread {}</span><span class=\"badge\">{}</span></div><div class=\"card-body\">",
+            esc(tid),
+            esc(tstate)
+        );
+        if let Some(carr) = t["comments"].as_array() {
+            for c in carr {
+                let cauthor = c["author"].as_str().unwrap_or("");
+                let cbody = c["body"].as_str().unwrap_or("");
+                let _ = writeln!(body, "<p><strong>{}:</strong></p><pre>{}</pre>", esc(cauthor), esc(cbody));
             }
         }
+        if let Some(next) = t["comments_next"].as_str() {
+            let _ = writeln!(
+                body,
+                "<a class=\"btn\" href=\"{thread_page}&amp;thread={}&amp;comments_after={}\">More comments →</a>",
+                url_part(tid),
+                url_part(next)
+            );
+        }
+        if let Some(tok) = action_token {
+            let toggle = if tstate == "open" { "resolved" } else { "open" };
+            let _ = writeln!(
+                body,
+                "<form method=\"post\" action=\"{pr_url}/threads/{}\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{toggle}\"><div class=\"form-row\"><input type=\"text\" name=\"body\" placeholder=\"Reply (optional)\"><button type=\"submit\">Reply / mark {toggle}</button></div></form>",
+                url_part(tid),
+                esc(tok)
+            );
+        }
+        body.push_str("</div></div>");
     }
     if let Some(next_t) = threads["next"].as_str() {
         let _ = writeln!(
             body,
-            "<div class=\"pager\"><a class=\"btn\" href=\"/p/{up}/prs/{}?after={}\">More threads →</a></div>",
-            url_part(pr_id),
+            "<div class=\"pager\"><a class=\"btn\" href=\"{pr_url}?revision={revision}&amp;after={}\">More threads →</a></div>",
             url_part(next_t)
         );
     }
 
-    if caller.person.is_some() && !is_runner && ask.project.participant(&ask.viewer) {
-        if let Some(tok) = &csrf {
+    if let Some(tok) = action_token {
+        let _ = writeln!(
+            body,
+            "<form method=\"post\" action=\"{pr_url}/threads\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><textarea name=\"body\" placeholder=\"Start a new comment thread…\" required></textarea><div class=\"form-row\"><button type=\"submit\">Comment</button></div></form>",
+            esc(tok)
+        );
+        if current_open && !author && writes_all && caller.agent().is_none() && caller.is_web() {
             let _ = writeln!(
                 body,
-                "<form method=\"post\" action=\"/p/{up}/prs/{}/threads\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><textarea name=\"body\" placeholder=\"Start a new comment thread…\" required></textarea><div class=\"form-row\"><button type=\"submit\">Comment</button></div></form>",
-                url_part(pr_id),
-                esc(tok)
+                "<hr><h4>Submit review</h4><form method=\"post\" action=\"{pr_url}/reviews\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"patch\" value=\"{}\"><div class=\"form-row\"><select name=\"verdict\"><option value=\"approve\">Approve</option><option value=\"request-changes\">Request changes</option></select><input name=\"body\" type=\"text\" placeholder=\"Review note (optional)\"><button type=\"submit\">Submit review</button></div></form>",
+                esc(tok),
+                esc(pr_patch)
             );
-            if caller.person.as_ref().is_some_and(|u| u.agent.is_none()) && pr_state == "open" {
-                let _ = writeln!(
-                    body,
-                    "<hr><h4>Submit review</h4><form method=\"post\" action=\"/p/{up}/prs/{}/reviews\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"patch\" value=\"{}\"><div class=\"form-row\"><select name=\"verdict\"><option value=\"approve\">Approve</option><option value=\"request-changes\">Request changes</option></select><input name=\"body\" type=\"text\" placeholder=\"Review note (optional)\"><button type=\"submit\">Submit review</button></div></form>",
-                    url_part(pr_id),
-                    esc(tok),
-                    esc(pr_patch)
-                );
-            }
         }
     }
     body.push_str("</div></div>");
 
     let title = format!("{} ({pr_id}) · {pname} — Veil", pr_title);
-    Ok(page_shell(
-        PageCtx {
-            title: &title,
-            project: Some(pname),
-            active_tab: "prs",
-            you: you_name(&caller),
-            csrf: csrf.as_deref(),
-            admin_link: can_admin_tab(&caller, &ask),
-        },
-        &body,
-    ))
+    project_page(&hub, &caller, &ask, &title, "prs", csrf.as_deref(), &body).await
 }
 
 /// `POST /p/{p}/prs/{id}/threads`: Start a new PR comment thread.
@@ -1569,40 +1518,42 @@ pub async fn pr_review_route(
 pub async fn admin_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Response> {
     caller.person_only()?;
     let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
+    if !can_admin_tab(&hub, &caller, &project, &viewer).await? {
         return Err(Error::not_found("no such project that you can see"));
     }
     let csrf = current_csrf();
-    let web_secrets_on = secrets::is_project_web_secrets_enabled(&hub.db, project.id).await?;
     let groups = crate::api::list_groups(State(hub.clone()), caller.clone(), Path(p)).await?.0;
     let pname = &project.name;
     let up = url_part(pname);
 
     let mut body = String::new();
-    let _ = writeln!(
-        body,
-        "<div class=\"card\"><div class=\"card-header\"><span>Secrets in the browser</span><span class=\"badge\">{}</span></div><div class=\"card-body\"><p class=\"muted\">{}</p>",
-        if web_secrets_on { "On" } else { "Off (default)" },
-        esc(secrets::HONEST_LIMIT_NOTICE)
-    );
-    if viewer.admin {
-        if let Some(tok) = &csrf {
-            if web_secrets_on {
-                let _ = writeln!(
-                    body,
-                    "<form method=\"post\" action=\"/p/{up}/admin/web-secrets\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"enabled\" value=\"false\"><button type=\"submit\">Turn off browser secrets</button></form>",
-                    esc(tok)
-                );
-            } else {
-                let _ = writeln!(
-                    body,
-                    "<form method=\"post\" action=\"/p/{up}/admin/web-secrets\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"enabled\" value=\"true\"><div class=\"form-row\"><label><input type=\"checkbox\" name=\"acknowledge_limit\" value=\"1\" required> I understand the browser secret security limit</label><button type=\"submit\">Turn on browser secrets</button></div></form>",
-                    esc(tok)
-                );
+    if project.participant(&viewer) {
+        let web_secrets_on = secrets::is_project_web_secrets_enabled(&hub.db, project.id).await?;
+        let _ = writeln!(
+            body,
+            "<div class=\"card\"><div class=\"card-header\"><span>Secrets in the browser</span><span class=\"badge\">{}</span></div><div class=\"card-body\"><p class=\"muted\">{}</p>",
+            if web_secrets_on { "On" } else { "Off (default)" },
+            esc(secrets::HONEST_LIMIT_NOTICE)
+        );
+        if viewer.admin {
+            if let Some(tok) = &csrf {
+                if web_secrets_on {
+                    let _ = writeln!(
+                        body,
+                        "<form method=\"post\" action=\"/p/{up}/admin/web-secrets\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"enabled\" value=\"false\"><button type=\"submit\">Turn off browser secrets</button></form>",
+                        esc(tok)
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "<form method=\"post\" action=\"/p/{up}/admin/web-secrets\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"enabled\" value=\"true\"><div class=\"form-row\"><label><input type=\"checkbox\" name=\"acknowledge_limit\" value=\"1\" required> I understand the browser secret security limit</label><button type=\"submit\">Turn on browser secrets</button></div></form>",
+                        esc(tok)
+                    );
+                }
             }
         }
+        body.push_str("</div></div>");
     }
-    body.push_str("</div></div>");
     body.push_str("<div class=\"card\"><div class=\"card-header\">Groups</div><div class=\"card-body\">");
     if groups.is_empty() {
         body.push_str("<p class=\"muted\">No groups visible to you.</p>");
@@ -1726,4 +1677,44 @@ pub async fn admin_members_route(
         _ => return Err(Error::bad_request("unknown group operation")),
     }
     Ok(redirect_see_other(&format!("/p/{}/admin", url_part(&p))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn page_budget_counts_escaped_utf8_and_never_splits_a_character() {
+        let line = "x<&>\"'é🦀";
+        let full = esc(line);
+        for budget in 0..=full.len() {
+            let (prefix, cost) = escaped_prefix(line, budget);
+            let used = esc(prefix).len();
+            assert!(used <= budget);
+            if let Some(next) = line[prefix.len()..].chars().next() {
+                assert!(used + esc(&next.to_string()).len() > budget);
+                assert_eq!(cost, budget + 1);
+            } else {
+                assert_eq!(cost, full.len());
+            }
+        }
+    }
+
+    #[test]
+    fn search_links_only_current_names_and_qualifies_empty_pages() {
+        let mut body = String::new();
+        let result = json!({"snapshot_id":"head", "results":[{"path":"a/now & here"}, {"path":"old", "at_rev":false}]});
+        render_search_results(&mut body, "proj", &result, false);
+        assert!(body.contains("/file/a/now%20%26%20here?rev=head"));
+        assert!(body.contains("now &amp; here"));
+        assert!(body.contains("historical name"));
+        assert!(!body.contains("/file/old"));
+        for partial in [json!({"complete":false}), json!({"behind":true}), json!({"files":[], "next":"cursor"})] {
+            body.clear();
+            render_search_results(&mut body, "proj", &partial, false);
+            assert!(body.contains("on this page"));
+            assert!(!body.contains("in your visible tree"));
+        }
+    }
 }

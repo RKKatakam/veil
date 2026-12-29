@@ -1,20 +1,22 @@
-<!-- Written by hand (not generated). crates/vl/tests/cli_basic/json_cli.rs checks that
-     every field of every schema is documented here. -->
+<!-- Handwritten reference. Related tests live in crates/vl/tests/cli_basic/json_cli.rs. -->
 
 # JSON output
 
-The read commands take `--json` and then print one JSON document instead of
-text:
+Use `--json` with the commands below to get a single JSON document.
 
 | Command | Schema |
 |---|---|
 | [`vl status`](status.md) | [`veil.status/2`](#veilstatus2) |
 | [`vl log`](log.md) | [`veil.log/2`](#veillog2) |
 | [`vl diff`](diff.md) | [`veil.diff/2`](#veildiff2) |
+| [`vl pr diff`](pr.md#vl-pr-diff) | [`veil.pr.diff/1`](#veilprdiff1) |
 | [`vl show`](show.md) | [`veil.show/2`](#veilshow2) |
 | [`vl workspace list`](workspace.md#vl-workspace-list) | [`veil.workspace.list/2`](#veilworkspacelist2) |
 | [`vl tag list`](tag.md#vl-tag-list) | [`veil.tag.list/2`](#veiltaglist2) |
-| [`vl op log`](op.md#vl-op-log) | [`veil.op.log/1`](#veiloplog1) |
+| [`vl op log`](op.md#vl-op-log), [`vl op heads`](op.md#vl-op-heads) | [`veil.op.log/1`](#veiloplog1) |
+| [`vl checks`](checks.md) | [`veil.checks/1`](#veilchecks1) |
+| [`vl checks --name NAME --state STATE`](checks.md) | [`veil.checks.post/1`](#veilcheckspost1) |
+| [`vl tested`](tested.md) | [`veil.tested/1`](#veiltested1) |
 | [`vl scan`](scan.md) | [`veil.scan/1`](#veilscan1) |
 | [`vl secret list`](secret.md#vl-secret-list) | [`veil.secret.list/1`](#veilsecretlist1) |
 | [`vl secret shares`](secret.md#vl-secret-shares) | [`veil.secret.shares/1`](#veilsecretshares1) |
@@ -47,7 +49,8 @@ like every command, a read command first snapshots the working copy unless
 * **One document per invocation**, on one line of standard output, followed
   by a newline. Nothing else is written to standard output. Warnings,
   progress and errors still go to standard error, as without `--json`.
-* **`schema`** is the first field of every document: `veil.<command>/<version>`.
+* **`schema`** names the document type and version, for example
+  `veil.status/2`. Look it up by key. The order of fields can vary.
 * **Field names** are `snake_case`. Every field documented here is always
   present; a field that has no value is `null`, and a list with no items is
   `[]`. The exceptions are marked *(optional)*: they were added to an
@@ -62,8 +65,8 @@ like every command, a read command first snapshots the working copy unless
   reverse-hex alphabet `k`–`z`, exactly as the text output shows them and as
   revisions accept them. Wherever the text output shows a short form, the
   JSON has it too, as `…_short` (8 characters).
-* **Times** are RFC 3339 in UTC, to the millisecond:
-  `2026-11-04T09:24:56.748Z`.
+* **Times** use RFC 3339 in UTC to the millisecond
+  (`2026-11-04T09:24:56.748Z`) unless a field specifies Unix milliseconds.
 * **Paths** are relative to the repository root, separated by `/`, with no
   leading `./` or `/`.
 * **Strings are the raw data.** The text output escapes control characters in
@@ -100,14 +103,14 @@ version 2).
 
 ### Confidentiality
 
-A JSON document never contains anything the text output of the same command
-does not show to the same reader:
+The same access rules apply to text and JSON output. JSON may include
+more detail, such as the full log excerpt of a visible CI check.
 
 * Content you cannot decrypt (a secret sealed for a scope you are not in,
   or withheld by a public remote) is reported as a
   [`redaction`](#redaction): a reason, never the content. Only secret files
   are ever sealed: descriptions, tags and embargoed changes are plain text.
-* Isolated files (`.env`, …) are listed by path in `vl status`; their
+* Isolated files (such as `id_rsa`) are listed by path in `vl status`. Their
   content is never recorded, so it is never in any document.
 * `vl secret list --json` lists secret **names**; values are never read into
   the result. `vl scan --json` gives the scanner's redacted excerpt (the
@@ -180,8 +183,8 @@ Content this reader cannot see, and why. It never carries the content.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `status` | string | `good` (by a known member), `server` (valid, by the signing key of the clone's server, pinned when this device signed in: a snapshot the server made, such as a landed change), `unknown` (valid, but by a key no key ring knows), `bad` (does not match the snapshot) or `unsigned` |
-| `signer` | string or null | The member's name, for `good`. It differs from the author when someone else rewrote the snapshot (a rebase) |
+| `status` | string | `good` (verified member), `server` (verified with the Hub key pinned at sign-in), `unknown` (valid signature from an unknown key), `unverified` (a thin clone has only the Hub's signature metadata), `bad` (signature mismatch) or `unsigned` |
+| `signer` | string or null | The verified member's name for `good`, otherwise `null`. A rebase can leave the author and signer different |
 | `key` | string or null | The signing public key, in hex; null if unsigned |
 | `key_short` | string or null | Its first 16 digits, as `vl show` prints them |
 
@@ -224,9 +227,9 @@ marks it (`[cloaked:team]`; public files carry no mark):
 
 | Tier | Meaning |
 |---|---|
-| `public` | Plaintext, sent to every remote you may push it to |
-| `cloaked` | A secret file encrypted for a scope you are in (`scope` names it); team remotes get the ciphertext, public remotes nothing |
-| `embargoed` | Plain text, but an unreleased embargo withholds it: no push sends this version, to any remote, before the release (the snapshot is the embargoed merge, its fix, or built on them, and this version is not in the history a push already sends) |
+| `public` | Plain text. The Hub still checks folder access |
+| `cloaked` | A secret file encrypted for a scope you are in (`scope` names it). The Hub receives ciphertext |
+| `embargoed` | Plain text under an unreleased embargo. A push can send this version to a hidden branch on the Hub before release. See [embargo permissions and the local fallback](../VISIBILITY.md#hidden-changes-embargoes) |
 | `redacted` | Recorded, but sealed for someone else or withheld from this repository: you cannot read it (a [redaction](#redaction) says why) |
 | `isolated` | Local only: never snapshotted, never pushed |
 | `quarantined` | Kept out of the snapshot because it looks like it contains a secret |
@@ -292,7 +295,7 @@ this command found.
  "working_copy":{"snapshot_id":"ee72…02c8","snapshot_short":"ee720280","change_id":"kxqp…slxt","change_short":"kxqpvmkk","available":true,"empty":false,"description":""},
  "parents":[{"snapshot_id":"37cd…e8f2","snapshot_short":"37cdc51f","change_id":"pqmv…ynro","change_short":"pqmvvlvm","available":true,"empty":false,"description":"Add the README"}],
  "changes":[{"path":"README.md","status":"modified","visibility":{"kind":"public","scope":null},"redacted":false,"tier":"public"}],
- "isolated":[".env"],"quarantined":[],"policy_held_back":[],"nested":[],"redacted":[],"conflicts":[]}
+ "isolated":[".netrc"],"quarantined":[],"policy_held_back":[],"nested":[],"redacted":[],"conflicts":[]}
 ```
 
 (Wrapped and shortened here; the real document is one line.)
@@ -367,6 +370,42 @@ what they change is sealed for you; listed in `entries` only with
 | `renames_skipped` | bool *(optional)* | Present (and true) when inexact rename detection was skipped because of its limits (too many files): only exact renames are listed |
 | `hidden` | array of strings *(optional)* | Folders not compared, each as its path and `/` (`/` for the root): in a thin clone, the server refuses their content (you no longer have access to them). Nothing inside them is listed. Absent when none |
 
+## `veil.pr.diff/1`
+
+`vl pr diff ID --json` shows the Hub's view of a PR revision or of the
+change selected by `--change`. Older CLI builds labeled this result
+`veil.diff/2` even though its lines are strings. Use the schema below
+when consuming a PR diff.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | string | `veil.pr.diff/1` |
+| `pr`, `revision` | string, number | PR id and revision number |
+| `from`, `to` | string | Snapshot ids in the reader's view |
+| `base`, `merge_bases` | string, array of strings | The comparison starts at `from`. The array contains that same id |
+| `policy_version` | number | Accepted policy version used for the view |
+| `work` | number *(optional)* | Work reported by the Hub for an ordinary PR diff |
+| `stat` | bool | With `--stat`, every file's `content` is null |
+| `files` | array | Changed files visible to the reader |
+| `truncated` | bool | The response reached its file count limit |
+| `renames_skipped` | bool *(optional)* | True when the Hub skipped inexact rename detection |
+| `content_truncated` | bool *(optional)* | True when the Hub omitted content to stay within its response budget |
+
+Each file has `path`, `status`, `old`, `new` and `content`. A rename or
+copy also has `from` and `score`. An absent side is null. Each present
+side has `kind`, `id`, `size`, `executable` and `sealed`.
+
+For text, `content` has `binary: false` and a `hunks` array. Each hunk
+has `old_start`, `old_lines`, `new_start`, `new_lines` and `lines`. Each
+line is a string with a leading space for context, `+` for an addition
+or `-` for a removal. The string includes the line break if present.
+
+Check `binary`, `too_large` and `omitted` before reading `hunks`.
+Binary content has `binary: true`. Sealed content also has
+`hidden: "sealed"`. A text diff can instead have `binary: false` with
+`too_large: true` for a large file or `omitted: true` for the response
+budget. All of these cases omit `hunks`.
+
 ## `veil.show/2`
 
 `vl show --json`: a snapshot's metadata and its diff against its parents.
@@ -421,7 +460,13 @@ by exactly the people who see the change, and covered by its signature.
 | `tags` | array | Local tags, by name: `name`; `target` (a [snapshot reference](#snapshot-reference)); `kind` (`release` for an annotated tag, else `branch`); `annotation` (null for a plain tag, see below) |
 | `remote_tags` | array | Tags as last seen on remotes: `name` (`remote/tag`) and `target` |
 
-An `annotation` holds `id` (the hex id of the annotated tag object), `kind`, `tagger` (as recorded; a claim, like a snapshot's author), `timestamp` (when it was tagged), `message`, `signer`, `verified` and `status`: `kind` is `annotated`; `message` is null when sealed for a scope you are not in; `verified` is true only for a valid Veil signature by a key a ring of this repository knows (`signer` names its owner); `status` says what the check found (`good signature by …`, `unsigned`, `unverified (name mismatch)`, …).
+An `annotation` holds `id` (the hex object id), `kind` (`annotated`),
+`tagger` (as recorded), `timestamp`, `message`, `signer`, `verified` and
+`status`. The `message` field remains nullable for compatibility. Current
+tags store a plain string, which can be empty. Only a valid signature
+by a key a local ring knows sets `verified` to true. Then `signer` names
+its owner. The `status` text gives the check result, for example
+`good signature by …`, `unsigned` or `unverified (name mismatch)`.
 
 ## `veil.op.log/1`
 
@@ -433,6 +478,46 @@ lists the heads of the log in the same shape.
 |---|---|---|
 | `schema` | string | `veil.op.log/1` |
 | `operations` | array | `op_id` and `op_short` (string: pass either to `vl op restore` or `vl undo --op`); `timestamp`; `user`; `description` (what the operation did); `workspace` (string, absent for repository-wide commands and operations written before format 6: the workspace the command was run for); `merges` (array of short operation ids, absent unless the operation merges concurrent ones) |
+
+## `veil.checks/1`
+
+`vl checks --json` lists the CI checks you may see on the requested
+revision. Without `--rev`, it uses the Hub's default branch.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | string | `veil.checks/1` |
+| `snapshot` | string | Snapshot id in your view of the project |
+| `checks` | array | [Check results](#veilcheckspost1) without the per-document `schema` field. Empty when no checks are visible |
+
+## `veil.checks.post/1`
+
+`vl checks --name ci/test --state pass --json` records one result.
+The check fields appear at the top level alongside `schema`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | string | `veil.checks.post/1` |
+| `snapshot` | string | Snapshot id in your view of the project |
+| `name` | string | Check name |
+| `state` | string | `pending`, `pass`, `fail` or `error` |
+| `summary` | string *(optional)* | Summary, omitted when empty |
+| `url` | string *(optional)* | Link to the check run |
+| `log` | string *(optional)* | Log excerpt when available |
+| `runner` | string | Name of the account that reported the result |
+| `updated_at` | number | Update time in Unix milliseconds |
+
+## `veil.tested/1`
+
+`vl tested [BRANCH] --json` reports the branch's newest tested snapshot.
+If the branch has no tested snapshot yet, the command fails with
+[`veil.error/1`](#veilerror1).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema` | string | `veil.tested/1` |
+| `branch` | string | Requested branch (default `main`) |
+| `snapshot` | string | Tested snapshot id in your view of the project |
 
 ## `veil.scan/1`
 
@@ -508,7 +593,7 @@ the working copy its local-only files.
 
 ```json
 {"schema":"veil.ls/2","snapshot":{"snapshot_id":"ee72…02c8","snapshot_short":"ee720280",…},"working_copy":true,"all":false,
- "entries":[{"path":".env","dir":false,"tier":"isolated","scope":null,"recorded":false,"visibility":null,"size":21,"executable":false,"readable":true,"redaction":null,"quarantine":null},
+ "entries":[{"path":".netrc","dir":false,"tier":"isolated","scope":null,"recorded":false,"visibility":null,"size":21,"executable":false,"readable":true,"redaction":null,"quarantine":null},
             {"path":"ops/.env.keys","dir":false,"tier":"redacted","scope":"ops","recorded":true,"visibility":{"kind":"cloaked","scope":"ops"},"size":310,"executable":false,"readable":false,"redaction":{"reason":"no_key","message":"cloaked:ops; no key"},"quarantine":null}]}
 ```
 
@@ -712,9 +797,8 @@ The counts:
 
 ## `veil.duplicate/2`
 
-`vl duplicate --json` and `vl cherry-pick --json`: the copies made, as one
-operation. Ids only: no description appears here (a sealed one stays out
-of the document, a plain one is a `vl show` away).
+`vl duplicate --json` and `vl cherry-pick --json` report the copies made
+as one operation. Use `vl show` with an id to read the description.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -732,6 +816,7 @@ A copy:
 | `duplicate` | object | The new change: `snapshot_id`, `change_id` |
 | `conflicts` | array of strings | Paths that conflicted while applying the change (recorded in the copy) |
 | `renames` | array | Renames the copy followed: `from`, `to`, `score` (similarity in percent), `how` (`followed`, `both`, `rename/delete` or `rename/rename`), `other` (string, rename/rename only: the other side's name) and `sealed` (string, omitted when public: the audience the file stays sealed for at its new path) |
+
 ## `veil.attr-check/1`
 
 `vl attr check PATH… --json`: the attributes that apply to each path, read

@@ -185,7 +185,7 @@ pub struct Manifest {
     pub workspace_id: Option<String>,
 }
 
-/// The output of a command that is not recorded yet ([`Manifest::pending`]). A directory a command left unlistable outside its `--only` paths ([`Manifest::shut_by_command`]).
+/// A directory a command left unlistable outside its `--only` paths ([`Manifest::shut_by_command`]).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ShutDir {
     pub dir: String,
@@ -217,6 +217,16 @@ impl ShutDir {
     }
 }
 
+/// A file omitted as a possible secret. Recovery needs the diagnostic, never its contents.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub path: VPath,
+    pub rule: String,
+    pub line: usize,
+    pub held: bool,
+}
+
+/// A run whose output still needs recording or cleanup ([`Manifest::pending`]).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     /// The run that started the command.
@@ -240,6 +250,9 @@ pub struct Pending {
     /// Once recorded: the snapshot and tree it was recorded as (only the cleanup is left).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<(ObjectId, ObjectId)>,
+    /// Non-injected quarantines from this recording, for resuming its cleanup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
 }
 
 impl Manifest {
@@ -334,11 +347,9 @@ pub fn wipe(paths: &SandboxPaths) -> io::Result<()> {
             _ => {}
         }
     }
-    if std::fs::symlink_metadata(&paths.files).is_ok() {
-        let trash = paths
-            .dir
-            .join(format!("{TRASH_PREFIX}{}", hex::encode(crate::crypto::random_bytes::<4>())));
-        std::fs::rename(&paths.files, &trash)?;
+    match trash(paths) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
     if let Ok(entries) = std::fs::read_dir(&paths.dir) {
         for e in entries.flatten() {
@@ -404,7 +415,9 @@ pub fn sync_to(
     Ok(report)
 }
 
-/// The files of the sparse working copy `fs` outside `set` that a full working copy would record: what a command wrote outside its `--only` paths. Files any of `policies` ignores or isolates are left out (build output, `.env`: no full snapshot records them either), and so are nested repositories, symlinks and other special files, crash debris and `.veil`. Sorted.
+/// Files and symlinks outside `set` that a full working copy would record, sorted by path.
+/// Excludes paths ignored or isolated by any of `policies`, nested repositories,
+/// other special files, crash debris and reserved names.
 pub fn strays(fs: &dyn StorageBackend, set: &SparseSet, policies: &[&Policy]) -> Result<Strays> {
     let mut out = Vec::new();
     let mut unlisted = Vec::new();
@@ -419,7 +432,7 @@ pub fn strays(fs: &dyn StorageBackend, set: &SparseSet, policies: &[&Policy]) ->
             }
             Err(e) => return Err(e),
         };
-        if outside && holds_repository(&listing) {
+        if !dir.is_root() && holds_repository(&listing) {
             continue;
         }
         for e in listing.entries {
@@ -732,7 +745,31 @@ pub struct Cleanup {
     pub failed: Vec<(VPath, String)>,
 }
 
-/// After a run with `inj` was recorded as tree `recorded` (from `synced`, the tree the sandbox was synced to before the run, with `report`): take the injected files out of the sandbox again, and every file the builder quarantined because it holds an injected secret. Each such path ends up as:
+impl Cleanup {
+    fn restore_link(&mut self, fs: &SandboxFs, path: &VPath, target: &[u8]) -> Result<()> {
+        match fs.write_link(path, target) {
+            Ok(()) => self.restored.push(path.clone()),
+            Err(VeilError::Policy(_)) => self.removed.push(path.clone()),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn restore_file(&mut self, fs: &SandboxFs, path: &VPath, data: &[u8], executable: bool, secret: bool) -> Result<()> {
+        if secret {
+            fs.write_secret(path, data, executable)?;
+        } else {
+            fs.write(path, data)?;
+            fs.set_executable(path, executable)?;
+        }
+        self.restored.push(path.clone());
+        Ok(())
+    }
+}
+
+/// After recording the run from `synced` to `recorded`, clean up the injected files
+/// and copies quarantined by the builder. [`Cleanup`] lists restorations, removals
+/// and failures. Paths already holding the run's recorded edits can stay unchanged.
 pub fn remove_injected(
     store: &ObjectStore,
     fs: &SandboxFs,
@@ -802,26 +839,14 @@ fn clean_one(
             if current.is_some() {
                 fs.remove_file(p)?;
             }
-            match fs.write_link(p, &want) {
-                Ok(()) => out.restored.push(p.clone()),
-                Err(VeilError::Policy(_)) => out.removed.push(p.clone()),
-                Err(err) => return Err(err),
-            }
-            return Ok(());
+            return out.restore_link(fs, p, &want);
         }
     }
     if let Some((data, executable, secret)) = now.and_then(|e| as_checked_out(store, &e)) {
         if is_symlink {
             fs.remove_file(p)?;
         }
-        if secret {
-            fs.write_secret(p, &data, executable)?;
-        } else {
-            fs.write(p, &data)?;
-            fs.set_executable(p, executable)?;
-        }
-        out.restored.push(p.clone());
-        return Ok(());
+        return out.restore_file(fs, p, &data, executable, secret);
     }
     if current.is_some() {
         fs.remove_file(p)?;
@@ -946,75 +971,46 @@ impl Guard {
     ) -> Result<bool> {
         store.without_fetching(|| {
             let mut changed = false;
-            let Ok(top) = store.tree(root) else { return Ok(false) };
-            let mut stack: Vec<(VPath, std::sync::Arc<crate::object::Tree>, usize)> = vec![(VPath::root(), top, 0)];
-            while let Some((dir, tree, i)) = stack.last_mut() {
-                let Some(e) = tree.entries.get(*i).cloned() else {
-                    stack.pop();
+            for (p, e) in sealed_leaves(store, root) {
+                if e.kind != EntryKind::Conflict && e.size > MAX_GUARD_BYTES as u64 {
+                    if readable_oversize_blob(store, &e) {
+                        return Err(guard_bytes_limit_error(Some(p.as_str()), e.size));
+                    }
+                    if e.kind == EntryKind::File {
+                        if let Some(d) = read_bounded_fallback(fallback_fs, &p)? {
+                            changed |= self.try_add_one(p.as_str(), &d)?;
+                        }
+                    }
                     continue;
+                }
+                if e.kind == EntryKind::Symlink {
+                    if let Ok(d) = store.read_entry(&e) {
+                        changed |= self.try_add_one(p.as_str(), &d)?;
+                    }
+                    continue;
+                }
+                let conflict = if e.kind == EntryKind::Conflict { store.conflict(&e.id).ok() } else { None };
+                if let Some(c) = &conflict {
+                    for t in c.adds.iter().chain(&c.removes).flatten() {
+                        let te = t.entry(&e.name);
+                        if te.size > MAX_GUARD_BYTES as u64 && readable_oversize_blob(store, &te) {
+                            return Err(guard_bytes_limit_error(Some(p.as_str()), te.size));
+                        }
+                    }
+                }
+                let data = match crate::conflict::read_file_like(store, &e) {
+                    Ok(d) => Some(d),
+                    Err(_) => read_bounded_fallback(fallback_fs, &p)?,
                 };
-                *i += 1;
-                let p = dir.join(&e.name);
-                match e.kind {
-                    EntryKind::Dir => {
-                        if let Ok(child) = store.tree(&e.id) {
-                            stack.push((p, child, 0));
-                        }
-                    }
-                    EntryKind::File if sealed_leaf(store, &e) != Some(false) => {
-                        if e.size > MAX_GUARD_BYTES as u64 {
-                            if readable_oversize_blob(store, &e) {
-                                return Err(guard_bytes_limit_error(Some(p.as_str()), e.size));
-                            }
-                            if let Some(d) = read_bounded_fallback(fallback_fs, &p)? {
-                                changed |= self.try_add_one(p.as_str(), &d)?;
-                            }
-                            continue;
-                        }
-                        let data = match crate::conflict::read_file_like(store, &e) {
-                            Ok(d) => Some(d),
-                            Err(_) => read_bounded_fallback(fallback_fs, &p)?,
-                        };
-                        if let Some(d) = data {
+                if let Some(d) = data {
+                    changed |= self.try_add_one(p.as_str(), &d)?;
+                }
+                if let Some(c) = conflict {
+                    for t in c.adds.iter().chain(&c.removes).flatten() {
+                        if let Ok(d) = store.read_entry(&t.entry(&e.name)) {
                             changed |= self.try_add_one(p.as_str(), &d)?;
                         }
                     }
-                    EntryKind::Conflict if sealed_leaf(store, &e) != Some(false) => {
-                        if let Ok(c) = store.conflict(&e.id) {
-                            for t in c.adds.iter().chain(&c.removes).flatten() {
-                                let te = t.entry(&e.name);
-                                if te.size > MAX_GUARD_BYTES as u64 && readable_oversize_blob(store, &te) {
-                                    return Err(guard_bytes_limit_error(Some(p.as_str()), te.size));
-                                }
-                            }
-                        }
-                        let data = match crate::conflict::read_file_like(store, &e) {
-                            Ok(d) => Some(d),
-                            Err(_) => read_bounded_fallback(fallback_fs, &p)?,
-                        };
-                        if let Some(d) = data {
-                            changed |= self.try_add_one(p.as_str(), &d)?;
-                        }
-                        if let Ok(c) = store.conflict(&e.id) {
-                            for t in c.adds.iter().chain(&c.removes).flatten() {
-                                if let Ok(d) = store.read_entry(&t.entry(&e.name)) {
-                                    changed |= self.try_add_one(p.as_str(), &d)?;
-                                }
-                            }
-                        }
-                    }
-                    EntryKind::Symlink if sealed_leaf(store, &e) != Some(false) => {
-                        if e.size > MAX_GUARD_BYTES as u64 {
-                            if readable_oversize_blob(store, &e) {
-                                return Err(guard_bytes_limit_error(Some(p.as_str()), e.size));
-                            }
-                            continue;
-                        }
-                        if let Ok(d) = store.read_entry(&e) {
-                            changed |= self.try_add_one(p.as_str(), &d)?;
-                        }
-                    }
-                    _ => {}
                 }
             }
             Ok(changed)
@@ -1053,33 +1049,36 @@ pub fn sealed_leaf(store: &ObjectStore, e: &TreeEntry) -> Option<bool> {
     }
 }
 
-/// Every sealed (`Cloaked`) leaf path in `root` held locally by `store`.
-pub fn sealed_paths_in_tree(store: &ObjectStore, root: &ObjectId) -> Vec<VPath> {
-    store.without_fetching(|| {
-        let mut out = Vec::new();
-        let Ok(top) = store.tree(root) else { return out };
-        let mut stack: Vec<(VPath, std::sync::Arc<crate::object::Tree>, usize)> = vec![(VPath::root(), top, 0)];
+/// Walk inside the caller's `without_fetching` scope. Skip absent subtrees
+/// but include conflicts whose terms are unavailable and may be sealed.
+fn sealed_leaves<'a>(store: &'a ObjectStore, root: &ObjectId) -> impl Iterator<Item = (VPath, TreeEntry)> + 'a {
+    let mut stack = Vec::new();
+    if let Ok(top) = store.tree(root) {
+        stack.push((VPath::root(), top, 0usize));
+    }
+    std::iter::from_fn(move || {
         while let Some((dir, tree, i)) = stack.last_mut() {
-            let Some(e) = tree.entries.get(*i).cloned() else {
+            let Some(e) = tree.entries.get(*i) else {
                 stack.pop();
                 continue;
             };
             *i += 1;
-            let p = dir.join(&e.name);
-            match e.kind {
-                EntryKind::Dir => {
-                    if let Ok(child) = store.tree(&e.id) {
-                        stack.push((p, child, 0));
-                    }
+            if e.kind == EntryKind::Dir {
+                if let Ok(child) = store.tree(&e.id) {
+                    let path = dir.join(&e.name);
+                    stack.push((path, child, 0));
                 }
-                EntryKind::File | EntryKind::Symlink | EntryKind::Conflict if sealed_leaf(store, &e) != Some(false) => {
-                    out.push(p);
-                }
-                _ => {}
+            } else if sealed_leaf(store, e) != Some(false) {
+                return Some((dir.join(&e.name), e.clone()));
             }
         }
-        out
+        None
     })
+}
+
+/// Every sealed (`Cloaked`) leaf path in `root` held locally by `store`.
+pub fn sealed_paths_in_tree(store: &ObjectStore, root: &ObjectId) -> Vec<VPath> {
+    store.without_fetching(|| sealed_leaves(store, root).map(|(path, _)| path).collect())
 }
 
 impl SandboxPaths {
@@ -1254,59 +1253,25 @@ pub fn clean_copies(
                     Err(e) if e.is_unreadable() => None,
                     Err(e) => return Err(e),
                 };
-                if is_symlink {
-                    if let Some(e) = entry.as_ref().filter(|e| e.kind == EntryKind::Symlink) {
-                        if let Ok(want) = store.read_entry(e) {
-                            let have = fs.read_link(vp).unwrap_or_default();
+                if let Some(e) = entry.as_ref().filter(|e| e.kind == EntryKind::Symlink) {
+                    if let Ok(want) = store.read_entry(e) {
+                        if is_symlink {
+                            let have = fs.read_link(vp)?;
                             if have == want || (e.visibility.is_public() && secrets.find_new(None, &have, &want).is_none()) {
                                 return Ok(());
                             }
-                            fs.remove_file(vp)?;
-                            match fs.write_link(vp, &want) {
-                                Ok(()) => out.restored.push(vp.clone()),
-                                Err(VeilError::Policy(_)) => out.removed.push(vp.clone()),
-                                Err(e) => return Err(e),
-                            }
-                            return Ok(());
                         }
-                    }
-                    fs.remove_file(vp)?;
-                    if let Some((data, executable, secret)) = entry.and_then(|e| as_checked_out(store, &e)) {
-                        if secret {
-                            fs.write_secret(vp, &data, executable)?;
-                        } else {
-                            fs.write(vp, &data)?;
-                            fs.set_executable(vp, executable)?;
-                        }
-                        out.restored.push(vp.clone());
-                    } else {
-                        out.removed.push(vp.clone());
-                    }
-                    return Ok(());
-                }
-                if let Some(e) = entry.as_ref().filter(|e| e.kind == EntryKind::Symlink) {
-                    if let Ok(want) = store.read_entry(e) {
                         fs.remove_file(vp)?;
-                        match fs.write_link(vp, &want) {
-                            Ok(()) => out.restored.push(vp.clone()),
-                            Err(VeilError::Policy(_)) => out.removed.push(vp.clone()),
-                            Err(err) => return Err(err),
-                        }
-                        return Ok(());
+                        return out.restore_link(fs, vp, &want);
                     }
                 }
                 if let Some((data, executable, secret)) = entry.and_then(|e| as_checked_out(store, &e)) {
-                    if fs.read(vp).is_ok_and(|have| have == data || (!secret && secrets.find_new(None, &have, &data).is_none())) {
+                    if is_symlink {
+                        fs.remove_file(vp)?;
+                    } else if fs.read(vp).is_ok_and(|have| have == data || (!secret && secrets.find_new(None, &have, &data).is_none())) {
                         return Ok(());
                     }
-                    if secret {
-                        fs.write_secret(vp, &data, executable)?;
-                    } else {
-                        fs.write(vp, &data)?;
-                        fs.set_executable(vp, executable)?;
-                    }
-                    out.restored.push(vp.clone());
-                    return Ok(());
+                    return out.restore_file(fs, vp, &data, executable, secret);
                 }
                 fs.remove_file(vp)?;
                 out.removed.push(vp.clone());
@@ -1361,6 +1326,7 @@ pub struct PolicyPin<'a> {
 impl<'a> PolicyPin<'a> {
     pub fn new(inner: &'a dyn StorageBackend, store: &ObjectStore, tree: &ObjectId) -> Result<PolicyPin<'a>> {
         let folding = inner.name_folding();
+        let inactive = || PolicyPin { inner, folding, pinned: None, why: None, deleted: false };
         let why = match crate::policy::read_policy_file(inner)? {
             PolicyFile::File(_) => None,
             PolicyFile::Absent => Some("was deleted".to_string()),
@@ -1368,29 +1334,24 @@ impl<'a> PolicyPin<'a> {
             PolicyFile::Unavailable(why) => Some(format!("cannot be read ({why})")),
         };
         let Some(why) = why else {
-            return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
+            return Ok(inactive());
         };
         let root = match store.tree(tree) {
             Ok(t) => t,
-            Err(e) if e.is_unreadable() => return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false }),
+            Err(e) if e.is_unreadable() => return Ok(inactive()),
             Err(e) => return Err(e),
         };
         let pinned = match crate::policy::find_policy_entry(&root, folding) {
             crate::policy::PolicyEntry::Absent => None,
-            crate::policy::PolicyEntry::Ambiguous => {
-                return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
-            }
             crate::policy::PolicyEntry::Single(e) if e.kind == EntryKind::File => match store.read_entry(e) {
                 Ok(d) => Some((e.name.clone(), d, e.executable, e.id)),
-                Err(_) => return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false }),
+                Err(_) => return Ok(inactive()),
             },
-            crate::policy::PolicyEntry::Single(_) => {
-                return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
-            }
+            _ => return Ok(inactive()),
         };
         let deleted = why == "was deleted";
         if pinned.is_none() && deleted {
-            return Ok(PolicyPin { inner, folding, pinned: None, why: None, deleted: false });
+            return Ok(inactive());
         }
         Ok(PolicyPin {
             inner,
@@ -1635,7 +1596,8 @@ pub fn set_aside(repo: &Repo, paths: &SandboxPaths, ws: &str, loaded: &Loaded, t
         }
     }
     let result = match std::fs::symlink_metadata(&paths.files) {
-        Err(_) => SetAside::Nothing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => SetAside::Nothing,
+        Err(e) => return Err(io(e)),
         Ok(md) if !md.is_dir() => {
             std::fs::remove_file(&paths.files).map_err(io)?;
             SetAside::Nothing
@@ -1782,7 +1744,8 @@ fn differs_from_trees(
             Err(e) => return Err(e),
         };
         if !dir.is_root() && holds_repository(&listing) {
-            continue;
+            // We cannot establish that the nested repository has no work of its own.
+            return Ok(true);
         }
         for e in listing.entries {
             if is_reserved_name(&e.name) || (e.kind == NodeKind::File && is_temp_name(&e.name)) {
@@ -1820,23 +1783,38 @@ fn differs_from_trees(
                 }
                 continue;
             }
-            let rec = fs.metadata(&p)?.and_then(|md| cache.trusted(&p, &md).cloned());
-            let mut have = rec.as_ref().map(|r| r.content);
-            let mut same = |e: Option<TreeEntry>| -> bool {
-                let Some(e) = e else { return false };
-                if rec.as_ref().is_some_and(|r| r.sealed.as_ref().is_some_and(|(_, id)| *id == e.id)) {
+            let Some(md) = fs.metadata(&p)?.filter(|md| md.kind == NodeKind::File) else {
+                return Ok(true);
+            };
+            let rec = cache.trusted(&p, &md);
+            // An untracked file already differs. Only read a potential match,
+            // once for both trees, and never treat a failed read as equality.
+            let have = std::cell::LazyCell::new(|| {
+                rec.map(|r| r.content).or_else(|| fs.read(&p).ok().map(|data| crate::object::Object::blob_id(&data)))
+            });
+            let same = |e: Option<TreeEntry>, from_checkout: bool| -> bool {
+                let Some(e) = e.filter(|e| md.executable == e.executable) else { return false };
+                if from_checkout && rec.is_some_and(|r| r.sealed.as_ref().is_some_and(|(_, id)| *id == e.id)) {
                     return true;
                 }
-                if have.is_none() {
-                    have = fs.read(&p).ok().map(|d| crate::object::Object::blob_id(&d));
+                let Some(have) = *have else { return false };
+                if e.visibility.is_public() && e.id == have {
+                    return true;
                 }
-                let Some(h) = have else { return true };
-                match e.visibility.is_public() {
-                    true => e.id == h,
-                    false => store.read_entry(&e).is_ok_and(|d| crate::object::Object::blob_id(&d) == h),
+                // Only the old checkout has evidence of the rendering it used.
+                // The target's attributes and sparse paths can differ, so keep
+                // an ambiguous edit unless the target contains its exact bytes.
+                let crlf = from_checkout && (m.materialised.wrote_crlf(&p)
+                    || rec.and_then(|r| r.eol.as_ref()).is_some_and(|f| f.recorded == Some(e.id)));
+                if e.visibility.is_public() && !crlf {
+                    return false;
                 }
+                store.read_entry(&e).is_ok_and(|d| {
+                    crate::object::Object::blob_id(&d) == have
+                        || (crlf && crate::object::Object::blob_id(&crate::attributes::lf_to_crlf(&d)) == have)
+                })
             };
-            if !same(entry(old, &p)) && !same(entry(target, &p)) {
+            if !same(entry(old, &p), true) && !same(entry(target, &p), false) {
                 return Ok(true);
             }
         }
@@ -1914,6 +1892,124 @@ pub fn kept_dirs(paths: &SandboxPaths) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::{MemoryBackend, SparseView};
+    use std::sync::Arc;
+
+    fn test_repo() -> Repo {
+        Repo::init(Arc::new(MemoryBackend::new()), Some(crate::Identity::generate("alice")), "alice").unwrap()
+    }
+
+    fn stale_sandbox(repo: &Repo, paths: &SandboxPaths, tree: ObjectId) -> Loaded {
+        let mut m = Manifest::for_workspace(repo, "default");
+        let fs = SandboxFs::new(&paths.files, None, false);
+        sync(repo, &fs, &mut m, &tree, &mut StatCache::new()).unwrap();
+        m.boot = "stale-boot".into();
+        paths.save_manifest(&m).unwrap();
+        let loaded = paths.load_manifest();
+        assert!(rebuild_reason(repo, paths, "default", &loaded).unwrap().contains("restarted"));
+        loaded
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_preserves_unreadable_edits_and_mode_only_edits() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = test_repo();
+        let src = MemoryBackend::from_files([("a", &b"old"[..])]).unwrap();
+        let tree = repo.build_from(&src, None).unwrap().0;
+        for (data, mode) in [(&b"edited"[..], 0), (&b"old"[..], 0o700)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = SandboxPaths::at(tmp.path().to_owned());
+            let loaded = stale_sandbox(&repo, &paths, tree);
+            let path = paths.files.join("a");
+            if mode == 0 {
+                std::fs::write(&path, data).unwrap();
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (result, _) = set_aside(&repo, &paths, "default", &loaded, Some(&tree)).unwrap();
+            let SetAside::Kept { dir } = result else { panic!("lost edit with mode {mode:o}") };
+            let saved = dir.join("a");
+            assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777, mode);
+            std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(saved).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn rebuild_recognises_only_exact_crlf_checkout() {
+        let repo = test_repo();
+        let src = MemoryBackend::from_files([(".veilattributes", &b"a text eol=crlf\n"[..]), ("a", b"one\ntwo\n")]).unwrap();
+        let tree = repo.build_from(&src, None).unwrap().0;
+        for edit in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = SandboxPaths::at(tmp.path().to_owned());
+            let loaded = stale_sandbox(&repo, &paths, tree);
+            let path = paths.files.join("a");
+            assert_eq!(std::fs::read(&path).unwrap(), b"one\r\ntwo\r\n");
+            if edit {
+                std::fs::write(path, b"one\ntwo\r\n").unwrap();
+            }
+            let (result, _) = set_aside(&repo, &paths, "default", &loaded, Some(&tree)).unwrap();
+            assert_eq!(matches!(result, SetAside::Kept { .. }), edit);
+        }
+    }
+
+    #[test]
+    fn rebuild_does_not_apply_the_old_crlf_setting_to_the_target() {
+        let repo = test_repo();
+        let src = MemoryBackend::from_files([(".veilattributes", &b"a text eol=crlf\n"[..]), ("a", b"old\n")]).unwrap();
+        let old = repo.build_from(&src, None).unwrap().0;
+        let dst = MemoryBackend::from_files([(".veilattributes", &b"a -text\n"[..]), ("a", b"new\n")]).unwrap();
+        let target = repo.build_from(&dst, None).unwrap().0;
+        for (edit, preserve) in [(&b"new\r\n"[..], true), (&b"new\n"[..], false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = SandboxPaths::at(tmp.path().to_owned());
+            let loaded = stale_sandbox(&repo, &paths, old);
+            let path = paths.files.join("a");
+            assert_eq!(std::fs::read(&path).unwrap(), b"old\r\n");
+            std::fs::write(path, edit).unwrap();
+            let (result, _) = set_aside(&repo, &paths, "default", &loaded, Some(&target)).unwrap();
+            if preserve {
+                let SetAside::Kept { dir } = result else { panic!("lost the CRLF edit") };
+                assert_eq!(std::fs::read(dir.join("a")).unwrap(), edit);
+            } else {
+                assert!(matches!(result, SetAside::Nothing));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_repository_above_a_sparse_file_is_neither_recorded_nor_cleaned() {
+        let repo = test_repo();
+        let src = MemoryBackend::from_files([("src/a", &b"old"[..])]).unwrap();
+        let tree = repo.build_from(&src, None).unwrap().0;
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = SandboxFs::new(tmp.path(), None, false);
+        let selected = VPath::new("src/a").unwrap();
+        let sibling = VPath::new("src/b").unwrap();
+        let set = SparseSet::new([selected.clone()]).unwrap();
+        let mut cache = StatCache::new();
+        sync_to(&repo, &fs, &mut Manifest::new("default"), &tree, Some(&set), &mut cache).unwrap();
+        assert_eq!(fs.read(&selected).unwrap(), b"old");
+        fs.create_dir_all(&VPath::new("src/.veil").unwrap()).unwrap();
+        fs.write(&selected, b"inner").unwrap();
+        fs.write(&sibling, b"sibling").unwrap();
+        let view = SparseView::new(&fs, repo.store().clone(), tree, &set);
+        let (recorded, report) = repo.build_from(&view, Some(tree)).unwrap();
+        assert_eq!(report.nested, [VPath::new("src").unwrap()]);
+        assert!(lookup(repo.store(), &recorded, &selected).unwrap().is_none());
+        // The same sparse checkout can also represent a tree with a tracked
+        // sibling. Dropping src as a whole would lose that sibling.
+        src.write(&sibling, b"tracked outside the selection").unwrap();
+        let full = repo.build_from(&src, None).unwrap().0;
+        let view = SparseView::new(&fs, repo.store().clone(), full, &set);
+        let err = repo.build_from(&view, Some(full)).unwrap_err();
+        assert!(matches!(&err, VeilError::InvalidPath(why) if why.contains("src") && why.contains("nested repository")), "{err}");
+        let stray = strays(&fs, &set, &[]).unwrap();
+        assert!(stray.files.is_empty());
+        assert!(remove_strays(&fs, &set, &stray.files, &mut cache).is_empty());
+        assert_eq!(fs.read(&sibling).unwrap(), b"sibling");
+    }
 
     #[test]
     fn dir_names_round_trip_and_never_escape() {

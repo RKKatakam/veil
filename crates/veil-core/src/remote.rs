@@ -43,6 +43,7 @@ pub struct SyncReport {
     pub release_tags_kept: Vec<(String, ObjectId, ObjectId)>,
 }
 
+/// Close a pack once it holds this many uncompressed bytes.
 const PACK_LIMIT: u64 = 128 << 20;
 
 const LAST_VERSIONS: usize = 64 << 20;
@@ -54,7 +55,6 @@ struct PackSink<'a> {
     dest: &'a ObjectStore,
     backend: &'a dyn StorageBackend,
     dir: VPath,
-    threshold: usize,
     pending: Vec<(ObjectId, Vec<u8>, String)>,
     /// The pack being streamed (BUG-800: it used to be built in memory).
     builder: Option<PackWriter<'a>>,
@@ -65,17 +65,14 @@ struct PackSink<'a> {
     /// The last object packed at each path (by the path's hash), the delta base for the next version found there; least recently used out past [`LAST_VERSIONS`].
     last: LruCache<(ObjectId, Arc<Vec<u8>>)>,
     packs: usize,
-    /// A pack is closed once it holds this much (uncompressed).
-    limit: u64,
 }
 
 impl<'a> PackSink<'a> {
-    fn new(dest: &'a ObjectStore, threshold: usize) -> Self {
+    fn new(dest: &'a ObjectStore) -> Self {
         PackSink {
             dest,
             backend: &**dest.backend(),
             dir: dest.pack_dir(),
-            threshold,
             pending: Vec::new(),
             builder: None,
             builder_bytes: 0,
@@ -83,13 +80,12 @@ impl<'a> PackSink<'a> {
             batch_bytes: 0,
             last: LruCache::new(LAST_VERSIONS),
             packs: 0,
-            limit: PACK_LIMIT,
         }
     }
 
     fn put(&mut self, id: ObjectId, raw: Vec<u8>, path: &str) -> Result<bool> {
         self.dest.check_storable(&raw)?;
-        if self.builder.is_none() && self.pending.len() < self.threshold {
+        if self.builder.is_none() && self.pending.len() < 16 {
             self.pending.push((id, raw, path.to_string()));
             return Ok(true);
         }
@@ -106,7 +102,7 @@ impl<'a> PackSink<'a> {
         }
         self.batch_bytes += raw.len();
         self.batch.push((id, raw, path));
-        if self.batch_bytes >= BATCH_BYTES || self.builder_bytes + self.batch_bytes as u64 >= self.limit {
+        if self.batch_bytes >= BATCH_BYTES || self.builder_bytes + self.batch_bytes as u64 >= PACK_LIMIT {
             self.encode_batch()?;
         }
         Ok(())
@@ -150,7 +146,7 @@ impl<'a> PackSink<'a> {
             let weight = raw.len();
             self.last.insert(key, (id, Arc::new(raw)), weight);
         }
-        if self.builder_bytes >= self.limit {
+        if self.builder_bytes >= PACK_LIMIT {
             self.flush()?;
         }
         Ok(())
@@ -161,7 +157,11 @@ impl<'a> PackSink<'a> {
             return self.encode_batch().and_then(|()| self.flush());
         }
         if let Some(b) = self.builder.take() {
-            if b.finish(&PackWrites(self.backend, self.dest), &self.dir)?.is_some() {
+            let written = b.finish_with_index(&self.dir, |path, bytes| {
+                self.dest.sync_barrier()?;
+                self.backend.write(path, bytes)
+            })?;
+            if written.is_some() {
                 self.packs += 1;
             }
         }
@@ -170,56 +170,12 @@ impl<'a> PackSink<'a> {
         Ok(())
     }
 
-    fn finish(mut self, report: &mut SyncReport) -> Result<()> {
-        if self.builder.is_none() {
-            for (id, raw, _) in std::mem::take(&mut self.pending) {
-                self.dest.put_raw(&id, &raw)?;
-            }
+    fn finish(mut self) -> Result<usize> {
+        for (id, raw, _) in std::mem::take(&mut self.pending) {
+            self.dest.put_raw(&id, &raw)?;
         }
         self.flush()?;
-        report.packs_written += self.packs;
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-struct PackWrites<'a>(&'a dyn StorageBackend, &'a ObjectStore);
-
-impl StorageBackend for PackWrites<'_> {
-    fn kind(&self) -> &'static str {
-        self.0.kind()
-    }
-    fn read(&self, path: &VPath) -> Result<Vec<u8>> {
-        self.0.read(path)
-    }
-    fn write(&self, path: &VPath, data: &[u8]) -> Result<()> {
-        if path.as_str().ends_with(".idx") {
-            self.1.sync_barrier()?;
-            self.0.write(path, data)
-        } else {
-            self.0.write_unsynced(path, data)
-        }
-    }
-    fn create_new(&self, path: &VPath, data: &[u8]) -> Result<bool> {
-        self.0.create_new(path, data)
-    }
-    fn remove_file(&self, path: &VPath) -> Result<()> {
-        self.0.remove_file(path)
-    }
-    fn remove_dir_all(&self, path: &VPath) -> Result<()> {
-        self.0.remove_dir_all(path)
-    }
-    fn create_dir_all(&self, path: &VPath) -> Result<()> {
-        self.0.create_dir_all(path)
-    }
-    fn list_dir(&self, path: &VPath) -> Result<Vec<crate::vfs::DirEntry>> {
-        self.0.list_dir(path)
-    }
-    fn metadata(&self, path: &VPath) -> Result<Option<crate::vfs::Metadata>> {
-        self.0.metadata(path)
-    }
-    fn set_executable(&self, path: &VPath, executable: bool) -> Result<()> {
-        self.0.set_executable(path, executable)
+        Ok(self.packs)
     }
 }
 
@@ -595,23 +551,7 @@ pub(crate) fn push_closure(local: &Repo, tips: &[ObjectId], withheld: &Withheld)
             return Ok(Err(withheld_reason(t, &e)));
         }
     }
-    let store = local.store();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let mut stack: Vec<ObjectId> = tips.to_vec();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let s = match store.snapshot(&id) {
-            Ok(s) => s,
-            Err(VeilError::Missing(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        stack.extend(s.parents.iter().chain(&s.attempts).copied());
-        out.push(id);
-    }
-    Ok(Ok(out))
+    ancestors_in(local.store(), tips).map(Ok)
 }
 
 /// Verify that none of the `(tree, parent_trees)` pairs introduces a personal private key (`id_ed25519`, `id_rsa`, `id_ecdsa`, `id_dsa`). Returns `Ok(())` when clean, or `Err(reason)` naming the offending path before any object leaves the repository.
@@ -845,20 +785,6 @@ pub fn clear_tag_deletion(backend: &dyn StorageBackend, name: &str) -> Result<()
     Ok(())
 }
 
-fn stays_deleted(
-    repo: &Repo,
-    deleted: &mut std::collections::BTreeMap<String, ObjectId>,
-    name: &str,
-    remote_target: &ObjectId,
-) -> Result<bool> {
-    let Some(was) = deleted.get(name) else { return Ok(false) };
-    if repo.is_ancestor(remote_target, was)? {
-        return Ok(true);
-    }
-    deleted.remove(name);
-    Ok(false)
-}
-
 /// Apply the pull rules of [`deleted_tags`] for `remote_tags` (name → target, as the remote has them) in transaction `tx`: returns the names that stay deleted, and those deleted here that the pull recreates because the remote moved past the deletion; saves the updated record. Also drops entries for tags that exist here again.
 pub(crate) fn tags_staying_deleted(
     tx: &crate::transaction::Transaction<'_>,
@@ -874,12 +800,11 @@ pub(crate) fn tags_staying_deleted(
     let before = deleted.clone();
     deleted.retain(|name, _| !tx.view.tags.contains_key(name));
     for (name, target) in remote_tags {
-        if tx.view.tags.contains_key(name) || !deleted.contains_key(name) {
-            continue;
-        }
-        if stays_deleted(tx.repo(), &mut deleted, name, target)? {
+        let Some(was) = deleted.get(name) else { continue };
+        if tx.repo().is_ancestor(target, was)? {
             stay.insert(name.clone());
         } else {
+            deleted.remove(name);
             recreated.push(name.clone());
         }
     }
@@ -1019,8 +944,7 @@ fn annotation_problem(store: &ObjectStore, name: &str, tag: &Tag) -> Result<Opti
     Ok(None)
 }
 
-fn copy_annotations(src: &ObjectStore, dst: &ObjectStore, ids: &[ObjectId]) -> Result<usize> {
-    let mut copied = 0;
+fn copy_annotations(src: &ObjectStore, dst: &ObjectStore, ids: &[ObjectId]) -> Result<()> {
     for id in ids {
         if dst.has(id) {
             continue;
@@ -1035,11 +959,9 @@ fn copy_annotations(src: &ObjectStore, dst: &ObjectStore, ids: &[ObjectId]) -> R
                 ))
             }
         }
-        if dst.put_raw(id, &raw)? {
-            copied += 1;
-        }
+        dst.put_raw(id, &raw)?;
     }
-    Ok(copied)
+    Ok(())
 }
 
 fn fetch_annotation(
@@ -1202,7 +1124,6 @@ pub fn pull(local: &mut Repo, remote_name: &str, remote_backend: Arc<dyn Storage
     }
     let mut report = xfer.report;
     sync_meta(remote.keys(), tx.repo().keys(), false, true, &mut report.warnings)?;
-    tx.repo().keys().invalidate();
     apply_remote_tags(&mut tx, remote_name, tags, Some(remote.store()), &mut report)?;
     tx.commit()?;
     Ok(report)
@@ -1212,15 +1133,13 @@ pub fn pull(local: &mut Repo, remote_name: &str, remote_backend: Arc<dyn Storage
 pub struct Incoming<'a> {
     store: &'a Arc<ObjectStore>,
     sink: PackSink<'a>,
-    report: SyncReport,
 }
 
 impl<'a> Incoming<'a> {
     pub fn new(store: &'a Arc<ObjectStore>) -> Incoming<'a> {
         Incoming {
             store,
-            sink: PackSink::new(store, 16),
-            report: SyncReport::default(),
+            sink: PackSink::new(store),
         }
     }
 
@@ -1229,11 +1148,18 @@ impl<'a> Incoming<'a> {
         self.sink.put(id, raw, path)
     }
 
+    /// Retain a pinned object while evicting its old pack. Even a short tail
+    /// must be packed because a loose put deduplicates against the old pack.
+    pub(crate) fn repack(&mut self, id: ObjectId, raw: Vec<u8>) -> Result<()> {
+        self.store.check_storable(&raw)?;
+        self.sink.pack(id, raw, String::new())
+    }
+
     /// Publish what was written; returns the packs written.
-    pub fn finish(mut self) -> Result<usize> {
-        self.sink.finish(&mut self.report)?;
+    pub fn finish(self) -> Result<usize> {
+        let packs = self.sink.finish()?;
         self.store.reload_packs()?;
-        Ok(self.report.packs_written)
+        Ok(packs)
     }
 }
 
@@ -1246,10 +1172,10 @@ pub fn apply_remote_tags(
     report: &mut SyncReport,
 ) -> Result<()> {
     let mut revisions = crate::revset::RevisionNames::default();
-    let mut incoming = Vec::new();
-    for (_, tag) in &tags {
+    let mut usable = Vec::new();
+    for (name, tag) in &tags {
         if unusable_target(tx.repo().store(), &tag.target)?.is_none() {
-            incoming.push(tag.target);
+            usable.push((name.clone(), tag.target));
         }
     }
     let prefix = format!("{remote_name}/");
@@ -1279,16 +1205,11 @@ pub fn apply_remote_tags(
         }
         report.remote_tags_removed.push(key);
     }
-    let usable: Vec<(String, ObjectId)> = tags
-        .iter()
-        .filter(|(_, t)| incoming.contains(&t.target))
-        .map(|(n, t)| (n.clone(), t.target))
-        .collect();
     let (stay_deleted, recreated) = tags_staying_deleted(tx, &usable)?;
     for name in recreated {
         report.warnings.push(format!(
             "tag '{name}', deleted here, has moved on {remote_name} to work you had not seen: it is back. \
-             Delete it again, or delete it there too with `vl push {remote_name} --delete {name}`"
+             After reviewing the new work, delete it with `vl tag delete {name}`, then `vl push {remote_name} --tag {name}`"
         ));
     }
     for (name, mut tag) in tags {
@@ -1314,7 +1235,7 @@ pub fn apply_remote_tags(
             None => {
                 let refs = || {
                     let mut r = tx.view.refs();
-                    r.extend(incoming.iter().copied());
+                    r.extend(usable.iter().map(|(_, target)| *target));
                     r
                 };
                 if revisions.shadows(tx.repo(), refs, &name)? {
@@ -1358,4 +1279,32 @@ pub fn apply_remote_tags(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_recreates_only_advanced_deleted_tags_and_explains_how_to_delete_them() {
+        let mut repo = Repo::init(Arc::new(crate::MemoryBackend::new()), None, "user").unwrap();
+        let root = repo.root_id();
+        let next = repo.workspace_wc(crate::repo::DEFAULT_WORKSPACE).unwrap();
+        for name in ["branch", "stale"] {
+            repo.set_tag(name, root, false).unwrap();
+            repo.delete_tag(name).unwrap();
+        }
+        let mut report = SyncReport::default();
+        let mut tx = repo.transaction("pull tags").unwrap();
+        let tags = vec![("branch".into(), Tag::new(next)), ("alias".into(), Tag::new(next)), ("stale".into(), Tag::new(root))];
+        apply_remote_tags(&mut tx, "upstream", tags, None, &mut report).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(report.tags_updated, [("branch".into(), next), ("alias".into(), next)]);
+        assert_eq!(report.tags_kept_deleted, ["stale"]);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("`vl tag delete branch`, then `vl push upstream --tag branch`"));
+        let deleted = deleted_tags(&**repo.backend()).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted["stale"], root);
+    }
 }

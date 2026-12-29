@@ -5,10 +5,10 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, time::Instant};
 
 /// What a connection's writes must keep up with.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +37,21 @@ impl<S> WriteDeadline<S> {
         WriteDeadline { inner, pace, timer: None, written: 0, waited: Duration::ZERO }
     }
 
-    fn progress<T>(&mut self, cx: &mut Context<'_>, p: Poll<io::Result<T>>, wrote: impl FnOnce(&T) -> usize) -> Poll<io::Result<T>> {
+    fn progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<T>>,
+        wrote: impl FnOnce(&T) -> usize,
+    ) -> Poll<io::Result<T>>
+    where
+        S: Unpin,
+    {
+        let timeout = || Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "the client stopped reading, or reads too slowly")));
+        // Both futures may be ready by the time we run again. Do not write bytes after expiry.
+        if self.timer.as_ref().is_some_and(|(_, t)| Instant::now() >= t.deadline()) {
+            return timeout();
+        }
+        let p = poll(Pin::new(&mut self.inner), cx);
         if let Poll::Ready(r) = &p {
             if let Some((since, _)) = self.timer.take() {
                 self.waited += since.elapsed();
@@ -54,7 +68,7 @@ impl<S> WriteDeadline<S> {
             (Instant::now(), Box::pin(tokio::time::sleep(pace.stall.min(earned.saturating_sub(waited)))))
         });
         if t.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "the client stopped reading, or reads too slowly")));
+            return timeout();
         }
         Poll::Pending
     }
@@ -68,13 +82,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for WriteDeadline<S> {
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let p = Pin::new(&mut self.inner).poll_write(cx, buf);
-        self.progress(cx, p, |n| *n)
+        self.progress(cx, |s, cx| s.poll_write(cx, buf), |n| *n)
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        let p = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.progress(cx, p, |n| *n)
+        self.progress(cx, |s, cx| s.poll_write_vectored(cx, bufs), |n| *n)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -82,8 +94,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let p = Pin::new(&mut self.inner).poll_flush(cx);
-        self.progress(cx, p, |_| 0)
+        self.progress(cx, |s, cx| s.poll_flush(cx), |_| 0)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -121,10 +132,16 @@ mod tests {
         }
     }
 
-    impl AsyncRead for Trickle {
-        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
+    #[tokio::test(start_paused = true)]
+    async fn expiry_wins_when_the_writer_is_also_ready() {
+        let pace = Pace { stall: Duration::from_millis(10), grace: Duration::from_secs(1), min_rate: 1 };
+        let mut w = WriteDeadline::new(Trickle { n: 1, every: Duration::from_millis(20), next: None }, Some(pace));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut w).poll_write(&mut cx, b"x").is_pending());
+        tokio::time::advance(Duration::from_millis(30)).await;
+        let Poll::Ready(Err(e)) = Pin::new(&mut w).poll_write(&mut cx, b"x") else { panic!("expected a timeout") };
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(w.inner.next.is_some(), "the expired write was not retried");
     }
 
     async fn write_to(n: usize) -> Option<Duration> {
@@ -132,10 +149,14 @@ mod tests {
         let pace = Pace { stall: Duration::from_secs(1), grace: Duration::from_millis(300), min_rate: 16 << 10 };
         let mut w = WriteDeadline::new(Trickle { n, every: Duration::from_millis(10), next: None }, Some(pace));
         let t = Instant::now();
-        w.write_all(&vec![0u8; 64 << 10]).await.err().map(|_| t.elapsed())
+        tokio::time::timeout(Duration::from_secs(5), w.write_all(&vec![0u8; 64 << 10]))
+            .await.expect("a write must finish or time out").err().map(|e| {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                t.elapsed()
+            })
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_client_reading_below_the_minimum_rate_is_cut_off() {
         let cut = write_to(16).await.expect("1.6 KB/s is cut off");
         assert!(cut >= Duration::from_millis(300) && cut < Duration::from_secs(1), "{cut:?}");

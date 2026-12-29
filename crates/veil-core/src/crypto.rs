@@ -119,8 +119,8 @@ impl Envelope {
 
     /// **Legacy**: the format-1/2 deterministic envelope (XChaCha20-Poly1305
     /// with the nonce `keyed-BLAKE3(derive_key(LEGACY_SIV_NONCE, key),
-    /// label ‖ 0 ‖ plaintext)[..24]`). Written only into repositories still
-    /// at format 1 or 2, which older vl must keep reading.
+    /// label ‖ 0 ‖ plaintext)[..24]`). This low-level compatibility helper
+    /// reproduces the historical layout when an older format is selected.
     pub fn seal_deterministic_legacy(key: &Key, scope: &str, plaintext: &[u8]) -> Result<Envelope> {
         let nonce_key = Zeroizing::new(blake3::derive_key(domains::LEGACY_SIV_NONCE, key));
         let mut h = blake3::Hasher::new_keyed(&nonce_key);
@@ -225,11 +225,7 @@ impl Envelope {
 
     /// Read only the scope from an encoded envelope (either layout).
     pub fn peek_scope(b: &[u8]) -> Option<String> {
-        if b.len() < 2 {
-            return None;
-        }
-        let n = u16::from_be_bytes([b[0], b[1]]) as usize;
-        std::str::from_utf8(b.get(2..2 + n)?).ok().map(str::to_string)
+        Self::split_label(b).ok().map(|(scope, _)| scope)
     }
 }
 
@@ -337,7 +333,7 @@ mod tests {
         let a = Envelope::seal_deterministic(&k, "team", b"hello").unwrap();
         assert_eq!(a, Envelope::seal_deterministic(&k, "team", b"hello").unwrap());
         assert_eq!(a, Envelope::seal(&k, "team", b"hello", true).unwrap());
-        assert_ne!(a, Envelope::seal_deterministic(&k, "ops", b"hello").unwrap());
+        assert_ne!(a.ciphertext, Envelope::seal_deterministic(&k, "ops", b"hello").unwrap().ciphertext);
         assert_ne!(a, Envelope::seal_deterministic(&k, "team", b"hellp").unwrap());
         assert_ne!(a, Envelope::seal_deterministic(&random_key(), "team", b"hello").unwrap());
         assert_eq!(a.ciphertext.len(), SIV_LEN + 5);

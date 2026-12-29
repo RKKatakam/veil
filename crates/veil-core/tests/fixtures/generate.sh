@@ -7,67 +7,78 @@
 # that introduced it (see docs/FORMAT.md, "Compatibility fixtures"). Never
 # regenerate an existing set: it records what that release wrote.
 #
-# The set contains three identities (alice, bob, carol) and three
-# repositories:
-#   alice/          project directory: packed and loose objects, sealed
-#                   secret files, a scope ring with a grant, a revocation
-#                   (key generation 1) and a rotation, a released and an
-#                   unreleased embargo, a vault, a stat cache and checkout
-#                   state, an isolated file
-#   team-remote/    bare remote alice pushed to (ciphertext and rings)
-#   public-mirror/  bare public remote (sealed secrets withheld)
+# Build a debug vl and the matching core_format test executable (see README.md).
+# alice/ contains packed and loose objects, a rotated team ring, embargoes,
+# secret files, a vault and working-copy state. It pushes to team-remote/
+# and public-mirror/ through debug-only path remotes. The ignored writers add
+# links, link-conflict, v5.0 and team-release (5), a rule-fixture ring (7)
+# and two unmerged operation heads (6, always last).
 #
-# With a previous fixture set (format 3 on: pass format-2), also:
-#   home-dave/      a *legacy* identity (copied from the previous set's
-#                   carol: signing key derived from the encryption key),
-#                   granted to `team` in alice/ next to the new identities
-# From format 4 on, alice/ also holds a merge with conflict entries (tag
-# `conflicted`): a sealed secret file's conflict left unresolved, a public
-# one resolved with `vl resolve`. From format 8 on (only secret files are
-# encrypted), the sealed file is `secrets/.env.notes` (before: the
-# directory `secrets/` was cloaked), there is no cloaked tag, and embargoed
-# work is an ordinary workspace.
-# From format 10 on, alice/ also holds a change made by an agent (tag
-# `agent-work`, on the released fix: `Snapshot.agent`) whose version lists
-# a recorded attempt (`vl attempt drop`), pushed to both remotes.
-# From format 7 on, alice/ also holds a key ring of ring format 4 (scope
-# `rule-fixture`: an invite, shares by members, a member's removal of their
-# own device), written by the `write_format_7_extras` test before the pushes.
-# From format 6 on, the last thing written to alice/ is concurrent
-# operations (the `write_format_6_extras` test): a merge whose sides carry
-# `rewritten` and `workspace`, and two heads left unmerged.
-# From format 5 on, alice/ also holds symlinks (public and sealed), a
-# link/file conflict and annotated tags (signed; before format 8 also one
-# cloaked with a sealed message): tags `links`, `link-conflict`, `v5.0`,
-# `team-release`. They are
-# written through the engine by the `write_format_5_extras` test of
-# tests/core_format/format_compat.rs: set VEIL_FIXTURE_EXTRAS to that test
-# binary (`cargo test -p veil-core --test core_format --no-run` prints it).
-#
-#   upgraded/       the previous set's alice/ and team-remote/ (and their
-#                   identities) after `vl -R team-remote upgrade` (a bare
-#                   repository is upgraded structurally),
-#                   `vl upgrade` and one more commit pushed: old sealed
-#                   objects and ring changes next to new ones. Skipped
-#                   when the previous set's alice/ holds what only the
-#                   removed encryption of non-secret content wrote (format
-#                   8 on: `vl upgrade` refuses it, naming each thing)
-#
-# team-remote/ and public-mirror/ are written through path remotes, which
-# `vl` keeps only as a test fixture since the Veil server replaced them:
-# <path/to/vl> must be a debug build (`cargo build -p vl`), run here with
-# VEIL_TEST_PATH_REMOTES set.
+# With a predecessor, Dave uses its Carol identity and receives a team grant.
+# upgraded/ holds copies of Alice and the team remote after upgrade unless
+# vl refuses the old encryption.
 set -euo pipefail
-export VEIL_TEST_PATH_REMOTES=1
+export VEIL_TEST_PATH_REMOTES=1 VEIL_GC_AUTO=0 NO_COLOR=1
+unset VEIL_AGENT VEIL_AGENT_TASK VEIL_AGENT_PROMPT VEIL_AGENT_RUN
 
 VL=$(realpath "$1")
-OUT=$2
-PREV=${3:+$(realpath "$3")}
-mkdir -p "$OUT"
-OUT=$(realpath "$OUT")
-if [ -e "$OUT/alice" ]; then
+FORMAT=$("$VL" --version | sed -n 's/^repository format: //p')
+[[ $FORMAT =~ ^[0-9]+$ ]] || { echo "cannot determine the repository format of $VL" >&2; exit 1; }
+source_dir=${3:-}
+source_dir=${source_dir%/}
+if [ "$FORMAT" -ge 5 ] || [ -f "$source_dir.json.zst" ]; then
+    : "${VEIL_FIXTURE_EXTRAS:?set VEIL_FIXTURE_EXTRAS to the core_format test binary}"
+    EXTRAS=$(realpath "$VEIL_FIXTURE_EXTRAS")
+    WRITERS=$("$EXTRAS" --ignored --list)
+    for version in 5 6 7; do
+        if [ "$FORMAT" -ge "$version" ]; then
+            grep -Fxq "format_compat::write_format_${version}_extras: test" <<<"$WRITERS" || {
+                echo "missing format $version fixture writer in $EXTRAS" >&2
+                exit 1
+            }
+        fi
+    done
+fi
+
+OUT=${2%/}
+if [ -e "$OUT/alice" ] || [ -e "$OUT.json.zst" ]; then
     echo "refusing to overwrite $OUT" >&2
     exit 1
+fi
+mkdir -p "$OUT"
+OUT=$(realpath "$OUT")
+
+# Even a dry run must only open a private copy of the historical fixture.
+PREV=
+upgrade_previous=false
+if [ -n "$source_dir" ]; then
+    PREV=$(mktemp -d "$OUT/.previous.XXXXXXXX")
+    trap 'rm -rf -- "$PREV"' EXIT
+    for part in alice team-remote home-alice home-bob home-carol; do
+        if [ -d "$source_dir/$part" ]; then
+            cp -R "$source_dir/$part" "$PREV/"
+        fi
+    done
+    if [ -f "$source_dir.json.zst" ]; then
+        grep -Fxq "fixture_archive::unpack_predecessor: test" <<<"$WRITERS" || {
+            echo "missing archive reader in $EXTRAS" >&2
+            exit 1
+        }
+        VEIL_FIXTURE_ARCHIVE="$source_dir.json.zst" VEIL_FIXTURE_DIR="$PREV" \
+            "$EXTRAS" --ignored --exact fixture_archive::unpack_predecessor
+    fi
+    for file in alice/.veil/repo.json home-alice/identity.json home-carol/identity.json; do
+        test -s "$PREV/$file" || { echo "previous set $source_dir lacks $file" >&2; exit 1; }
+    done
+    if dry_run=$(VEIL_HOME="$PREV/home-alice" VEIL_USER=alice "$VL" -R "$PREV/alice" upgrade --dry-run 2>&1); then
+        upgrade_previous=true
+    else
+        case "$dry_run" in
+            *"Would upgrade this repository from format "[67]" to format "*"The upgrade would be refused: it would have to rewrite the whole history"*)
+                echo "skipping upgraded/ because the previous set uses removed encryption" >&2 ;;
+            *) echo "$dry_run" >&2; exit 1 ;;
+        esac
+    fi
 fi
 
 as() { # as <user> <args…>   (runs vl in alice/ as that user)
@@ -157,9 +168,10 @@ if "$VL" resolve --help >/dev/null 2>&1; then
 fi
 
 # Format 5 on: links and annotated tags (see the header).
-if [ "$("$VL" --version | sed -n 's/^repository format: //p')" -ge 5 ]; then
-    : "${VEIL_FIXTURE_EXTRAS:?set VEIL_FIXTURE_EXTRAS to the core_format test binary}"
-    VEIL_FIXTURE_DIR="$OUT" "$VEIL_FIXTURE_EXTRAS" --ignored --exact format_compat::write_format_5_extras >/dev/null
+if [ "$FORMAT" -ge 5 ]; then
+    VEIL_FIXTURE_DIR="$OUT" "$EXTRAS" --ignored --exact format_compat::write_format_5_extras
+    as alice tag verify v5.0 >/dev/null
+    as alice tag verify team-release >/dev/null
 fi
 
 # Unreleased embargo with a deadline far in the future.
@@ -169,14 +181,15 @@ as alice merge fix-b@ --into main --embargo --until 2099-01-01 -m "Fix B (embarg
 
 # Format 7 on: a ring of format 4 (an invite, shares by members, a member's
 # removal of their own device), pushed with the rest.
-if [ "$("$VL" --version | sed -n 's/^repository format: //p')" -ge 7 ]; then
-    VEIL_FIXTURE_DIR="$OUT" "$VEIL_FIXTURE_EXTRAS" --ignored --exact format_compat::write_format_7_extras >/dev/null
+if [ "$FORMAT" -ge 7 ]; then
+    VEIL_FIXTURE_DIR="$OUT" "$EXTRAS" --ignored --exact format_compat::write_format_7_extras
+    test -s "$OUT/alice/.veil/meta/keyrings/rule-fixture.json"
 fi
 
 # Format 10 on: a change made by an agent (its attribution from vl's own
 # environment) with a recorded attempt (`vl attempt drop`), at the tag
 # `agent-work`, pushed with the rest.
-if [ "$("$VL" --version | sed -n 's/^repository format: //p')" -ge 10 ]; then
+if [ "$FORMAT" -ge 10 ]; then
     # On the released fix: `main` builds on the unreleased embargo, which
     # keeps it from the remotes.
     as alice new fix-a@ >/dev/null
@@ -193,13 +206,10 @@ fi
 as alice tag set team-only -r fix-a@ >/dev/null
 as alice secret set API_TOKEN fixture-value >/dev/null
 
-as alice remote add origin "$OUT/team-remote" >/dev/null
-as alice remote add mirror "$OUT/public-mirror" --public >/dev/null
-as alice push origin >/dev/null 2>&1
-as alice push mirror >/dev/null 2>&1
-
-# Remotes are recorded with absolute paths; make them relative to alice/.
-sed -i.bak -e "s#$OUT/#../#g" "$OUT/alice/.veil/repo.json" && rm "$OUT/alice/.veil/repo.json.bak"
+as alice remote add origin ../team-remote >/dev/null
+as alice remote add mirror ../public-mirror --public >/dev/null
+as alice push origin >/dev/null
+as alice push mirror >/dev/null
 
 # A lock file must not be left behind; the pointer and caches are kept.
 test ! -e "$OUT/alice/.veil/lock"
@@ -207,16 +217,17 @@ as alice log > "$OUT/alice-log.txt"
 
 # Format 6 on: concurrent operations, last (any later command would merge
 # the two heads they leave).
-if [ "$("$VL" --version | sed -n 's/^repository format: //p')" -ge 6 ]; then
-    VEIL_FIXTURE_DIR="$OUT" "$VEIL_FIXTURE_EXTRAS" --ignored --exact format_compat::write_format_6_extras >/dev/null
-    test "$(ls "$OUT/alice/.veil/op_heads" | wc -l)" -eq 2
+if [ "$FORMAT" -ge 6 ]; then
+    VEIL_FIXTURE_DIR="$OUT" "$EXTRAS" --ignored --exact format_compat::write_format_6_extras
+    heads=("$OUT/alice/.veil/op_heads/"*)
+    test "${#heads[@]}" -eq 2
 fi
 
-if [ -n "$PREV" ] && VEIL_HOME="$PREV/home-alice" VEIL_USER=alice "$VL" -R "$PREV/alice" upgrade --dry-run >/dev/null 2>&1; then
+if [ "$upgrade_previous" = true ]; then
     U="$OUT/upgraded"
-    mkdir -p "$U"
+    mkdir "$U"
     for part in alice team-remote home-alice home-bob home-carol; do
-        cp -R "$PREV/$part" "$U/$part"
+        mv "$PREV/$part" "$U/$part"
     done
     up() { # up <user> <args…>   (runs vl in upgraded/alice as that user)
         local who=$1
@@ -225,6 +236,8 @@ if [ -n "$PREV" ] && VEIL_HOME="$PREV/home-alice" VEIL_USER=alice "$VL" -R "$PRE
     }
     VEIL_HOME="$U/home-alice" VEIL_USER=alice "$VL" -R "$U/team-remote" upgrade >/dev/null
     up alice upgrade >/dev/null
+    # The format-10 set ends on agent-work, on a different line from main.
+    up alice new main >/dev/null
     printf 'team-only notes v3 (after the upgrade)\n' > "$U/alice/secrets/.env.notes"
     printf 'after the upgrade\n' > "$U/alice/UPGRADED.md"
     up alice commit -m "fourth: after the upgrade" >/dev/null

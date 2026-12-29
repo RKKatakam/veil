@@ -10,7 +10,7 @@ Subcommands:
 * [`vl secret set`](#vl-secret-set): Store a secret (reads VALUE from stdin if omitted)
 * [`vl secret get`](#vl-secret-get): Print a secret's value to stdout
 * [`vl secret list`](#vl-secret-list): List secret names (never values)
-* [`vl secret rm`](#vl-secret-rm): Delete a secret (in a team vault: a signed deletion that syncs)
+* [`vl secret rm`](#vl-secret-rm): Delete a secret. In a team vault this records a signed deletion on this device. Hub pushes do not sync team vaults
 * [`vl secret files`](#vl-secret-files): List the vault's backups of isolated files (`.env` & co), including those of files gone from the working copy (kept 30 days)
 * [`vl secret recover`](#vl-secret-recover): Write the vault's backup of an isolated file back into the working copy (never over an existing file)
 * [`vl secret import`](#vl-secret-import): Import KEY=VALUE lines from a dotenv file
@@ -37,7 +37,7 @@ Options:
 
 | | |
 |---|---|
-| `--scope <SCOPE>` | Store it in this scope's team vault (sealed for its members) instead of the local vault |
+| `--scope <SCOPE>` | Store it in this scope's team vault (sealed for its members) instead of the local vault. Hub pushes do not sync team vaults |
 
 ## `vl secret get`
 
@@ -77,7 +77,7 @@ Options:
 
 ## `vl secret rm`
 
-Delete a secret (in a team vault: a signed deletion that syncs)
+Delete a secret. In a team vault this records a signed deletion on this device. Hub pushes do not sync team vaults
 
 ```text
 vl secret rm [OPTIONS] <NAME>

@@ -15,7 +15,6 @@ use veil_core::{
     keychain::{project_fingerprint, KeyRing, RingOp},
     object::Object,
     policy::{rule_scope_of, Policy, Tier, DEFAULT_SCOPE, RULE_SCOPE},
-    ObjectId,
 };
 
 use crate::{
@@ -75,16 +74,18 @@ pub fn readable_scopes(project: &Project, viewer: &Viewer) -> HashSet<String> {
         .iter()
         .any(|r| r.tier == Tier::Cloaked(RULE_SCOPE.into()));
 
-    if viewer.admin {
-        out.insert(DEFAULT_SCOPE.to_string());
-        if per_rule {
-            for (i, r) in project.policy.rules.iter().enumerate() {
-                if r.names.is_empty() || project.policy.rules[i + 1..].iter().any(|l| l.path == r.path) {
-                    continue;
-                }
+    if per_rule {
+        for (i, r) in project.policy.rules.iter().enumerate() {
+            if r.names.is_empty() || project.policy.rules[i + 1..].iter().any(|l| l.path == r.path) {
+                continue;
+            }
+            if viewer.admin || view.write(&r.path) {
                 out.insert(rule_scope_of(&r.path));
             }
         }
+    }
+    if viewer.admin {
+        out.insert(DEFAULT_SCOPE.to_string());
         for r in policy.rules() {
             if let Tier::Cloaked(s) = &r.tier {
                 if s != RULE_SCOPE {
@@ -93,16 +94,6 @@ pub fn readable_scopes(project: &Project, viewer: &Viewer) -> HashSet<String> {
             }
         }
     } else {
-        if per_rule {
-            for (i, r) in project.policy.rules.iter().enumerate() {
-                if r.names.is_empty() || project.policy.rules[i + 1..].iter().any(|l| l.path == r.path) {
-                    continue;
-                }
-                if view.write(&r.path) {
-                    out.insert(rule_scope_of(&r.path));
-                }
-            }
-        }
         let view_scopes = policy.scopes_for_view(&view, viewer.only.as_deref().map(Vec::as_slice));
         for r in policy.rules() {
             if let Tier::Cloaked(s) = &r.tier {
@@ -215,39 +206,26 @@ pub async fn sync_browser_rings_in_tx(
     web_secrets: bool,
     body: Option<&str>,
 ) -> Result<()> {
-    let valid_ids: Vec<i64> = if web_secrets {
-        if let Some(body) = body {
-            if let Some(state) = serde_json::from_str::<KeyRing>(body).ok().and_then(|r| r.verify().ok()) {
-                let members: HashSet<(String, String, String)> =
-                    state.members.iter().filter_map(|(id, m)| member_of(id, m.signing_key.as_ref(), &m.name)).collect();
-                let barred: Vec<i64> = sqlx::query_scalar("SELECT device_id FROM device_bars WHERE project_id = $1")
-                    .bind(project_id)
-                    .fetch_all(&mut *c)
-                    .await?;
-                member_devices(&mut *c, &members)
-                    .await?
-                    .into_iter()
-                    .filter(|d| d.browser && d.prf_supported && !d.pending && d.vouched && !barred.contains(&d.id))
-                    .map(|d| d.id)
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        }
+    let state = body
+        .filter(|_| web_secrets)
+        .and_then(|body| serde_json::from_str::<KeyRing>(body).ok())
+        .and_then(|ring| ring.verify().ok());
+    let valid_ids: Vec<i64> = if let Some(state) = state {
+        let members: HashSet<(String, String, String)> =
+            state.members.iter().filter_map(|(id, m)| member_of(id, m.signing_key.as_ref(), &m.name)).collect();
+        let barred: Vec<i64> = sqlx::query_scalar("SELECT device_id FROM device_bars WHERE project_id = $1")
+            .bind(project_id)
+            .fetch_all(&mut *c)
+            .await?;
+        member_devices(&mut *c, &members)
+            .await?
+            .into_iter()
+            .filter(|d| d.browser && d.prf_supported && !d.pending && d.vouched && !barred.contains(&d.id))
+            .map(|d| d.id)
+            .collect()
     } else {
         Vec::new()
     };
-    if valid_ids.is_empty() {
-        sqlx::query("DELETE FROM browser_device_rings WHERE project_id = $1 AND scope = $2")
-            .bind(project_id)
-            .bind(scope)
-            .execute(&mut *c)
-            .await?;
-        return Ok(());
-    }
-    let body = body.expect("valid_ids non-empty implies body is Some");
     sqlx::query(
         "DELETE FROM browser_device_rings WHERE project_id = $1 AND scope = $2 AND NOT (device_id = ANY($3))",
     )
@@ -256,6 +234,10 @@ pub async fn sync_browser_rings_in_tx(
     .bind(&valid_ids)
     .execute(&mut *c)
     .await?;
+    if valid_ids.is_empty() {
+        return Ok(());
+    }
+    let body = body.expect("valid_ids non-empty implies body is Some");
     sqlx::query(
         "INSERT INTO browser_device_rings (device_id, project_id, scope, body) \
          SELECT id, $2, $3, $4 FROM UNNEST($1::bigint[]) AS t(id) \
@@ -270,7 +252,7 @@ pub async fn sync_browser_rings_in_tx(
     Ok(())
 }
 
-async fn queue_project_key_requests(db: &sqlx::PgPool, project_id: i64) -> Result<()> {
+async fn queue_project_key_requests(db: &mut sqlx::PgConnection, project_id: i64) -> Result<()> {
     let now = veil_core::now_millis();
     sqlx::query(
         "INSERT INTO key_requests (project_id, person_id, created_at) \
@@ -278,6 +260,9 @@ async fn queue_project_key_requests(db: &sqlx::PgPool, project_id: i64) -> Resul
              SELECT person_id FROM project_admins WHERE project_id = $1 \
              UNION \
              SELECT m.person_id FROM groups g JOIN group_members m ON m.group_id = g.id WHERE g.project_id = $1 \
+             UNION \
+             SELECT person.id FROM projects p CROSS JOIN LATERAL jsonb_each(p.policy_bindings::jsonb) b \
+             JOIN people person ON person.id = (b.value->>'person')::bigint WHERE p.id = $1 \
          ) u \
          ON CONFLICT (project_id, person_id) DO UPDATE SET created_at = EXCLUDED.created_at",
     )
@@ -311,11 +296,10 @@ async fn set_project_web_secrets(hub: &HubState, project: &Project, actor_id: i6
                     .execute(&mut *c)
                     .await?;
             }
-            Ok(())
+            queue_project_key_requests(c, pid).await
         })
     })
     .await?;
-    queue_project_key_requests(&hub.db, project.id).await?;
     crate::audit(
         &hub.db,
         Some(project.id),
@@ -551,14 +535,12 @@ pub async fn web_ciphertext_route(
 
     let (meta, bytes) = query::file(&hub, &ask, q, query::Limits::default()).await?;
     if meta["sealed"].as_bool() != Some(true) || meta["encoding"].as_str() == Some("content") {
-        drop(bytes);
         return Err(Error::bad_request("plain files are not sealed secrets"));
     }
     let oid = meta["id"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| ObjectId::hash(&bytes).hex());
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("missing object id in sealed file metadata")))?;
     match Object::decode(&bytes) {
         Ok(Object::Sealed(env)) => {
             let base_scope = env.scope.split('#').next().unwrap_or(env.scope.as_str());
@@ -566,10 +548,7 @@ pub async fn web_ciphertext_route(
                 return Err(Error::not_found("no such path in this revision"));
             }
         }
-        _ => {
-            drop(bytes);
-            return Err(Error::bad_request("object is not a sealed secret envelope"));
-        }
+        _ => return Err(Error::bad_request("object is not a sealed secret envelope")),
     }
 
     let mut resp = (
@@ -579,19 +558,19 @@ pub async fn web_ciphertext_route(
         .into_response();
     resp.headers_mut().insert(
         header::HeaderName::from_static("x-veil-object-id"),
-        HeaderValue::from_str(&oid).map_err(|e| Error::Other(e.into()))?,
+        HeaderValue::from_str(oid).map_err(|e| Error::Other(e.into()))?,
     );
     attach_security_headers(&mut resp, true);
     Ok(resp)
 }
 
-async fn guard_project_worker_asset(hub: &HubState, caller: &Caller, p: &str) -> Result<String> {
+async fn guard_project_worker_asset(hub: &HubState, caller: &Caller, p: &str) -> Result<()> {
     caller.person_only()?;
     let (project, _viewer) = perm::open(hub, p, caller).await?;
     if !is_project_web_secrets_enabled(&hub.db, project.id).await? {
         return Err(web_secrets_disabled_err());
     }
-    Ok(project.name)
+    Ok(())
 }
 
 /// `GET /p/{p}/web/secrets.js`: project-gated main-thread controller for "Show secret". Served ONLY when `projects.web_secrets = TRUE`.
@@ -600,7 +579,7 @@ pub async fn project_secrets_js_route(
     caller: Caller,
     Path(p): Path<String>,
 ) -> Result<Response> {
-    let _ = guard_project_worker_asset(&hub, &caller, &p).await?;
+    guard_project_worker_asset(&hub, &caller, &p).await?;
     let mut resp = (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         SECRETS_PAGE_JS,
@@ -616,7 +595,7 @@ pub async fn project_secret_worker_js_route(
     caller: Caller,
     Path(p): Path<String>,
 ) -> Result<Response> {
-    let _ = guard_project_worker_asset(&hub, &caller, &p).await?;
+    guard_project_worker_asset(&hub, &caller, &p).await?;
     let mut resp = (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         SECRET_WORKER_JS,
@@ -636,29 +615,18 @@ pub async fn project_secret_worker_wasm_route(
     caller: Caller,
     Path(p): Path<String>,
 ) -> Result<Response> {
-    let _ = guard_project_worker_asset(&hub, &caller, &p).await?;
-    let candidates = [
-        std::env::var_os("VEIL_WEB_SECRET_WORKER_WASM_PATH").map(std::path::PathBuf::from),
-        Some(std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/wasm-smoke/wasm32-unknown-unknown/release/examples/web_secret_worker.wasm"
-        ))),
-        Some(std::path::PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/wasm32-unknown-unknown/release/examples/web_secret_worker.wasm"
-        ))),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        if let Ok(bytes) = tokio::fs::read(&cand).await {
-            let mut resp = ([(header::CONTENT_TYPE, "application/wasm")], bytes).into_response();
-            attach_security_headers(&mut resp, true);
-            return Ok(resp);
-        }
-    }
-    Err(Error::not_found("secret worker WASM binary not found"))
+    guard_project_worker_asset(&hub, &caller, &p).await?;
+    let mut resp = super::assets::wasm_asset(
+        std::env::var_os("VEIL_WEB_SECRET_WORKER_WASM_PATH"),
+        "web_secret_worker.wasm",
+        "secret worker WASM binary not found",
+    )
+    .await?;
+    attach_security_headers(&mut resp, true);
+    Ok(resp)
 }
 
-const SECRETS_PAGE_JS: &str = r#"'use strict';
+const SECRETS_PAGE_JS: &str = concat!(r#"'use strict';
 (function () {
   var btn = document.getElementById('veil-show-secret');
   if (!btn) return;
@@ -671,44 +639,13 @@ const SECRETS_PAGE_JS: &str = r#"'use strict';
   var statusEl = document.getElementById('veil-secret-status');
   var boxEl = document.getElementById('veil-secret-plaintext');
   var hideBtn = document.getElementById('veil-hide-secret');
-  var activeWorker = null;
+  var active = null;
 
-  function b64urlDecode(s) {
-    var pad = s.replace(/-/g, '+').replace(/_/g, '/');
-    while (pad.length % 4) pad += '=';
-    var bin = atob(pad);
-    var out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  function b64urlEncode(bytes) {
-    var bin = '';
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
+"#, super::assets::browser_device_js!(), r#"
   function loadStoredDevice() {
-    return new Promise(function (resolve, reject) {
-      if (!window.indexedDB) return reject(new Error('IndexedDB unavailable'));
-      var req = indexedDB.open('veil_web_devices', 1);
-      req.onupgradeneeded = function () {
-        var db = req.result;
-        if (!db.objectStoreNames.contains('devices')) {
-          db.createObjectStore('devices', { keyPath: 'credential_id' });
-        }
-      };
-      req.onerror = function () { reject(new Error('Cannot open browser device store')); };
-      req.onsuccess = function () {
-        var db = req.result;
-        var tx = db.transaction('devices', 'readonly');
-        var one = tx.objectStore('devices').get(sessionCred);
-        one.onerror = function () { reject(new Error('Cannot read browser device store')); };
-        one.onsuccess = function () {
-          if (!one.result) return reject(new Error("This browser holds no device key for the passkey you signed in with. Enroll it again with vl web."));
-          resolve(one.result);
-        };
-      };
+    return deviceStore('readonly', function (store) { return store.get(sessionCred); }).then(function (rec) {
+      if (!rec) throw new Error("This browser holds no device key for the passkey you signed in with. Enroll it again with vl web.");
+      return rec;
     });
   }
 
@@ -718,9 +655,11 @@ const SECRETS_PAGE_JS: &str = r#"'use strict';
   }
 
   function clearSecret() {
-    if (activeWorker) {
-      activeWorker.terminate();
-      activeWorker = null;
+    var previous = active;
+    active = null;
+    if (previous) {
+      previous.controller.abort();
+      if (previous.worker) previous.worker.terminate();
     }
     if (boxEl) {
       boxEl.textContent = '';
@@ -740,6 +679,7 @@ const SECRETS_PAGE_JS: &str = r#"'use strict';
   window.addEventListener('pagehide', clearSecret);
 
   btn.addEventListener('click', function () {
+    if (active) return;
     if (!window.PublicKeyCredential || !navigator.credentials) {
       if (statusEl) statusEl.textContent = "This browser can't open secrets (WebAuthn PRF unavailable).";
       return;
@@ -750,13 +690,20 @@ const SECRETS_PAGE_JS: &str = r#"'use strict';
       }
       limitAcked = true;
     }
+    // Invalidate every asynchronous stage on Hide, including a pending passkey prompt.
+    var opening = { controller: new AbortController(), worker: null };
+    active = opening;
+    btn.hidden = true;
+    if (hideBtn) hideBtn.hidden = false;
     if (statusEl) statusEl.textContent = 'Touch your passkey to unlock your browser device key…';
     loadStoredDevice().then(function (rec) {
+      if (active !== opening) return;
       var saltBytes = b64urlDecode(rec.prf_salt);
       var credBytes = b64urlDecode(rec.credential_id);
       var chal = new Uint8Array(32);
       crypto.getRandomValues(chal);
       return navigator.credentials.get({
+        signal: opening.controller.signal,
         publicKey: {
           challenge: chal,
           rpId: window.location.hostname,
@@ -765,25 +712,26 @@ const SECRETS_PAGE_JS: &str = r#"'use strict';
           extensions: { prf: { eval: { first: saltBytes } } }
         }
       }).then(function (assertion) {
+        if (active !== opening) return;
         var ext = assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {};
         var first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
         if (!first) {
           throw new Error("This browser can't open secrets (passkey PRF extension produced no key).");
         }
-        var prfCopy = new Uint8Array(first).slice();
+        var prfCopy = new Uint8Array(first);
         return new Promise(function (resolve, reject) {
           var wUrl = '/p/' + encodeURIComponent(proj) + '/web/secret-worker.js';
           var worker = new Worker(workerUrl(wUrl));
-          activeWorker = worker;
+          opening.worker = worker;
           worker.onmessage = function (ev) {
             worker.terminate();
-            activeWorker = null;
+            opening.worker = null;
             if (ev.data && ev.data.ok) resolve(ev.data);
             else reject(new Error((ev.data && ev.data.error) || 'Worker decryption failed'));
           };
           worker.onerror = function () {
             worker.terminate();
-            activeWorker = null;
+            opening.worker = null;
             reject(new Error('Secret Worker execution failed'));
           };
           worker.postMessage({
@@ -798,23 +746,24 @@ const SECRETS_PAGE_JS: &str = r#"'use strict';
         });
       });
     }).then(function (opened) {
+      if (active !== opening) return;
       if (boxEl) {
         boxEl.textContent = opened.text !== null && opened.text !== undefined
           ? opened.text
           : ('[binary secret: ' + opened.size + ' bytes — open with vl]');
         boxEl.hidden = false;
       }
-      btn.hidden = true;
-      if (hideBtn) hideBtn.hidden = false;
       if (statusEl) statusEl.textContent = 'Decrypted locally in an isolated Worker (never cached).';
     }).catch(function (err) {
+      if (active !== opening) return;
+      clearSecret();
       if (statusEl) statusEl.textContent = String(err.message || err);
     });
   });
 })();
-"#;
+"#);
 
-const SECRET_WORKER_JS: &str = r#"'use strict';
+const SECRET_WORKER_JS: &str = concat!(r#"'use strict';
 (function () {
   var rawFetch = self.fetch.bind(self);
   try { delete self.XMLHttpRequest; } catch (_) {}
@@ -840,41 +789,11 @@ const SECRET_WORKER_JS: &str = r#"'use strict';
     return rawFetch(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
   };
 
-  function putBytes(ex, mem, bytes) {
-    if (!bytes.length) return [0, 0];
-    var ptr = ex.veil_worker_alloc(bytes.length);
-    new Uint8Array(mem.buffer, ptr, bytes.length).set(bytes);
-    return [ptr, bytes.length];
-  }
-
-  function putStr(ex, mem, s) {
-    return putBytes(ex, mem, new TextEncoder().encode(s || ''));
-  }
-
-  function zeroAndFree(ex, mem, pair) {
-    if (pair[1] > 0) {
-      new Uint8Array(mem.buffer, pair[0], pair[1]).fill(0);
-      ex.veil_worker_free(pair[0], pair[1]);
-    }
-  }
-
   self.onmessage = function (ev) {
     var msg = ev.data || {};
     var proj = encodeURIComponent(msg.project || '');
     var prfBytes = new Uint8Array(msg.prf_output || new ArrayBuffer(0));
-    var memory = null;
-    var imports = {
-      env: {
-        veil_now_ms: function () { return Date.now(); },
-        veil_random_fill: function (ptr, len) {
-          for (var off = 0; off < len; off += 65536) {
-            var n = Math.min(65536, len - off);
-            crypto.getRandomValues(new Uint8Array(memory.buffer, ptr + off, n));
-          }
-          return 0;
-        }
-      }
-    };
+"#, super::assets::worker_memory_js!(), r#"
 
     var qs = '?path=' + encodeURIComponent(msg.path || '')
       + (msg.rev ? ('&rev=' + encodeURIComponent(msg.rev)) : '');
@@ -903,17 +822,19 @@ const SECRET_WORKER_JS: &str = r#"'use strict';
       return WebAssembly.instantiate(parts[0], imports).then(function (inst) {
         memory = inst.instance.exports.memory;
         var ex = inst.instance.exports;
+        alloc = ex.veil_worker_alloc;
+        free = ex.veil_worker_free;
         var ringsData = parts[1];
         var ctData = parts[2];
         var fp = msg.project_fingerprint || ringsData.project_fingerprint || '';
-        var aCred = putStr(ex, memory, msg.credential_id || '');
-        var aPrf = putBytes(ex, memory, prfBytes);
+        var aCred = putStr(msg.credential_id || '');
+        var aPrf = putBytes(prfBytes);
         prfBytes.fill(0);
-        var aSeal = putStr(ex, memory, msg.sealed_identity_hex || '');
-        var aRings = putStr(ex, memory, JSON.stringify(ringsData.rings || {}));
-        var aFp = putStr(ex, memory, fp);
-        var aOid = putStr(ex, memory, ctData.oid);
-        var aCt = putBytes(ex, memory, ctData.bytes);
+        var aSeal = putStr(msg.sealed_identity_hex || '');
+        var aRings = putStr(JSON.stringify(ringsData.rings || {}));
+        var aFp = putStr(fp);
+        var aOid = putStr(ctData.oid);
+        var aCt = putBytes(ctData.bytes);
         var rc = ex.veil_worker_open_secret(
           aCred[0], aCred[1],
           aPrf[0], aPrf[1],
@@ -927,13 +848,13 @@ const SECRET_WORKER_JS: &str = r#"'use strict';
         var outLen = ex.veil_worker_out_len();
         var outTxt = new TextDecoder().decode(new Uint8Array(memory.buffer, outPtr, outLen));
         ex.veil_worker_clear_out();
-        zeroAndFree(ex, memory, aCred);
-        zeroAndFree(ex, memory, aPrf);
-        zeroAndFree(ex, memory, aSeal);
-        zeroAndFree(ex, memory, aRings);
-        zeroAndFree(ex, memory, aFp);
-        zeroAndFree(ex, memory, aOid);
-        zeroAndFree(ex, memory, aCt);
+        zeroAndFree(aCred);
+        zeroAndFree(aPrf);
+        zeroAndFree(aSeal);
+        zeroAndFree(aRings);
+        zeroAndFree(aFp);
+        zeroAndFree(aOid);
+        zeroAndFree(aCt);
         if (rc !== 0) throw new Error(outTxt);
         var parsed = JSON.parse(outTxt);
         self.postMessage({ ok: true, text: parsed.text, size: parsed.size });
@@ -944,4 +865,4 @@ const SECRET_WORKER_JS: &str = r#"'use strict';
     });
   };
 })();
-"#;
+"#);

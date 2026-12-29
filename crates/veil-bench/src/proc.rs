@@ -72,30 +72,13 @@ impl Outcome {
 }
 
 impl VlEnv {
-    pub fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(&self.vl);
-        c.args(args)
-            .current_dir(cwd)
-            .env("VEIL_HOME", &self.home)
-            .env("VEIL_USER", "bench")
-            .env("TMPDIR", &self.tmp)
-            .env("NO_COLOR", "1")
-            .env("VEIL_GC_AUTO", "0")
-            .stdin(Stdio::null());
-        c
-    }
-
     /// Run `vl args` in `cwd`; `strace` puts it under strace.
     pub fn run(&self, cwd: &Path, args: &[&str], strace: bool) -> Result<Outcome> {
-        self.run_with(cwd, args, strace, &[])
+        self.run_full(cwd, args, strace, None)
     }
 
-    pub fn run_with(&self, cwd: &Path, args: &[&str], strace: bool, env: &[(&str, &str)]) -> Result<Outcome> {
-        self.run_full(cwd, args, strace, env, None)
-    }
-
-    /// [`VlEnv::run_with`], killing the command after `timeout` (`code` is then 137).
-    pub fn run_full(&self, cwd: &Path, args: &[&str], strace: bool, env: &[(&str, &str)], timeout: Option<Duration>) -> Result<Outcome> {
+    /// Run with a deadline, returning code 137 after a timeout.
+    pub fn run_full(&self, cwd: &Path, args: &[&str], strace: bool, timeout: Option<Duration>) -> Result<Outcome> {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let out_path = self.logs.join(format!("{n}.out"));
         let err_path = self.logs.join(format!("{n}.err"));
@@ -114,21 +97,19 @@ impl VlEnv {
                     .arg("-o")
                     .arg(t)
                     .arg("--")
-                    .arg(&self.vl)
-                    .args(args)
-                    .current_dir(cwd)
-                    .env("VEIL_HOME", &self.home)
-                    .env("VEIL_USER", "bench")
-                    .env("TMPDIR", &self.tmp)
-                    .env("NO_COLOR", "1")
-                    .stdin(Stdio::null());
+                    .arg(&self.vl);
                 c
             }
-            None => self.command(cwd, args),
+            None => Command::new(&self.vl),
         };
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("VEIL_HOME", &self.home)
+            .env("VEIL_USER", "bench")
+            .env("TMPDIR", &self.tmp)
+            .env("NO_COLOR", "1")
+            .env("VEIL_GC_AUTO", "0")
+            .stdin(Stdio::null());
         cmd.stdout(std::fs::File::create(&out_path)?).stderr(std::fs::File::create(&err_path)?);
         let o = spawn_measured(&mut cmd, timeout).with_context(|| format!("vl {args:?}"))?;
         let stdout_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
@@ -207,7 +188,7 @@ pub fn spawn_measured(cmd: &mut Command, timeout: Option<Duration>) -> Result<Ou
     // SAFETY: `rusage` is plain old data; wait4 fills it in.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: we own `pid` (our child, not yet reaped: `child` is never
+        // SAFETY: waitid left our child reapable, and the timer cannot kill it while we hold the guard.
         let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
         if r == pid {
             break;
@@ -281,12 +262,5 @@ pub fn remove_tree(p: &Path, bench_root: &Path) -> Result<()> {
 
 /// This process's peak RSS (VmHWM, KiB). A child spawned with vfork and exec starts its `ru_maxrss` at this value (Linux keeps the high-water mark of the mm it replaces at exec), so no measured RSS can read below it: the report states it as the floor.
 pub fn own_hwm_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1).and_then(|n| n.parse().ok()))
-        })
-        .unwrap_or(0)
+    crate::server::peak_kib("self").unwrap_or(0)
 }

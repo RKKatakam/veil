@@ -101,10 +101,6 @@ fn hex_id(s: &str) -> Result<ObjectId> {
     ObjectId::from_hex(s).map_err(|e| Error::Other(anyhow::anyhow!("a stored id: {e}")))
 }
 
-async fn open(hub: &Hub, project: &str, caller: &Caller) -> Result<Ask> {
-    Ask::open(hub, project, caller).await
-}
-
 /// The PR `id` if the caller may see it; otherwise, and for an id nobody made, "no such PR" (one statement either way). Every PR's class is computed under the current access lines first.
 pub async fn visible(hub: &Hub, ask: &Ask, id: &str) -> Result<PrRow> {
     class::reclassify(hub, &ask.project).await?;
@@ -232,7 +228,7 @@ async fn rated(hub: &Hub, project: i64, pr: &str, rules: &Review) -> Result<Vec<
     Ok(revs)
 }
 
-/// The review gate of `pr` now: the rules in force on the default branch, its revisions rated under them, and the gate of the current one. The one function every answer about readiness goes through, and S17's landing will (BUG-1424).
+/// Rate the revisions under the rules in force and prepare the current revision's gate for a PR answer (BUG-1424). Landing and release also evaluate reviews through [`review::gate_conn`].
 pub async fn gate(hub: &Arc<Hub>, ask: &Ask, pr: &PrRow) -> Result<(Vec<RevRow>, review::Gate)> {
     let rules = rules(hub, ask).await?;
     let revs = rated(hub, ask.project.id, &pr.id, &rules).await?;
@@ -249,12 +245,11 @@ async fn names(hub: &Hub, ids: &[i64]) -> Result<HashMap<i64, String>> {
 }
 
 async fn tip(hub: &Hub, project: i64, branch: &str) -> Result<Option<ObjectId>> {
-    let t: Option<String> = sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL")
-        .bind(project)
-        .bind(branch)
-        .fetch_optional(&hub.db)
-        .await?;
-    t.map(|t| hex_id(&t)).transpose()
+    match crate::branches::tip_of(hub, project, branch).await {
+        Ok(row) => Ok(row.map(|(tip, _)| tip)),
+        Err(Error::Other(e)) => Err(Error::Other(anyhow::anyhow!("a stored id: {e}"))),
+        Err(e) => Err(e),
+    }
 }
 
 async fn rules(hub: &Arc<Hub>, ask: &Ask) -> Result<Review> {
@@ -341,16 +336,12 @@ fn not_a_pr() -> Error {
     ))
 }
 
-fn signed_in(caller: &Caller) -> Result<&crate::auth::Person> {
-    caller.not_runner()
-}
-
-fn participant(ask: &Ask, caller: &Caller) -> Result<i64> {
+fn participant<'a>(ask: &Ask, caller: &'a Caller) -> Result<&'a crate::auth::Person> {
     let p = caller.not_runner()?;
     if !ask.project.participant(&ask.viewer) {
         return Err(Error::forbidden("only the project's people may do that"));
     }
-    Ok(p.id)
+    Ok(p)
 }
 
 fn check_text(what: &str, s: &str, max: usize) -> Result<()> {
@@ -372,12 +363,12 @@ fn check_title(t: &str) -> Result<String> {
     Ok(t.to_string())
 }
 
-fn readable_by(ask: &Ask, touched: &BTreeSet<String>) -> Result<()> {
+fn readable_lines(ask: &Ask, touched: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let lines = class::lines_of(&ask.project.policy, touched.iter().map(String::as_str));
     if !class::satisfies(&ask.project.view(&ask.viewer), &lines, "") {
         return Err(not_a_pr());
     }
-    Ok(())
+    Ok(lines)
 }
 
 fn random_id() -> String {
@@ -548,12 +539,11 @@ pub struct CreatePr {
 }
 
 pub async fn create(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr) -> Result<Value> {
-    let _ = participant(ask, caller)?;
     create_with(hub, ask, caller, q, false).await
 }
 
 pub async fn create_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr, land_at_release: bool) -> Result<Value> {
-    let me = participant(ask, caller)?;
+    let me = participant(ask, caller)?.id;
     let title = check_title(&q.title)?;
     let body = q.body.unwrap_or_default();
     check_text("the body", &body, MAX_TEXT)?;
@@ -576,7 +566,7 @@ pub async fn create_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr
         let rules = rules(hub, ask).await?;
         embargo::compute(hub, ask, head, onto_tip, onto_emb.is_some(), &pr_embargo, rules).await?
     };
-    readable_by(ask, &r.touched)?;
+    let lines = readable_lines(ask, &r.touched)?;
     if land_at_release {
         let touched: Vec<String> = r.touched.iter().cloned().collect();
         if !review::writes_all(&ask.project, &ask.viewer, &touched) {
@@ -597,7 +587,6 @@ pub async fn create_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr
         return Err(crate::sync::agent_refusal(crate::sync::AGENT_ACCESS_MOVE));
     }
     let key = class::policy_key(&ask.project.policy);
-    let lines = class::lines_of(&ask.project.policy, r.touched.iter().map(String::as_str));
     let (project, r, pr_emb) = (ask.project.id, Arc::new(r), pr_embargo.clone());
     let mut made = None;
     for _ in 0..5 {
@@ -655,7 +644,7 @@ pub async fn create_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, q: CreatePr
                 .bind(&body)
                 .bind(now)
                 .bind(&pr_emb)
-                .bind(land_at_release && !pr_emb.is_empty())
+                .bind(land_at_release)
                 .bind(&src_b)
                 .execute(&mut *c)
                 .await?
@@ -843,7 +832,7 @@ pub struct PrDiffParams {
 /// A revision's diff (base to head), or one change's (its parent to it), as S13 computes it on the viewer's projected history.
 pub async fn diff(hub: &Arc<Hub>, ask: &Ask, id: &str, q: PrDiffParams) -> Result<Value> {
     let pr = visible(hub, ask, id).await?;
-    let (revs, _, vn) = viewer_revisions(hub, ask, &pr.id, &pr.embargo).await?;
+    let (revs, p, vn) = viewer_revisions(hub, ask, &pr.id, &pr.embargo).await?;
     let n = q.revision.unwrap_or(vn[&pr.revision]);
     let r = revs.into_iter().find(|r| vn[&r.n] == n).ok_or_else(|| Error::not_found("no such revision of this PR"))?;
     let (from, to) = match &q.change {
@@ -853,7 +842,6 @@ pub async fn diff(hub: &Arc<Hub>, ask: &Ask, id: &str, q: PrDiffParams) -> Resul
             (c.parent_id(), c.snapshot_id())
         }
     };
-    let p = projected(hub, ask, &pr.embargo, &[from, to]).await?;
     let mut v = if !pr.embargo.is_empty() {
         embargo::diff(hub, ask, from, to, p[&from], p[&to], q.stat).await?
     } else {
@@ -882,7 +870,7 @@ fn owner_or_admin(ask: &Ask, me: i64, pr: &PrRow) -> Result<()> {
 type ThreadRow = (String, Option<String>, Option<String>);
 
 pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: RevisionRequest) -> Result<Value> {
-    let me = participant(ask, caller)?;
+    let me = participant(ask, caller)?.id;
     let pr = visible(hub, ask, id).await?;
     owner_or_admin(ask, me, &pr)?;
     if pr.revision >= MAX_REVISIONS {
@@ -897,7 +885,10 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
     };
     let (onto, onto_emb) = embargo::resolve_onto(hub, ask, &pr.target, deadline)
         .await
-        .map_err(|_| Error::conflict(format!("the target {} no longer exists", pr.target)))?;
+        .map_err(|e| match e {
+            Error::Api { code: "not_found", .. } => Error::conflict(format!("the target {} no longer exists", pr.target)),
+            other => other,
+        })?;
     if pr.embargo.is_empty() {
         if head_emb.is_some() || onto_emb.is_some() {
             return Err(Error::conflict("an ordinary PR cannot be updated to an embargoed revision; open an embargoed PR"));
@@ -919,15 +910,15 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
         let rules = rules(hub, ask).await?;
         embargo::compute(hub, ask, head, onto, onto_emb.is_some(), &pr.embargo, rules).await?
     };
-    let (revs, _, vn) = viewer_revisions(hub, ask, &pr.id, &pr.embargo).await?;
-    let current = revs.iter().find(|x| x.n == pr.revision).cloned().ok_or_else(|| Error::Other(anyhow::anyhow!("the PR's revision is missing")))?;
-    let p = projected(hub, ask, &pr.embargo, &[current.base, current.head, r.base, r.head]).await?;
-    if p[&current.head] == p[&r.head] && p[&current.base] == p[&r.base] {
+    let (revs, previous, vn) = viewer_revisions(hub, ask, &pr.id, &pr.embargo).await?;
+    let current = revs.iter().find(|x| x.n == pr.revision).ok_or_else(|| Error::Other(anyhow::anyhow!("the PR's revision is missing")))?;
+    let p = projected(hub, ask, &pr.embargo, &[r.base, r.head]).await?;
+    if previous[&current.head] == p[&r.head] && previous[&current.base] == p[&r.base] {
         return Err(Error::bad_request(format!("that is revision {} already", vn[&pr.revision])));
     }
     let mut all: BTreeSet<String> = review::paths_of(hub, ask.project.id, &pr.id).await?.into_iter().collect();
     all.extend(r.touched.iter().cloned());
-    readable_by(ask, &all)?;
+    let lines = readable_lines(ask, &all)?;
     if ask.viewer.only.is_some() && all.iter().any(|p| !ask.viewer.within_narrowing(p)) {
         return Err(crate::sync::agent_refusal(crate::sync::NARROWED_MOVE));
     }
@@ -947,14 +938,13 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
     let moved: Vec<(String, Option<String>)> = blocking(hub, ask.project.id, move |cx| {
         let anchors: Vec<(String, Anchor, At)> = threads
             .into_iter()
-            .filter_map(|(tid, anchor, now)| Some((tid, serde_json::from_str(&anchor?).ok()?, serde_json::from_str(&now?).ok()?)))
+            .filter_map(|(tid, anchor, now)| Some((tid, serde_json::from_str(&anchor?).ok()?, threads::current_at(now.as_deref(), n - 1)?)))
             .collect();
         let moved = threads::carry_all(cx, anchors, &old_stack, &new_stack, n as u32, deadline)?;
         Ok(moved.into_iter().map(|(t, at)| (t, at.map(|x| serde_json::to_string(&x).expect("numbers")))).collect())
     })
     .await?;
     let key = class::policy_key(&ask.project.policy);
-    let lines = class::lines_of(&ask.project.policy, all.iter().map(String::as_str));
     let (project, prid, pr_emb, r, old_rev) = (ask.project.id, pr.id.clone(), pr.embargo.clone(), Arc::new(r), pr.revision);
     let now = veil_core::now_millis();
     let ok = transaction(&hub.db, Isolation::ReadCommitted, move |c| {
@@ -983,6 +973,15 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
                 return Ok(false);
             }
             write_revision(&mut *c, project, &prid, n, &r, me, now).await?;
+            // The PR row now excludes new anchors. An anchor inserted since the
+            // scan was never carried, so its old coordinates are outdated.
+            let scanned: Vec<&str> = moved.iter().map(|(tid, _)| tid.as_str()).collect();
+            sqlx::query("UPDATE pr_threads SET now_at = NULL WHERE project_id = $1 AND pr = $2 AND now_at IS NOT NULL AND NOT (id = ANY($3))")
+                .bind(project)
+                .bind(&prid)
+                .bind(&scanned)
+                .execute(&mut *c)
+                .await?;
             for (tid, at) in &moved {
                 sqlx::query("UPDATE pr_threads SET now_at = $1 WHERE project_id = $2 AND pr = $3 AND id = $4")
                     .bind(at)
@@ -1004,7 +1003,7 @@ pub async fn add_revision(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, 
 }
 
 pub async fn close(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str) -> Result<Value> {
-    let me = participant(ask, caller)?;
+    let me = participant(ask, caller)?.id;
     let pr = visible(hub, ask, id).await?;
     owner_or_admin(ask, me, &pr)?;
     let (project, prid, now) = (ask.project.id, pr.id.clone(), veil_core::now_millis());
@@ -1087,10 +1086,17 @@ fn comment_value(c: &CommentMeta, bodies: &HashMap<(String, String), String>, pp
     json!({ "id": c.1, "author": ppl.get(&c.2), "body": bodies.get(&(c.0.clone(), c.1.clone())), "at": c.3 })
 }
 
-fn thread_value(t: &ThreadMeta, comments: Vec<Value>, more: Option<String>, ppl: &HashMap<i64, String>, vn: &HashMap<i32, i32>) -> Value {
+fn thread_value(
+    t: &ThreadMeta,
+    comments: Vec<Value>,
+    more: Option<String>,
+    ppl: &HashMap<i64, String>,
+    vn: &HashMap<i32, i32>,
+    revision: i32,
+) -> Value {
     let (tid, anchor, now, state, author, created_at) = t;
     let a: Option<Anchor> = anchor.as_deref().and_then(|a| serde_json::from_str(a).ok());
-    let at: Option<At> = now.as_deref().and_then(|a| serde_json::from_str(a).ok());
+    let at = threads::current_at(now.as_deref(), revision);
     let at = at.map(|a| json!({ "revision": vn.get(&(a.revision as i32)), "start": a.start, "end": a.end }));
     json!({
         "id": tid,
@@ -1154,14 +1160,14 @@ pub async fn threads_json(hub: &Arc<Hub>, ask: &Ask, id: &str, after: Option<&st
     let mut plan: Vec<Planned> = Vec::new();
     let (mut bytes, mut next): (usize, Option<String>) = (0, None);
     for t in ts {
-        if bytes >= ANSWER_BYTES && !plan.is_empty() {
+        if bytes >= ANSWER_BYTES {
             next = plan.last().map(|(t, _, _)| format!("{}:{}", t.5, t.0));
             break;
         }
         let mine = by_thread.remove(t.0.as_str()).unwrap_or_default();
         let (mut shown, mut more) = (Vec::new(), None);
         for (i, c) in mine.iter().enumerate() {
-            if i as i64 == COMMENTS_SHOWN || (bytes >= ANSWER_BYTES && !shown.is_empty()) {
+            if i as i64 == COMMENTS_SHOWN || bytes >= ANSWER_BYTES {
                 more = shown.last().map(|c: &&CommentMeta| format!("{}:{}", c.3, c.1));
                 break;
             }
@@ -1176,7 +1182,7 @@ pub async fn threads_json(hub: &Arc<Hub>, ask: &Ask, id: &str, after: Option<&st
     let mut out = Vec::new();
     for (t, shown, more) in plan {
         let comments = shown.iter().map(|c| comment_value(c, &bodies, &ppl)).collect();
-        out.push(thread_value(t, comments, more, &ppl, &vn));
+        out.push(thread_value(t, comments, more, &ppl, &vn, pr.revision));
     }
     if next.is_none() && more_threads {
         next = ts.last().map(|t| format!("{}:{}", t.5, t.0));
@@ -1215,7 +1221,7 @@ pub async fn thread_json(hub: &Arc<Hub>, ask: &Ask, id: &str, thread: &str, afte
     let ppl = people_of(hub, std::slice::from_ref(&t), &cs).await?;
     let (mut picked, mut bytes, mut more) = (Vec::new(), 0usize, None);
     for (i, c) in cs.iter().enumerate() {
-        if i as i64 == COMMENTS_PAGE || (bytes >= ANSWER_BYTES && !picked.is_empty()) {
+        if i as i64 == COMMENTS_PAGE || bytes >= ANSWER_BYTES {
             more = picked.last().map(|c: &&CommentMeta| format!("{}:{}", c.3, c.1));
             break;
         }
@@ -1225,14 +1231,14 @@ pub async fn thread_json(hub: &Arc<Hub>, ask: &Ask, id: &str, thread: &str, afte
     let chosen: Vec<(String, String)> = picked.iter().map(|c| (c.0.clone(), c.1.clone())).collect();
     let bodies = comment_bodies(hub, ask.project.id, &pr.id, &chosen).await?;
     let shown = picked.iter().map(|c| comment_value(c, &bodies, &ppl)).collect();
-    let mut v = thread_value(&t, shown, more, &ppl, &vn);
+    let mut v = thread_value(&t, shown, more, &ppl, &vn, pr.revision);
     v["schema"] = json!("veil.pr.thread/1");
     v["pr"] = json!(pr.id);
     Ok(v)
 }
 
 pub async fn new_thread(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: NewThread) -> Result<Value> {
-    let me = participant(ask, caller)?;
+    let me = participant(ask, caller)?.id;
     let pr = visible(hub, ask, id).await?;
     check_text("a comment", &q.body, MAX_TEXT)?;
     if q.body.trim().is_empty() {
@@ -1253,11 +1259,19 @@ pub async fn new_thread(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q:
     };
     let (project, prid, body, tid, cid) = (ask.project.id, pr.id.clone(), q.body.clone(), random_short(), random_short());
     let tid_out = tid.clone();
+    let revision = pr.revision;
     let now = veil_core::now_millis();
     let made = transaction(&hub.db, Isolation::ReadCommitted, move |c| {
         let (prid, body, tid, cid, anchor, at) = (prid.clone(), body.clone(), tid.clone(), cid.clone(), anchor.clone(), at.clone());
         Box::pin(async move {
-            sqlx::query("SELECT id FROM prs WHERE project_id = $1 AND id = $2 FOR UPDATE").bind(project).bind(&prid).execute(&mut *c).await?;
+            let current: i32 = sqlx::query_scalar("SELECT revision FROM prs WHERE project_id = $1 AND id = $2 FOR UPDATE")
+                .bind(project)
+                .bind(&prid)
+                .fetch_one(&mut *c)
+                .await?;
+            if anchor.is_some() && revision != current {
+                return Err(Error::conflict("the PR changed meanwhile; look at it again (`vl pr show`)"));
+            }
             let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pr_threads WHERE project_id = $1 AND pr = $2")
                 .bind(project)
                 .bind(&prid)
@@ -1298,7 +1312,7 @@ pub async fn new_thread(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q:
 }
 
 pub async fn update_thread(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, thread: &str, q: ThreadUpdate) -> Result<Value> {
-    let me = participant(ask, caller)?;
+    let me = participant(ask, caller)?.id;
     let pr = visible(hub, ask, id).await?;
     if thread.len() != 12 || !thread.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::not_found("no such thread in this PR"));
@@ -1389,8 +1403,8 @@ pub struct ReviewRequest {
 }
 
 pub async fn add_review(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: ReviewRequest) -> Result<Value> {
-    let me = participant(ask, caller)?;
-    let person = signed_in(caller)?;
+    let person = participant(ask, caller)?;
+    let me = person.id;
     let pr = visible(hub, ask, id).await?;
     if pr.state != "open" {
         return Err(Error::conflict(format!("the PR is {}", pr.state)));
@@ -1475,7 +1489,7 @@ pub async fn dismiss_route(
     Path((p, id)): Path<(String, String)>,
     Json(q): Json<DismissRequest>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(dismiss(&hub, &ask, &caller, &id, q).await?))
 }
 
@@ -1578,23 +1592,7 @@ pub fn stack_review_diff(src: &crate::sync::Source, stack: &[crate::landing::Ent
             patch.update(&(leaves.len() as u64).to_le_bytes());
         }
         for c in &leaves {
-            patch.update(&(c.path.len() as u64).to_le_bytes());
-            patch.update(c.path.as_bytes());
-            revision::entry_bytes(&mut patch, c.old.as_ref());
-            revision::entry_bytes(&mut patch, c.new.as_ref());
-            let secret = [&c.old, &c.new].iter().any(|e| e.as_ref().is_some_and(|e| !e.visibility.is_public()));
-            let executable = c.new.as_ref().is_some_and(|e| e.executable);
-            let regular = [&c.old, &c.new].iter().all(|e| e.as_ref().is_none_or(|e| e.kind == veil_core::object::EntryKind::File));
-            let f = files.entry(c.path.clone()).or_insert(rules::FileChange {
-                path: c.path.clone(),
-                secret,
-                executable,
-                regular,
-            });
-            f.secret |= secret;
-            f.executable |= executable;
-            f.regular &= regular;
-            touched.insert(c.path.clone());
+            revision::patch_leaf(&mut patch, &mut files, &mut touched, c);
         }
         touched.extend(dirs.into_iter().filter(|d| !d.is_empty()));
     }
@@ -1871,31 +1869,8 @@ pub async fn verify_landing_review(
     if need.approvals == 0 && held.is_empty() {
         return Ok(Ok(None));
     }
-    let mut reasons: Vec<String> = if !branch_protected {
-        Vec::new()
-    } else if project.view(viewer).admin {
-        rules.warnings.clone()
-    } else if rules.warnings.is_empty() {
-        Vec::new()
-    } else {
-        vec![format!("the project's review rules ({}) need an admin's attention", rules::RULES_FILE)]
-    };
-    if need.approvals > 0 {
-        if rev_twice {
-            reasons.push(review::REVERTED_TWICE_REASON.to_string());
-        } else {
-            reasons.push(format!(
-                "{} risk needs {} approval{}{}; it has 0",
-                risk.name(),
-                need.approvals,
-                if need.approvals == 1 { "" } else { "s" },
-                if need.people_only { " from people (not agents)" } else { "" },
-            ));
-        }
-    }
-    for h in &held {
-        reasons.push(format!("{h} asked for changes"));
-    }
+    let warnings = if branch_protected { rules.warnings.as_slice() } else { &[] };
+    let reasons = review::review_reasons(risk, need, 0, None, &held, rev_twice, warnings, project.view(viewer).admin);
     Ok(Err(format!("{NOT_READY} {}", reasons.join("; "))))
 }
 
@@ -1909,7 +1884,7 @@ pub struct LandingReview<'a> {
     pub claim: Option<&'a crate::landing::ReviewClaim>,
 }
 
-/// [`verify_landing_review`] for every entry of a landing batch onto `branch` of `project`, with the same answers, in a number of statements that does not grow with the batch (BUG-1942: the batch asked for each entry in turn, three statements each, in its commit transaction too).
+/// Check a landing batch with a fixed number of statements for the common case (BUG-1942). Entries with PR claims or requiring individual review also run [`verify_landing_review`] separately.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_landing_reviews(
     c: &mut sqlx::PgConnection,
@@ -2046,13 +2021,12 @@ pub struct LandPr {
 
 /// Land `pr` through the landing service (S17), after checking its review gate (S21) and S11's agent rules (`landing::agent_stack`).
 pub async fn land(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str) -> Result<Value> {
-    let _ = participant(ask, caller)?;
     land_with(hub, ask, caller, id, LandPr::default()).await
 }
 
 pub async fn land_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: LandPr) -> Result<Value> {
-    let me = participant(ask, caller)?;
-    let person = signed_in(caller)?.clone();
+    let person = participant(ask, caller)?.clone();
+    let me = person.id;
     let pr = visible(hub, ask, id).await?;
     if !pr.embargo.is_empty() {
         return embargo::land_embargoed(hub, ask, me, &pr, q.at_release).await;
@@ -2085,15 +2059,8 @@ pub async fn land_with(hub: &Arc<Hub>, ask: &Ask, caller: &Caller, id: &str, q: 
     }
     if judged.stack.is_empty() {
         let now = veil_core::now_millis();
-        let n = sqlx::query("UPDATE prs SET state = 'landed', updated_at = $1 WHERE project_id = $2 AND id = $3 AND state = 'open' AND revision = $4")
-            .bind(now)
-            .bind(ask.project.id)
-            .bind(&pr.id)
-            .bind(pr.revision)
-            .execute(&hub.db)
-            .await?
-            .rows_affected();
-        if n > 0 {
+        let marked = mark_landed(&mut *hub.db.acquire().await?, ask.project.id, &pr.id, pr.revision, now).await?;
+        if marked {
             crate::events::emit_pr(hub, ask.project.id, &pr.id, "pr.landed").await;
         }
         let _ = crate::branches::delete_landed_pr_branch(hub, &ask.project, &pr.id, pr.revision, me).await;
@@ -2176,17 +2143,17 @@ pub struct CreatePrRoute {
 }
 
 pub async fn list_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Query(q): Query<ListParams>) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(list(&hub, &ask, q).await?))
 }
 
 pub async fn create_route(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>, Json(q): Json<CreatePrRoute>) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(create_with(&hub, &ask, &caller, q.inner, q.land_at_release).await?))
 }
 
 pub async fn show_route(State(hub): State<HubState>, caller: Caller, Path((p, id)): Path<(String, String)>) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(show(&hub, &ask, &id).await?))
 }
 
@@ -2196,7 +2163,7 @@ pub async fn diff_route(
     Path((p, id)): Path<(String, String)>,
     Query(q): Query<PrDiffParams>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(diff(&hub, &ask, &id, q).await?))
 }
 
@@ -2206,12 +2173,12 @@ pub async fn revision_route(
     Path((p, id)): Path<(String, String)>,
     Json(q): Json<RevisionRequest>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(add_revision(&hub, &ask, &caller, &id, q).await?))
 }
 
 pub async fn close_route(State(hub): State<HubState>, caller: Caller, Path((p, id)): Path<(String, String)>) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(close(&hub, &ask, &caller, &id).await?))
 }
 
@@ -2221,7 +2188,7 @@ pub struct After {
 }
 
 pub async fn threads_route(State(hub): State<HubState>, caller: Caller, Path((p, id)): Path<(String, String)>, Query(q): Query<After>) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(threads_json(&hub, &ask, &id, q.after.as_deref()).await?))
 }
 
@@ -2231,7 +2198,7 @@ pub async fn thread_get_route(
     Path((p, id, t)): Path<(String, String, String)>,
     Query(q): Query<After>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(thread_json(&hub, &ask, &id, &t, q.after.as_deref()).await?))
 }
 
@@ -2241,7 +2208,7 @@ pub async fn new_thread_route(
     Path((p, id)): Path<(String, String)>,
     Json(q): Json<NewThread>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(new_thread(&hub, &ask, &caller, &id, q).await?))
 }
 
@@ -2251,7 +2218,7 @@ pub async fn thread_route(
     Path((p, id, t)): Path<(String, String, String)>,
     Json(q): Json<ThreadUpdate>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(update_thread(&hub, &ask, &caller, &id, &t, q).await?))
 }
 
@@ -2261,7 +2228,7 @@ pub async fn review_route(
     Path((p, id)): Path<(String, String)>,
     Json(q): Json<ReviewRequest>,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     Ok(Json(add_review(&hub, &ask, &caller, &id, q).await?))
 }
 
@@ -2271,7 +2238,7 @@ pub async fn land_route(
     Path((p, id)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
-    let ask = open(&hub, &p, &caller).await?;
+    let ask = Ask::open(&hub, &p, &caller).await?;
     let q = if body.iter().all(|b| b.is_ascii_whitespace()) {
         LandPr::default()
     } else {

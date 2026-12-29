@@ -32,8 +32,6 @@ if [ "$SPACES_GATE" = 1 ]; then : "${VEIL_DO_SPACES_KEY:?set VEIL_DO_SPACES_KEY 
 [ $APPROVED = 1 ] && require_created
 [ -n "$BUCKET" ] || BUCKET="$NAME-objects-DRY"
 FRONT=$(front_host public); FRONT_PRIV=$(front_host private)
-addr() { local v; v=$(ip_of "$1"); echo "${v:-${1}_IP}"; }            # a droplet's public address (a placeholder in a dry run)
-paddr() { local v; v=$(priv_of "$1"); echo "${v:-${1}_PRIVATE_IP}"; }  # its private address
 D() { if docker info >/dev/null 2>&1; then docker "$@"; else sg docker -c "docker $(printf '%q ' "$@")"; fi; }
 
 echo "== 1. waiting for cloud-init on every droplet"
@@ -109,8 +107,7 @@ if [ "$YB_NODES" -gt 0 ]; then
     # about three times its table count on every node (docs/DEPLOY.md §2).
     # Lifted on every master (the first three nodes in an RF=3 cluster; nodes
     # 4..6 run tserver only), before any table is created.
-    MASTERS=$(( YB_NODES < 3 ? YB_NODES : 3 ))
-    for i in $(seq "$MASTERS"); do
+    for i in 1 2 3; do
         n=$NAME-yb$i
         remote "$(addr "$n")" "docker exec yb bin/yb-ts-cli --server_address=$(paddr "$n"):7100 set_flag --force enforce_tablet_replica_limits false && docker exec yb bin/yb-ts-cli --server_address=$(paddr "$n"):7100 set_flag --force tablet_replicas_per_gib_limit 100000"
     done
@@ -132,7 +129,7 @@ else
     # Settings for a write-heavy server, sized on the machine (`m`, its
     # memory in MiB): deploy/kit.sh pg_settings, docs/DEPLOY.md §12.10.
     remote "$DBIP" "m=\$(awk '/MemTotal/ {print int(\$2 / 1024)}' /proc/meminfo); docker rm -f pg >/dev/null 2>&1; docker run -d --name pg --restart unless-stopped -p $DBPRIV:5432:5432 --env-file /etc/veil/pg.env -v $PG_DATA:/var/lib/postgresql/data -v /etc/veil/init.sql:/docker-entrypoint-initdb.d/10-veil.sql:ro --shm-size=1g $PG_IMAGE $(pg_settings)"
-    remote "$DBIP" 'for i in $(seq 60); do docker exec pg pg_isready -U veil -d veil >/dev/null 2>&1 && docker exec pg psql -U veil -d veil -tAc "select 1" >/dev/null 2>&1 && break; sleep 2; done; echo "   postgres answers"'
+    remote "$DBIP" 'for i in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U veil -d veil >/dev/null 2>&1 && docker exec pg psql -U veil -d veil -tAc "select 1" >/dev/null 2>&1 && { echo "   postgres answers"; exit 0; }; sleep 2; done; docker logs --tail 10 pg >&2; echo "configure: postgres did not answer" >&2; exit 1'
 fi
 
 S3_REGION=$REGION
@@ -155,15 +152,8 @@ if [ "$OBJECTS" = minio ]; then
         MDATA=/mnt/minio-data; remote "$MIP" "$(local_ssd_mount "$MDATA")"
     else MDATA=/srv/minio; fi
     remote "$MIP" "chmod 600 /etc/veil/minio.env && mkdir -p $MDATA && chown 1001:1001 $MDATA && a=\$(df --output=avail -BG $MDATA | tail -1 | tr -dc 0-9) && echo \"   MinIO's data in $MDATA: \${a} GB free (needs $OBJECTS_NEED_GB)\" && [ \"\$a\" -ge $OBJECTS_NEED_GB ] || { echo 'configure: too little disk for MinIO: a larger VEIL_DO_SIZE_OBJECTS, or VEIL_DO_OBJECTS_VOLUME_GB' >&2; exit 1; }"
-    # MinIO is started directly, not through the image's start-up script
-    # (BUG-2432): that script first runs a setup step whose client (mc)
-    # adds the local server over TLS as `localhost`, which the run's
-    # certificate does not name; a failed setup exits the container, so on
-    # the first paid run Docker restarted MinIO every 72 s for the whole run.
-    # Started directly it serves TLS from /certs with the run's credentials
-    # (--env-file), and nothing runs before it on a restart. The bucket is
-    # made by the server at first start. deploy/compose/docker-compose.yml
-    # starts it the same way.
+    # Start MinIO directly as in the rehearsal. Its setup client caused a
+    # restart loop before localhost was added to the certificate (BUG-2432).
     remote "$MIP" "docker rm -f minio >/dev/null 2>&1; docker run -d --name minio --restart unless-stopped -p $MPRIV:9000:9000 --env-file /etc/veil/minio.env -v $MDATA:/bitnami/minio/data -v /etc/veil/tls/server.pem:/certs/public.crt:ro -v /etc/veil/tls/server-key.pem:/certs/private.key:ro --ulimit nofile=1048576:1048576 --entrypoint $MINIO_BIN $MINIO_IMAGE $MINIO_ARGS"
     # It answers over TLS, and is still the same process 15 s later.
     remote "$MIP" 'for i in $(seq 90); do curl -sf --cacert /etc/veil/tls/ca.pem https://'"$MPRIV"':9000/minio/health/live >/dev/null && break; sleep 2; done; curl -sf --cacert /etc/veil/tls/ca.pem https://'"$MPRIV"':9000/minio/health/live >/dev/null && echo "   minio answers over TLS" || { echo "configure: MinIO did not come up; docker logs minio on '"$MIP"'" >&2; exit 1; }; sleep 15; r=$(docker inspect -f "{{.RestartCount}} {{.State.Running}}" minio); [ "$r" = "0 true" ] || { echo "configure: MinIO is restarting (restarts, running: $r); docker logs minio on '"$MIP"'" >&2; exit 1; }'
@@ -195,11 +185,13 @@ fi
 # counters, and the same-machine gates start a server of their own.
 hub_env() { # server number, host
     if [ $APPROVED = 1 ]; then
+        local url
+        url=$(database_url "$1")
         umask 077
         if [ "$OBJECTS" = minio ]; then
-            ( . "$STATE/minio.env"; printf 'VEIL_S3_ACCESS_KEY=%s\nVEIL_S3_SECRET_KEY=%s\nVEIL_S3_CA=/tls/ca.pem\nVEIL_DATABASE_URL=%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" "$(database_url "$1")" ) > "$STATE/hub$1.env"
+            ( . "$STATE/minio.env"; printf 'VEIL_S3_ACCESS_KEY=%s\nVEIL_S3_SECRET_KEY=%s\nVEIL_S3_CA=/tls/ca.pem\nVEIL_DATABASE_URL=%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" "$url" ) > "$STATE/hub$1.env"
         else
-            printf 'VEIL_S3_ACCESS_KEY=%s\nVEIL_S3_SECRET_KEY=%s\nVEIL_DATABASE_URL=%s\n' "$VEIL_DO_SPACES_KEY" "$VEIL_DO_SPACES_SECRET" "$(database_url "$1")" > "$STATE/hub$1.env"
+            printf 'VEIL_S3_ACCESS_KEY=%s\nVEIL_S3_SECRET_KEY=%s\nVEIL_DATABASE_URL=%s\n' "$VEIL_DO_SPACES_KEY" "$VEIL_DO_SPACES_SECRET" "$url" > "$STATE/hub$1.env"
         fi
         umask 022
         copy_to "$STATE/hub$1.env" "$2" /etc/veil/hub.env
@@ -210,7 +202,8 @@ while read -r role name size; do [ "$role" = driver ] && hub_env 1 "$(addr "$nam
 # The `spaces` gate's own server (on the first server's machine) uses Spaces.
 if [ "$SPACES_GATE" = 0 ]; then :
 elif [ $APPROVED = 1 ]; then
-    umask 077; printf 'VEIL_S3_ACCESS_KEY=%s\nVEIL_S3_SECRET_KEY=%s\nVEIL_DATABASE_URL=%s\n' "$VEIL_DO_SPACES_KEY" "$VEIL_DO_SPACES_SECRET" "$(database_url 1)" > "$STATE/spaces.env"; umask 022
+    url=$(database_url 1)
+    umask 077; printf 'VEIL_S3_ACCESS_KEY=%s\nVEIL_S3_SECRET_KEY=%s\nVEIL_DATABASE_URL=%s\n' "$VEIL_DO_SPACES_KEY" "$VEIL_DO_SPACES_SECRET" "$url" > "$STATE/spaces.env"; umask 022
     copy_to "$STATE/spaces.env" "$HUB1" /etc/veil/spaces.env
 else echo "would copy /etc/veil/spaces.env (Spaces keys, the database URL of server 1) to $HUB1" >&2; fi
 remote "$HUB1" "docker run --rm --env-file /etc/veil/hub.env veil-server:$TAG migrate"
@@ -230,7 +223,7 @@ fi
 # The object layout is the server's default unless the kit sets one
 # (OBJECT_LAYOUT; docs/HUB.md §13.42).
 SERVER_RUN="docker run -d --name veil-server --restart unless-stopped -p 8443:8443 --env-file /etc/veil/hub.env -v veil-data:/var/lib/veil -v /etc/veil/tls:/tls:ro --ulimit nofile=1048576:1048576 veil-server:$TAG --listen 0.0.0.0:8443 --data /var/lib/veil --db-connections $DB_CONNECTIONS --s3-endpoint $(objects_endpoint) --s3-bucket $BUCKET --s3-region $S3_REGION --tls-cert /tls/server.pem --tls-key /tls/server-key.pem --device-rate 1000000000/1000000000 --anonymous-rate 1000000000/1000000000 --max-connections 262144${OBJECT_LAYOUT:+ --object-layout $OBJECT_LAYOUT}"
-HEALTHY='for i in $(seq 30); do [ "$(docker inspect -f "{{.State.Health.Status}}" veil-server 2>/dev/null)" = healthy ] && break; sleep 2; done; docker inspect -f "   veil-server: {{.State.Health.Status}}" veil-server; docker logs --tail 5 veil-server'
+HEALTHY='for i in $(seq 30); do [ "$(docker inspect -f "{{.State.Health.Status}}" veil-server 2>/dev/null)" = healthy ] && break; sleep 2; done; docker inspect -f "   veil-server: {{.State.Health.Status}}" veil-server; docker logs --tail 5 veil-server; [ "$(docker inspect -f "{{.State.Health.Status}}" veil-server)" = healthy ]'
 remote "$HUB1" "docker rm -f veil-server >/dev/null 2>&1; $SERVER_RUN"
 remote "$HUB1" "$HEALTHY"
 if [ "$HUBS" -gt 1 ]; then
@@ -274,9 +267,9 @@ fi
 
 echo "== 6. smoke test from here"
 if [ $APPROVED = 1 ]; then
-    code=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 10 --cacert "$STATE/tls/ca.pem" "https://$FRONT:8443/v1/epochs" || echo 000)
+    code=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 10 --cacert "$STATE/tls/ca.pem" "https://$FRONT:8443/v1/epochs") || code=000
     echo "   https://$FRONT:8443/v1/epochs -> HTTP $code with the run's CA (a 4xx is expected: the route needs a grant)"
-    case "$code" in 2*|4*) ;; *) echo "configure: the server did not answer cleanly (HTTP $code); see deploy/$KIT/logs.sh" >&2; exit 1 ;; esac
+    case "$code" in [24][0-9][0-9]) ;; *) echo "configure: the server did not answer cleanly (HTTP $code); see deploy/$KIT/logs.sh" >&2; exit 1 ;; esac
     save_state TAG "$TAG"
     echo "== configured. vl clients: vl login https://$FRONT:8443 --ca $STATE/tls/ca.pem ; benchmarks: deploy/$KIT/bench.sh --approve <gate>"
 else echo "would curl https://$FRONT:8443/v1/epochs with the run's CA" >&2; fi

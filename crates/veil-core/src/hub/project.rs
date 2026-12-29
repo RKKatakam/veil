@@ -1,4 +1,4 @@
-//! Per-viewer projection of trees, and the graft that undoes it on push (`docs/HUB.md` §4.6, §5.4).
+//! Per-viewer projection of trees and the graft that undoes it on push.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,6 +32,16 @@ fn join(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
+}
+
+fn child_names<'a>(a: Option<&'a Tree>, b: Option<&'a Tree>) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    for t in a.into_iter().chain(b) {
+        names.extend(t.entries.iter().map(|e| e.name.as_str()));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 fn too_deep() -> VeilError {
@@ -109,11 +119,7 @@ impl<'a> Projector<'a> {
         for e in &t.entries {
             let child = join(dir, &e.name);
             let keep = if e.kind == EntryKind::Dir {
-                match self.dir_at(&child, e.id, depth + 1)? {
-                    Some(id) if id == e.id => Some(e.clone()),
-                    Some(id) => Some(TreeEntry { id, ..e.clone() }),
-                    None => None,
-                }
+                self.dir_at(&child, e.id, depth + 1)?.map(|id| TreeEntry { id, ..e.clone() })
             } else {
                 self.view.read(&child).then(|| e.clone())
             };
@@ -140,10 +146,14 @@ impl<'a> Projector<'a> {
 
     /// The projected tree `id` (a tree this projector created, or a real tree kept as is).
     pub fn tree(&self, id: &ObjectId) -> Result<Option<Arc<Tree>>> {
+        self.tree_from(self.src, id)
+    }
+
+    fn tree_from(&self, src: &dyn TreeSource, id: &ObjectId) -> Result<Option<Arc<Tree>>> {
         if let Some((t, _)) = self.created.get(id) {
             return Ok(Some(t.clone()));
         }
-        Ok(match self.src.node(id)? {
+        Ok(match src.node(id)? {
             Node::Tree(t, _) => Some(t),
             Node::Leaf => None,
         })
@@ -237,11 +247,7 @@ impl<'a> Graft<'a> {
 
     fn is_tree(&self, e: Option<&TreeEntry>) -> Result<Option<Arc<Tree>>> {
         match e {
-            Some(e) if e.kind == EntryKind::Dir && self.proj.created.contains_key(&e.id) => Ok(Some(self.proj.created[&e.id].0.clone())),
-            Some(e) if e.kind == EntryKind::Dir => match self.src.node(&e.id)? {
-                Node::Tree(t, _) => Ok(Some(t)),
-                Node::Leaf => Ok(None),
-            },
+            Some(e) if e.kind == EntryKind::Dir => self.proj.tree_from(self.src, &e.id),
             _ => Ok(None),
         }
     }
@@ -297,18 +303,11 @@ impl<'a> Graft<'a> {
                 _ => None,
             })
             .unwrap_or(TreeEncoding::Binary);
-        let mut names: Vec<&str> = Vec::new();
-        for t in pt.iter().chain(rt.iter()) {
-            names.extend(t.entries.iter().map(|e| e.name.as_str()));
-        }
-        names.sort_unstable();
-        names.dedup();
-        let names: Vec<String> = names.into_iter().map(str::to_string).collect();
         let mut out = Vec::new();
-        for name in names {
-            let child = join(dir, &name);
-            let pe = pt.as_ref().and_then(|t| t.get(&name)).cloned();
-            let re = rt.as_ref().and_then(|t| t.get(&name)).cloned();
+        for name in child_names(pt.as_deref(), rt.as_deref()) {
+            let child = join(dir, name);
+            let pe = pt.as_ref().and_then(|t| t.get(name)).cloned();
+            let re = rt.as_ref().and_then(|t| t.get(name)).cloned();
             let visible_same = re
                 .as_ref()
                 .filter(|r| r.kind == EntryKind::Dir && view.read(&child) && !view.rule_below(&child));
@@ -354,7 +353,6 @@ impl<'a> Graft<'a> {
         if out.is_empty() {
             return Ok(None);
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
         let (id, _, raw) = encode_tree(out, enc);
         self.created.insert(id, raw);
         Ok(Some(id))
@@ -368,18 +366,12 @@ impl<'a> Graft<'a> {
         if *id == empty_tree_id() {
             return Ok(Arc::new(Tree::default()));
         }
-        if let Some(t) = self.proj.created.get(id) {
-            return Ok(t.0.clone());
-        }
-        match self.src.node(id)? {
-            Node::Tree(t, _) => Ok(t),
-            Node::Leaf => Err(VeilError::Corrupt(id.hex(), format!("'{dir}' is not a directory"))),
-        }
+        self.proj.tree_from(self.src, id)?.ok_or_else(|| VeilError::Corrupt(id.hex(), format!("'{dir}' is not a directory")))
     }
 
     fn leaf(&mut self, path: &str, old: Option<TreeEntry>, new: Option<TreeEntry>) {
         let same = match (&old, &new) {
-            (Some(a), Some(b)) => a.kind == b.kind && a.same_content(b),
+            (Some(a), Some(b)) => a.same_content(b),
             (None, None) => true,
             _ => false,
         };
@@ -410,16 +402,10 @@ impl<'a> Graft<'a> {
             }
             None => None,
         };
-        let mut names: Vec<String> = Vec::new();
-        for t in ot.iter().chain(nt.iter()) {
-            names.extend(t.entries.iter().map(|e| e.name.clone()));
-        }
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
-            let child = join(dir, &name);
-            let oe = ot.as_ref().and_then(|t| t.get(&name)).cloned();
-            let ne = nt.as_ref().and_then(|t| t.get(&name)).cloned();
+        for name in child_names(ot.as_deref(), nt.as_deref()) {
+            let child = join(dir, name);
+            let oe = ot.as_ref().and_then(|t| t.get(name)).cloned();
+            let ne = nt.as_ref().and_then(|t| t.get(name)).cloned();
             if oe == ne {
                 continue;
             }
@@ -445,7 +431,7 @@ impl<'a> Graft<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, collections::BTreeMap};
 
     use super::{super::access::AccessPolicy, *};
     use crate::object::Visibility;
@@ -500,22 +486,35 @@ mod tests {
             go(self, &files)
         }
         fn files(&self, root: ObjectId, created: &HashMap<ObjectId, Vec<u8>>) -> Vec<String> {
-            let mut out = Vec::new();
+            self.files_of(root, created).into_keys().collect()
+        }
+
+        fn files_of(&self, root: ObjectId, created: &HashMap<ObjectId, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            let mut dirs = Vec::new();
+            let mut unvisited: HashSet<_> = created.keys().copied().collect();
             let mut stack = vec![(String::new(), root)];
             while let Some((dir, id)) = stack.pop() {
+                unvisited.remove(&id);
                 let raw = created.get(&id).cloned().or_else(|| self.0.borrow().get(&id).cloned()).unwrap();
-                if let Object::Tree(t) = Object::decode(&raw).unwrap() {
-                    for e in t.entries {
-                        let p = join(&dir, &e.name);
-                        if e.kind == EntryKind::Dir {
-                            stack.push((p, e.id));
-                        } else {
-                            out.push(p);
-                        }
+                let Object::Tree(t) = Object::decode(&raw).unwrap() else { panic!("{dir} is not a tree") };
+                for e in t.entries {
+                    let p = join(&dir, &e.name);
+                    if e.kind == EntryKind::Dir {
+                        dirs.push(format!("{p}/"));
+                        stack.push((p, e.id));
+                    } else {
+                        let bytes = self.0.borrow().get(&e.id).cloned().unwrap();
+                        assert!(out.insert(p, bytes).is_none());
                     }
                 }
             }
-            out.sort();
+            // The fixture creates only ancestors of files. Every directory in a
+            // projection must still lead to a file under that exact path.
+            assert!(unvisited.is_empty(), "unreachable created trees {unvisited:?}");
+            for dir in dirs {
+                assert!(out.keys().any(|path| path.starts_with(&dir)), "unexpected directory {dir}");
+            }
             out
         }
     }
@@ -606,8 +605,6 @@ mod tests {
     }
 
     mod props {
-        use std::collections::BTreeMap;
-
         use proptest::prelude::*;
 
         use super::*;
@@ -643,26 +640,6 @@ mod tests {
             })
         }
 
-        fn files_of(m: &Mem, root: ObjectId, created: &HashMap<ObjectId, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
-            let mut out = BTreeMap::new();
-            let mut stack = vec![(String::new(), root)];
-            while let Some((dir, id)) = stack.pop() {
-                let raw = created.get(&id).cloned().or_else(|| m.0.borrow().get(&id).cloned()).unwrap();
-                if let Object::Tree(t) = Object::decode(&raw).unwrap() {
-                    for e in t.entries {
-                        let p = join(&dir, &e.name);
-                        if e.kind == EntryKind::Dir {
-                            stack.push((p, e.id));
-                        } else {
-                            let b = m.0.borrow().get(&e.id).cloned().unwrap();
-                            out.insert(p, b);
-                        }
-                    }
-                }
-            }
-            out
-        }
-
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -681,20 +658,12 @@ mod tests {
                 let mut pr = Projector::new(&m, &view);
                 let proj = pr.root(real).unwrap();
                 let created: HashMap<ObjectId, Vec<u8>> = pr.created.iter().map(|(k, v)| (*k, v.1.clone())).collect();
-                let seen = files_of(&m, proj, &created);
-                let readable: BTreeMap<String, Vec<u8>> = files_of(&m, real, &HashMap::new())
-                    .into_iter()
-                    .filter(|(k, _)| view.read(k))
+                let seen = m.files_of(proj, &created);
+                let before = m.files_of(real, &HashMap::new());
+                let readable: BTreeMap<_, _> = before.iter()
+                    .filter(|(k, _)| view.read(k)).map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 prop_assert_eq!(&seen, &readable);
-                for raw in created.values() {
-                    let Object::Tree(t) = Object::decode(raw).unwrap() else {
-                        panic!("projected non-tree object");
-                    };
-                    for e in &t.entries {
-                        prop_assert!(seen.keys().any(|k| k.split('/').any(|c| c == e.name)), "{} named", e.name);
-                    }
-                }
                 let mut g = Graft::new(&m, &view);
                 prop_assert_eq!(g.root(proj, Some(real)).unwrap(), real);
                 let mut mine: Vec<(String, String)> = Vec::new();
@@ -708,12 +677,19 @@ mod tests {
                 let pushed = m.build(&mine.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>());
                 let mut g = Graft::new(&m, &view);
                 let full = g.root(pushed, Some(real)).unwrap();
-                let after = files_of(&m, full, &g.created);
-                for (k, v) in files_of(&m, real, &HashMap::new()) {
+                let after = m.files_of(full, &g.created);
+                let mut changed = Vec::new();
+                for (k, v) in before {
+                    if after.get(&k) != Some(&v) {
+                        changed.push(k.clone());
+                    }
                     let want = if view.read(&k) && view.write(&k) { format!("veil:blob\n{edit}").into_bytes() } else { v };
                     prop_assert_eq!(after.get(&k), Some(&want), "{}", k);
                 }
                 prop_assert_eq!(after.len(), files.len());
+                let mut reported: Vec<_> = g.changes.iter().map(|c| c.path.clone()).collect();
+                reported.sort();
+                prop_assert_eq!(reported, changed);
                 for c in &g.changes {
                     prop_assert!(view.write(&c.path), "{} changed without write access", c.path);
                 }

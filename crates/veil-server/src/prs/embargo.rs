@@ -1,7 +1,7 @@
 //! Embargoed PRs (milestone S23; `docs/HUB.md` §13.38; `docs/design/server/phase-4-agent-scale.md` §4.9, decision 8, §8).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -11,19 +11,17 @@ use serde_json::{json, Value};
 use veil_core::{
     hub::land::LandState,
     keychain::EmbargoRecord,
-    object::EntryKind,
     ChangeId, ObjectId,
 };
 
 use super::{
     class, review,
-    revision::{self, Computed, StackChange, MAX_PATHS, MAX_STACK, NOTHING_TO_REVIEW},
-    rules::{classify, FileChange, Review, Risk},
+    revision::{self, Computed, StackChange, MAX_STACK, NOTHING_TO_REVIEW},
+    rules::{Review, Risk},
     state, PrRow, DEADLINE,
 };
 use crate::{
     db::{transaction, Isolation},
-    derive::changes,
     error::{Error, Result},
     perm::{Project, Viewer},
     query::{
@@ -37,22 +35,48 @@ use crate::{
 
 /// All server `embargo_id`s in `project` that `viewer` may currently see.
 pub async fn visible_embargoes(hub: &Hub, project: &Project, viewer: &Viewer) -> Result<HashSet<String>> {
+    Ok(visible_ids(hub, project, viewer, false).await?.into_iter().collect())
+}
+
+async fn visible_ids(hub: &Hub, project: &Project, viewer: &Viewer, active_only: bool) -> Result<Vec<String>> {
     let rows: Vec<(String, Vec<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT embargo_id, group_names, released_at FROM embargo_lines WHERE project_id = $1",
+        "SELECT embargo_id, group_names, released_at FROM embargo_lines WHERE project_id = $1 AND (NOT $2 OR released_at IS NULL)",
     )
     .bind(project.id)
+    .bind(active_only)
     .fetch_all(&hub.db)
     .await?;
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     for (eid, groups, released_at) in rows {
         if viewer.admin
             || released_at.is_some()
             || crate::embargo::can_see_groups(hub, project, viewer, &groups).await?
         {
-            out.insert(eid);
+            out.push(eid);
         }
     }
     Ok(out)
+}
+
+async fn hidden_tip(hub: &Arc<Hub>, ask: &Ask, branch: &str) -> Result<Option<(ObjectId, String)>> {
+    let not_found = || Error::not_found("no such revision that you can see");
+    let hidden: Option<(String, String)> = sqlx::query_as(
+        "SELECT b.target, b.hidden_for_embargo \
+         FROM branches b JOIN embargo_lines l \
+           ON l.project_id = b.project_id AND l.embargo_id = b.hidden_for_embargo \
+         WHERE b.project_id = $1 AND b.name = $2 AND b.hidden_for_embargo IS NOT NULL AND l.released_at IS NULL",
+    )
+    .bind(ask.project.id)
+    .bind(branch)
+    .fetch_optional(&hub.db)
+    .await?;
+    let Some((target_hex, eid)) = hidden else { return Ok(None) };
+    if !crate::embargo::can_see(hub, &ask.project, &ask.viewer, &eid).await? {
+        return Err(not_found());
+    }
+    let real = ObjectId::from_hex(&target_hex).map_err(|e| Error::Other(e.into()))?;
+    crate::sync::projected(hub, &ask.project, &ask.viewer, real).await?;
+    Ok(Some((real, eid)))
 }
 
 /// Resolve target branch `onto` for `ask`, returning `(real_onto_tip, onto_embargo_id)`. Outsiders naming a hidden `embargo/<id>` branch receive the exact `404` of a missing branch.
@@ -62,35 +86,13 @@ pub async fn resolve_onto(
     onto: &str,
     deadline: Instant,
 ) -> Result<(ObjectId, Option<String>)> {
-    let not_found = || Error::not_found("no such revision that you can see");
-    let hidden: Option<(String, String)> = sqlx::query_as(
-        "SELECT b.target, b.hidden_for_embargo \
-         FROM branches b JOIN embargo_lines l \
-           ON l.project_id = b.project_id AND l.embargo_id = b.hidden_for_embargo \
-         WHERE b.project_id = $1 AND b.name = $2 AND b.hidden_for_embargo IS NOT NULL AND l.released_at IS NULL",
-    )
-    .bind(ask.project.id)
-    .bind(onto)
-    .fetch_optional(&hub.db)
-    .await?;
-    if let Some((target_hex, eid)) = hidden {
-        if !crate::embargo::can_see(hub, &ask.project, &ask.viewer, &eid).await? {
-            return Err(not_found());
-        }
-        let real = ObjectId::from_hex(&target_hex).map_err(|e| Error::Other(e.into()))?;
-        let _ = crate::sync::projected(hub, &ask.project, &ask.viewer, real).await?;
+    if let Some((real, eid)) = hidden_tip(hub, ask, onto).await? {
         return Ok((real, Some(eid)));
     }
     query::resolve(hub, ask, onto, deadline).await?;
-    let tip_hex: Option<String> = sqlx::query_scalar(
-        "SELECT target FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL",
-    )
-    .bind(ask.project.id)
-    .bind(onto)
-    .fetch_optional(&hub.db)
-    .await?;
-    let tip_hex = tip_hex.ok_or_else(not_found)?;
-    let tip = ObjectId::from_hex(&tip_hex).map_err(|e| Error::Other(e.into()))?;
+    let (tip, _) = crate::branches::tip_of(hub, ask.project.id, onto)
+        .await?
+        .ok_or_else(|| Error::not_found("no such revision that you can see"))?;
     Ok((tip, None))
 }
 
@@ -104,32 +106,13 @@ pub async fn resolve_head(
     let spec = head_spec.trim();
     let not_found = || Error::not_found("no such revision that you can see");
 
-    let hidden_branch: Option<(String, String)> = sqlx::query_as(
-        "SELECT b.target, b.hidden_for_embargo \
-         FROM branches b JOIN embargo_lines l \
-           ON l.project_id = b.project_id AND l.embargo_id = b.hidden_for_embargo \
-         WHERE b.project_id = $1 AND b.name = $2 AND b.hidden_for_embargo IS NOT NULL AND l.released_at IS NULL",
-    )
-    .bind(ask.project.id)
-    .bind(spec)
-    .fetch_optional(&hub.db)
-    .await?;
-    if let Some((target_hex, eid)) = hidden_branch {
-        if !crate::embargo::can_see(hub, &ask.project, &ask.viewer, &eid).await? {
-            return Err(not_found());
-        }
-        let real = ObjectId::from_hex(&target_hex).map_err(|e| Error::Other(e.into()))?;
-        let _ = crate::sync::projected(hub, &ask.project, &ask.viewer, real).await?;
+    if let Some((real, eid)) = hidden_tip(hub, ask, spec).await? {
         return Ok((real, Some(eid)));
     }
 
     if (4..=64).contains(&spec.len()) && spec.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-        let visible: Vec<String> = crate::embargo::embargoes_for(hub, &ask.project, &ask.viewer)
-            .await?
-            .into_iter()
-            .filter(|r| !r.is_released())
-            .map(|r| r.id)
-            .collect();
+        // The line stays hidden until release commits, even past its deadline.
+        let visible = visible_ids(hub, &ask.project, &ask.viewer, true).await?;
         if !visible.is_empty() {
             let vk = ask.project.view(&ask.viewer).key();
             let mut cands: Vec<(ObjectId, String)> = Vec::new();
@@ -379,72 +362,7 @@ pub async fn compute(
             chain.push((x, parent, s.change_id, s.tree));
             x = parent;
         }
-        if chain.is_empty() {
-            return Err(Error::bad_request(format!(
-                "{NOTHING_TO_REVIEW}: that revision is already part of the target"
-            )));
-        }
-        chain.reverse();
-        let mut touched = BTreeSet::new();
-        let mut files: BTreeMap<String, FileChange> = BTreeMap::new();
-        let mut patch = blake3::Hasher::new_derive_key("veil 2026 hub pr patch v1");
-        let mut out = Vec::new();
-        for (snap, parent, change, tree) in &chain {
-            let ptree = cx.src.snapshot(parent)?.tree;
-            let (leaves, dirs) = changes::diff(&cx.src, ptree, *tree)?;
-            if !leaves.is_empty() {
-                patch.update(&change.0);
-                patch.update(&(leaves.len() as u64).to_le_bytes());
-            }
-            for c in &leaves {
-                g.tick()?;
-                patch.update(&(c.path.len() as u64).to_le_bytes());
-                patch.update(c.path.as_bytes());
-                revision::entry_bytes(&mut patch, c.old.as_ref());
-                revision::entry_bytes(&mut patch, c.new.as_ref());
-                let secret = [&c.old, &c.new]
-                    .iter()
-                    .any(|e| e.as_ref().is_some_and(|e| !e.visibility.is_public()));
-                let executable = c.new.as_ref().is_some_and(|e| e.executable);
-                let regular = [&c.old, &c.new]
-                    .iter()
-                    .all(|e| e.as_ref().is_none_or(|e| e.kind == EntryKind::File));
-                let f = files.entry(c.path.clone()).or_insert(FileChange {
-                    path: c.path.clone(),
-                    secret,
-                    executable,
-                    regular,
-                });
-                f.secret |= secret;
-                f.executable |= executable;
-                f.regular &= regular;
-                touched.insert(c.path.clone());
-            }
-            touched.extend(dirs.into_iter().filter(|d| !d.is_empty()));
-            if touched.len() > MAX_PATHS {
-                return Err(Error::bad_request(format!(
-                    "a PR touches at most {MAX_PATHS} paths; land larger changes in parts"
-                )));
-            }
-            out.push(StackChange {
-                change: change.to_string(),
-                snapshot: snap.hex(),
-                parent: parent.hex(),
-            });
-        }
-        let files: Vec<FileChange> = files.into_values().collect();
-        let (risk, reasons) = classify(&files, &rules);
-        Ok(Computed {
-            base: x,
-            head,
-            changes: out,
-            touched,
-            files,
-            patch: patch.finalize().to_hex().to_string(),
-            risk,
-            reasons,
-            rules_key: rules.risk_key(),
-        })
+        revision::finish(cx, &g, head, x, &chain, &rules, |parent| Ok(cx.src.snapshot(parent)?.tree))
     })
     .await;
     match r {
@@ -572,60 +490,38 @@ pub async fn land_embargoed(
     if ask.viewer.agent && paths.iter().any(|p| veil_core::hub::agent::decides_access(p)) {
         return Err(crate::sync::agent_refusal(crate::sync::AGENT_ACCESS_MOVE));
     }
-    if at_release == Some(false) {
-        let now = veil_core::now_millis();
-        let updated = sqlx::query(
-            "UPDATE prs SET land_at_release = FALSE, updated_at = $1 \
-             WHERE project_id = $2 AND id = $3 AND state = 'open' AND embargo = $4",
-        )
-        .bind(now)
-        .bind(ask.project.id)
-        .bind(&pr.id)
-        .bind(&pr.embargo)
-        .execute(&hub.db)
-        .await?
-        .rows_affected();
-        if updated == 0 {
-            return Err(Error::conflict("the PR changed meanwhile; look at it again (`vl pr show`)"));
+    if !cancelling {
+        let (_, g) = super::gate(hub, ask, pr).await?;
+        if !g.ready {
+            return Err(Error::new(
+                StatusCode::CONFLICT,
+                "not_ready",
+                format!("not ready to land: {}", g.reasons.join("; ")),
+            ));
         }
-        let out = super::show(hub, ask, &pr.id).await?;
-        return Ok(out);
     }
-    let (_, g) = super::gate(hub, ask, pr).await?;
-    if !g.ready {
-        return Err(Error::new(
-            StatusCode::CONFLICT,
-            "not_ready",
-            format!("not ready to land: {}", g.reasons.join("; ")),
-        ));
+    let arm = at_release.ok_or_else(|| Error::new(
+        StatusCode::CONFLICT,
+        "embargoed",
+        "this PR's embargo is not released yet; set at_release to land it when the embargo releases",
+    ))?;
+    let updated = sqlx::query(
+        "UPDATE prs SET land_at_release = $1, updated_at = $2 \
+         WHERE project_id = $3 AND id = $4 AND state = 'open' AND embargo = $5 AND (NOT $1 OR revision = $6)",
+    )
+    .bind(arm)
+    .bind(veil_core::now_millis())
+    .bind(ask.project.id)
+    .bind(&pr.id)
+    .bind(&pr.embargo)
+    .bind(pr.revision)
+    .execute(&hub.db)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(Error::conflict("the PR changed meanwhile; look at it again (`vl pr show`)"));
     }
-    match at_release {
-        Some(true) => {
-            let now = veil_core::now_millis();
-            let updated = sqlx::query(
-                "UPDATE prs SET land_at_release = TRUE, updated_at = $1 \
-                 WHERE project_id = $2 AND id = $3 AND state = 'open' AND revision = $4 AND embargo = $5",
-            )
-            .bind(now)
-            .bind(ask.project.id)
-            .bind(&pr.id)
-            .bind(pr.revision)
-            .bind(&pr.embargo)
-            .execute(&hub.db)
-            .await?
-            .rows_affected();
-            if updated == 0 {
-                return Err(Error::conflict("the PR changed meanwhile; look at it again (`vl pr show`)"));
-            }
-            super::show(hub, ask, &pr.id).await
-        }
-        Some(false) => unreachable!(),
-        None => Err(Error::new(
-            StatusCode::CONFLICT,
-            "embargoed",
-            "this PR's embargo is not released yet; set at_release to land it when the embargo releases",
-        )),
-    }
+    super::show(hub, ask, &pr.id).await
 }
 
 /// S11, when an agent session asks for an embargo's release: every path of the embargo's PRs lies inside its narrowing, and none decides access (the line's own changes: `landing::agent_stack`, in `release_one`).
@@ -648,6 +544,16 @@ pub async fn agent_may_release(hub: &Arc<Hub>, project: &Project, embargo_id: &s
         }
     }
     Ok(())
+}
+
+fn release_transition(state: &str, revision: i32, landed: Option<i32>, closed: Option<i32>) -> (&'static str, &'static str) {
+    match state {
+        "open" if landed == Some(revision) => ("landed", "pr.landed"),
+        "open" if closed == Some(revision) => ("closed", "pr.closed"),
+        "open" => ("open", "pr.opened"),
+        "landed" => ("landed", "pr.landed"),
+        _ => ("closed", "pr.closed"),
+    }
 }
 
 /// The last step of an embargo's release (`embargo::release_one`), once the line's own changes are on `target_branch` (BUG-1875: every release lands the line first, whatever PRs the embargo has):
@@ -683,8 +589,9 @@ pub async fn finish_release(
         agent: false,
     };
     let rules = state::rules_in_force(hub, project, &project.default_branch).await?;
-    let mut landed_prs: HashSet<String> = HashSet::new();
-    let mut closed_prs: HashSet<String> = HashSet::new();
+    // A revision may change before the final transaction takes the review gate.
+    let mut landed_prs = HashMap::new();
+    let mut closed_prs = HashMap::new();
     let mut touched_branches: BTreeSet<String> = BTreeSet::new();
     touched_branches.insert(target_branch.to_string());
     let manual_retry = submitter.is_some() || pushed_record.is_some();
@@ -737,13 +644,13 @@ pub async fn finish_release(
             _ => continue,
         };
         if judged.stack.is_empty() {
-            landed_prs.insert(id.clone());
+            landed_prs.insert(id.clone(), *revision);
             continue;
         }
         if onto_line {
             let listed: HashSet<ObjectId> = current.changes.iter().map(StackChange::snapshot_id).collect();
             if judged.stack.iter().any(|e| !listed.contains(&e.id)) {
-                closed_prs.insert(id.clone());
+                closed_prs.insert(id.clone(), *revision);
                 continue;
             }
         }
@@ -796,7 +703,7 @@ pub async fn finish_release(
         )
         .await;
         if matches!(&outcome, Ok(o) if o.state == LandState::Landed) {
-            landed_prs.insert(id.clone());
+            landed_prs.insert(id.clone(), *revision);
             touched_branches.insert(land_branch);
         }
     }
@@ -816,8 +723,6 @@ pub async fn finish_release(
     let ebranch2 = ebranch.to_string();
     let tbranch2 = target_branch.to_string();
     let etip2 = etip.map(str::to_string);
-    let landed_set = landed_prs.clone();
-    let closed_set = closed_prs.clone();
     let (updated, transitioned): (bool, Vec<(String, &'static str)>) =
         transaction(&hub.db, Isolation::ReadCommitted, move |c| {
             let policy = policy.clone();
@@ -827,11 +732,11 @@ pub async fn finish_release(
             let tbranch2 = tbranch2.clone();
             let etip2 = etip2.clone();
             let new_json = new_json.clone();
-            let landed_set = landed_set.clone();
-            let closed_set = closed_set.clone();
+            let landed_set = landed_prs.clone();
+            let closed_set = closed_prs.clone();
             Box::pin(async move {
                 let n = sqlx::query(
-                    "UPDATE embargo_lines SET released_at = COALESCE(released_at, $1), record_json = $2 \
+                    "UPDATE embargo_lines SET released_at = $1, record_json = $2 \
                      WHERE project_id = $3 AND embargo_id = $4 AND released_at IS NULL",
                 )
                 .bind(now_ms)
@@ -858,8 +763,8 @@ pub async fn finish_release(
                 }
                 super::close_review_gate(&mut *c, pid).await?;
 
-                let pr_rows: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT id, state FROM prs WHERE project_id = $1 AND embargo = $2 ORDER BY id",
+                let pr_rows: Vec<(String, String, i32)> = sqlx::query_as(
+                    "SELECT id, state, revision FROM prs WHERE project_id = $1 AND embargo = $2 ORDER BY id",
                 )
                 .bind(pid)
                 .bind(&eid)
@@ -867,23 +772,16 @@ pub async fn finish_release(
                 .await?;
 
                 let mut done = Vec::new();
-                for (pr_id, pr_state) in pr_rows {
-                    let paths: Vec<String> = sqlx::query_scalar(
-                        "SELECT path FROM pr_paths WHERE project_id = $1 AND pr = $2",
-                    )
-                    .bind(pid)
-                    .bind(&pr_id)
-                    .fetch_all(&mut *c)
-                    .await?;
+                for (pr_id, pr_state, revision) in pr_rows {
+                    let paths = review::paths_of_conn(c, pid, &pr_id).await?;
                     let lines = class::lines_of(&policy, paths.iter().map(String::as_str));
                     let plain_class = class::put_class_for(&mut *c, pid, &policy_key, &lines, "").await?;
-                    let (new_state, event) = match pr_state.as_str() {
-                        "open" if landed_set.contains(&pr_id) => ("landed", "pr.landed"),
-                        "open" if closed_set.contains(&pr_id) => ("closed", "pr.closed"),
-                        "open" => ("open", "pr.opened"),
-                        "landed" => ("landed", "pr.landed"),
-                        _ => ("closed", "pr.closed"),
-                    };
+                    let (new_state, event) = release_transition(
+                        &pr_state,
+                        revision,
+                        landed_set.get(&pr_id).copied(),
+                        closed_set.get(&pr_id).copied(),
+                    );
                     sqlx::query(
                         "UPDATE prs SET \
                            embargo = '', \
@@ -961,4 +859,18 @@ pub async fn finish_release(
         }
     }
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_uses_only_the_decision_for_the_current_revision() {
+        assert_eq!(release_transition("open", 2, Some(1), None), ("open", "pr.opened"));
+        assert_eq!(release_transition("open", 2, None, Some(1)), ("open", "pr.opened"));
+        assert_eq!(release_transition("open", 2, Some(2), None), ("landed", "pr.landed"));
+        assert_eq!(release_transition("open", 2, None, Some(2)), ("closed", "pr.closed"));
+        assert_eq!(release_transition("closed", 2, Some(2), None), ("closed", "pr.closed"));
+    }
 }

@@ -13,7 +13,7 @@ use super::{
     rules::{Review, RULES_FILE},
 };
 use crate::{
-    error::{Error, Result},
+    error::Result,
     perm::Viewer,
     query::graph::{blocking, ensure, G},
     sync::Source,
@@ -206,9 +206,6 @@ pub async fn write_record(hub: &Hub, project: i64, read: Option<&str>, tip: Obje
 }
 
 async fn ancestor(hub: &Arc<Hub>, project: &crate::perm::Project, a: ObjectId, b: ObjectId) -> Result<bool> {
-    if a == b {
-        return Ok(true);
-    }
     let admin = Viewer { admin: true, ..Viewer::default() };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     if ensure(hub, project, &admin, &[a, b], Some(deadline)).await.is_err() {
@@ -216,7 +213,7 @@ async fn ancestor(hub: &Arc<Hub>, project: &crate::perm::Project, a: ObjectId, b
     }
     blocking(hub, project.id, move |cx| {
         let g = G::new(cx, "admin", Some(deadline));
-        g.is_ancestor(a, b).map_err(|e: Error| e)
+        g.is_ancestor(a, b)
     })
     .await
 }
@@ -235,17 +232,31 @@ mod tests {
     }
 
     fn run(landings: &[(RulesFile, bool)]) -> Vec<u32> {
-        let mut state: Option<RulesState> = None;
+        let mut row = None;
+        let mut old = None;
         landings
             .iter()
-            .map(|(file, ff)| {
-                let prev = if *ff { state.as_ref() } else { None };
-                let s = next_state(file, prev);
-                let n = review_of(file, &s).need(Risk::Normal).approvals;
-                state = Some(s);
-                n
+            .enumerate()
+            .map(|(i, (file, fast_forward))| {
+                let new = ObjectId([i as u8; 32]);
+                let landing = Landing { old, new, file: file.clone(), fast_forward: *fast_forward };
+                let (state, _) = next_record(&row, &landing);
+                row = Some((new.hex(), state_json(&state)));
+                old = Some(new);
+                review_of(file, &state).need(Risk::Normal).approvals
             })
             .collect()
+    }
+
+    #[test]
+    fn a_stale_record_cannot_supply_rules_for_a_broken_file() {
+        let old = ObjectId([1; 32]);
+        let landing = Landing { old: Some(old), new: ObjectId([2; 32]), file: broken(), fast_forward: true };
+        let recorded = next_state(&valid(3), None);
+        let row = Some((ObjectId([0; 32]).hex(), state_json(&recorded)));
+        assert_eq!(next_record(&row, &landing), (RulesState::Strict, true));
+        let matching = Some((old.hex(), state_json(&recorded)));
+        assert_eq!(next_record(&matching, &landing), (recorded, false));
     }
 
     #[test]

@@ -1,73 +1,11 @@
 
-use crate::adversarial_support;
+use std::path::{Path, PathBuf};
 
-use std::{
-    io::Write as _,
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-    process::{Child, Output, Stdio},
-    time::Duration,
-};
-
-use adversarial_support::*;
-use serde_json::Value;
-
-fn write_stdin(env: &Env, user: &str, dir: &Path, args: &[&str], input: &[u8]) {
-    let mut c = env.cmd(user, dir, args);
-    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "vl {args:?}: {}", text(&out));
-}
-
-fn json(env: &Env, user: &str, dir: &Path, args: &[&str]) -> (Value, Option<i32>) {
-    let out = env.vl(user, dir, args);
-    let stdout = String::from_utf8(out.stdout.clone()).expect("UTF-8");
-    assert_eq!(stdout.lines().count(), 1, "vl {args:?}: one line:\n{}", text(&out));
-    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("vl {args:?}: {e}: {stdout}"));
-    (v, out.status.code())
-}
-
-fn json_ok(env: &Env, user: &str, dir: &Path, args: &[&str]) -> Value {
-    let (v, code) = json(env, user, dir, args);
-    assert_eq!(code, Some(0), "vl {args:?}: {v}");
-    v
-}
-
-fn stdout_of(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
+use crate::adversarial_support::*;
 
 fn snapshot(env: &Env, user: &str, dir: &Path, rev: &str) -> String {
     let v = json_ok(env, user, dir, &["show", rev, "--stat", "--json"]);
     v["snapshot_id"].as_str().unwrap().to_string()
-}
-
-struct Server {
-    child: Child,
-}
-
-impl Server {
-    fn start(env: &Env, user: &str, dir: &Path) -> Server {
-        let mut child = env.spawn(user, dir, &["serve", "--local"]);
-        let sock = dir.join(".veil/local/sock");
-        let up = wait_for(Duration::from_secs(20), || {
-            if let Ok(Some(_)) = child.try_wait() {
-                return true;
-            }
-            UnixStream::connect(&sock).is_ok()
-        });
-        assert!(up && child.try_wait().unwrap().is_none(), "vl serve did not start ({})", sock.display());
-        Server { child }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 const CLOAKED_TEXT: &str = "CLOAKED-PLAN-4417";
@@ -126,16 +64,44 @@ fn world() -> World {
 }
 
 fn all_output(env: &Env, user: &str, dir: &Path) -> String {
+    let base = snapshot(env, user, dir, "base");
     let mut out = String::new();
     let mut run = |args: Vec<String>| {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         let o = env.vl(user, dir, &a);
         assert!(!text(&o).contains("panicked"), "vl {a:?}: {}", text(&o));
+        match a.as_slice() {
+            ["grep", _, "-r", id, flags @ ..] => {
+                assert!(!String::from_utf8_lossy(&o.stderr).contains("error:"), "vl {a:?}: {}", text(&o));
+                if flags.contains(&"--json") {
+                    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+                    assert_eq!(doc["schema"], "veil.grep/2");
+                    assert_eq!(doc["rev"]["snapshot_id"], *id);
+                    let empty = doc["files"].as_array().unwrap().is_empty();
+                    assert_eq!(o.status.code(), Some(i32::from(empty)), "{doc}");
+                } else {
+                    assert!(matches!(o.status.code(), Some(0 | 1)), "vl {a:?}: {}", text(&o));
+                }
+            }
+            ["serve", "--call", "grep", ..] => {
+                assert!(o.status.success(), "vl {a:?}: {}", text(&o));
+                let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+                assert_eq!(doc["schema"], "veil.grep/2");
+                assert!(doc["matches"].is_array() && doc["files"].is_array(), "{doc}");
+            }
+            // A missing or sealed path may make blame fail. Check the public
+            // control for both transports independently below.
+            ["blame", ..] | ["serve", "--call", "blame", ..] => {
+                assert!(matches!(o.status.code(), Some(0 | 1)), "vl {a:?}: {}", text(&o));
+            }
+            _ => assert!(o.status.success(), "vl {a:?}: {}", text(&o)),
+        }
         out.push_str(&text(&o));
         out.push('\n');
     };
     let log = json_ok(env, user, dir, &["log", "--json"]);
     let ids: Vec<String> = log["entries"].as_array().unwrap().iter().map(|e| e["snapshot_id"].as_str().unwrap().to_string()).collect();
+    assert!(ids.contains(&base), "{user}: missing the known base snapshot in {log}");
     let secrets = [CLOAKED_TEXT, CLOAKED_LINE, EMBARGO_TEXT, ISOLATED_TEXT, VAULT_VALUE, TOKEN, EMBARGO_NAME, "KEY", "."];
     let files = ["README.md", PLAN, "src/vuln.c", "src/old.c", ".netrc", "leak.txt"];
     for id in &ids {
@@ -184,6 +150,22 @@ fn all_output(env: &Env, user: &str, dir: &Path) -> String {
             run(vec!["serve".into(), "--call".into(), "grep".into(), format!("{{\"pattern\":\"{s}\",\"rev\":\"{id}\",\"ignore_case\":true}}")]);
         }
     }
+    for (method, arg, field, schema, items) in [
+        ("blame", "README.md", "path", "veil.blame/2", "lines"),
+        ("grep", "hello", "pattern", "veil.grep/2", "matches"),
+    ] {
+        let params = serde_json::json!({(field): arg, "rev": base}).to_string();
+        for args in [
+            &[method, arg, "-r", &base, "--json"][..],
+            &["serve", "--call", method, &params],
+        ] {
+            let doc = json_ok(env, user, dir, args);
+            assert_eq!(doc["schema"], schema);
+            assert_eq!(doc["rev"]["snapshot_id"], base);
+            assert!(doc[items].as_array().unwrap().iter().any(|l| l["text"] == "hello"), "{user}: {args:?}: {doc}");
+            out.push_str(&doc.to_string());
+        }
+    }
     drop(server);
     out
 }
@@ -210,7 +192,11 @@ fn history_tools_never_reveal_confidential_content() {
 #[test]
 fn grep_never_searches_or_counts_local_only_files() {
     let w = world();
-    let (v, _) = json(&w.env, "alice", &w.alice, &["grep", "KEY|token", "-r", "@", "--json"]);
+    let (v, code) = json_doc(&w.env, "alice", &w.alice, &["grep", "KEY|token", "-r", "@", "--json"]);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["schema"], "veil.grep/2");
+    assert_eq!(v["files"], serde_json::json!([]));
+    assert_eq!(v["matches"], serde_json::json!([]));
     let s = v.to_string();
     assert!(!s.contains(".netrc") && !s.contains("leak.txt") && !s.contains(ISOLATED_TEXT) && !s.contains(TOKEN), "{s}");
     assert_eq!(v["skipped"]["sealed"], 0);
@@ -219,7 +205,8 @@ fn grep_never_searches_or_counts_local_only_files() {
     assert_eq!(v["searched"].as_u64().unwrap() as usize, recorded, "{ls}");
     let out = w.env.vl("alice", &w.alice, &["grep", ISOLATED_TEXT]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(stdout_of(&out).is_empty());
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("error:"), "{}", text(&out));
 }
 
 #[test]
@@ -230,7 +217,7 @@ fn sealed_files_are_skipped_for_readers_without_the_key() {
     assert_eq!(v["matches"][0]["path"], "README.md");
     assert_eq!(v["matches"][0]["tier"], "public", "{v}");
     assert_eq!(v["skipped"]["sealed"], 1, "{PLAN}: {v}");
-    let (v, code) = json(&w.env, "bob", &w.bob, &["grep", CLOAKED_TEXT, "-r", &plan, "--json"]);
+    let (v, code) = json_doc(&w.env, "bob", &w.bob, &["grep", CLOAKED_TEXT, "-r", &plan, "--json"]);
     assert_eq!(code, Some(1), "{v}");
     assert!(v["matches"].as_array().unwrap().is_empty(), "{v}");
     let v = json_ok(&w.env, "alice", &w.alice, &["grep", CLOAKED_TEXT, "-r", "plan@", "--json"]);

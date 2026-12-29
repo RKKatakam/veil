@@ -51,10 +51,7 @@ NON_BLOCKING_SEVERITIES = {
     "nit",
     "nits",
     "pre-existing",
-    "pre_existing",
-    "preexisting",
     "out-of-scope",
-    "out_of_scope",
     "trusted",
     "info",
     "note",
@@ -104,10 +101,24 @@ STAGE_HEADING_RE = re.compile(
 )
 MD_FINDING_RE = re.compile(
     r"^\s*(?:\d+\.|[-*])\s*"
-    r"(?:\[(?P<sev>critical|important|medium|high|low|nit|pre-existing|out of scope[^\]]*)\]\s*)?"
+    r"(?:\[(?P<sev>critical|important|medium|high|low|nits?|pre[-_ ]?existing|out[-_ ]of[-_ ]scope[^\]]*)\]\s*)?"
     r"(?P<rest>.+)$",
     re.IGNORECASE,
 )
+
+SECTION_RE = re.compile(
+    r"^(nits?|pre[-_ ]?existing|out[-_ ]of[-_ ]scope|blocking|findings|recommendation|summary|tier|proofs checked|checklist)\b",
+    re.I,
+)
+CLEAN_RE = re.compile(
+    r'(?:summary:\s*)?"?no issues found\.?"?|summary:\s*0 blocking(?:,\s*\d+ (?:nits?|pre-existing))*\.?',
+    re.I,
+)
+
+
+def normalize_severity(raw: str) -> str:
+    label = re.sub(r"[-_ ]+", "-", raw.strip().lower())
+    return label.replace("preexisting", "pre-existing")
 
 
 def stem_token(tok: str) -> str:
@@ -189,6 +200,7 @@ def normalize_path(path: str | None) -> str:
 def parse_markdown_findings(text: str, default_case_id: str | None) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     current_stage: str | None = None
+    section_severity = ""
     current: dict[str, Any] | None = None
 
     def flush() -> None:
@@ -207,26 +219,32 @@ def parse_markdown_findings(text: str, default_case_id: str | None) -> list[dict
         if m_head:
             flush()
             current_stage = normalize_stage(m_head.group(1))
+            section_severity = ""
             continue
 
-        if re.match(r"^(Nits|Pre-existing|Out of scope|Recommendation|Summary|Tier|Proofs checked)\b", stripped, re.I):
+        heading = re.sub(r"^#{1,6}\s*", "", stripped).strip("*")
+        section = SECTION_RE.match(heading)
+        if section:
             flush()
-            if stripped.lower().startswith(("nits", "pre-existing", "out of scope")):
-                current_stage_nonblocking = True  # noqa: F841 - stop capturing previous finding
+            label = normalize_severity(section.group(1))
+            section_severity = label if label in NON_BLOCKING_SEVERITIES else ""
             continue
 
-        if stripped.lower() == "no issues found.":
+        if CLEAN_RE.fullmatch(stripped):
             flush()
+            section_severity = ""
             continue
 
         m_item = MD_FINDING_RE.match(line)
         if m_item:
-            sev = (m_item.group("sev") or "").strip().lower()
+            sev = normalize_severity(m_item.group("sev") or "")
             rest = m_item.group("rest").strip()
             stage_inline = None
             m_st = STAGE_TAG_RE.search(rest)
             if m_st:
                 stage_inline = normalize_stage(m_st.group(1))
+                if stage_inline != current_stage:
+                    section_severity = ""
                 rest = STAGE_TAG_RE.sub("", rest).strip()
 
             file_match = FILE_LINE_RE.search(rest)
@@ -244,7 +262,7 @@ def parse_markdown_findings(text: str, default_case_id: str | None) -> list[dict
 
             current = {
                 "case_id": default_case_id,
-                "severity": sev or "unspecified",
+                "severity": sev or section_severity or "unspecified",
                 "file": fpath,
                 "line": l_start,
                 "end_line": l_end,
@@ -258,13 +276,9 @@ def parse_markdown_findings(text: str, default_case_id: str | None) -> list[dict
     return findings
 
 
-def normalize_finding_obj(obj: dict[str, Any], default_case_id: str | None) -> list[dict[str, Any]]:
+def normalize_finding_obj(obj: dict[str, Any], cid: str) -> list[dict[str, Any]]:
     """Normalize one JSON finding dict into 1+ internal finding records (expanding `stages` if present)."""
-    if obj.get("no_findings") is True:
-        return []
-
-    cid = obj.get("case_id") or obj.get("case") or obj.get("id") or default_case_id
-    sev = str(obj.get("severity") or "unspecified").strip().lower()
+    sev = normalize_severity(str(obj.get("severity") or "unspecified"))
 
     raw_file = str(obj.get("file") or obj.get("path") or "").strip()
     line_start = obj.get("line") if obj.get("line") is not None else obj.get("start_line")
@@ -277,7 +291,9 @@ def normalize_finding_obj(obj: dict[str, Any], default_case_id: str | None) -> l
             line_start = int(m.group(2))
             line_end = int(m.group(3)) if m.group(3) else line_start
 
-    if isinstance(line_start, list) and len(line_start) >= 1:
+    if isinstance(line_start, list):
+        if len(line_start) not in (1, 2):
+            raise ValueError("expected one line or a line range")
         line_end = int(line_start[1]) if len(line_start) >= 2 else int(line_start[0])
         line_start = int(line_start[0])
     elif line_start is not None:
@@ -290,7 +306,9 @@ def normalize_finding_obj(obj: dict[str, Any], default_case_id: str | None) -> l
     ]
     desc = " ".join(p for p in desc_parts if p)
 
-    if not raw_file and desc:
+    if not raw_file and not desc:
+        raise ValueError("finding has neither a file nor a description")
+    if not raw_file:
         m_fl = FILE_LINE_RE.search(desc)
         if m_fl:
             raw_file = m_fl.group(1)
@@ -299,10 +317,14 @@ def normalize_finding_obj(obj: dict[str, Any], default_case_id: str | None) -> l
                 line_end = int(m_fl.group(3)) if m_fl.group(3) else line_start
 
     stages_raw = obj.get("stages")
-    if isinstance(stages_raw, list) and stages_raw:
-        stages = [normalize_stage(str(s)) for s in stages_raw]
-    else:
-        stages = [normalize_stage(obj.get("stage"))]
+    if stages_raw is not None and not isinstance(stages_raw, list):
+        raise ValueError("stages must be a list")
+    stages = []
+    for raw in stages_raw or [obj.get("stage")]:
+        stage = normalize_stage(str(raw)) if raw is not None else None
+        if raw is not None and stage is None:
+            raise ValueError(f"unknown stage {raw!r}")
+        stages.append(stage)
 
     out = []
     for st in stages:
@@ -320,78 +342,93 @@ def normalize_finding_obj(obj: dict[str, Any], default_case_id: str | None) -> l
     return out
 
 
-def load_findings_file(path: pathlib.Path, default_case_id: str | None) -> tuple[list[dict[str, Any]], set[str]]:
-    """Return `(findings, seen_case_ids)` from a JSON, JSONL, or Markdown/text file."""
+def report_case(obj: dict[str, Any], default: str | None, *, strict: bool) -> str | None:
+    ids = [obj[key] for key in ("case_id", "case", "id") if key in obj]
+    if any(not isinstance(cid, str) or not cid.strip() for cid in ids):
+        raise ValueError("invalid case id")
+    if len(set(ids)) > 1 or (strict and default and ids and ids[0] != default):
+        raise ValueError(f"conflicting case ids {ids!r} (expected {default!r})")
+    return ids[0] if ids else default
+
+
+def load_findings_file(
+    path: pathlib.Path, default_case_id: str | None, *, strict: bool = False
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Decode a complete report before crediting any of its cases."""
     content = path.read_text(encoding="utf-8").strip()
-    seen_cases: set[str] = {default_case_id} if default_case_id else set()
     if not content:
-        return [], seen_cases
+        raise ValueError("empty report")
 
-    # 1. Try whole-file JSON (list or dict).
-    if content[0] in "[{":
-        try:
-            parsed = json.loads(content)
-            items: list[dict[str, Any]] = []
-            if isinstance(parsed, list):
-                for entry in parsed:
-                    if isinstance(entry, dict) and "findings" in entry and isinstance(entry["findings"], list):
-                        ecid = entry.get("case_id") or entry.get("id") or default_case_id
-                        if ecid:
-                            seen_cases.add(ecid)
-                        for sub in entry["findings"]:
-                            items.extend(normalize_finding_obj(sub, ecid))
-                    elif isinstance(entry, dict):
-                        if entry.get("case_id") or entry.get("id"):
-                            seen_cases.add(entry.get("case_id") or entry.get("id"))
-                        items.extend(normalize_finding_obj(entry, default_case_id))
-                return items, seen_cases
-            if isinstance(parsed, dict):
-                ecid = parsed.get("case_id") or parsed.get("id") or default_case_id
-                if ecid:
-                    seen_cases.add(ecid)
-                if "findings" in parsed and isinstance(parsed["findings"], list):
-                    for sub in parsed["findings"]:
-                        items.extend(normalize_finding_obj(sub, ecid))
-                    return items, seen_cases
-                return normalize_finding_obj(parsed, ecid), seen_cases
-        except json.JSONDecodeError:
-            pass
+    if content[0] not in "[{":
+        findings = parse_markdown_findings(content, default_case_id)
+        if not default_case_id:
+            raise ValueError("Markdown reports require --case or a per-case filename")
+        if not findings and not any(CLEAN_RE.fullmatch(line.strip()) for line in content.splitlines()):
+            raise ValueError("no findings or explicit clean verdict recognized")
+        return findings, {default_case_id}
 
-        # 2. Try JSONL (one JSON object per non-empty line).
-        jsonl_items: list[dict[str, Any]] = []
-        ok_jsonl = True
-        for ln in content.splitlines():
-            s = ln.strip()
-            if not s or s.startswith("#"):
-                continue
-            try:
-                entry = json.loads(s)
-            except json.JSONDecodeError:
-                ok_jsonl = False
-                break
-            if isinstance(entry, dict) and "findings" in entry and isinstance(entry["findings"], list):
-                ecid = entry.get("case_id") or entry.get("id") or default_case_id
-                if ecid:
-                    seen_cases.add(ecid)
-                for sub in entry["findings"]:
-                    jsonl_items.extend(normalize_finding_obj(sub, ecid))
-            elif isinstance(entry, dict):
-                ecid = entry.get("case_id") or entry.get("id") or default_case_id
-                if ecid:
-                    seen_cases.add(ecid)
-                jsonl_items.extend(normalize_finding_obj(entry, default_case_id))
-        if ok_jsonl:
-            return jsonl_items, seen_cases
+    try:
+        parsed = json.loads(content)
+        entries = parsed if isinstance(parsed, list) else [parsed]
+    except json.JSONDecodeError:
+        # A broken JSON/JSONL report must never fall through to Markdown.
+        entries = [
+            json.loads(line) for line in content.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
 
-    # 3. Parse as Markdown / veil-review text report.
-    return parse_markdown_findings(content, default_case_id), seen_cases
+    findings = []
+    seen: set[str] = set()
+    if not entries and default_case_id and content.startswith("["):
+        seen.add(default_case_id)  # An explicit [] in a per-case report.
+
+    def add(entry: dict[str, Any], default: str | None, check_id: bool) -> None:
+        if not isinstance(entry, dict):
+            raise ValueError("expected a finding object")
+        cid = report_case(entry, default, strict=check_id)
+        if "findings" in entry:
+            nested = entry["findings"]
+            if not isinstance(nested, list):
+                raise ValueError("findings must be a list")
+            if nested:
+                if entry.get("no_findings") is True:
+                    raise ValueError("no_findings conflicts with nonempty findings")
+                for item in nested:
+                    add(item, cid, True)
+                return
+        elif entry.get("no_findings") is not True:
+            if not cid:
+                raise ValueError("finding has no case id")
+            findings.extend(normalize_finding_obj(entry, cid))
+        if not cid:
+            raise ValueError("clean report has no case id")
+        seen.add(cid)
+
+    for entry in entries:
+        add(entry, default_case_id, strict)
+    if not seen:
+        raise ValueError("report identifies no cases")
+    return findings, seen
 
 
 def load_all_findings(
-    target: pathlib.Path, cases_by_id: dict[str, dict[str, Any]], single_case_id: str | None
+    target: pathlib.Path, cases_by_id: dict[str, dict[str, Any]], single_case_id: str | None,
+    invalid: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
     by_case: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    seen_cases: set[str] = set()
+
+    def load(path: pathlib.Path, default: str | None, *, strict: bool) -> None:
+        try:
+            records, seen = load_findings_file(path, default, strict=strict)
+        except (OSError, ValueError, TypeError) as err:
+            if invalid is None or not default:
+                raise ValueError(f"{path}: {err}") from err
+            invalid[default] = f"{path}: {err}"
+            return
+        for cid in seen:
+            by_case.setdefault(cid, [])
+        for finding in records:
+            by_case[finding["case_id"]].append(finding)
 
     if target.is_dir():
         for cid in cases_by_id:
@@ -400,28 +437,24 @@ def load_all_findings(
             for ext in (".jsonl", ".json", ".md", ".txt"):
                 candidate = target / f"{cid}{ext}"
                 if candidate.is_file():
-                    f_list, seen = load_findings_file(candidate, cid)
-                    by_case[cid].extend(f_list)
-                    seen_cases |= seen
-                    seen_cases.add(cid)
+                    load(candidate, cid, strict=True)
                     break
-        return by_case, seen_cases
-
-    f_list, seen = load_findings_file(target, single_case_id)
-    seen_cases |= seen
-    for f in f_list:
-        cid = f.get("case_id") or single_case_id
-        if cid:
-            by_case[cid].append(f)
-            seen_cases.add(cid)
-    return by_case, seen_cases
+    elif target.exists() or single_case_id is None:
+        load(target, single_case_id, strict=False)
+    return by_case, set(by_case)
 
 
 def is_blocking(finding: dict[str, Any]) -> bool:
-    sev = (finding.get("severity") or "unspecified").strip().lower()
-    if any(sev.startswith(nb) for nb in NON_BLOCKING_SEVERITIES):
-        return False
-    return True
+    sev = normalize_severity(finding.get("severity") or "unspecified")
+    return not any(sev == nb or sev.startswith(nb + "-") for nb in NON_BLOCKING_SEVERITIES)
+
+
+def active_findings(records: list[dict[str, Any]], stage: str | None) -> list[dict[str, Any]]:
+    # Overall is final for a staged report. An entirely untagged report
+    # contributes all its blocking findings to the overall score.
+    if stage is None and any(f.get("stage") is not None for f in records):
+        stage = "final"
+    return [f for f in records if is_blocking(f) and f.get("stage") == stage]
 
 
 def target_spans_for_file(case: dict[str, Any], target_file: str) -> list[tuple[int, int]]:
@@ -487,7 +520,10 @@ def evaluate_finding_on_bug_case(
 
     min_stems_needed = min(3, max(1, len(key_stems)))
     anchor_ok = (len(anchor_stems) < 2) or (len(matched_anchors) >= 1)
-    desc_ok = (len(matched_stems) >= min_stems_needed) and (stem_recall >= 0.28) and anchor_ok
+    # Identifiers also contribute their underscore-separated parts. A list
+    # of symbols alone gives no evidence of the failure and needs human review.
+    content_overlap = (key_stems & finding_stems) - anchor_stems
+    desc_ok = len(matched_stems) >= min_stems_needed and stem_recall >= 0.28 and anchor_ok and bool(content_overlap)
 
     if file_ok and line_ok and desc_ok:
         verdict = "found"
@@ -525,26 +561,28 @@ def score_subset(
     findings_by_case: dict[str, list[dict[str, Any]]],
     line_tolerance: int,
     stage_filter: str | None = None,
+    invalid: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    invalid = invalid or {}
+    unavailable = [c for c in cases if c["id"] not in findings_by_case]
+    cases = [c for c in cases if c["id"] in findings_by_case]
     bug_cases = [c for c in cases if c["kind"] != "control"]
     ctrl_cases = [c for c in cases if c["kind"] == "control"]
 
     found_ids: list[str] = []
     ambiguous_rows: list[dict[str, Any]] = []
-    per_case: dict[str, dict[str, Any]] = {}
+    per_case: dict[str, dict[str, Any]] = {
+        c["id"]: {
+            "kind": c["kind"], "area": c["area"], "severity": c["severity"],
+            "status": "INVALID" if c["id"] in invalid else "MISSING",
+            "blocking_findings": None, "details": [],
+        }
+        for c in unavailable
+    }
 
     for c in bug_cases:
         cid = c["id"]
-        raw_list = findings_by_case.get(cid, [])
-        has_staged = any(f.get("stage") is not None for f in raw_list)
-        active = [
-            f for f in raw_list
-            if is_blocking(f)
-            and (
-                (stage_filter is None and (not has_staged or f.get("stage") in (None, "final")))
-                or (stage_filter is not None and f.get("stage") == stage_filter)
-            )
-        ]
+        active = active_findings(findings_by_case[cid], stage_filter)
         evals = [(f, evaluate_finding_on_bug_case(f, c, line_tolerance)) for f in active]
         case_found = any(ev["verdict"] == "found" for _, ev in evals)
         if case_found:
@@ -596,16 +634,7 @@ def score_subset(
     ctrl_flagged_cases = 0
     for c in ctrl_cases:
         cid = c["id"]
-        raw_list = findings_by_case.get(cid, [])
-        has_staged = any(f.get("stage") is not None for f in raw_list)
-        active = [
-            f for f in raw_list
-            if is_blocking(f)
-            and (
-                (stage_filter is None and (not has_staged or f.get("stage") in (None, "final")))
-                or (stage_filter is not None and f.get("stage") == stage_filter)
-            )
-        ]
+        active = active_findings(findings_by_case[cid], stage_filter)
         fp = len(active)
         ctrl_fp_findings += fp
         if fp > 0:
@@ -640,6 +669,11 @@ def score_subset(
         by_area[area] = (sum(1 for c in sub if c["id"] in found_ids), len(sub))
 
     return {
+        "coverage": {
+            "scored": len(cases),
+            "missing": [c["id"] for c in unavailable if c["id"] not in invalid],
+            "invalid": {c["id"]: invalid[c["id"]] for c in unavailable if c["id"] in invalid},
+        },
         "bug_found": len(found_ids),
         "bug_total": len(bug_cases),
         "recall": (len(found_ids) / len(bug_cases)) if bug_cases else None,
@@ -661,6 +695,9 @@ def fmt_rate(num: int, den: int) -> str:
 
 def print_summary(label: str, res: dict[str, Any], verbose: bool) -> None:
     print(f"=== {label} ===")
+    coverage = res["coverage"]
+    print(f"Reports scored: {coverage['scored']}/{len(res['per_case'])} "
+          f"({len(coverage['missing'])} missing, {len(coverage['invalid'])} invalid)")
     if res["bug_total"] > 0:
         print(f"Bug recall:           {fmt_rate(res['bug_found'], res['bug_total'])}")
         for k, (n, d) in res["by_kind"].items():
@@ -676,8 +713,9 @@ def print_summary(label: str, res: dict[str, Any], verbose: bool) -> None:
     print(f"Ambiguous candidates: {len(res['ambiguous_rows'])}")
     if verbose:
         for cid, info in res["per_case"].items():
-            print(f"  - {cid:15s} [{info['kind']:12s} | {info['area']:7s}] -> {info['status']} "
-                  f"({info['blocking_findings']} blocking finding(s))")
+            count = info["blocking_findings"]
+            detail = f" ({count} blocking finding(s))" if count is not None else ""
+            print(f"  - {cid:15s} [{info['kind']:12s} | {info['area']:7s}] -> {info['status']}{detail}")
 
 
 def main() -> int:
@@ -729,15 +767,24 @@ def main() -> int:
     else:
         selected = [c for c in cases_all if args.split == "all" or c["split"] == args.split]
 
-    findings_by_case, seen_cases = load_all_findings(args.findings, cases_by_id, args.case_id)
+    invalid: dict[str, str] = {}
+    try:
+        findings_by_case, seen_cases = load_all_findings(
+            args.findings, {c["id"]: c for c in selected}, args.case_id, invalid
+        )
+    except ValueError as err:
+        print(f"error: invalid report: {err}", file=sys.stderr)
+        return 2
+    for err in invalid.values():
+        print(f"error: invalid report: {err}", file=sys.stderr)
     if args.only_present and not args.case_id:
-        selected = [c for c in selected if c["id"] in seen_cases]
+        selected = [c for c in selected if c["id"] in seen_cases or c["id"] in invalid]
 
     if not selected:
         print("error: no cases selected to score", file=sys.stderr)
         return 2
 
-    overall = score_subset(selected, findings_by_case, args.line_tolerance, stage_filter=None)
+    overall = score_subset(selected, findings_by_case, args.line_tolerance, invalid=invalid)
     scope_name = f"case {args.case_id}" if args.case_id else f"split={args.split} ({len(selected)} cases)"
     print_summary(f"Overall ({scope_name})", overall, verbose=args.verbose or bool(args.case_id))
 
@@ -761,7 +808,7 @@ def main() -> int:
 
     for st in present_stages:
         print()
-        st_res = score_subset(selected, findings_by_case, args.line_tolerance, stage_filter=st)
+        st_res = score_subset(selected, findings_by_case, args.line_tolerance, stage_filter=st, invalid=invalid)
         stage_reports[st] = st_res
         print_summary(f"Stage: {st}", st_res, verbose=args.verbose)
         record_ambiguous(st_res["ambiguous_rows"])
@@ -792,7 +839,7 @@ def main() -> int:
         }
         args.json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    return 0
+    return 2 if invalid or overall["coverage"]["missing"] else 0
 
 
 if __name__ == "__main__":

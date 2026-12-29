@@ -16,7 +16,10 @@ use crate::{
     lock::RepoLock,
     now_millis,
     object::{EntryKind, Object, TreeEncoding, Visibility},
-    repo::{check_format_upgradable, min_vl_for_format, read_config, write_config, ONLY_SECRETS_REPO_FORMAT, REPO_FORMAT},
+    repo::{
+        check_format_upgradable, check_unmarked_format, min_vl_for_format, read_config, write_config,
+        RepoConfig, ONLY_SECRETS_REPO_FORMAT, REPO_FORMAT,
+    },
     store::ObjectStore,
     vfs::StorageBackend,
     vpath::VPath,
@@ -96,15 +99,7 @@ fn write_journal(backend: &dyn StorageBackend, j: &Journal) -> Result<()> {
     backend.write(&journal_path(), &serde_json::to_vec_pretty(j)?)
 }
 
-fn hpke_ring_keys(backend: &Arc<dyn StorageBackend>, identity: Option<&Identity>, repo_id: &str) -> Result<Vec<String>> {
-    let Some(identity) = identity else {
-        return Ok(vec![
-            "key rings were not re-keyed here (no identity: a remote is upgraded structurally); \
-             they move to HPKE when an admin who has upgraded their clone pushes (in a clone that is already \
-             at format 3, `vl upgrade` still moves the admin's rings)"
-                .into(),
-        ]);
-    };
+fn hpke_ring_keys(backend: &Arc<dyn StorageBackend>, identity: &Identity, repo_id: &str) -> Result<Vec<String>> {
     let keys = Keychain::new(backend.clone(), Some(identity.clone()), repo_id.to_string());
     keys.set_format(HPKE_REPO_FORMAT);
     let mut notes = Vec::new();
@@ -158,7 +153,7 @@ fn notes_for(from: u32, to: u32) -> Vec<String> {
         notes.push(format!(
             "vl releases older than {} refuse this repository, and this vl refuses clones still at format 6 or 7 \
              until they are upgraded (`vl upgrade` there)",
-            min_vl_for_format(REPO_FORMAT)
+            min_vl_for_format(to)
         ));
     }
     if from < crate::object::ATTRIBUTION_REPO_FORMAT && to >= crate::object::ATTRIBUTION_REPO_FORMAT {
@@ -276,6 +271,53 @@ pub fn removed_content(backend: &Arc<dyn StorageBackend>) -> Result<Vec<String>>
     Ok(found.into_iter().collect())
 }
 
+/// Check before taking any lock (which can itself recover a stale writer),
+/// and again under the lock in case another upgrade ran while we waited.
+fn read_plan(backend: &dyn StorageBackend, target: u32, ring_step: &str) -> Result<(RepoConfig, Option<Journal>)> {
+    let config = read_config(backend)?;
+    check_format_upgradable(config.format)?;
+    config.check_known()?;
+    config.check_partial()?;
+    let journal = read_journal(backend)?;
+    let to = journal.as_ref().map_or(target, |j| j.to);
+    if to < config.format {
+        return Err(VeilError::repo(format!(
+            "this repository is at format {}; downgrading to format {} is not supported",
+            config.format, to
+        )));
+    }
+    // Upgrades also understand legacy formats 6 and 7. Keep their
+    // interrupted transitions resumable even though Repo::open needs 8.
+    check_format_upgradable(to)?;
+    if !config.is_partial() {
+        check_unmarked_format(to)?;
+    }
+    if let Some(j) = &journal {
+        check_format_upgradable(j.from)?;
+        // A crash between writing repo.json and journaling set-format leaves
+        // only verify recorded. Older resumes could also append the ring step
+        // directly to verify in that case.
+        let steps: Vec<_> = j.done.iter().map(String::as_str).collect();
+        let consistent = if config.format == j.from {
+            matches!(steps.as_slice(), [] | ["verify"])
+        } else if config.format == j.to {
+            match steps.as_slice() {
+                ["verify"] | ["verify", "set-format"] => true,
+                ["verify", step] | ["verify", "set-format", step] => *step == ring_step,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if j.from >= j.to || !consistent {
+            return Err(VeilError::Corrupt(JOURNAL_PATH.into(), format!(
+                "inconsistent upgrade from {} to {} for repository format {}", j.from, j.to, config.format
+            )));
+        }
+    }
+    Ok((config, journal))
+}
+
 /// Upgrade the repository on `backend` (a project or a bare remote) to `opts.to`. `identity` lets the verification open sealed objects.
 pub fn upgrade(
     backend: Arc<dyn StorageBackend>,
@@ -283,9 +325,8 @@ pub fn upgrade(
     opts: &UpgradeOptions,
 ) -> Result<UpgradeReport> {
     check_format_upgradable(opts.to)?;
-    let config = read_config(&*backend)?;
-    check_format_upgradable(config.format)?;
-    config.check_known()?;
+    let ring_step = format!("{HPKE_REPO_FORMAT}:hpke-ring-keys");
+    let (mut config, mut journal) = read_plan(&*backend, opts.to, &ring_step)?;
     if !opts.dry_run && config.format < ONLY_SECRETS_REPO_FORMAT {
         let removed = removed_content(&backend)?;
         if !removed.is_empty() {
@@ -303,10 +344,9 @@ pub fn upgrade(
     } else {
         Some(RepoLock::acquire(backend.clone())?)
     };
-    let mut config = read_config(&*backend)?;
-    check_format_upgradable(config.format)?;
-    config.check_known()?;
-    let journal = read_journal(&*backend)?;
+    if !opts.dry_run {
+        (config, journal) = read_plan(&*backend, opts.to, &ring_step)?;
+    }
     let mut report = UpgradeReport {
         from: journal.as_ref().map_or(config.format, |j| j.from),
         to: journal.as_ref().map_or(opts.to, |j| j.to),
@@ -314,22 +354,17 @@ pub fn upgrade(
         resumed: journal.is_some(),
         ..Default::default()
     };
-    if report.to < config.format {
-        return Err(VeilError::repo(format!(
-            "this repository is at format {}; downgrading to format {} is not supported",
-            config.format, report.to
-        )));
-    }
-    if config.format == report.to && journal.is_none() {
+    let current = config.format == report.to && journal.is_none();
+    let pending = if current || identity.is_some() {
         let keys = Keychain::new(backend.clone(), identity.clone(), config.repo_id.clone());
         keys.set_format(config.format);
-        let pending = if config.format >= HPKE_REPO_FORMAT {
-            keys.hpke_migration_pending()?
-        } else {
-            Vec::new()
-        };
-        let step = format!("{HPKE_REPO_FORMAT}:hpke-ring-keys");
-        if !pending.iter().any(|(_, mine)| *mine) {
+        keys.hpke_migration_pending()?
+    } else {
+        Vec::new()
+    };
+    let admin = identity.as_ref().filter(|_| pending.iter().any(|(_, mine)| *mine));
+    if current {
+        let Some(admin) = admin else {
             report.up_to_date = true;
             report.notes = pending
                 .iter()
@@ -341,23 +376,13 @@ pub fn upgrade(
                 })
                 .collect();
             return Ok(report);
-        }
-        report.steps.push(step);
+        };
+        report.steps.push(ring_step);
         if !opts.dry_run {
-            report.notes = hpke_ring_keys(&backend, identity.as_ref(), &config.repo_id)?;
+            report.notes = hpke_ring_keys(&backend, admin, &config.repo_id)?;
         }
         census(&backend, &mut report)?;
         return Ok(report);
-    }
-
-    let mut plan: Vec<String> = vec!["verify".into(), "set-format".into()];
-    let ring_step = format!("{HPKE_REPO_FORMAT}:hpke-ring-keys");
-    if identity.is_some() {
-        let keys = Keychain::new(backend.clone(), identity.clone(), config.repo_id.clone());
-        keys.set_format(config.format);
-        if keys.hpke_migration_pending()?.iter().any(|(_, mine)| *mine) || journal.as_ref().is_some_and(|j| j.done.iter().any(|d| d == &ring_step)) {
-            plan.push(ring_step);
-        }
     }
 
     let mut j = journal.unwrap_or(Journal {
@@ -366,56 +391,54 @@ pub fn upgrade(
         started: now_millis(),
         done: Vec::new(),
     });
-    if !opts.dry_run && j.done.is_empty() {
-        write_journal(&*backend, &j)?;
+    if j.done.is_empty() {
+        census(&backend, &mut report)?;
+        if report.from < ONLY_SECRETS_REPO_FORMAT {
+            report.removed = removed_content(&backend)?;
+        }
+        if !report.removed.is_empty() && !opts.dry_run {
+            return Err(removed_refusal(&report.removed));
+        }
+        let fsck = fsck(backend.clone(), identity.clone())?;
+        report.corrupt = fsck
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Corrupt)
+            .map(|f| f.message.clone())
+            .collect();
+        if !report.corrupt.is_empty() && !opts.force && !opts.dry_run {
+            return Err(VeilError::repo(format!(
+                "upgrade refused: `vl fsck` reports {} problem(s), first: {}. Nothing was changed; \
+                 repair the repository (or pass --force)",
+                report.corrupt.len(),
+                report.corrupt[0]
+            )));
+        }
+        report.steps.push("verify".into());
+        // Record verification before the first mutation. A refusal must not
+        // create a journal that pins a future run to this target.
+        if !opts.dry_run {
+            j.done.push("verify".into());
+            write_journal(&*backend, &j)?;
+        }
     }
-    for step in plan {
-        let finished = j.done.contains(&step) || (step == "set-format" && config.format == report.to);
-        if finished {
-            continue;
-        }
-        if step == "verify" {
-            census(&backend, &mut report)?;
-            if report.from < ONLY_SECRETS_REPO_FORMAT {
-                report.removed = removed_content(&backend)?;
-            }
-            if !report.removed.is_empty() && !opts.dry_run {
-                if j.done.is_empty() {
-                    backend.remove_file(&journal_path())?;
-                }
-                return Err(removed_refusal(&report.removed));
-            }
-            let fsck = fsck(backend.clone(), identity.clone())?;
-            report.corrupt = fsck
-                .findings
-                .iter()
-                .filter(|f| f.severity == Severity::Corrupt)
-                .map(|f| f.message.clone())
-                .collect();
-            if !report.corrupt.is_empty() && !opts.force && !opts.dry_run {
-                return Err(VeilError::repo(format!(
-                    "upgrade refused: `vl fsck` reports {} problem(s), first: {}. Nothing was changed; \
-                     repair the repository (or pass --force)",
-                    report.corrupt.len(),
-                    report.corrupt[0]
-                )));
-            }
-        }
-        report.steps.push(step.clone());
-        if opts.dry_run {
-            continue;
-        }
-        if step == "set-format" {
+    if config.format != report.to {
+        report.steps.push("set-format".into());
+        if !opts.dry_run {
             config.format = report.to;
-            config.min_vl = (report.to > 1).then(|| min_vl_for_format(report.to).to_string());
+            config.min_vl = Some(min_vl_for_format(report.to).to_string());
             write_config(&*backend, &config)?;
+            j.done.push("set-format".into());
+            write_journal(&*backend, &j)?;
         }
-        if step.ends_with(":hpke-ring-keys") {
-            let notes = hpke_ring_keys(&backend, identity.as_ref(), &config.repo_id)?;
-            report.step_notes.extend(notes);
+    }
+    if let Some(admin) = admin.filter(|_| !j.done.contains(&ring_step)) {
+        report.steps.push(ring_step.clone());
+        if !opts.dry_run {
+            report.step_notes = hpke_ring_keys(&backend, admin, &config.repo_id)?;
+            j.done.push(ring_step);
+            write_journal(&*backend, &j)?;
         }
-        j.done.push(step);
-        write_journal(&*backend, &j)?;
     }
     if report.trees_json + report.trees_binary == 0 && report.objects == 0 {
         census(&backend, &mut report)?;
@@ -576,4 +599,90 @@ fn census(backend: &Arc<dyn StorageBackend>, report: &mut UpgradeReport) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{repo::{config_path, PartialConfig, Repo, PARTIAL_FORMAT}, vfs::MemoryBackend};
+
+    #[test]
+    fn an_unsupported_or_inconsistent_journal_is_never_applied_or_erased() {
+        let fs = Arc::new(MemoryBackend::new());
+        Repo::init_bare(fs.clone()).unwrap();
+        let original = fs.read(&config_path()).unwrap();
+        let mut lock = RepoLock::acquire(fs.clone()).unwrap();
+        lock.abandon();
+        drop(lock);
+        let path = VPath::new(crate::lock::LOCK_PATH).unwrap();
+        let pending_recovery = fs.read(&path).unwrap();
+        for (from, to, done) in [
+            (REPO_FORMAT, REPO_FORMAT + 1, vec![]),
+            (5, REPO_FORMAT, vec!["verify".into()]),
+            (8, REPO_FORMAT, vec!["set-format".into()]),
+            (8, REPO_FORMAT, vec!["verify".into(), "unknown".into()]),
+        ] {
+            let j = Journal { from, to, started: 1, done };
+            write_journal(&*fs, &j).unwrap();
+            for dry_run in [true, false] {
+                let opts = UpgradeOptions { dry_run, ..Default::default() };
+                assert!(upgrade(fs.clone(), None, &opts).is_err());
+                assert_eq!(fs.read(&config_path()).unwrap(), original);
+                assert_eq!(read_journal(&*fs).unwrap().as_ref(), Some(&j));
+                assert_eq!(fs.read(&path).unwrap(), pending_recovery);
+            }
+        }
+        // The configuration was committed just before the process crashed.
+        let j = Journal { from: 8, to: REPO_FORMAT, started: 1, done: vec!["verify".into()] };
+        write_journal(&*fs, &j).unwrap();
+        let report = upgrade(fs.clone(), None, &UpgradeOptions::default()).unwrap();
+        assert!(report.resumed && report.steps.is_empty());
+        assert_eq!(fs.read(&config_path()).unwrap(), original);
+        assert!(!fs.exists(&journal_path()).unwrap());
+    }
+
+    #[test]
+    fn a_refused_verification_does_not_pin_the_next_upgrade_target() {
+        let fs = Arc::new(MemoryBackend::new());
+        Repo::init_bare(fs.clone()).unwrap();
+        let mut cfg = read_config(&*fs).unwrap();
+        cfg.format = 7;
+        write_config(&*fs, &cfg).unwrap();
+        let missing = VPath::new(&format!(".veil/op_heads/{}", "aa".repeat(32))).unwrap();
+        fs.write(&missing, b"").unwrap();
+        let opts = UpgradeOptions { to: 8, ..Default::default() };
+        let err = upgrade(fs.clone(), None, &opts).unwrap_err();
+        assert!(err.to_string().contains("missing operation"), "{err}");
+        assert!(!fs.exists(&journal_path()).unwrap());
+        assert_eq!(read_config(&*fs).unwrap().format, 7);
+        fs.remove_file(&missing).unwrap();
+        let dry = UpgradeOptions { dry_run: true, ..opts };
+        let report = upgrade(fs.clone(), None, &dry).unwrap();
+        assert!(report.notes.iter().any(|n| n.contains(min_vl_for_format(8))));
+        let report = upgrade(fs, None, &UpgradeOptions::default()).unwrap();
+        assert_eq!(report.to, REPO_FORMAT);
+        assert!(!report.resumed);
+    }
+
+    #[test]
+    fn format_nine_requires_a_thin_clone_before_any_write() {
+        let fs = Arc::new(MemoryBackend::new());
+        assert!(Repo::init_bare_at(fs.clone(), PARTIAL_FORMAT).is_err());
+        assert!(Repo::init_for_clone_at(fs.clone(), None, "alice", PARTIAL_FORMAT).is_err());
+        assert!(fs.files().is_empty());
+        let mut repo = Repo::init_for_clone_at(fs.clone(), None, "alice", 8).unwrap();
+        let opts = UpgradeOptions { to: PARTIAL_FORMAT, ..Default::default() };
+        assert!(upgrade(fs.clone(), None, &opts).is_err());
+        assert!(!fs.exists(&journal_path()).unwrap());
+        assert_eq!(read_config(&*fs).unwrap().format, 8);
+        let mut cfg = repo.config().clone();
+        cfg.format = PARTIAL_FORMAT;
+        cfg.partial = Some(PartialConfig { remote: "origin".into(), cache_limit: 1024 });
+        repo.save_config(cfg).unwrap();
+        assert!(Repo::open(fs.clone(), None, "alice").unwrap().is_partial());
+        upgrade(fs.clone(), None, &UpgradeOptions::default()).unwrap();
+        let repo = Repo::open(fs, None, "alice").unwrap();
+        assert!(repo.is_partial());
+        assert_eq!(repo.format(), REPO_FORMAT);
+    }
 }

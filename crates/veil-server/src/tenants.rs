@@ -191,6 +191,24 @@ pub async fn get_route(
     Ok(Json(info))
 }
 
+async fn lock_as_admin(c: &mut PgConnection, tenant_id: i64, me_id: i64, refusal: &str) -> Result<()> {
+    sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+        .bind(tenant_id)
+        .fetch_optional(&mut *c)
+        .await?;
+    let caller_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM tenant_members WHERE tenant_id = $1 AND person_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(me_id)
+    .fetch_optional(&mut *c)
+    .await?;
+    if caller_role.as_deref() != Some("admin") {
+        return Err(Error::forbidden(refusal));
+    }
+    Ok(())
+}
+
 /// `PUT /v1/tenants/{slug}/quotas`: update quotas (tenant admins only).
 pub async fn update_quotas_route(
     State(hub): State<HubState>,
@@ -206,31 +224,15 @@ pub async fn update_quotas_route(
     }
     let tenant_id = info.id;
     let me_id = me.id;
-    let max_projects = quotas.max_projects;
-    let max_storage_bytes = quotas.max_storage_bytes;
-    let max_rate_per_second = quotas.max_rate_per_second;
     transaction(&hub.db, Isolation::ReadCommitted, move |c| {
         Box::pin(async move {
-            sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
-                .bind(tenant_id)
-                .fetch_optional(&mut *c)
-                .await?;
-            let caller_role: Option<String> = sqlx::query_scalar(
-                "SELECT role FROM tenant_members WHERE tenant_id = $1 AND person_id = $2",
-            )
-            .bind(tenant_id)
-            .bind(me_id)
-            .fetch_optional(&mut *c)
-            .await?;
-            if caller_role.as_deref() != Some("admin") {
-                return Err(Error::forbidden("only a tenant admin may change tenant quotas"));
-            }
+            lock_as_admin(c, tenant_id, me_id, "only a tenant admin may change tenant quotas").await?;
             sqlx::query(
                 "UPDATE tenants SET max_projects = $1, max_storage_bytes = $2, max_rate_per_second = $3 WHERE id = $4",
             )
-            .bind(max_projects)
-            .bind(max_storage_bytes)
-            .bind(max_rate_per_second)
+            .bind(quotas.max_projects)
+            .bind(quotas.max_storage_bytes)
+            .bind(quotas.max_rate_per_second)
             .bind(tenant_id)
             .execute(&mut *c)
             .await?;
@@ -297,20 +299,7 @@ pub async fn add_member_route(
     transaction(&hub.db, Isolation::ReadCommitted, move |c| {
         let new_role = new_role.clone();
         Box::pin(async move {
-            sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
-                .bind(tenant_id)
-                .fetch_optional(&mut *c)
-                .await?;
-            let caller_role: Option<String> = sqlx::query_scalar(
-                "SELECT role FROM tenant_members WHERE tenant_id = $1 AND person_id = $2",
-            )
-            .bind(tenant_id)
-            .bind(me_id)
-            .fetch_optional(&mut *c)
-            .await?;
-            if caller_role.as_deref() != Some("admin") {
-                return Err(Error::forbidden("only a tenant admin may manage tenant members"));
-            }
+            lock_as_admin(c, tenant_id, me_id, "only a tenant admin may manage tenant members").await?;
             if new_role == "member" {
                 let other_admins: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM tenant_members WHERE tenant_id = $1 AND role = 'admin' AND person_id <> $2",
@@ -435,18 +424,8 @@ impl StorageReservation {
 
     /// Synchronously release a pre-reservation on an error path before returning (so outer `retry_requests` retries never double-count).
     /// Runs on a spawned task so request cancellation cannot abandon the release mid-`.await`.
-    pub(crate) async fn release(mut self) {
-        self.committed = true;
-        if self.reserved_bytes > 0 || self.reserved_objects > 0 {
-            let db = self.hub.db.clone();
-            let pid = self.project_id;
-            let bytes = -self.reserved_bytes;
-            let objects = -self.reserved_objects;
-            let _ = tokio::spawn(async move {
-                adjust_storage(&db, pid, bytes, objects).await;
-            })
-            .await;
-        }
+    pub(crate) async fn release(self) {
+        self.commit(0, 0).await;
     }
 }
 
@@ -467,7 +446,7 @@ impl Drop for StorageReservation {
 }
 
 /// Atomically check and reserve `incoming_bytes` against `project_id`'s tenant `max_storage_bytes` quota.
-/// Returns in O(1) without DB I/O when the tenant's cached quota is unlimited (`None`).
+/// A cached finite limit still goes through the locked check. Always verify an unlimited limit against the database.
 pub(crate) async fn reserve_storage(
     hub: &Arc<Hub>,
     project_id: i64,
@@ -476,27 +455,21 @@ pub(crate) async fn reserve_storage(
 ) -> Result<StorageReservation> {
     let incoming_bytes = incoming_bytes.max(0);
     let incoming_objects = incoming_objects.max(0);
-    if incoming_bytes <= 0 {
-        return Ok(StorageReservation {
-            hub: hub.clone(),
-            project_id,
-            reserved_bytes: 0,
-            reserved_objects: 0,
-            committed: false,
-        });
+    let empty = || StorageReservation {
+        hub: hub.clone(),
+        project_id,
+        reserved_bytes: 0,
+        reserved_objects: 0,
+        committed: false,
+    };
+    if incoming_bytes == 0 {
+        return Ok(empty());
     }
     let tenant_id = match hub.caches.project_tenant_storage_limit(project_id) {
         Some((tid, Some(_))) => tid,
-        Some((_, None)) => {
-            return Ok(StorageReservation {
-                hub: hub.clone(),
-                project_id,
-                reserved_bytes: 0,
-                reserved_objects: 0,
-                committed: false,
-            });
-        }
-        None => {
+        // Another Hub may have just enabled a quota. A cached unlimited
+        // value must never authorize skipping the reservation.
+        Some((_, None)) | None => {
             let row: Option<(i64, Option<i32>, Option<i64>)> = sqlx::query_as(
                 "SELECT p.tenant_id, t.max_rate_per_second, t.max_storage_bytes \
                  FROM projects p LEFT JOIN tenants t ON t.id = p.tenant_id WHERE p.id = $1",
@@ -505,24 +478,12 @@ pub(crate) async fn reserve_storage(
             .fetch_optional(&hub.db)
             .await?;
             let Some((tid, rate, limit)) = row else {
-                return Ok(StorageReservation {
-                    hub: hub.clone(),
-                    project_id,
-                    reserved_bytes: 0,
-                    reserved_objects: 0,
-                    committed: false,
-                });
+                return Ok(empty());
             };
             hub.caches.put_project_tenant(project_id, tid);
             hub.caches.put_tenant_quota(tid, rate, limit);
             if limit.is_none() {
-                return Ok(StorageReservation {
-                    hub: hub.clone(),
-                    project_id,
-                    reserved_bytes: 0,
-                    reserved_objects: 0,
-                    committed: false,
-                });
+                return Ok(empty());
             }
             tid
         }
@@ -608,9 +569,7 @@ pub(crate) async fn adjust_storage(db: &sqlx::PgPool, project_id: i64, delta_byt
             Err(e) => {
                 let err = Error::from(e);
                 if err.is_retryable() && attempt < 6 {
-                    let cap = 5u64 << attempt.min(5);
-                    let jitter = u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>()));
-                    tokio::time::sleep(std::time::Duration::from_millis(cap / 2 + jitter % cap)).await;
+                    tokio::time::sleep(crate::db::retry_delay(attempt, 5)).await;
                 } else {
                     eprintln!("veil-server: project_usage adjust failed for project {project_id}: {err:?}");
                     return;
@@ -626,6 +585,8 @@ mod tests {
 
     #[test]
     fn slug_validation_accepts_clean_and_rejects_bad() {
+        assert!(valid_slug("a"));
+        assert!(valid_slug(&"a".repeat(64)));
         assert!(valid_slug("acme"));
         assert!(valid_slug("org-42_prod"));
         assert!(!valid_slug(""));
@@ -638,8 +599,16 @@ mod tests {
     #[test]
     fn quota_validation_rejects_negative_or_zero_rate() {
         assert!(TenantQuotas { max_projects: Some(0), max_storage_bytes: Some(0), max_rate_per_second: Some(1) }.validate().is_ok());
-        assert!(TenantQuotas { max_projects: Some(-1), ..Default::default() }.validate().is_err());
-        assert!(TenantQuotas { max_storage_bytes: Some(-1), ..Default::default() }.validate().is_err());
-        assert!(TenantQuotas { max_rate_per_second: Some(0), ..Default::default() }.validate().is_err());
+        for (quotas, expected) in [
+            (TenantQuotas { max_projects: Some(-1), ..Default::default() }, "max_projects must be non-negative"),
+            (TenantQuotas { max_storage_bytes: Some(-1), ..Default::default() }, "max_storage_bytes must be non-negative"),
+            (TenantQuotas { max_rate_per_second: Some(0), ..Default::default() }, "max_rate_per_second must be positive"),
+            (TenantQuotas { max_rate_per_second: Some(-1), ..Default::default() }, "max_rate_per_second must be positive"),
+        ] {
+            let error = quotas.validate().unwrap_err().answer();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.code, "bad_request");
+            assert_eq!(error.message, expected);
+        }
     }
 }

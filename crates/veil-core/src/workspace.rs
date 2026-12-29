@@ -35,7 +35,7 @@ pub struct SnapshotOptions<'a> {
     pub policy_incoming: bool,
     /// The files of `fs` were written by a command, not edited by the member (a `vl ws exec` sandbox, a mount): an edit of `.veilpolicy` is the command's, so the recorded policy pins it, as the accepted policy pins an incoming one in the project directory (BUG-560). An edit that weakens it, or could, is held back: the tree keeps the recorded `.veilpolicy`, the paths it would weaken keep their recorded classification, its stronger rules apply, and [`BuildReport::policy_edit_held`] says so. See [`Repo::accept_workspace_policy`]. Ignored for the repository's own directory, which the accepted policy guards.
     pub policy_from_command: bool,
-    /// The working-copy snapshot `fs` was materialised from. If the workspace has moved on since (another process committed, undid or checked out, and has not updated `fs` yet), nothing is recorded and [`WcSnapshot::superseded`] is set: recording `fs` now would put the old snapshot's files into the new one. Checked under the repository lock, so no other command can slip in between.
+    /// The working-copy snapshot `fs` was materialised from. If the workspace has moved on since (another process committed, undid or checked out, and has not updated `fs` yet), nothing is recorded and [`WcSnapshot::superseded`] is set: recording `fs` now would put the old snapshot's files into the new one. The comparison also applies to lock-free transactions, which can be superseded at publication.
     pub expected_wc: Option<ObjectId>,
     /// Entries a command put back from another revision (`vl restore`): it wrote what each materialises to into `fs`. The files at these paths are judged against these entries instead of the working copy's, so a version put back as it was keeps its audience (a sealed version stays sealed, a conflict stays the same conflict, BUG-481); an edit made on top of it is sealed as an edit of it.
     pub carried: &'a [(VPath, crate::object::TreeEntry)],
@@ -56,6 +56,12 @@ pub struct WcSnapshot {
     pub superseded: bool,
     /// What [`SnapshotOptions::commit`] committed (`snapshot` is then the new working copy on top of it).
     pub committed: Option<crate::commands::CommitResult>,
+}
+
+impl WcSnapshot {
+    fn unchanged(snapshot: ObjectId, report: BuildReport, superseded: bool) -> Self {
+        Self { snapshot, changed: false, report, superseded, committed: None }
+    }
 }
 
 /// An in-memory copy-on-write workspace over a base snapshot. Creating one is O(1); committing it is O(changed paths). It never touches disk.
@@ -109,6 +115,22 @@ fn is_automatic_recording(description: &str, ws: &str) -> bool {
             .strip_prefix(MOUNT_RECORD_OP_PREFIX)
             .and_then(|rest| rest.strip_suffix('\''))
             .is_some_and(|name| validate_workspace_name(name).is_ok())
+}
+
+fn skip_history_op(op: &crate::oplog::Operation, ws: &str) -> bool {
+    op.is_merge()
+        || op.workspace.as_deref().is_some_and(|w| w != ws)
+        || (!op.parents.is_empty() && is_automatic_recording(&op.description, ws))
+}
+
+fn history_end(what: &str, pruned: Option<ObjectId>) -> VeilError {
+    match pruned {
+        Some(id) => VeilError::repo(format!(
+            "nothing further to {what}: operation {} was pruned by `vl gc --keep-ops-days`",
+            id.short()
+        )),
+        None => VeilError::repo(format!("nothing to {what}")),
+    }
 }
 
 fn with_carried(store: &ObjectStore, tree: ObjectId, carried: &[(VPath, crate::object::TreeEntry)]) -> Result<ObjectId> {
@@ -292,16 +314,8 @@ impl Repo {
                 }
                 let again = SnapshotOptions {
                     cache: opts.cache.as_deref_mut(),
-                    injected: opts.injected,
-                    materialised: opts.materialised,
                     description: opts.description.clone(),
-                    policy_incoming: opts.policy_incoming,
-                    policy_from_command: opts.policy_from_command,
-                    expected_wc: None,
-                    carried: opts.carried,
-                    line_endings: opts.line_endings,
-                    commit: opts.commit,
-                    watch: opts.watch,
+                    ..opts
                 };
                 let out = self.snapshot_once(ws, fs, again)?;
                 if !out.superseded {
@@ -357,13 +371,7 @@ impl Repo {
                 if let (Some(c), Some(s)) = (cache.as_deref_mut(), scanned) {
                     *c = s;
                 }
-                return Ok(WcSnapshot {
-                    snapshot: wc,
-                    changed: false,
-                    report,
-                    superseded: false,
-                    committed: None,
-                });
+                return Ok(WcSnapshot::unchanged(wc, report, false));
             }
             Some(Probe::Changed(p)) => Some(p),
             None => None,
@@ -373,13 +381,7 @@ impl Repo {
         tx.carry_entries(carried);
         let wc_id = tx.view.workspace(ws)?.wc;
         if expected_wc.is_some_and(|e| e != wc_id) {
-            return Ok(WcSnapshot {
-                snapshot: wc_id,
-                changed: false,
-                report: BuildReport::default(),
-                superseded: true,
-                committed: None,
-            });
+            return Ok(WcSnapshot::unchanged(wc_id, BuildReport::default(), true));
         }
         tx.expect_wc(ws, wc_id);
         let wc = tx.repo().snapshot(&wc_id)?;
@@ -403,19 +405,11 @@ impl Repo {
             if rescan {
                 mark_scanned(&*tx.repo().backend, ws)?;
             }
-            return Ok(WcSnapshot {
-                snapshot: wc_id,
-                changed: false,
-                report,
-                superseded: false,
-                committed: None,
-            });
+            return Ok(WcSnapshot::unchanged(wc_id, report, false));
         }
         let changed = tree != wc.tree;
         let mut new = (*wc).clone();
         new.tree = tree;
-        new.predecessors = vec![wc_id];
-        new.timestamp = now_millis();
         new.conflicts.retain(|p| {
             let Ok(p) = VPath::new(p) else { return false };
             let old = lookup(&store, &wc.tree, &p).ok().flatten();
@@ -431,7 +425,11 @@ impl Repo {
             }
         }
         let (id, committed) = match commit {
-            None => (tx.rewrite(wc_id, new)?, None),
+            None => {
+                new.predecessors = vec![wc_id];
+                new.timestamp = now_millis();
+                (tx.rewrite(wc_id, new)?, None)
+            }
             Some((message, advance)) => {
                 let r = crate::commands::commit_in(&mut tx, ws, message, advance, Some(new))?;
                 (r.wc, Some(r))
@@ -441,13 +439,7 @@ impl Repo {
         match tx.commit() {
             Err(e) if crate::transaction::Transaction::is_superseded(&e) => {
                 self.reload()?;
-                return Ok(WcSnapshot {
-                    snapshot: self.view.workspace(ws)?.wc,
-                    changed: false,
-                    report,
-                    superseded: true,
-                    committed: None,
-                });
+                return Ok(WcSnapshot::unchanged(self.view.workspace(ws)?.wc, report, true));
             }
             r => r?,
         };
@@ -834,9 +826,7 @@ impl Repo {
         let mut retracted: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
         for r in walk.by_ref() {
             let (id, op) = r?;
-            let other_ws = op.workspace.as_deref().is_some_and(|w| w != ws);
-            let skip = op.is_merge() || other_ws || (is_automatic_recording(&op.description, ws) && !op.parents.is_empty());
-            if skip || retracted.contains(&id) {
+            if skip_history_op(&op, ws) || retracted.contains(&id) {
                 continue;
             }
             if let Some(undone) = op.undo_of {
@@ -859,13 +849,7 @@ impl Repo {
             }
             return Ok(id);
         }
-        match walk.pruned() {
-            Some(p) => Err(VeilError::repo(format!(
-                "nothing further to undo: operation {} was pruned by `vl gc --keep-ops-days`",
-                p.short()
-            ))),
-            None => Err(VeilError::repo("nothing to undo")),
-        }
+        Err(history_end("undo", walk.pruned()))
     }
 
     /// What `vl redo` in workspace `ws` re-applies: `(undo, command)`, the newest undo not taken back by a redo yet and the command it undid. Redos are skipped together with the undo they took back; any other command of `ws` (automatic recordings aside) ends the search: a new command clears what could be redone, as in jj.
@@ -877,9 +861,7 @@ impl Repo {
         let mut redone: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
         for r in walk.by_ref() {
             let (id, op) = r?;
-            let other_ws = op.workspace.as_deref().is_some_and(|w| w != ws);
-            let skip = op.is_merge() || other_ws || (is_automatic_recording(&op.description, ws) && !op.parents.is_empty());
-            if skip || redone.contains(&id) {
+            if skip_history_op(&op, ws) || redone.contains(&id) {
                 continue;
             }
             if let Some(undo) = op.redo_of {
@@ -891,22 +873,11 @@ impl Repo {
             }
             return Err(VeilError::repo("nothing to redo: the last command was not an undo"));
         }
-        match walk.pruned() {
-            Some(p) => Err(VeilError::repo(format!(
-                "nothing further to redo: operation {} was pruned by `vl gc --keep-ops-days`",
-                p.short()
-            ))),
-            None => Err(VeilError::repo("nothing to redo")),
-        }
+        Err(history_end("redo", walk.pruned()))
     }
 
     fn op_or_pruned(&self, id: &ObjectId, what: &str) -> Result<crate::oplog::Operation> {
-        self.ops.try_get(id)?.ok_or_else(|| {
-            VeilError::repo(format!(
-                "nothing further to {what}: operation {} was pruned by `vl gc --keep-ops-days`",
-                id.short()
-            ))
-        })
+        self.ops.try_get(id)?.ok_or_else(|| history_end(what, Some(*id)))
     }
 
     /// [`Repo::restore_operation`] that keeps the uncommitted edits of `ws` (see [`Repo::undo_keeping_edits`]). The whole view goes back to operation `op`'s: work of other workspaces recorded since leaves it (it stays in the op log; the CLI asks for `--force` first, see [`Repo::other_workspaces_since`]).
@@ -920,13 +891,12 @@ impl Repo {
 
     /// The operations recorded after `op` (that it does not reach) for a workspace other than `ws`, newest first: restoring the view of `op` takes their work out of the view (`vl op restore` refuses without `--force`).
     pub fn other_workspaces_since(&self, op: ObjectId, ws: &str) -> Result<Vec<(ObjectId, crate::oplog::Operation)>> {
-        let split = self.ops.split(&self.base, &[op])?;
+        let mut split = self.ops.split(&self.base, &[op])?;
         let mut out = Vec::new();
         for id in split.only_a {
-            if let Some(o) = self.ops.try_get(&id)? {
-                if o.workspace.as_deref().is_some_and(|w| w != ws) && !o.is_merge() {
-                    out.push((id, o));
-                }
+            let Some(o) = split.ops.remove(&id) else { continue };
+            if o.workspace.as_deref().is_some_and(|w| w != ws) && !o.is_merge() {
+                out.push((id, o));
             }
         }
         Ok(out)
@@ -934,13 +904,12 @@ impl Repo {
 
     /// The operations after `op`, newest first, whose effect lies outside the view (see [`crate::oplog::Operation::manual_undo`]): restoring the view of `op` leaves what they did in place.
     pub fn manual_undo_since(&self, op: ObjectId) -> Result<Vec<crate::oplog::Operation>> {
-        let split = self.ops.split(&self.base, &[op])?;
+        let mut split = self.ops.split(&self.base, &[op])?;
         let mut out = Vec::new();
         for id in split.only_a {
-            if let Some(o) = self.ops.try_get(&id)? {
-                if o.manual_undo.is_some() {
-                    out.push(o);
-                }
+            let Some(o) = split.ops.remove(&id) else { continue };
+            if o.manual_undo.is_some() {
+                out.push(o);
             }
         }
         Ok(out)
@@ -948,28 +917,16 @@ impl Repo {
 
     /// The newest operation that is not an automatic snapshot of `ws`.
     pub(crate) fn last_command_op(&self, ws: &str) -> Result<ObjectId> {
-        self.command_at(self.op_id, ws)
-    }
-
-    fn command_at(&self, start: ObjectId, ws: &str) -> Result<ObjectId> {
+        let start = self.op_id;
         self.op_or_pruned(&start, "undo")?;
         let mut walk = self.ops.walk(&[start]);
         for r in walk.by_ref() {
             let (id, op) = r?;
-            let other_ws = op.workspace.as_deref().is_some_and(|w| w != ws);
-            let skip = op.is_merge() || other_ws || (is_automatic_recording(&op.description, ws) && !op.parents.is_empty());
-            if !skip {
+            if !skip_history_op(&op, ws) {
                 return Ok(id);
             }
         }
-        let pruned = walk.pruned();
-        match pruned {
-            Some(p) => Err(VeilError::repo(format!(
-                "nothing further to undo: operation {} was pruned by `vl gc --keep-ops-days`",
-                p.short()
-            ))),
-            None => Err(VeilError::repo("nothing to undo")),
-        }
+        Err(history_end("undo", walk.pruned()))
     }
 
     fn restore_view_keeping_edits(&mut self, ws: &str, target: Restore, before_edits: &[View], description: String, link: OpLink) -> Result<ObjectId> {
@@ -984,11 +941,11 @@ impl Repo {
             }
         };
         let wc_of = |v: &View, name: &str| v.workspaces.get(name).map(|w| w.wc);
-        let mut names: Vec<&String> = current.workspaces.keys().collect();
-        names.sort_by_key(|n| n.as_str() != ws);
+        let mut workspaces: Vec<_> = current.workspaces.iter().collect();
+        workspaces.sort_by_key(|(name, _)| name.as_str() != ws);
         let mut edits = Vec::new();
-        for name in names {
-            let Some(now) = wc_of(&current, name) else { continue };
+        for (name, state) in workspaces {
+            let now = state.wc;
             let change = tx.repo().snapshot(&now)?.change_id;
             let mut base = None;
             for v in before_edits {
@@ -1028,7 +985,6 @@ impl Repo {
             }
         }
         tx.view = view;
-        tx.record_always();
         match link {
             OpLink::Undo(op) => tx.undo_of(op),
             OpLink::Redo(op) => tx.redo_of(op),

@@ -1,17 +1,10 @@
 
-use crate::adversarial_support;
-
-use adversarial_support::*;
+use crate::adversarial_support::*;
 
 fn conflicted(env: &Env) -> std::path::PathBuf {
     let proj = env.project("alice", "proj", &[("a.txt", "one\ntwo\nthree\n"), ("b.txt", "b\n")]);
     env.ok("alice", &proj, &["ws", "new", "other", "-r", "main"]);
-    let mut c = env.cmd("alice", &proj, &["ws", "write", "other", "a.txt"]);
-    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(b"one\nTHEIRS\nthree\n").unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
+    write_stdin(env, "alice", &proj, &["ws", "write", "other", "a.txt"], b"one\nTHEIRS\nthree\n");
     write(&proj, "a.txt", "one\nOURS\nthree\n");
     env.ok("alice", &proj, &["commit", "-m", "ours"]);
     let out = env.ok("alice", &proj, &["merge", "other@", "-m", "merge"]);
@@ -64,7 +57,9 @@ fn resolve_keeps_a_side_and_undo_brings_the_conflict_back() {
     let out = env.vl("alice", &proj, &["resolve", "b.txt", "--ours"]);
     assert!(!out.status.success() && text(&out).contains("no conflict at b.txt"), "{}", text(&out));
     let out = env.vl("alice", &proj, &["resolve", "a.txt", "--ours", "--theirs"]);
-    assert!(!out.status.success(), "two versions at once");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("--ours") && err.contains("--theirs") && err.contains("cannot be used with"), "{err}");
 
     let out = env.ok("alice", &proj, &["resolve", "a.txt", "--theirs"]);
     assert!(out.contains("Resolved a.txt"), "{out}");
@@ -80,19 +75,14 @@ fn resolve_keeps_a_side_and_undo_brings_the_conflict_back() {
 }
 
 #[test]
-fn an_outsider_sees_a_sealed_side_redacted_and_cannot_resolve_it() {
+fn an_outsider_cannot_edit_away_a_sealed_conflict_and_selecting_the_sealed_side_keeps_it_private() {
     let env = Env::new();
     let proj = env.project("alice", "proj", &[("README", "hi\n")]);
     write(&proj, ".env.app", "one\ntwo\nthree\n");
     env.ok("alice", &proj, &["cloak", ".env.app"]);
     env.ok("alice", &proj, &["commit", "-m", "sealed"]);
     env.ok("alice", &proj, &["ws", "new", "secret", "-r", "main"]);
-    let mut c = env.cmd("alice", &proj, &["ws", "write", "secret", ".env.app"]);
-    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(b"one\nSEALED-SIDE-0042\nthree\n").unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
+    write_stdin(&env, "alice", &proj, &["ws", "write", "secret", ".env.app"], b"one\nSEALED-SIDE-0042\nthree\n");
     env.ok("alice", &proj, &["expose", "--force", ".env.app"]);
     write(&proj, ".env.app", "one\nPUBLIC\nthree\n");
     env.ok("alice", &proj, &["commit", "-m", "public"]);
@@ -111,4 +101,17 @@ fn an_outsider_sees_a_sealed_side_redacted_and_cannot_resolve_it() {
     write(&bob, ".env.app", "one\nBOB\nthree\n");
     let st = env.ok("bob", &bob, &["status"]);
     assert!(st.contains("C .env.app"), "{st}");
+
+    let out = env.ok("bob", &bob, &["resolve", ".env.app", "--theirs"]);
+    assert!(out.contains("Resolved .env.app") && !out.contains("SEALED-SIDE-0042"), "{out}");
+    let ls = json_ok(&env, "bob", &bob, &["--no-snapshot", "ls", "-r", "@", "--json"]);
+    let e = ls["entries"].as_array().unwrap().iter().find(|e| e["path"] == ".env.app").unwrap();
+    assert!(e["conflict"].is_null(), "{e}");
+    assert_eq!(e["visibility"]["kind"], "cloaked", "{e}");
+    assert_eq!(e["visibility"]["scope"], "team", "{e}");
+    assert_eq!(e["tier"], "redacted", "{e}");
+    assert_eq!(e["redaction"]["reason"], "no_key", "{e}");
+    let cat = env.vl("bob", &bob, &["--no-snapshot", "cat", "-r", "@", ".env.app"]);
+    assert_eq!(cat.status.code(), Some(1), "{}", text(&cat));
+    assert!(text(&cat).contains("you hold no key") && !text(&cat).contains("SEALED-SIDE-0042"));
 }

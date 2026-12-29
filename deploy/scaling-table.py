@@ -29,8 +29,11 @@ def main():
         n, curve = int(m.group(1)), m.group(2)
         try:
             runs = json.loads(f.read_text())["runs"]
-        except (OSError, ValueError, KeyError):
-            continue
+            if not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict):
+                raise ValueError("need exactly one workload point per driver")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"scaling: invalid {f}: {exc}", file=sys.stderr)
+            return 1
         a = agg[(n, curve)]
         a["drivers"] += 1
         for r in runs:

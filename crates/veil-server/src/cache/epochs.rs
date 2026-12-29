@@ -1,4 +1,4 @@
-//! What a regional cache knows of access epochs, and how fresh it is (`docs/HUB.md` §13.18; design: `phase-2-thin-clients.md` §4.4).
+//! What a regional cache knows of access epochs, and how fresh it is (see `docs/VISIBILITY.md`, “Read grants”).
 
 use std::{
     collections::HashMap,
@@ -185,12 +185,16 @@ mod tests {
         assert_eq!(t.len(), (1, 1));
         t.to_ask(t0 + TRACK_FOR + Duration::from_millis(1));
         assert_eq!(t.len(), (0, 0));
-        for i in 0..MAX_KEYS + 10 {
-            t.current(&body(&format!("p{i}"), None, 1, 0), t0);
+        for i in 0..MAX_KEYS {
+            t.current(&body(&format!("p{i}"), Some(&format!("d{i}")), 1, 1), t0);
         }
-        assert_eq!(t.len().0, MAX_KEYS);
+        assert_eq!(t.len(), (MAX_KEYS, MAX_KEYS));
+        assert!(!t.current(&body("extra", Some("extra"), 1, 1), t0));
+        assert_eq!(t.len(), (MAX_KEYS, MAX_KEYS));
         let a = t.to_ask(t0);
-        t.apply(&a, &answer(&[(&format!("p{}", MAX_KEYS + 5), 1)], &[]));
-        assert!(!t.current(&body(&format!("p{}", MAX_KEYS + 5), None, 1, 0), t0));
+        t.apply(&a, &answer(&[("p0", 1), ("extra", 1)], &[("d0", 1), ("extra", 1)]));
+        assert!(t.current(&body("p0", Some("d0"), 1, 1), t0));
+        assert!(!t.current(&body("extra", None, 1, 0), t0));
+        assert!(!t.current(&body("p0", Some("extra"), 1, 1), t0));
     }
 }

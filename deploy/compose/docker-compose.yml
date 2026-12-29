@@ -21,7 +21,6 @@ x-yb: &yb
   profiles: ["yb"]
   mem_limit: ${YB_MEM:-2304m}
   ulimits: { nofile: { soft: 1048576, hard: 1048576 } }
-  volumes: []
   healthcheck:
     test: ["CMD-SHELL", "bin/ysqlsh -h $$(hostname) -tAc 'select 1' >/dev/null"]
     interval: 3s
@@ -59,7 +58,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/10-veil.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U veil -d veil && psql -U veil -d veil -tAc 'select 1' >/dev/null"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U veil -d veil && psql -U veil -d veil -tAc 'select 1' >/dev/null"]
       interval: 2s
       timeout: 3s
       retries: 60

@@ -42,19 +42,12 @@ impl TraceSummary {
     }
 
     pub fn lock(&self, role: &str) -> LockStats {
-        let mut s = LockStats::default();
-        for (k, v) in &self.locks {
-            if k == role {
-                s = v.clone();
-            }
-        }
-        s
+        self.locks.get(role).cloned().unwrap_or_default()
     }
 }
 
 #[derive(Debug, PartialEq)]
 struct Call {
-    pid: u32,
     t: f64,
     name: String,
     args: Vec<String>,
@@ -110,8 +103,9 @@ struct Parser {
 
 impl Parser {
     fn line(&mut self, line: &str) -> Option<Call> {
-        let mut it = line.splitn(3, ' ');
-        let (pid, t, rest) = (it.next()?, it.next()?, it.next()?);
+        let (pid, tail) = line.trim_start().split_once(char::is_whitespace)?;
+        let (t, rest) = tail.trim_start().split_once(char::is_whitespace)?;
+        let rest = rest.trim_start();
         let (Ok(pid), Ok(t)) = (pid.parse::<u32>(), t.parse::<f64>()) else { return None };
         let body = if let Some(head) = rest.strip_suffix(" <unfinished ...>") {
             self.pending.insert(pid, head.to_string());
@@ -125,10 +119,11 @@ impl Parser {
         };
         let open = body.find('(')?;
         let name = body[..open].to_string();
-        let eq = body.rfind(") = ")?;
-        let args = split_args(&body[open + 1..eq]);
-        let result = body[eq + 4..].trim().to_string();
-        Some(Call { pid, t, name, args, result })
+        let (end, result) = body.rmatch_indices(')').find_map(|(i, _)| {
+            body[i + 1..].trim_start().strip_prefix('=').map(|s| (i, s))
+        })?;
+        let args = split_args(body.get(open + 1..end)?);
+        Some(Call { t, name, args, result: result.trim().to_string() })
     }
 }
 
@@ -166,60 +161,57 @@ enum Ev {
 }
 
 fn event(c: &Call) -> Option<(f64, Ev)> {
-    let mut out = Vec::new();
-    {
-        match c.name.as_str() {
-            "openat" | "openat2" | "open" => {
-                let (dir, name, flags) = if c.name == "open" {
-                    (None, c.args.first().and_then(|a| string_arg(a)), c.args.get(1))
-                } else {
-                    (c.args.first().and_then(|a| fd_path(a)), c.args.get(1).and_then(|a| string_arg(a)), c.args.get(2))
-                };
-                let (Some(name), Some(flags)) = (name, flags) else { return None };
-                let path = join(dir, name);
-                let excl = flags.contains("O_EXCL") && flags.contains("O_CREAT");
-                if path.ends_with("/.veil/lock") && excl {
-                    if ok(&c.result) {
-                        out.push((c.t, Ev::LockTry(path, true)));
-                    } else if eexist(&c.result) {
-                        out.push((c.t, Ev::LockTry(path, false)));
-                    }
-                } else if ok(&c.result) && !flags.contains("O_WRONLY") && !flags.contains("O_RDWR") && !flags.contains("O_CREAT") && !flags.contains("O_PATH") {
-                    out.push((c.t, Ev::Read(path)));
+    match c.name.as_str() {
+        "openat" | "openat2" | "open" => {
+            let (dir, name, flags) = if c.name == "open" {
+                (None, c.args.first().and_then(|a| string_arg(a)), c.args.get(1))
+            } else {
+                (c.args.first().and_then(|a| fd_path(a)), c.args.get(1).and_then(|a| string_arg(a)), c.args.get(2))
+            };
+            let (Some(name), Some(flags)) = (name, flags) else { return None };
+            let path = join(dir, name);
+            let excl = flags.contains("O_EXCL") && flags.contains("O_CREAT");
+            if path.ends_with("/.veil/lock") && excl {
+                if ok(&c.result) {
+                    return Some((c.t, Ev::LockTry(path, true)));
+                } else if eexist(&c.result) {
+                    return Some((c.t, Ev::LockTry(path, false)));
                 }
+            } else if ok(&c.result) && !flags.contains("O_WRONLY") && !flags.contains("O_RDWR") && !flags.contains("O_CREAT") && !flags.contains("O_PATH") {
+                return Some((c.t, Ev::Read(path)));
             }
-            "linkat" | "link" => {
-                let path = if c.name == "link" {
-                    c.args.get(1).and_then(|a| string_arg(a)).map(|n| n.to_string())
-                } else {
-                    let dir = c.args.get(2).and_then(|a| fd_path(a));
-                    c.args.get(3).and_then(|a| string_arg(a)).map(|n| join(dir, n))
-                };
-                let path = path?;
-                if path.ends_with("/.veil/lock") {
-                    if ok(&c.result) {
-                        out.push((c.t, Ev::LockTry(path, true)));
-                    } else if eexist(&c.result) {
-                        out.push((c.t, Ev::LockTry(path, false)));
-                    }
-                }
-            }
-            "unlinkat" | "unlink" => {
-                let path = if c.name == "unlink" {
-                    c.args.first().and_then(|a| string_arg(a)).map(|n| n.to_string())
-                } else {
-                    let dir = c.args.first().and_then(|a| fd_path(a));
-                    c.args.get(1).and_then(|a| string_arg(a)).map(|n| join(dir, n))
-                };
-                let path = path?;
-                if path.ends_with("/.veil/lock") && ok(&c.result) {
-                    out.push((c.t, Ev::LockRelease(path)));
-                }
-            }
-            _ => {}
         }
+        "linkat" | "link" => {
+            let path = if c.name == "link" {
+                c.args.get(1).and_then(|a| string_arg(a)).map(|n| n.to_string())
+            } else {
+                let dir = c.args.get(2).and_then(|a| fd_path(a));
+                c.args.get(3).and_then(|a| string_arg(a)).map(|n| join(dir, n))
+            };
+            let path = path?;
+            if path.ends_with("/.veil/lock") {
+                if ok(&c.result) {
+                    return Some((c.t, Ev::LockTry(path, true)));
+                } else if eexist(&c.result) {
+                    return Some((c.t, Ev::LockTry(path, false)));
+                }
+            }
+        }
+        "unlinkat" | "unlink" => {
+            let path = if c.name == "unlink" {
+                c.args.first().and_then(|a| string_arg(a)).map(|n| n.to_string())
+            } else {
+                let dir = c.args.first().and_then(|a| fd_path(a));
+                c.args.get(1).and_then(|a| string_arg(a)).map(|n| join(dir, n))
+            };
+            let path = path?;
+            if path.ends_with("/.veil/lock") && ok(&c.result) {
+                return Some((c.t, Ev::LockRelease(path)));
+            }
+        }
+        _ => {}
     }
-    out.pop()
+    None
 }
 
 fn loose_id(path: &str) -> Option<String> {
@@ -233,12 +225,7 @@ fn loose_id(path: &str) -> Option<String> {
     }
 }
 
-/// Summarise one trace. Lock files under `local_root` are `local`, the rest `remote`.
-#[cfg(test)]
-pub fn summarise(text: &str, snapshots: &HashSet<String>, local_root: &Path) -> TraceSummary {
-    summarise_lines(text.lines().map(str::to_string), snapshots, local_root)
-}
-
+/// Lock files under `local_root` are `local`, the rest `remote`.
 /// Summarise a trace from a stream of lines (traces of whole-history commands run to gigabytes: never held in memory, which would also raise the harness's own peak RSS, the floor of every child's `ru_maxrss`).
 pub fn summarise_lines(lines: impl Iterator<Item = String>, snapshots: &HashSet<String>, local_root: &Path) -> TraceSummary {
     let mut parser = Parser::default();
@@ -337,18 +324,18 @@ mod tests {
         let text = format!(
             "10 100.000000 openat(AT_FDCWD</r>, \"/r/.veil/objects/ab/{}\", O_RDONLY|O_CLOEXEC) = 5</r/.veil/objects/ab/x>\n\
              10 100.100000 linkat(4</r/.veil>, \"lock.tmp1\", 4</r/.veil>, \"lock\", 0) = -1 EEXIST (File exists)\n\
-             11 100.150000 openat(7</r/.veil/objects/cd>, \"ef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab\", O_RDONLY|O_CLOEXEC <unfinished ...>\n\
+             11    100.150000 openat(7</r/.veil/objects/cd>, \"ef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab\", O_RDONLY|O_CLOEXEC <unfinished ...>\n\
              10 100.200000 linkat(4</r/.veil>, \"lock.tmp2\", 4</r/.veil>, \"lock\", 0) = -1 EEXIST (File exists)\n\
-             11 100.210000 <... openat resumed>) = 8</r/.veil/objects/cd/ef>\n\
+             11    100.210000 <... openat resumed>) = 8</r/.veil/objects/cd/ef>\n\
              10 100.300000 linkat(4</r/.veil>, \"lock.tmp3\", 4</r/.veil>, \"lock\", 0) = 0\n\
              10 100.350000 openat(AT_FDCWD</r>, \"/r/.veil/objects/ab/{}\", O_RDONLY|O_CLOEXEC) = 5</x>\n\
-             10 100.800000 unlinkat(4</r/.veil>, \"lock\", 0) = 0\n\
+             10    100.800000 unlinkat(4</r/.veil>, \"lock\", 0)       = 0\n\
              10 101.000000 openat(AT_FDCWD</>, \"/srv/remote/.veil/lock\", O_WRONLY|O_CREAT|O_EXCL, 0644) = 3</srv/remote/.veil/lock>\n\
              10 101.250000 unlink(\"/srv/remote/.veil/lock\") = 0\n",
             &ID1[2..],
             &ID1[2..]
         );
-        let s = summarise(&text, &snaps, Path::new("/r"));
+        let s = summarise_lines(text.lines().map(str::to_string), &snaps, Path::new("/r"));
         assert_eq!(s.snapshots_distinct, 1);
         assert_eq!(s.snapshot_opens, 2);
         assert_eq!(s.other_object_opens, 1);

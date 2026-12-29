@@ -238,10 +238,7 @@ const GROUP_SEC: i64 = 900_002;
 const GROUP_FIN: i64 = 900_003;
 
 pub fn policy(carol: i64) -> (String, BTreeMap<String, Binding>) {
-    policy_of([GROUP_DEVS, GROUP_SEC, GROUP_FIN], carol)
-}
-
-pub fn policy_of([devs, security, finance]: [i64; 3], carol: i64) -> (String, BTreeMap<String, Binding>) {
+    let [devs, security, finance] = [GROUP_DEVS, GROUP_SEC, GROUP_FIN];
     let text = "pub/ public devs\npub/sec/ security\nfin/ finance\ncarol-d/ carol\n".to_string();
     let b = BTreeMap::from([
         ("devs".to_string(), Binding::Group(devs)),
@@ -253,10 +250,8 @@ pub fn policy_of([devs, security, finance]: [i64; 3], carol: i64) -> (String, BT
 }
 
 pub fn viewers(carol: i64) -> Vec<(&'static str, Viewer)> {
-    viewers_of([GROUP_DEVS, GROUP_SEC, GROUP_FIN], [800_001, 800_002, 800_003, 800_004], carol)
-}
-
-pub fn viewers_of([devs, security, finance]: [i64; 3], [dev, sec, fin, both]: [i64; 4], carol: i64) -> Vec<(&'static str, Viewer)> {
+    let [devs, security, finance] = [GROUP_DEVS, GROUP_SEC, GROUP_FIN];
+    let [dev, sec, fin, both] = [800_001, 800_002, 800_003, 800_004];
     let v = |person: i64, groups: &[i64]| Viewer {
         person: Some(person),
         admin: false,
@@ -282,7 +277,7 @@ pub fn text(rng: &mut Rng, tag: &str, n: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn path_in(dir: &str, name: &str) -> String {
+pub(crate) fn path_in(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
     } else {
@@ -645,7 +640,6 @@ fn projection_equivalence() {
             let copy_paths = at_paths.iter().map(|(s, k)| (p[s], k.clone())).collect();
             let theirs = answers(&th, &h.hub, copy_project, None, copy_snaps, copy_pairs, copy_paths, HashMap::new());
             sourced += real.changes.values().flatten().flatten().filter(|p| !p.from.is_empty()).count();
-            assert_eq!(real.listed.len(), theirs.listed.len(), "seed {seed}, {who}: list sizes differ");
             assert_eq!(real.listed, theirs.listed, "seed {seed}, {who}: lists differ");
             for (k, v) in &real.changes {
                 assert_eq!(Some(v), theirs.changes.get(k), "seed {seed}, {who}: changes of {} differ", k.short());

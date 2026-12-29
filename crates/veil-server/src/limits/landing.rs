@@ -29,8 +29,14 @@ pub fn session_of(who: &Submitter) -> &str {
 const ADMIT_TRIES: usize = 64;
 
 fn free_slot(taken: &[i32], max: usize) -> Option<i32> {
+    let end = max.min(i32::MAX as usize) as i32;
     let taken: HashSet<i32> = taken.iter().copied().collect();
-    let free: Vec<i32> = (0..max.min(i32::MAX as usize) as i32).filter(|s| !taken.contains(s)).collect();
+    if taken.iter().any(|s| *s >= end) {
+        // While old high slots drain, concurrent readers of the same count
+        // must contend for the same hole in the unique index.
+        return (0..end).find(|s| !taken.contains(s));
+    }
+    let free: Vec<i32> = (0..end).filter(|s| !taken.contains(s)).collect();
     if free.is_empty() {
         return None;
     }
@@ -43,7 +49,8 @@ pub async fn admit_queue(c: &mut PgConnection, project: i64, who: &Submitter, q:
     let (max_session, max_person) = bounds();
     let session = session_of(who);
     let random = |max: usize| (u64::from_le_bytes(veil_core::crypto::random_bytes::<8>()) % max.clamp(1, i32::MAX as usize) as u64) as i32;
-    if insert_at(c, project, who, q, session, random(max_person), (!session.is_empty()).then(|| random(max_session))).await? {
+    let slots = (random(max_person), (!session.is_empty()).then(|| random(max_session)));
+    if insert_at(c, project, who, q, slots, true).await? {
         return Ok(());
     }
     for _ in 0..ADMIT_TRIES {
@@ -83,19 +90,26 @@ pub async fn admit_queue(c: &mut PgConnection, project: i64, who: &Submitter, q:
                 RETRY_AFTER_MS,
             ));
         };
-        if insert_at(c, project, who, q, session, person_slot, session_slot).await? {
+        if insert_at(c, project, who, q, (person_slot, session_slot), false).await? {
             return Ok(());
         }
     }
     Err(Error::busy())
 }
 
-async fn insert_at(c: &mut PgConnection, project: i64, who: &Submitter, q: &Queued, session: &str, person_slot: i32, session_slot: Option<i32>) -> Result<bool> {
+async fn insert_at(c: &mut PgConnection, project: i64, who: &Submitter, q: &Queued, slots: (i32, Option<i32>), first: bool) -> Result<bool> {
+    let (max_session, max_person) = bounds();
+    // A free slot proves capacity only when the old limits did not leave
+    // higher occupied slots. Otherwise use the counted retry path.
     let inserted = sqlx::query(
         "INSERT INTO landing_queue (project_id, branch, ticket, person_id, person_name, device_key, session, stack, lineage, person_epoch, \
          project_epoch, agent_session, person_slot, session_slot, state, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'queued', \
-         (extract(epoch FROM clock_timestamp()) * 1000000)::BIGINT) ON CONFLICT DO NOTHING",
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'queued', \
+         (extract(epoch FROM clock_timestamp()) * 1000000)::BIGINT \
+         WHERE NOT $15 OR (NOT EXISTS (SELECT 1 FROM landing_queue WHERE project_id = $1 AND person_id = $4 \
+           AND state IN ('queued', 'merging') AND person_slot >= $16) \
+           AND ($7 = '' OR NOT EXISTS (SELECT 1 FROM landing_queue WHERE project_id = $1 AND person_id = $4 AND session = $7 \
+           AND state IN ('queued', 'merging') AND session_slot >= $17))) ON CONFLICT DO NOTHING",
     )
     .bind(project)
     .bind(&q.branch)
@@ -103,14 +117,17 @@ async fn insert_at(c: &mut PgConnection, project: i64, who: &Submitter, q: &Queu
     .bind(who.person.id)
     .bind(&who.person.name)
     .bind(&who.person.device_key)
-    .bind(session)
+    .bind(session_of(who))
     .bind(encode_stack(&q.stack))
     .bind(q.lineage)
     .bind(who.epochs.person)
     .bind(who.epochs.project.map_or(0, |(_, e)| e))
     .bind(who.person.agent.as_ref().map(|a| a.session_hash.as_str()))
-    .bind(person_slot)
-    .bind(session_slot)
+    .bind(slots.0)
+    .bind(slots.1)
+    .bind(first)
+    .bind(max_person.min(i32::MAX as usize) as i32)
+    .bind(max_session.min(i32::MAX as usize) as i32)
     .execute(&mut *c)
     .await?
     .rows_affected();
@@ -157,19 +174,14 @@ pub fn fair_batch<T: QueuedEntry>(rows: Vec<T>, exclude: &HashSet<i64>, limit: u
     let mut out = Vec::with_capacity(limit.min(people.len().saturating_mul(2)));
     while out.len() < limit && !people_order.is_empty() {
         let pid = people_order.pop_front().unwrap();
-        let Some(pq) = people.get_mut(&pid) else { continue };
-        while let Some(skey) = pq.session_order.pop_front() {
-            if let Some(sq) = pq.sessions.get_mut(&skey) {
-                if let Some(item) = sq.pop_front() {
-                    out.push(item);
-                    if !sq.is_empty() {
-                        pq.session_order.push_back(skey);
-                    } else {
-                        pq.sessions.remove(&skey);
-                    }
-                    break;
-                }
-            }
+        let pq = people.get_mut(&pid).expect("queued person");
+        let skey = pq.session_order.pop_front().expect("queued session");
+        let sq = pq.sessions.get_mut(&skey).expect("queued session");
+        out.push(sq.pop_front().expect("queued landing"));
+        if !sq.is_empty() {
+            pq.session_order.push_back(skey);
+        } else {
+            pq.sessions.remove(&skey);
         }
         if !pq.session_order.is_empty() {
             people_order.push_back(pid);
@@ -396,7 +408,6 @@ pub async fn pick_batch(c: &mut PgConnection, project: i64, branch: &str, exclud
     Ok(Picked { rows, statements, read })
 }
 
-/// Settings helper for bounds.
 pub fn settings_bounds(s: &Settings) -> (usize, usize) {
     (s.max_session_outstanding.max(1), s.max_person_outstanding.max(1))
 }
@@ -501,6 +512,65 @@ mod tests {
             let (picked, _, _) = pick(&queue, limit, chunk);
             assert_eq!(picked, whole, "round {round}: {people} people, {sessions} sessions, {len} rows, limit {limit}, chunk {chunk}");
         }
+    }
+
+    #[cfg(feature = "containers")]
+    #[tokio::test]
+    async fn a_lowered_person_limit_counts_live_slots_above_the_new_bound() {
+        let url = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL for container tests");
+        let db = crate::db::connect(&url, 1).await.unwrap();
+        let mut c = db.acquire().await.unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE landing_queue (project_id bigint, branch text, ticket text, person_id bigint, person_name text, \
+             device_key text, session text, stack text, lineage bigint, person_epoch bigint, project_epoch bigint, agent_session text, \
+             person_slot int, session_slot int, state text, created_at bigint, UNIQUE(project_id, person_id, person_slot))",
+        )
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        let who = Submitter {
+            person: crate::auth::Person { id: 2, name: "p".into(), device_key: "d".into(), agent: None },
+            epochs: Default::default(),
+        };
+        let q = Queued {
+            ticket: "next".into(),
+            branch: "main".into(),
+            stack: Vec::new(),
+            lineage: 1,
+            skipped: Default::default(),
+        };
+        assert!(insert_at(&mut c, 1, &who, &q, (1, None), true).await.unwrap());
+        let ctx = super::super::RequestLocals { bounds: Some((1, 1)), ..Default::default() };
+        super::super::REQUEST.scope(ctx, async {
+            assert!(admit_queue(&mut c, 1, &who, &q).await.is_err());
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_temp.landing_queue").fetch_one(&mut *c).await.unwrap();
+            assert_eq!(count, 1);
+            sqlx::query("DELETE FROM pg_temp.landing_queue").execute(&mut *c).await.unwrap();
+            admit_queue(&mut c, 1, &who, &q).await.unwrap();
+        }).await;
+    }
+
+    #[cfg(feature = "containers")]
+    #[tokio::test]
+    async fn pick_batch_reads_bounded_pages_from_a_flooded_queue() {
+        let url = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL for container tests");
+        let db = crate::db::connect(&url, 1).await.unwrap();
+        let mut c = db.acquire().await.unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE landing_queue AS \
+             SELECT i::bigint AS seq, i::text AS ticket, 1::bigint AS project_id, 'main'::text AS branch, 'queued'::text AS state, \
+             (CASE WHEN i <= 1000 THEN 1000 ELSE i % 100 END)::bigint AS person_id, 'p'::text AS person_name, \
+             'd'::text AS device_key, 's'::text AS session, ''::text AS stack, 0::bigint AS lineage, 0::bigint AS person_epoch, \
+             0::bigint AS project_epoch, 0::bigint AS merges, NULL::text AS agent_session, 0::int AS priority, i::bigint AS created_at \
+             FROM generate_series(1, 11000) AS f(i)",
+        )
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        let batch = pick_batch(&mut c, 1, "main", &HashSet::new(), 64).await.unwrap();
+        assert_eq!(batch.rows.len(), 64);
+        assert_eq!((batch.rows[0].seq, batch.rows[1].seq), (1, 1001));
+        assert_eq!((batch.statements, batch.read), (2, 2 * PICK_CHUNK));
     }
 
     #[test]

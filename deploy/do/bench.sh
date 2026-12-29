@@ -46,6 +46,7 @@ STEP_LIMIT=${STEP_LIMIT:-3600}
 STAMP=${BENCH_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}
 [[ "$STAMP" =~ ^[0-9A-Za-z-]+$ ]] || { echo "bench: invalid BENCH_STAMP '$STAMP'" >&2; exit 2; }
 OUT=$DO_ROOT/deploy/results/$NAME/$STAMP-$GATE
+if [ -z "${BENCH_STAMP:-}" ] && [ -e "$OUT" ]; then STAMP=$STAMP-$$; OUT=${OUT%/*}/$STAMP-$GATE; fi
 DRY=$((1 - APPROVED))
 R=/work/results/$STAMP-$GATE
 URL=https://$(front_host private):8443
@@ -54,8 +55,6 @@ OWN=(--server /usr/local/bin/veil-server --s3-endpoint "$(objects_endpoint)")
 OWN_BUCKET=$BUCKET
 SPACES_OWN=(--server /usr/local/bin/veil-server --s3-endpoint "${SPACES_ENDPOINT:-}")
 SPACES_BUCKET=$BUCKET-spaces
-addr() { local v; v=$(ip_of "$1"); echo "${v:-${1}_IP}"; }            # public (a placeholder in a dry run)
-paddr() { local v; v=$(priv_of "$1"); echo "${v:-${1}_PRIVATE_IP}"; }  # private
 HUB1=$(addr "$NAME-hub")
 
 # VEIL_DATABASE_URL, VEIL_S3_ACCESS_KEY, VEIL_S3_SECRET_KEY and VEIL_S3_CA
@@ -70,6 +69,14 @@ record() { # FILE: stdin kept in this gate's results directory
 }
 bench_on() { # host, label, veil-bench arguments...
     local host=$1 label=$2; shift 2
+    local a prev=
+    for a in "$@"; do
+        if [ "$prev" = --out ]; then
+            if [ "$APPROVED" = 1 ]; then printf '%s %s\n' "$host" "${a##*/}" >> "$OUT/.expected" || return 1; fi
+            break
+        fi
+        prev=$a
+    done
     printf '%s %s veil-bench %s\n' "$host" "$label" "$*" | record_append
     echo "   [$label on $host] veil-bench $*"
     if [ $APPROVED = 1 ]; then remote "$host" "$(bench_cmd "$@")" > "$OUT/$label.log" 2>&1
@@ -99,10 +106,11 @@ hub_ctl() { # server number, stop|kill|start
     local h; h=$(addr "$(hub_name "$1")")
     case $2 in
         # The image stops on SIGINT (deploy/docker/Dockerfile, STOPSIGNAL).
-        stop) remote "$h" "docker stop -t 30 veil-server >/dev/null && echo '   server $1 stopped'" ;;
+        stop) remote "$h" "docker stop -t 30 veil-server >/dev/null && [ \"\$(docker inspect -f '{{.State.Running}}' veil-server)\" = false ] && echo '   server $1 stopped'" ;;
         # No restart policy while it is down: Docker would bring it back at once.
-        kill) remote "$h" "docker update --restart no veil-server >/dev/null && docker kill veil-server >/dev/null && echo '   server $1 killed'" ;;
-        start) remote "$h" "docker update --restart unless-stopped veil-server >/dev/null; docker start veil-server >/dev/null; for i in \$(seq 60); do [ \"\$(docker inspect -f '{{.State.Health.Status}}' veil-server)\" = healthy ] && break; sleep 1; done; echo \"   server $1: \$(docker inspect -f '{{.State.Health.Status}}' veil-server)\"" ;;
+        kill) remote "$h" "docker update --restart no veil-server >/dev/null && docker kill veil-server >/dev/null && [ \"\$(docker inspect -f '{{.State.Running}}' veil-server)\" = false ] && echo '   server $1 killed'" ;;
+        start) remote "$h" "docker update --restart unless-stopped veil-server >/dev/null && docker start veil-server >/dev/null || exit 1; for i in \$(seq 60); do [ \"\$(docker inspect -f '{{.State.Health.Status}}' veil-server)\" = healthy ] && { echo '   server $1 healthy'; exit 0; }; sleep 1; done; docker logs --tail 5 veil-server >&2; exit 1" ;;
+        *) echo "bench: unknown server action '$2'" >&2; return 2 ;;
     esac
 }
 hub_stats() { # server number
@@ -134,7 +142,8 @@ if [ $APPROVED = 1 ]; then
         LAYOUT=$l
     done
     [ -z "$OBJECT_LAYOUT" ] || [ "$LAYOUT" = "$OBJECT_LAYOUT" ] || { echo "bench: the servers report object layout '$LAYOUT', ${ENV_PREFIX}OBJECT_LAYOUT is '$OBJECT_LAYOUT' (deploy/$KIT/configure.sh --approve starts them in it)" >&2; exit 2; }
-    mkdir -p "$OUT"
+    mkdir -p "$(dirname "$OUT")"
+    mkdir "$OUT"
 else
     LAYOUT=${OBJECT_LAYOUT:-SERVERS_OBJECT_LAYOUT}   # a placeholder in a dry run
     echo "would ask every server its object layout (its stats.json) and record it in run.txt" >&2
@@ -184,9 +193,17 @@ run_gate "$GATE" --object-layout "$LAYOUT" "$@" || rc=$?
 if [ $WATCH_MINIO = 1 ]; then
     R1=$(minio_restarts)
     [ $APPROVED = 1 ] && echo "before=$R0 after=$R1" > "$OUT/minio-restarts.txt"
-    if [ $APPROVED = 1 ] && ! [[ "$R0" =~ ^[0-9]+$ && "$R1" =~ ^[0-9]+$ ]]; then
-        echo "bench: MinIO's restart count could not be read (before: $R0, after: $R1): the gate's results are not valid" >&2; rc=1
-    elif [ "$R0" != "$R1" ]; then echo "bench: MinIO restarted during the gate (restart count $R0, then $R1): its results are not valid" >&2; rc=1; fi
+    if [ "$APPROVED" = 1 ]; then
+        if ! [[ "$R0" =~ ^[0-9]+$ && "$R1" =~ ^[0-9]+$ ]]; then
+            echo "bench: MinIO's restart count could not be read (before: $R0, after: $R1): the gate's results are not valid" >&2
+        elif [ "$R0" != "$R1" ]; then
+            echo "bench: MinIO restarted during the gate (restart count $R0, then $R1): its results are not valid" >&2
+        fi
+        if ! [[ "$R0" =~ ^[0-9]+$ && "$R0" = "$R1" ]]; then
+            echo "result_valid=no (MinIO restart check failed)" >> "$OUT/run.txt"
+            rc=1
+        fi
+    fi
 fi
 
 for i in $(seq "${#SAMPLED[@]}"); do
@@ -197,15 +214,31 @@ for i in $(seq "${#SAMPLED[@]}"); do
     else [ "$i" -gt "$HUBS" ] || hub_stats "$i"; remote "$h" "kill \$(cat /srv/metrics/$STAMP-$GATE.pid)"; fi
     copy_from "$h" "/srv/metrics/$STAMP-$GATE.stats" "$OUT/$label-docker-stats.log" || true
 done
-case $GATE in objects|openscion|scale|spaces) SRC=("$HUB1") ;; *) SRC=("${DRIVER_IPS[@]}") ;; esac
-for h in "${SRC[@]}"; do
-    if [ $APPROVED = 1 ]; then
-        remote "$h" "test -d /srv/bench/results/$STAMP-$GATE" 2>/dev/null && copy_from "$h" "/srv/bench/results/$STAMP-$GATE/." "$OUT/" || true
-    else copy_from "$h" "/srv/bench/results/$STAMP-$GATE/." "$OUT/"; fi
-done
 if [ $APPROVED = 1 ]; then
+    transfer_failed=0
+    if [ ! -s "$OUT/.expected" ]; then
+        echo "bench: no benchmark commands recorded" >&2; transfer_failed=1
+    else
+        # Only drivers actually selected (or the first server) have results.
+        while read -r h; do
+            copy_from "$h" "/srv/bench/results/$STAMP-$GATE/." "$OUT/" ||
+                { echo "bench: could not fetch results from $h" >&2; transfer_failed=1; }
+        done < <(awk '!seen[$1]++ {print $1}' "$OUT/.expected")
+        while read -r h file; do
+            [ -s "$OUT/$file" ] || { echo "bench: missing result $file from $h" >&2; transfer_failed=1; }
+        done < "$OUT/.expected"
+        rm "$OUT/.expected"
+    fi
+    if [ "$transfer_failed" = 1 ]; then echo "result_valid=no (missing benchmark results)" >> "$OUT/run.txt"; rc=1; fi
     for md in "$OUT"/*.md; do [ -f "$md" ] && cat "$md" || true; done
     gate_report "$GATE" "$OUT" || rc=1
     echo "== results in $OUT (exit $rc; non-zero: a missed gate or an error, see the *.log files)"
+else
+    case $GATE in
+        objects|openscion|scale|spaces) SRC=("$HUB1") ;;
+        scaling|yb-scale) SRC=("${DRIVER_IPS[@]}") ;;
+        *) SRC=("$(addr "$NAME-driver${DRIVER:-1}")") ;;
+    esac
+    for h in "${SRC[@]}"; do copy_from "$h" "/srv/bench/results/$STAMP-$GATE/." "$OUT/"; done
 fi
 exit $rc

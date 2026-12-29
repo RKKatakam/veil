@@ -1,10 +1,6 @@
-//! Derived history data (milestone S12;
-//! `docs/design/server/phase-3-server-history.md` §3.1–§3.4, §4.2).
-//!
-//! **One mechanism:** each index's value for a snapshot is a function of the
-//! snapshot and its parents' values. The server computes it on real
-//! (unprojected) history, because it is trusted with code; projection
-//! happens when an answer is served ([`view`]), never when it is computed.
+//! Derived history data for real, unprojected snapshots. Each index value
+//! depends on the snapshot and its parents' values. Readers can project
+//! this history through a viewer's access rules ([`view`]).
 //!
 //! | Index | Value per snapshot | Stored |
 //! |---|---|---|
@@ -12,17 +8,13 @@
 //! | [`changes`] | changed paths with old and new entries, copies and renames, file history (`prev`) | an object per snapshot, `file_history` rows |
 //! | [`lines`] | the access lines whose paths the snapshot changed | `rule_history` rows |
 //!
-//! **When.** Eagerly after every landing ([`landed`], called by `sync::push`
-//! once its transaction committed: the push never waits), and on demand
-//! ([`ensure`], for a query on a snapshot not derived yet). Both run
-//! [`catch_up`]: under a per-project database advisory lock (one deriver per
-//! project across all servers), it builds the lists a new accepted policy
-//! needs, then derives every snapshot the branches reach that has no value
-//! yet, parents first, and records how far each branch is derived
-//! (`derive_progress`). Then the deriver projects each branch tip once for
-//! every view key of the project's people ([`memo_tips`]), so a viewer's
-//! first pull after a landing finds its projection memoised (phase 4
-//! §4.5).
+//! After a landing, [`landed`] schedules background work. On demand,
+//! [`ensure`] runs [`catch_up`] for a snapshot. Both paths acquire the same
+//! per-project database advisory lock, prepare access lists and derive
+//! missing snapshots parents first. Catch-up flushes the batch and branch
+//! progress directly. A landing also prepares search and projection memos,
+//! commits them with the remaining derived rows and fills in missing memos
+//! afterwards.
 //!
 //! **Idempotent and resumable.** Values are functions of immutable inputs,
 //! so recomputing gives the same rows and the same object bytes. A batch
@@ -32,17 +24,13 @@
 //! (`ON CONFLICT DO NOTHING`), and nothing marked derived without its
 //! values. Every statement is retried on a retryable database error.
 //!
-//! **Bounded (BUG-911).** At most [`DERIVERS`] runs derive at once in a
-//! server process, on the deriver's own pool ([`Workers::db`], two
-//! connections per run: the lock's and one statement's): however many
-//! projects land, background derivation never takes a connection that
-//! requests need, and runs waiting their turn (or for another server's
-//! lock) hold nothing. The derived data lags instead, and catches up.
+//! At most [`DERIVERS`] runs derive concurrently per server. The lock
+//! and derivation statements use [`Workers::db`] (BUG-911). Viewer and
+//! access lookups during landing also use the request pool.
 //!
-//! **The query API** (S13, `crate::query`) does not read these: it answers
-//! from each viewer's own graph (`query::graph`), which [`memo_tips`]
-//! extends with the projections. [`read`] and [`view`] stay the internal
-//! reads of blame, file history and search (S14, S15).
+//! Landing reads the real graph through [`read`]. [`view::Reader`] projects
+//! it for internal readers. Query routes, including file history and blame,
+//! use each viewer's own graph in `query::graph`.
 
 pub mod blame;
 pub mod changes;
@@ -52,7 +40,7 @@ pub mod view;
 
 use std::{
     cell::Cell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -108,9 +96,7 @@ pub struct Workers {
     /// By `(project, x)`: a snapshot `x` was found not to be below (`graph::Graph::is_below`, BUG-2221). History never changes, so this stays true (even when the graph rows are dropped, or the project's graph made again); a later walk from a newer tip stops there.
     not_below: LruCache<ObjectId>,
     /// Derive tasks currently running on this server ([`stop`]).
-    at_work: std::sync::atomic::AtomicUsize,
-    /// Notified when `at_work` reaches zero.
-    idle: tokio::sync::Notify,
+    tasks: Arc<crate::limits::BackgroundTasks>,
     /// Background coalescing delay in milliseconds before [`landed`] runs.
     debounce_ms: std::sync::atomic::AtomicU64,
 }
@@ -124,8 +110,7 @@ impl Workers {
             active: Mutex::new(HashMap::new()),
             rows: LruCache::new(64 << 20),
             not_below: LruCache::new(NOT_BELOW_ENTRIES),
-            at_work: std::sync::atomic::AtomicUsize::new(0),
-            idle: tokio::sync::Notify::new(),
+            tasks: Default::default(),
             debounce_ms: std::sync::atomic::AtomicU64::new(default_debounce_ms()),
         }
     }
@@ -145,30 +130,9 @@ impl Workers {
         self.not_below.insert_scoped(not_below_key(project, x), project, y, 1);
     }
 
-    pub(crate) async fn permit(&self, project: i64) -> crate::limits::fair::FairPermit<i64> {
-        self.permits.acquire(project).await
-    }
-
-    /// Forget the cached graph rows, as a restarted server would (the tests' crash and resume).
+    /// Forget the cached graph rows, as a restarted server would.
     pub fn clear_cache(&self) {
         self.rows.clear();
-    }
-}
-
-struct AtWork(Arc<Hub>);
-
-impl AtWork {
-    fn new(hub: &Arc<Hub>) -> Self {
-        hub.derive.at_work.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        AtWork(hub.clone())
-    }
-}
-
-impl Drop for AtWork {
-    fn drop(&mut self) {
-        if self.0.derive.at_work.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            self.0.derive.idle.notify_waiters();
-        }
     }
 }
 
@@ -179,24 +143,9 @@ fn stopping(hub: &Hub) -> Result<()> {
     }
 }
 
-const STOP_WAIT: Duration = Duration::from_secs(10);
-
 /// Wait for every active background derive task (`landed`, `resume`, `landing`, `catch_up`) on `hub` to exit after `landing::stop` has flagged shutdown (BUG-2635).
 pub async fn stop(hub: &Arc<Hub>) {
-    let until = tokio::time::Instant::now() + STOP_WAIT;
-    loop {
-        let notified = hub.derive.idle.notified();
-        if hub.derive.at_work.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            return;
-        }
-        if tokio::time::timeout_at(until, notified).await.is_err() {
-            let left = hub.derive.at_work.load(std::sync::atomic::Ordering::SeqCst);
-            if left > 0 {
-                eprintln!("veil-server: {left} derive tasks still at work at the stop");
-            }
-            return;
-        }
-    }
+    hub.derive.tasks.wait("derive tasks").await;
 }
 
 const NOT_BELOW_ENTRIES: usize = 1 << 18;
@@ -241,6 +190,8 @@ fn bad(e: impl std::fmt::Display) -> Error {
 pub struct Cx {
     pub src: Source,
 }
+
+type StoredRow = (i64, i64, String, String, i32, String, Option<String>);
 
 impl Cx {
     pub fn hub(&self) -> &Arc<Hub> {
@@ -291,16 +242,19 @@ impl Cx {
         if let Some(r) = self.hub().derive.rows.get(&k) {
             return Ok(Some(r));
         }
-        type Row = (i64, i64, String, String, i32, String, Option<String>);
         let pool = self.pool();
         let hex = id.hex();
-        let row: Option<Row> = self.db(|| {
+        let row: Option<StoredRow> = self.db(|| {
             sqlx::query_as("SELECT generation, depth, parents, change_id, flags, skip, changed FROM graph WHERE project_id = $1 AND snapshot = $2")
                 .bind(self.project())
                 .bind(&hex)
                 .fetch_optional(pool)
         })?;
-        let Some((generation, depth, parents, change_id, flags, skip, changed)) = row else { return Ok(None) };
+        row.map(|row| self.cache_row(k, row)).transpose()
+    }
+
+    fn cache_row(&self, k: ObjectId, row: StoredRow) -> Result<Arc<GraphRow>> {
+        let (generation, depth, parents, change_id, flags, skip, changed) = row;
         let r = Arc::new(GraphRow {
             generation,
             depth,
@@ -311,7 +265,7 @@ impl Cx {
             changed,
         });
         self.hub().derive.rows.insert_scoped(k, self.project(), r.clone(), 256);
-        Ok(Some(r))
+        Ok(r)
     }
 
     /// The stored rows of `ids`, read in one statement and cached: the ids that have one.
@@ -330,16 +284,7 @@ impl Cx {
         let mut found = HashSet::new();
         for (id, generation, depth, parents, change_id, flags, skip, changed) in rows {
             let id = ObjectId::from_hex(&id).map_err(bad)?;
-            let r = Arc::new(GraphRow {
-                generation,
-                depth,
-                parents: serde_json::from_str(&parents).map_err(bad)?,
-                change_id,
-                flags,
-                skip: serde_json::from_str(&skip).map_err(bad)?,
-                changed,
-            });
-            self.hub().derive.rows.insert_scoped(row_key(self.project(), &id), self.project(), r, 256);
+            self.cache_row(row_key(self.project(), &id), (generation, depth, parents, change_id, flags, skip, changed))?;
             found.insert(id);
         }
         Ok(found)
@@ -377,13 +322,13 @@ fn cx(hub: &Arc<Hub>, project: i64) -> Cx {
     }
 }
 
-/// Read derived data of `project` on a blocking thread (the internal reads for S13's queries and the tests): `f` gets the project's graph.
+/// Read derived data of `project` on a blocking thread: `f` gets the project's graph.
 pub async fn read<T: Send + 'static>(hub: &Arc<Hub>, project: i64, f: impl FnOnce(&Graph) -> Result<T> + Send + 'static) -> Result<T> {
     let cx = cx(hub, project);
     tokio::task::spawn_blocking(move || f(&Graph::new(&cx))).await.map_err(|e| Error::Other(e.into()))?
 }
 
-/// A landing moved `branches` of `project`: derive them in the background. The caller never waits; landings on `project` within `hub.derive.debounce()` (default [`DEFAULT_DEBOUNCE`], 250 ms) coalesce into one derive run and one advisory-lock acquisition, and a landing while this project is being derived here schedules one more coalesced pass for the branches it moved. On-demand [`ensure`] stays synchronous and never waits on this delay. Only moved branches are touched (BUG-870): the work of a landing never grows with how many branches the project has.
+/// A landing moved `branches` of `project`: derive them in the background. The caller never waits; landings on `project` within `hub.derive.debounce()` (default [`DEFAULT_DEBOUNCE`], 250 ms) coalesce into one derive run and one advisory-lock acquisition, and a landing while this project is being derived here schedules one more coalesced pass for the branches it moved. On-demand [`ensure`] stays synchronous and never waits on this delay. Derive moved branches and any others that have fallen behind their targets (BUG-870, BUG-982).
 pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
     if branches.is_empty() || hub.landing.stopping() {
         return;
@@ -397,7 +342,7 @@ pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
         active.insert(project, branches.into_iter().collect());
     }
     let hub = hub.clone();
-    let at_work = AtWork::new(&hub);
+    let at_work = hub.derive.tasks.start();
     tokio::spawn(async move {
         let _at_work = at_work;
         loop {
@@ -418,11 +363,7 @@ pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
             }
             let branches: Vec<String> = {
                 let mut active = hub.derive.active.lock().unwrap();
-                let next = active.get_mut(&project).map(std::mem::take).unwrap_or_default();
-                if next.is_empty() {
-                    active.remove(&project);
-                    break;
-                }
+                let next = std::mem::take(active.get_mut(&project).expect("the worker owns this project"));
                 next.into_iter().collect()
             };
             if let Err(e) = landing(&hub, project, branches).await {
@@ -451,11 +392,11 @@ pub fn landed(hub: &Arc<Hub>, project: i64, branches: Vec<String>) {
 
 /// What [`landed`] runs for the branches a landing moved: derive them, then memoise their tips' projections for every view key.
 pub async fn landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> Result<Stats> {
-    let _at_work = AtWork::new(hub);
+    let _at_work = hub.derive.tasks.start();
     stopping(hub)?;
     let moved = branches.clone();
     let hub2 = hub.clone();
-    let inner_work = AtWork::new(&hub2);
+    let inner_work = hub2.derive.tasks.start();
     let stats = tokio::spawn(async move {
         let _at_work = inner_work;
         locked_landing(&hub2, project, branches).await
@@ -488,7 +429,7 @@ where
         let permit = tokio::select! {
             biased;
             _ = hub.landing.wait_stop() => return Err(stopping(hub).unwrap_err()),
-            p = hub.derive.permit(project) => p,
+            p = hub.derive.permits.acquire(project) => p,
         };
         let mut c = tokio::select! {
             biased;
@@ -532,7 +473,6 @@ async fn locked_landing(hub: &Arc<Hub>, project: i64, branches: Vec<String>) -> 
 
 struct PreparedLanding {
     writes: Writes,
-    names: Vec<String>,
     through: Vec<String>,
     tip_oids: Vec<ObjectId>,
     stats: Stats,
@@ -540,34 +480,7 @@ struct PreparedLanding {
 }
 
 fn prepare_landing_run(cx: &Cx, scope: Scope) -> Result<PreparedLanding> {
-    stopping(cx.hub())?;
-    let pool = cx.pool();
-    let mut b = Batch::new(cx)?;
-    b.prepare_lists()?;
-    let rows: Vec<(String, String)> = match &scope {
-        Scope::Snapshot(_) => Vec::new(),
-        Scope::All => cx.db(|| {
-            sqlx::query_as("SELECT name, target FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL")
-                .bind(cx.project())
-                .fetch_all(pool)
-        })?,
-        Scope::Branches(names) => cx.db(|| {
-            sqlx::query_as(
-                "SELECT b.name, b.target FROM branches b LEFT JOIN derive_progress d \
-                 ON d.project_id = b.project_id AND d.index_name = $3 AND d.index_version = $4 AND d.branch = b.name \
-                 WHERE b.project_id = $1 AND b.hidden_for_embargo IS NULL \
-                 AND (b.name = ANY($2) OR d.through_snapshot IS DISTINCT FROM b.target)",
-            )
-            .bind(cx.project())
-            .bind(names)
-            .bind(INDEX.0)
-            .bind(INDEX.1)
-            .fetch_all(pool)
-        })?,
-    };
-    let tips: Vec<(String, ObjectId)> = rows.into_iter().filter_map(|(n, t)| ObjectId::from_hex(&t).ok().map(|t| (n, t))).collect();
-    let roots: Vec<ObjectId> = tips.iter().map(|(_, t)| *t).collect();
-    b.derive_from(&roots)?;
+    let (mut b, tips) = prepare(cx, scope)?;
     let mut names = Vec::new();
     let mut through = Vec::new();
     let mut tip_oids = Vec::new();
@@ -580,7 +493,7 @@ fn prepare_landing_run(cx: &Cx, scope: Scope) -> Result<PreparedLanding> {
             reached_tips.push((name.clone(), *tip));
         }
     }
-    b.stats.branches = names.clone();
+    b.stats.branches = names;
     stopping(cx.hub())?;
     let mut writes = std::mem::take(&mut b.writes);
     let objects = std::mem::take(&mut writes.objects);
@@ -593,7 +506,6 @@ fn prepare_landing_run(cx: &Cx, scope: Scope) -> Result<PreparedLanding> {
     };
     Ok(PreparedLanding {
         writes,
-        names,
         through,
         tip_oids,
         stats: b.stats,
@@ -615,7 +527,7 @@ async fn finish_landing_run(hub: &Arc<Hub>, project: i64, p: PreparedLanding) ->
     };
     let access_info = crate::query::files::current_view_access(hub, project).await?;
     let has_derive_writes =
-        !p.writes.history.is_empty() || !p.writes.rules.is_empty() || !p.writes.graph.is_empty() || !p.names.is_empty();
+        !p.writes.history.is_empty() || !p.writes.rules.is_empty() || !p.writes.graph.is_empty() || !p.stats.branches.is_empty();
     let has_memo_writes = memo
         .keys
         .iter()
@@ -633,7 +545,7 @@ async fn finish_landing_run(hub: &Arc<Hub>, project: i64, p: PreparedLanding) ->
             attempt += 1;
             let res: Result<(Vec<crate::perm::Viewer>, HashSet<String>, bool)> = async {
                 let mut tx = hub.derive.db.begin().await?;
-                write_derive_tx(&mut tx, project, &p.writes, Some((&p.names, &p.through))).await?;
+                write_derive_tx(&mut tx, project, &p.writes, Some((&p.stats.branches, &p.through))).await?;
                 let (fb, sk) = crate::query::graph::write_prepared_memo(&mut tx, project, &memo).await?;
                 if let Some((access, None)) = &access_info {
                     sqlx::query("INSERT INTO view_access (project_id, access, changed_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
@@ -643,16 +555,14 @@ async fn finish_landing_run(hub: &Arc<Hub>, project: i64, p: PreparedLanding) ->
                         .execute(&mut *tx)
                         .await?;
                 }
-                let mut s_done = p.search.as_ref().is_some_and(|s| s.is_empty());
+                let mut s_done = p.search.is_some();
                 if let Some(sw) = &p.search {
-                    let mut all_ok = true;
                     for w in sw {
                         if !crate::search::index::apply_write(&mut tx, project, w).await? {
-                            all_ok = false;
+                            s_done = false;
                             break;
                         }
                     }
-                    s_done = all_ok;
                 }
                 tx.commit().await?;
                 hub.commits.count(crate::db::Commit::Derive);
@@ -702,7 +612,7 @@ async fn finish_landing_run(hub: &Arc<Hub>, project: i64, p: PreparedLanding) ->
 
 /// At start-up: resume every project (or only `project`) with a branch whose derived tip is not its target (a landing skipped, failed or cut by a restart), one project at a time, in the background (BUG-982).
 pub async fn resume(hub: Arc<Hub>, project: Option<i64>) {
-    let _at_work = AtWork::new(&hub);
+    let _at_work = hub.derive.tasks.start();
     if hub.landing.stopping() {
         return;
     }
@@ -794,7 +704,7 @@ pub async fn catch_up_project(hub: &Arc<Hub>, project: i64) -> Result<Stats> {
 pub async fn catch_up(hub: &Arc<Hub>, project: i64, scope: Scope) -> Result<Stats> {
     stopping(hub)?;
     let hub = hub.clone();
-    let at_work = AtWork::new(&hub);
+    let at_work = hub.derive.tasks.start();
     tokio::spawn(async move {
         let _at_work = at_work;
         locked(&hub, project, scope).await
@@ -858,7 +768,9 @@ const HISTORY_AHEAD: usize = 8;
 const AHEAD: usize = 512;
 const AHEAD_THREADS: usize = 8;
 
-fn run(cx: &Cx, scope: Scope) -> Result<Stats> {
+type Tips = Vec<(String, ObjectId)>;
+
+fn prepare(cx: &Cx, scope: Scope) -> Result<(Batch<'_>, Tips)> {
     stopping(cx.hub())?;
     let pool = cx.pool();
     let mut b = Batch::new(cx)?;
@@ -890,6 +802,11 @@ fn run(cx: &Cx, scope: Scope) -> Result<Stats> {
         _ => tips.iter().map(|(_, t)| *t).collect(),
     };
     b.derive_from(&roots)?;
+    Ok((b, tips))
+}
+
+fn run(cx: &Cx, scope: Scope) -> Result<Stats> {
+    let (mut b, tips) = prepare(cx, scope)?;
     let mut names = Vec::new();
     let mut through = Vec::new();
     for (name, tip) in &tips {
@@ -1333,7 +1250,8 @@ impl<'a> Batch<'a> {
                     "SELECT k.n, f.depth, f.snapshot FROM UNNEST($2::text[], $3::bigint[]) WITH ORDINALITY AS k(path_key, maxd, n) \
                      CROSS JOIN LATERAL (SELECT depth, snapshot FROM file_history \
                        WHERE project_id = $1 AND path_key = k.path_key AND depth <= k.maxd \
-                       ORDER BY depth DESC, snapshot DESC LIMIT 8) f",
+                       ORDER BY depth DESC, snapshot DESC LIMIT 8) f \
+                     ORDER BY k.n, f.depth DESC, f.snapshot DESC",
                 )
                 .bind(project)
                 .bind(keys)
@@ -1597,6 +1515,20 @@ async fn viewers_of(hub: &Hub, project_id: i64) -> Result<Option<(crate::perm::P
     let name: Option<String> = sqlx::query_scalar("SELECT name FROM projects WHERE id = $1").bind(project_id).fetch_optional(&mut *c).await?;
     let Some(name) = name else { return Ok(None) };
     let Some(project) = crate::perm::load_project(&mut c, &name).await? else { return Ok(None) };
+    let mut viewers = non_admin_viewers(c, project_id, &project.bindings).await?;
+    viewers.push(crate::perm::Viewer {
+        admin: true,
+        ..Default::default()
+    });
+    Ok(Some((project, viewers)))
+}
+
+/// Anonymous first, then non-admin participants in person order for the landing service's cap.
+pub(crate) async fn non_admin_viewers(
+    mut c: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    project_id: i64,
+    bindings: &BTreeMap<String, crate::perm::Binding>,
+) -> Result<Vec<crate::perm::Viewer>> {
     let admins: HashSet<i64> = sqlx::query_scalar("SELECT person_id FROM project_admins WHERE project_id = $1")
         .bind(project_id)
         .fetch_all(&mut *c)
@@ -1609,11 +1541,11 @@ async fn viewers_of(hub: &Hub, project_id: i64) -> Result<Option<(crate::perm::P
             .fetch_all(&mut *c)
             .await?;
     drop(c);
-    let mut people: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut people: BTreeMap<i64, HashSet<i64>> = BTreeMap::new();
     for (p, g) in members {
         people.entry(p).or_default().insert(g);
     }
-    for b in project.bindings.values() {
+    for b in bindings.values() {
         if let crate::perm::Binding::Person(p) = b {
             people.entry(*p).or_default();
         }
@@ -1630,11 +1562,7 @@ async fn viewers_of(hub: &Hub, project_id: i64) -> Result<Option<(crate::perm::P
             });
         }
     }
-    viewers.push(crate::perm::Viewer {
-        admin: true,
-        ..Default::default()
-    });
-    Ok(Some((project, viewers)))
+    Ok(viewers)
 }
 
 /// The view keys of `project_id`'s viewers now (those who see anything): the keys whose per-key rows the query API keeps (BUG-1413).

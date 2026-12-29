@@ -1,6 +1,9 @@
 //! Sparse working copies: a subset of a tree ([`SparseSet`]), the tree restricted to it ([`restrict`]) and the backend that records a sparse working copy as the whole tree ([`SparseView`]).
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use super::{DirEntry, DirListing, Metadata, NameFolding, NodeKind, StatClock, StorageBackend};
 use crate::{
@@ -40,11 +43,7 @@ impl SparseSet {
     pub fn from_strings(paths: &[String]) -> Result<Option<SparseSet>> {
         let mut out = Vec::new();
         for p in paths {
-            let vp = VPath::new(p)?;
-            if vp.as_str() != p {
-                return Err(VeilError::InvalidPath(format!("'{p}' is not a normalised path")));
-            }
-            out.push(vp);
+            out.push(VPath::from_normalised(p)?);
         }
         Ok(SparseSet::new(out))
     }
@@ -90,10 +89,7 @@ pub fn restrict(store: &ObjectStore, tree: &ObjectId, set: &SparseSet) -> Result
 
 /// Like [`restrict`], treating any root entry that folds to `.veilpolicy` under `folding` as part of `set`.
 pub fn restrict_with_folding(store: &ObjectStore, tree: &ObjectId, set: &SparseSet, folding: NameFolding) -> Result<ObjectId> {
-    match restrict_dir(store, &VPath::root(), tree, set, folding)? {
-        Some(id) => Ok(id),
-        None => store.empty_tree(),
-    }
+    Ok(restrict_dir(store, &VPath::root(), tree, set, folding)?.expect("even an empty root is retained"))
 }
 
 fn restrict_dir(store: &ObjectStore, dir: &VPath, id: &ObjectId, set: &SparseSet, folding: NameFolding) -> Result<Option<ObjectId>> {
@@ -125,6 +121,9 @@ pub struct SparseView<'a> {
     set: &'a SparseSet,
     store: Arc<ObjectStore>,
     tree: TreeView,
+    /// Out-of-set temporaries returned by this view's staged writes and the
+    /// only destinations they may be published to.
+    staged: Mutex<HashMap<VPath, VPath>>,
 }
 
 impl<'a> SparseView<'a> {
@@ -134,6 +133,7 @@ impl<'a> SparseView<'a> {
             set,
             tree: TreeView::new(store.clone(), tree),
             store,
+            staged: Mutex::default(),
         }
     }
 
@@ -148,6 +148,7 @@ impl<'a> SparseView<'a> {
     fn spine_listing(&self, dir: &VPath) -> Result<Option<DirListing>> {
         let mut out = DirListing::default();
         let mut found = false;
+        let mut nested = false;
         let is_dir = dir.is_root() || self.inner.metadata(dir)?.is_some_and(|m| m.kind == NodeKind::Dir);
         let listing = match is_dir {
             true => self.inner.list_dir_full(dir),
@@ -156,13 +157,17 @@ impl<'a> SparseView<'a> {
         match listing {
             Ok(l) => {
                 found = true;
+                // A repository on the way to a selected file still belongs to
+                // itself. Keep its marker visible to the enclosing builder.
+                nested = !dir.is_root() && super::holds_repository(&l);
                 let leads_in = |name: &str| {
                     let p = dir.join(name);
-                    self.in_set(&p) || self.set.is_spine(&p)
+                    self.in_set(&p) || self.set.is_spine(&p) || (nested && crate::object::is_reserved_name(name))
                 };
                 out.entries.extend(l.entries.into_iter().filter(|e| {
                     let p = dir.join(&e.name);
                     self.in_set(&p) || (e.kind == NodeKind::Dir && self.set.is_spine(&p))
+                        || (nested && crate::object::is_reserved_name(&e.name))
                 }));
                 out.special.extend(l.special.into_iter().filter(|n| leads_in(n)));
             }
@@ -173,6 +178,14 @@ impl<'a> SparseView<'a> {
             found = true;
             for c in &self.store.tree(&e.id)?.entries {
                 let p = dir.join(&c.name);
+                // The builder treats a nested repository as a deletion of the
+                // entire directory. Even a child on the spine may have siblings
+                // below it that were never checked out.
+                if nested && !self.in_set(&p) {
+                    return Err(VeilError::InvalidPath(format!(
+                        "{dir} is a nested repository. Recording its removal could delete files outside the sparse selection"
+                    )));
+                }
                 if c.kind == EntryKind::Dir
                     && self.set.is_spine(&p)
                     && !out.entries.iter().any(|x| x.name == c.name && x.kind == NodeKind::Dir)
@@ -213,6 +226,23 @@ impl<'a> SparseView<'a> {
             Err(self.outside_write(path))
         }
     }
+
+    fn stage(&self, path: &VPath, at: VPath) -> VPath {
+        if !self.in_set(&at) {
+            self.staged.lock().unwrap().insert(at.clone(), path.clone());
+        }
+        at
+    }
+
+    fn reader(&self, path: &VPath) -> Result<&dyn StorageBackend> {
+        if self.in_set(path) {
+            Ok(self.inner)
+        } else if self.set.is_spine(path) {
+            Err(VeilError::InvalidPath(format!("{path} is a directory")))
+        } else {
+            Ok(&self.tree)
+        }
+    }
 }
 
 impl StorageBackend for SparseView<'_> {
@@ -221,23 +251,11 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn read(&self, path: &VPath) -> Result<Vec<u8>> {
-        if self.in_set(path) {
-            self.inner.read(path)
-        } else if self.set.is_spine(path) {
-            Err(VeilError::InvalidPath(format!("{path} is a directory")))
-        } else {
-            self.tree.read(path)
-        }
+        self.reader(path)?.read(path)
     }
 
     fn read_link(&self, path: &VPath) -> Result<Vec<u8>> {
-        if self.in_set(path) {
-            self.inner.read_link(path)
-        } else if self.set.is_spine(path) {
-            Err(VeilError::InvalidPath(format!("{path} is a directory")))
-        } else {
-            self.tree.read_link(path)
-        }
+        self.reader(path)?.read_link(path)
     }
 
     fn write_link(&self, path: &VPath, target: &[u8]) -> Result<()> {
@@ -288,17 +306,26 @@ impl StorageBackend for SparseView<'_> {
 
     fn write_staged(&self, path: &VPath, data: &[u8]) -> Result<VPath> {
         self.writable(path)?;
-        self.inner.write_staged(path, data)
+        Ok(self.stage(path, self.inner.write_staged(path, data)?))
     }
 
     fn write_secret_staged(&self, path: &VPath, data: &[u8], executable: bool) -> Result<VPath> {
         self.writable(path)?;
-        self.inner.write_secret_staged(path, data, executable)
+        Ok(self.stage(path, self.inner.write_secret_staged(path, data, executable)?))
     }
 
     fn rename_unsynced(&self, from: &VPath, to: &VPath) -> Result<()> {
         self.writable(to)?;
-        self.inner.rename_unsynced(from, to)
+        if self.in_set(from) {
+            return self.inner.rename_unsynced(from, to);
+        }
+        let mut staged = self.staged.lock().unwrap();
+        if staged.get(from) != Some(to) {
+            return Err(self.outside_write(from));
+        }
+        self.inner.rename_unsynced(from, to)?;
+        staged.remove(from);
+        Ok(())
     }
 
     fn sync_barrier(&self) -> Result<()> {
@@ -316,8 +343,16 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn remove_file(&self, path: &VPath) -> Result<()> {
-        self.writable(path)?;
-        self.inner.remove_file(path)
+        if self.in_set(path) {
+            return self.inner.remove_file(path);
+        }
+        let mut staged = self.staged.lock().unwrap();
+        if !staged.contains_key(path) {
+            return Err(self.outside_write(path));
+        }
+        self.inner.remove_file(path)?;
+        staged.remove(path);
+        Ok(())
     }
 
     fn remove_dir_all(&self, path: &VPath) -> Result<()> {
@@ -360,7 +395,9 @@ impl StorageBackend for SparseView<'_> {
     }
 
     fn set_executable(&self, path: &VPath, executable: bool) -> Result<()> {
-        self.writable(path)?;
+        if !self.in_set(path) && !self.staged.lock().unwrap().contains_key(path) {
+            return Err(self.outside_write(path));
+        }
         self.inner.set_executable(path, executable)
     }
 
@@ -377,17 +414,7 @@ impl StorageBackend for SparseView<'_> {
             let inner_path = if !folding.folds() {
                 path.clone()
             } else {
-                let l = self.inner.list_dir_full(&VPath::root()).ok()?;
-                let mut found: Option<String> = None;
-                for name in l.entries.iter().map(|d| d.name.as_str()).chain(l.special.iter().map(String::as_str)) {
-                    if crate::policy::is_policy_name(name, folding) {
-                        if found.as_deref().is_some_and(|prev| prev != name) {
-                            return None;
-                        }
-                        found = Some(name.to_string());
-                    }
-                }
-                VPath::new(&found?).ok()?
+                self.inner.list_dir_full(&VPath::root()).ok()?.policy_path(folding).ok()??
             };
             let meta = self.inner.metadata(&inner_path).ok()??;
             if meta.kind != NodeKind::File || meta.executable != e.executable {
@@ -422,9 +449,57 @@ impl StorageBackend for SparseView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::MemoryBackend;
 
     fn p(s: &str) -> VPath {
         VPath::new(s).unwrap()
+    }
+
+    #[test]
+    fn rename_needs_a_selected_source() {
+        let repo = crate::Repo::init_bare(Arc::new(MemoryBackend::new())).unwrap();
+        let fs = MemoryBackend::from_files([("b", &b"keep"[..]), (".a.vltmp12345678", b"also keep")]).unwrap();
+        let set = SparseSet::new([p("a")]).unwrap();
+        let view = SparseView::new(&fs, repo.store().clone(), repo.store().empty_tree().unwrap(), &set);
+        for from in [p("b"), p(".a.vltmp12345678")] {
+            assert!(view.rename_unsynced(&from, &p("a")).is_err());
+            assert!(fs.exists(&from).unwrap());
+        }
+        assert!(!fs.exists(&p("a")).unwrap());
+    }
+
+    #[cfg(all(feature = "os", unix))]
+    #[test]
+    fn selected_file_can_publish_or_clean_up_its_own_staged_sibling() {
+        let repo = crate::Repo::init_bare(Arc::new(MemoryBackend::new())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::DiskBackend::new(dir.path());
+        let set = SparseSet::new([p("a"), p("b")]).unwrap();
+        let view = SparseView::new(&fs, repo.store().clone(), repo.store().empty_tree().unwrap(), &set);
+        let at = view.write_staged(&p("a"), b"new").unwrap();
+        assert!(!set.contains(&at));
+        view.set_executable(&at, true).unwrap();
+        assert!(view.rename_unsynced(&at, &p("b")).is_err());
+        view.sync_barrier().unwrap();
+        view.rename_unsynced(&at, &p("a")).unwrap();
+        assert_eq!(view.read(&p("a")).unwrap(), b"new");
+        assert!(view.metadata(&p("a")).unwrap().unwrap().executable);
+        fs.write(&at, b"unrelated").unwrap();
+        assert!(view.rename_unsynced(&at, &p("a")).is_err());
+        assert!(view.remove_file(&at).is_err());
+        let secret = view.write_secret_staged(&p("a"), b"secret", false).unwrap();
+        view.remove_file(&secret).unwrap();
+        assert!(!fs.exists(&secret).unwrap());
+    }
+
+    #[test]
+    fn folded_policy_must_have_a_unique_spelling_including_special_files() {
+        let mut listing = DirListing::default();
+        assert_eq!(listing.policy_path(NameFolding::MACOS).unwrap(), None);
+        listing.entries.push(DirEntry { name: ".VEILPOLICY".into(), kind: NodeKind::File });
+        assert_eq!(listing.policy_path(NameFolding::MACOS).unwrap(), Some(p(".VEILPOLICY")));
+        listing.special.push(".veilpolicy".into());
+        assert!(listing.policy_path(NameFolding::MACOS).is_err());
     }
 
     #[test]

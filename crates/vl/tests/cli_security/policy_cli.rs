@@ -1,9 +1,7 @@
 
-use crate::adversarial_support;
-
 use std::path::Path;
 
-use adversarial_support::*;
+use crate::adversarial_support::*;
 
 fn recorded(env: &Env, proj: &Path) -> Vec<(String, String)> {
     env.stdout("alice", proj, &["files", "-r", "@-"])

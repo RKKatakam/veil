@@ -4,15 +4,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use serde_json::{json, Value};
 use veil_core::ObjectId;
 
-use crate::support::*;
-
-fn tip_for(hub: &TestHub, token: &str, project: &str) -> ObjectId {
-    hub.api().tips(Some(token), project).unwrap().branches["main"]
-}
-
-fn put(path: &str, text: &str) -> Value {
-    json!({"path": path, "put": {"text": text}})
-}
+use crate::{changes::{blob_id, put, tip_for}, support::*};
 
 fn land(api: &Api, token: &str, project: &str, base: ObjectId, edits: Value, wait: bool) -> Reply {
     api.post_json(
@@ -32,13 +24,6 @@ fn outcome(api: &Api, token: &str, project: &str, ticket: &str) -> Value {
         }
     }
     panic!("ticket {ticket} still queued");
-}
-
-fn project_id(hub: &TestHub, name: &str) -> i64 {
-    let h = hub.hub();
-    hub.rt
-        .block_on(sqlx::query_scalar::<_, i64>("SELECT id FROM projects WHERE name = $1").bind(name).fetch_one(&h.db))
-        .unwrap()
 }
 
 fn sql_i64(hub: &TestHub, q: &str, project: i64) -> i64 {
@@ -145,11 +130,12 @@ fn non_overlapping_changes_land_in_batches_each_once_with_exactly_its_edits() {
         assert_eq!(set.len(), 1, "{id}");
         assert_eq!(set[0].path, format!("src/agents/a{i:02}/f.rs"));
         assert!(set[0].old.is_none());
+        assert_eq!(set[0].new.as_ref().unwrap().id, blob_id(&format!("agent {i}\n")), "{id}");
         assert_eq!(s.predecessors.len(), 1, "{i}");
         assert!(s.signature_valid() == Some(true));
     }
     let moves = sql_i64(&hub, "SELECT count(*) FROM audit_log WHERE project_id = $1 AND action = 'land'", pid);
-    assert!(moves <= 4, "{moves} batches for {n} queued changes");
+    assert!((1..=4).contains(&moves), "{moves} batches for {n} queued changes");
     std::thread::scope(|s| {
         for t in 0..8 {
             let (hub, token, name) = (&hub, &token, &p.name);
@@ -177,13 +163,7 @@ fn non_overlapping_changes_land_in_batches_each_once_with_exactly_its_edits() {
         let out = who.ok(who.home.path(), &["clone", &hub.url(&p.name), d.to_str().unwrap()]);
         assert!(!out.contains("no valid signature"), "{out}");
         assert_eq!(std::fs::read_to_string(d.join("src/agents/a07/f.rs")).unwrap(), "agent 7\n");
-        let hidden: Vec<&str> = match &who.name {
-            n if *n == p.fin.name => vec![ROOT_MARK, NESTED_MARK, PERSON_MARK],
-            n if *n == p.sec.name => vec![ROOT_MARK, BILL_MARK, PERSON_MARK, ENV_MARK],
-            n if *n == p.carol.name => vec![ROOT_MARK, BILL_MARK, NESTED_MARK, ENV_MARK],
-            _ => restricted_markers(),
-        };
-        assert_no_marker(&everything_in(&d), &hidden, &who.name);
+        assert_no_marker(&everything_in(&d), &p.hidden_from(who), &who.name);
     }
 }
 

@@ -29,6 +29,7 @@ use crate::{
 };
 
 const WEBAUTHN_CHALLENGE_TTL_MS: i64 = 120_000;
+const LOGIN_CREDENTIALS_PER_PAGE: usize = 32;
 const COSE_ALG_ES256: i32 = -7;
 const COSE_ALG_EDDSA: i32 = -8;
 
@@ -101,6 +102,9 @@ pub struct RegisterFinishReq {
 pub struct LoginBeginReq {
     #[serde(default)]
     pub person: Option<String>,
+    /// Last credential id from the previous page for this person.
+    #[serde(default)]
+    pub before_credential: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -233,60 +237,48 @@ pub async fn register_finish_route(
         }
     }
 
-    let (signing_key, public_identity, fingerprint, pending) = if req.prf_supported {
+    let (signing_key, public_identity, fingerprint) = if req.prf_supported {
         let raw_pub = req
             .public_identity
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::bad_request("public_identity is required when prf_supported is true"))?;
-        let parsed = parse_public_identity(raw_pub)
-            .ok()
-            .filter(|p| p.binding.is_some())
-            .ok_or_else(|| Error::bad_request("browser public_identity must carry a valid key binding"))?;
-        let sk = parsed
-            .signing_hex()
-            .ok_or_else(|| Error::bad_request("browser public_identity missing Ed25519 key"))?;
-        let binding = parsed
-            .binding_hex()
-            .ok_or_else(|| Error::bad_request("browser public_identity missing key binding"))?;
+        let invalid = || Error::bad_request("browser public_identity must carry a valid key binding");
+        let parsed = parse_public_identity(raw_pub).map_err(|_| invalid())?;
+        let (sk, binding) = parsed.signing_hex().zip(parsed.binding_hex()).ok_or_else(invalid)?;
         let canonical = format!("{}{}{}", parsed.member_id(), sk, binding);
         let fp = device_fingerprint(&parsed)
             .ok_or_else(|| Error::bad_request("browser public_identity missing fingerprint"))?;
-        (sk, canonical, Some(fp), true)
+        (sk, canonical, Some(fp))
     } else {
         if req.public_identity.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             return Err(Error::bad_request("non-PRF browser registration cannot carry a secret-capable public_identity"));
         }
         let sk = format!("web-noprf:{}", hex::encode(sha256(req.credential_id.as_bytes())));
-        (sk, String::new(), Some(veil_core::hub::wire::passkey_fingerprint(&req.credential_id)), false)
+        (sk, String::new(), Some(veil_core::hub::wire::passkey_fingerprint(&req.credential_id)))
     };
 
-    let token = format!("{WEB_TOKEN_PREFIX}{}", hex::encode(veil_core::crypto::random_bytes::<32>()));
-    let session_hash = web_token_hash(&token);
-    let csrf = csrf_for_session(&session_hash);
-    let expires_at = now + DEFAULT_WEB_SESSION_MS;
+    let (session, session_hash) = new_session(now);
+    let expires_at = session.expires_at;
 
-    let cred_id = req.credential_id.clone();
+    let cred_id = req.credential_id;
     let prf_salt = req.prf_salt.clone();
     let prf_supported = req.prf_supported;
     let sign_count = parsed_att.sign_count as i64;
     let alg = parsed_att.alg;
     let pub_key_bytes = parsed_att.public_key;
-    let sk_clone = signing_key.clone();
-    let pub_id_clone = public_identity.clone();
     let fp_clone = fingerprint.clone();
-    let sh_clone = session_hash.clone();
 
     let person_name: String = crate::db::serializable(&hub.db, move |c| {
         let code_hash = expected_code_hash.clone();
         let cred_id = cred_id.clone();
         let prf_salt = prf_salt.clone();
-        let sk = sk_clone.clone();
-        let pub_id = pub_id_clone.clone();
+        let sk = signing_key.clone();
+        let pub_id = public_identity.clone();
         let fp = fp_clone.clone();
         let pub_key = pub_key_bytes.clone();
-        let sh = sh_clone.clone();
+        let sh = session_hash.clone();
         Box::pin(async move {
             let consumed: Option<(Option<String>,)> = sqlx::query_as(
                 "UPDATE web_enrollments SET used_at = $1 \
@@ -329,7 +321,7 @@ pub async fn register_finish_route(
             .bind(&pub_id)
             .bind(&fp)
             .bind(now)
-            .bind(pending)
+            .bind(prf_supported)
             .bind(prf_supported)
             .fetch_one(&mut *c)
             .await?;
@@ -389,25 +381,7 @@ pub async fn register_finish_route(
         _ => NON_PRF_MESSAGE.to_string(),
     };
 
-    let max_age = ((expires_at - now) / 1000).max(1);
-    let cookie = session_cookie_value(&token, max_age);
-    let mut resp = Json(json!({
-        "person": person_name,
-        "csrf": csrf,
-        "expires_at": expires_at,
-        "prf_supported": req.prf_supported,
-        "prf_salt": req.prf_salt,
-        "confirmed": false,
-        "fingerprint": fingerprint,
-        "message": message,
-    }))
-    .into_response();
-    resp.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|e| Error::Other(e.into()))?,
-    );
-    attach_security_headers(&mut resp, true);
-    Ok(resp)
+    session_response(session, person_name, prf_supported, req.prf_salt, false, fingerprint, message)
 }
 
 /// `POST /web/passkey/login/begin`: issue a single-use WebAuthn assertion challenge.
@@ -427,56 +401,77 @@ pub async fn login_begin_route(
     let now = veil_core::now_millis();
     let challenge = b64url_encode(&veil_core::crypto::random_bytes::<32>());
 
-    let mut allow_credentials: Vec<Value> = Vec::new();
-    let mut person_id: Option<i64> = None;
-    if let Some(name) = req.person.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        person_id = sqlx::query_scalar("SELECT id FROM people WHERE name = $1")
-            .bind(name)
-            .fetch_optional(&hub.db)
-            .await?;
-        if let Some(pid) = person_id {
-            let creds: Vec<(String, String)> = sqlx::query_as(
-                "SELECT w.credential_id, w.prf_salt FROM webauthn_credentials w \
-                 JOIN devices d ON d.id = w.device_id \
-                 WHERE w.person_id = $1 AND d.removed_at IS NULL ORDER BY w.created_at DESC LIMIT 32",
-            )
-            .bind(pid)
-            .fetch_all(&hub.db)
-            .await?;
-            for (cid, salt) in creds {
-                allow_credentials.push(json!({ "id": cid, "prf_salt": salt }));
-            }
+    let mut allow_credentials = Vec::new();
+    let mut next = None;
+    let person_id = if let Some(name) = req.person.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // Do not turn a misspelled account into a discoverable sign-in for any account.
+        // The last credential breaks ties between enrollments in the same millisecond.
+        let mut creds: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT w.person_id, w.credential_id, w.prf_salt FROM webauthn_credentials w \
+             JOIN devices d ON d.id = w.device_id JOIN people p ON p.id = w.person_id \
+             WHERE p.name = $1 AND d.removed_at IS NULL AND ($2::text IS NULL OR \
+                 (w.created_at, w.credential_id) < (SELECT c.created_at, c.credential_id FROM webauthn_credentials c \
+                  WHERE c.credential_id = $2 AND c.person_id = w.person_id)) \
+             ORDER BY w.created_at DESC, w.credential_id DESC LIMIT $3",
+        )
+        .bind(name)
+        .bind(req.before_credential.as_deref())
+        .bind(LOGIN_CREDENTIALS_PER_PAGE as i64 + 1)
+        .fetch_all(&hub.db)
+        .await?;
+        let pid = creds.first().map(|c| c.0).ok_or_else(|| Error::unauthorized("cannot start passkey sign-in"))?;
+        if creds.len() > LOGIN_CREDENTIALS_PER_PAGE {
+            creds.truncate(LOGIN_CREDENTIALS_PER_PAGE);
+            next = creds.last().map(|c| c.1.clone());
         }
-    }
+        for (_, cid, salt) in creds {
+            allow_credentials.push(json!({ "id": cid, "prf_salt": salt }));
+        }
+        Some(pid)
+    } else if req.before_credential.is_some() {
+        return Err(Error::bad_request("a username is required to request older passkeys"));
+    } else {
+        None
+    };
 
     delete_expired_challenges(&hub.db, now).await?;
     let address = address.map(|a| format!("{:032x}", a.0 .0)).unwrap_or_default();
-    let stored = sqlx::query(
-        "INSERT INTO webauthn_challenges (challenge, kind, person_id, origin, rp_id, expires_at, address) \
-         SELECT $1, 'login', $2, $3, $4, $5, $6 \
-         WHERE (SELECT count(*) FROM webauthn_challenges WHERE kind = 'login' AND address = $6) < $7",
-    )
-    .bind(&challenge)
-    .bind(person_id)
-    .bind(&origin)
-    .bind(&rp_id)
-    .bind(now + WEBAUTHN_CHALLENGE_TTL_MS)
-    .bind(&address)
-    .bind(MAX_PENDING_LOGINS_PER_ADDRESS)
-    .execute(&hub.db)
-    .await?
-    .rows_affected();
-    if stored != 1 {
-        return Err(Error::rate_limited(
-            "too many sign-ins started from this address and not finished; try again in two minutes",
-            WEBAUTHN_CHALLENGE_TTL_MS as u64,
-        ));
-    }
+    // Concurrent starts for one address must not both reserve the last slot.
+    crate::db::serializable(&hub.db, |c| {
+        let (challenge, origin, rp_id, address) = (challenge.clone(), origin.clone(), rp_id.clone(), address.clone());
+        Box::pin(async move {
+            let inserted = sqlx::query(
+                "INSERT INTO webauthn_challenges (challenge, kind, person_id, origin, rp_id, expires_at, address) \
+                 SELECT $1, 'login', $2, $3, $4, $5, $6 \
+                 WHERE (SELECT count(*) FROM webauthn_challenges WHERE kind = 'login' AND address = $6 AND expires_at > $7) < $8",
+            )
+            .bind(challenge)
+            .bind(person_id)
+            .bind(origin)
+            .bind(rp_id)
+            .bind(now + WEBAUTHN_CHALLENGE_TTL_MS)
+            .bind(address)
+            .bind(now)
+            .bind(MAX_PENDING_LOGINS_PER_ADDRESS)
+            .execute(c)
+            .await?;
+            // A committed POST cannot return a retryable 429. Roll back a refused start.
+            if inserted.rows_affected() != 1 {
+                return Err(Error::rate_limited(
+                    "too many sign-ins started from this address and not finished; try again in two minutes",
+                    WEBAUTHN_CHALLENGE_TTL_MS as u64,
+                ));
+            }
+            Ok(())
+        })
+    })
+    .await?;
 
     Ok(Json(json!({
         "challenge": challenge,
         "rp_id": rp_id,
         "allow_credentials": allow_credentials,
+        "next": next,
     })))
 }
 
@@ -566,10 +561,8 @@ pub async fn login_finish_route(
         return Err(Error::unauthorized("concurrent passkey assertion replay refused"));
     }
 
-    let token = format!("{WEB_TOKEN_PREFIX}{}", hex::encode(veil_core::crypto::random_bytes::<32>()));
-    let session_hash = web_token_hash(&token);
-    let csrf = csrf_for_session(&session_hash);
-    let expires_at = now + DEFAULT_WEB_SESSION_MS;
+    let (session, session_hash) = new_session(now);
+    let expires_at = session.expires_at;
 
     sqlx::query("INSERT INTO sessions (token_hash, device_id, person_id, expires_at) VALUES ($1, $2, $3, $4)")
         .bind(&session_hash)
@@ -603,8 +596,34 @@ pub async fn login_finish_route(
         "Signed in with passkey.".to_string()
     };
 
-    let max_age = ((expires_at - now) / 1000).max(1);
-    let cookie = session_cookie_value(&token, max_age);
+    session_response(session, person_name, prf_supported, prf_salt, confirmed, fingerprint, message)
+}
+
+struct PasskeySession {
+    token: String,
+    csrf: String,
+    expires_at: i64,
+}
+
+fn new_session(now: i64) -> (PasskeySession, String) {
+    let token = format!("{WEB_TOKEN_PREFIX}{}", hex::encode(veil_core::crypto::random_bytes::<32>()));
+    let session_hash = web_token_hash(&token);
+    let csrf = csrf_for_session(&session_hash);
+    let expires_at = now + DEFAULT_WEB_SESSION_MS;
+    (PasskeySession { token, csrf, expires_at }, session_hash)
+}
+
+fn session_response(
+    session: PasskeySession,
+    person_name: String,
+    prf_supported: bool,
+    prf_salt: String,
+    confirmed: bool,
+    fingerprint: Option<String>,
+    message: String,
+) -> Result<Response> {
+    let PasskeySession { token, csrf, expires_at } = session;
+    let cookie = session_cookie_value(&token, DEFAULT_WEB_SESSION_MS / 1000);
     let mut resp = Json(json!({
         "person": person_name,
         "csrf": csrf,
@@ -645,13 +664,10 @@ struct ParsedAttestation {
     public_key: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
 enum CborVal {
     Int(i64),
     Bytes(Vec<u8>),
     Text(String),
-    #[allow(dead_code)]
-    Array(Vec<CborVal>),
     Map(Vec<(CborVal, CborVal)>),
     Other,
 }
@@ -714,11 +730,10 @@ fn read_cbor_val(buf: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal> {
         }
         4 => {
             let n = usize::try_from(len).ok().filter(|&n| n <= 256).ok_or_else(|| Error::bad_request("CBOR array too large"))?;
-            let mut items = Vec::with_capacity(n);
             for _ in 0..n {
-                items.push(read_cbor_val(buf, pos, depth + 1)?);
+                read_cbor_val(buf, pos, depth + 1)?;
             }
-            Ok(CborVal::Array(items))
+            Ok(CborVal::Other)
         }
         5 => {
             let n = usize::try_from(len).ok().filter(|&n| n <= 256).ok_or_else(|| Error::bad_request("CBOR map too large"))?;
@@ -731,8 +746,7 @@ fn read_cbor_val(buf: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal> {
             Ok(CborVal::Map(pairs))
         }
         6 => read_cbor_val(buf, pos, depth + 1),
-        7 => Ok(CborVal::Other),
-        _ => Err(Error::bad_request("invalid CBOR major type")),
+        _ => Ok(CborVal::Other),
     }
 }
 
@@ -826,4 +840,22 @@ fn parse_attestation_object(bytes: &[u8]) -> Result<ParsedAttestation> {
         alg,
         public_key,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignored_cbor_arrays_are_still_consumed_and_validated() {
+        let input = [0x82, 0x81, 0x01, 0xf6, 0x02];
+        let mut pos = 0;
+        assert!(matches!(read_cbor_val(&input, &mut pos, 0), Ok(CborVal::Other)));
+        assert!(matches!(read_cbor_val(&input, &mut pos, 0), Ok(CborVal::Int(2))));
+        assert!(read_cbor_val(&input[..3], &mut 0, 0).is_err());
+        let mut nested = [0x81; 10];
+        nested[9] = 0;
+        assert!(read_cbor_val(&nested, &mut 0, 0).is_err());
+        assert!(read_cbor_val(&nested[1..], &mut 0, 0).is_ok());
+    }
 }

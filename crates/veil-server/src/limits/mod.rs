@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -40,7 +40,8 @@ pub struct Settings {
     pub anonymous: Rate,
     /// Most connections open at once; an address (an IPv4 address, an IPv6 /56) has at most an eighth of them.
     pub max_connections: usize,
-    /// Most bytes of request bodies held at once, and as many of answers being written.
+    /// Budget for request bodies and separately for answers. One declared
+    /// signed upload can exceed its pool up to the route limit ([`body::Pools::body_capacity`]).
     pub request_memory: u64,
     /// Most queued landings waiting at once for one agent session.
     pub max_session_outstanding: usize,
@@ -68,7 +69,7 @@ impl Default for Settings {
 #[derive(Clone, Copy, Debug)]
 pub struct Peer(pub IpAddr);
 
-/// The address a request counts against, set on each request by [`admit`]: the anonymous rate's key (an IPv4 address or an IPv6 /64; behind a regional cache, its client's). A route that stores something for a request without a session bounds it by this (BUG-1902).
+/// The address a request counts against, set on each request by [`admit`]: the anonymous rate's key (an IPv4 address or an IPv6 /56; behind a regional cache, its client's). A route that stores something for a request without a session bounds it by this (BUG-1902).
 #[derive(Clone, Copy, Debug)]
 pub struct Address(pub u128);
 
@@ -148,9 +149,10 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// With `db_connections` for requests: a project runs at most three quarters of them at once (one flooded project leaves the others a quarter), the server at most twice as many requests as it has connections.
+    /// A project runs at most three quarters as many requests as the database
+    /// pool has connections (minimum one request), the whole server twice as many.
     pub fn new(settings: Settings, db_connections: u32) -> Limits {
-        let n = db_connections.max(2) as usize;
+        let n = db_connections.max(1) as usize;
         let person_rate = Rate {
             per_second: settings.device.per_second.saturating_mul(10),
             per_hour: settings.device.per_hour.saturating_mul(10),
@@ -169,8 +171,8 @@ impl Limits {
             }),
             bodies: body::Pools::new(settings.request_memory),
             answers: answers::Answers::new(settings.request_memory),
-            projects: gate::Map::new(n - n / 4),
-            server: gate::Gate::new(2 * n),
+            projects: gate::Map::new((n - n.div_ceil(4)).max(1)),
+            server: gate::Gate::new(n.saturating_mul(2)),
             connections: Connections::new(settings.max_connections),
             health: health::Health::default(),
         }
@@ -203,10 +205,52 @@ impl Limits {
     }
 }
 
+/// One count per background service. Register before spawning so a clean
+/// stop also waits for work that the runtime has not polled yet.
+#[derive(Default)]
+pub(crate) struct BackgroundTasks {
+    active: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+pub(crate) struct TaskGuard(Arc<BackgroundTasks>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl BackgroundTasks {
+    pub(crate) fn start(self: &Arc<Self>) -> TaskGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        TaskGuard(self.clone())
+    }
+
+    pub(crate) async fn wait(&self, service: &str) {
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let notified = self.idle.notified();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                let left = self.active.load(Ordering::SeqCst);
+                if left > 0 {
+                    eprintln!("veil-server: {left} {service} still at work at the stop");
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// The longest one derive run waits for the server to stop shedding.
 pub const DERIVE_PAUSE: Duration = Duration::from_secs(10);
 
-type Places = Arc<Mutex<Option<(Option<gate::Place>, gate::Place)>>>;
+type Places = Arc<Mutex<Option<(gate::Place, gate::Place)>>>;
 
 /// Every task-local value a request carries: kept in one struct so [`in_request`] clones all of them together and a newly added field cannot be missed across `tokio::spawn` (BUG-1668, BUG-1863).
 #[derive(Clone, Default)]
@@ -275,14 +319,6 @@ pub(crate) fn is_own_write() -> bool {
     REQUEST.try_with(|r| r.own_writes).unwrap_or(false)
 }
 
-pub(crate) fn record_layer_hit(layer: health::Layer, hit: bool) {
-    let _ = REQUEST.try_with(|r| {
-        if let Some(l) = &r.layers {
-            l.hit(layer, hit);
-        }
-    });
-}
-
 pub(crate) fn request_bounds() -> Option<(usize, usize)> {
     REQUEST.try_with(|r| r.bounds).ok().flatten()
 }
@@ -320,21 +356,21 @@ fn decoded(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn route(method: &Method, path: &str) -> (Option<String>, Class) {
+fn route(method: &Method, path: &str) -> (Option<String>, Class, bool) {
     let mut seg = path.split('/').skip(1);
     let first = seg.next();
     if first == Some("p") {
         let project = seg.next().and_then(decoded).filter(|p| crate::perm::valid_project_name(p));
         let rest = seg.collect::<Vec<_>>();
         let class = match (method, project.is_some(), rest.as_slice()) {
-            (&Method::GET, true, ["search"]) => Class::Search,
-            (&Method::GET, _, _) => Class::Read,
+            (&Method::GET | &Method::HEAD, true, ["search"]) => Class::Search,
+            (&Method::GET | &Method::HEAD, _, _) => Class::Read,
             _ => Class::Write,
         };
-        return (project, class);
+        return (project, class, false);
     }
     let (v1, kind, name) = (first, seg.next(), seg.next().and_then(decoded));
-    let batch = kind == Some("objects") && name.as_deref().is_some_and(|n| n.ends_with(":batch"));
+    let batch = v1 == Some("v1") && kind == Some("objects") && name.as_deref().is_some_and(|n| n.ends_with(":batch"));
     let project = match (v1, kind, name) {
         (Some("v1"), Some("projects"), Some(p)) => Some(p),
         (Some("v1"), Some("objects"), Some(p)) => Some(p.strip_suffix(":batch").map(str::to_string).unwrap_or(p)),
@@ -344,12 +380,12 @@ fn route(method: &Method, path: &str) -> (Option<String>, Class) {
     let rest = seg.collect::<Vec<_>>();
     let class = match (method, project.is_some(), rest.as_slice()) {
         (_, true, ["q", "search" | "grep"]) => Class::Search,
-        (&Method::GET, _, _) => Class::Read,
+        (&Method::GET | &Method::HEAD, _, _) => Class::Read,
         (_, true, ["history" | "fetch"] | ["q", ..]) => Class::Read,
         (_, true, []) if batch => Class::Read,
         _ => Class::Write,
     };
-    (project, class)
+    (project, class, batch && rest.is_empty() && method == Method::POST)
 }
 
 /// An answer refusing a request: `status`, `code`, a message naming nothing but the caller's own wait, and when to come back. The connection is closed when the body was not read.
@@ -385,6 +421,8 @@ fn busy(close: bool) -> Response {
 
 #[derive(Default)]
 struct Who {
+    /// No token was taken yet. Resolve a body-only batch grant after reading it.
+    deferred: bool,
     /// The device or agent session, if any (else the address counts).
     device: Option<Key>,
     /// The person behind `device` (from a session or a verified read grant).
@@ -427,21 +465,18 @@ async fn device_person(hub: &HubState, device: Option<Key>) -> Option<i64> {
     pid
 }
 
+fn charge(limits: &Limits, address: Key, device: Option<Key>, person: Option<i64>) -> Result<(), Duration> {
+    let Some(device) = device else { return limits.addresses.take(address) };
+    limits.devices.take(device)?;
+    if let Some(pid) = person {
+        limits.people.take(Key::Person(pid))?;
+    }
+    Ok(())
+}
+
 async fn who(hub: &HubState, parts: &mut axum::http::request::Parts, address: Key, deferred: bool, free: bool) -> Result<Who, Duration> {
     let limits = &hub.limits;
-    let charge = |device: Option<Key>, person: Option<i64>| -> Result<(), Duration> {
-        match (free, device) {
-            (true, _) => Ok(()),
-            (false, Some(d)) => {
-                limits.devices.take(d)?;
-                if let Some(pid) = person {
-                    limits.people.take(Key::Person(pid))?;
-                }
-                Ok(())
-            }
-            (false, None) => limits.addresses.take(address),
-        }
-    };
+    let charge = |device, person| if free { Ok(()) } else { charge(limits, address, device, person) };
     let bearer_or_cookie = parts
         .headers
         .get(header::AUTHORIZATION)
@@ -454,6 +489,7 @@ async fn who(hub: &HubState, parts: &mut axum::http::request::Parts, address: Ke
             if let Some(d) = Key::of_person(&e.person) {
                 charge(Some(d), Some(e.person.id))?;
                 return Ok(Who {
+                    deferred: false,
                     device: Some(d),
                     person_id: Some(e.person.id),
                     person: Some((e.person.clone(), e.epoch)),
@@ -467,18 +503,23 @@ async fn who(hub: &HubState, parts: &mut axum::http::request::Parts, address: Ke
         let device = person.as_ref().and_then(|(p, _)| Key::of_person(p));
         let person = person.filter(|_| device.is_some());
         let pid = person.as_ref().map(|(p, _)| p.id);
+        // A stale bearer spent a lookup token. A batch may still present a
+        // device grant in the body, so defer the request token in that case.
+        if device.is_none() && deferred {
+            return Ok(Who { deferred: true, ..Who::default() });
+        }
         charge(device, pid)?;
-        return Ok(Who { device, person_id: pid, person, grant: None });
+        return Ok(Who { deferred: false, device, person_id: pid, person, grant: None });
     }
     if let Some(g) = parts.headers.get("veil-grant").and_then(|g| g.to_str().ok()) {
         if let Some((device, project)) = grant(hub, g) {
             let pid = device_person(hub, device).await;
             charge(device, pid)?;
-            return Ok(Who { device, person_id: pid, person: None, grant: Some(project) });
+            return Ok(Who { deferred: false, device, person_id: pid, person: None, grant: Some(project) });
         }
     }
     if deferred {
-        return Ok(Who::default());
+        return Ok(Who { deferred: true, ..Who::default() });
     }
     charge(None, None)?;
     Ok(Who::default())
@@ -534,7 +575,7 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
     let limits = &hub.limits;
     let peer = req.extensions().get::<Peer>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.0);
     let (mut parts, body) = req.into_parts();
-    let (name, class) = route(&parts.method, parts.uri.path());
+    let (name, class, batch) = route(&parts.method, parts.uri.path());
     let project = |hub: &HubState| name.as_deref().and_then(|n| hub.caches.project(n)).map(|e| e.project.id);
     let record = |hub: &HubState, c: health::Counts| {
         if let Some(p) = project(hub) {
@@ -567,7 +608,6 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
         parts.extensions.insert(Address(a));
     }
     let feed = from_cache && parts.uri.path() == "/v1/cache/epochs";
-    let batch = parts.method == Method::POST && parts.uri.path().starts_with("/v1/objects/") && parts.uri.path().ends_with(":batch");
     let mut who = match who(&hub, &mut parts, address, batch, feed).await {
         Ok(w) => w,
         Err(wait) => return finish(&hub, rate_limited(wait)),
@@ -575,7 +615,6 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
     if let Err(wait) = newcomer(&hub, name.as_deref(), &who, address) {
         return finish(&hub, rate_limited(wait));
     }
-    let deferred = batch && who.device.is_none() && who.person.is_none() && who.grant.is_none();
 
     let declared = hyper::body::Body::size_hint(&body).exact();
     let limit = crate::db::body_limit(parts.uri.path()) as u64;
@@ -596,7 +635,7 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
             return finish(&hub, resp);
         }
     };
-    if deferred && !feed {
+    if who.deferred && !feed {
         #[derive(serde::Deserialize)]
         struct Batch {
             grant: String,
@@ -606,13 +645,7 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
             Some((device, _)) => device_person(&hub, *device).await,
             None => None,
         };
-        let taken = match &found {
-            Some((Some(d), _)) => limits.devices.take(*d).and_then(|()| match pid {
-                Some(p) => limits.people.take(Key::Person(p)),
-                None => Ok(()),
-            }),
-            _ => limits.addresses.take(address),
-        };
+        let taken = charge(limits, address, found.as_ref().and_then(|(device, _)| *device), pid);
         if let Err(wait) = taken {
             return finish(&hub, rate_limited(wait));
         }
@@ -649,17 +682,13 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
                     }
                 }
             }
-            Some(gate::Key::Project(n.clone()))
+            gate::Key::Project(n.clone())
         }
-        Some(_) => Some(gate::Key::Uncached),
-        None => Some(gate::Key::Server),
+        Some(_) => gate::Key::Uncached,
+        None => gate::Key::Server,
     };
-    let project_place = match gate_key {
-        Some(k) => match limits.projects.place(k, class, deadline).await {
-            Some(p) => Some(p),
-            None => return finish(&hub, busy(false)),
-        },
-        None => None,
+    let Some(project_place) = limits.projects.place(gate_key, class, deadline).await else {
+        return finish(&hub, busy(false));
     };
     let Some(server_place) = limits.server.place(class, deadline).await else {
         return finish(&hub, busy(false));
@@ -681,10 +710,7 @@ pub async fn admit(State(hub): State<HubState>, req: Request, next: Next) -> Res
         None => busy(false),
     };
     let mut c = counted(resp.status());
-    c.tips_hits = layers.tips_hits;
-    c.tips_misses = layers.tips_misses;
-    c.permission_hits = layers.permission_hits;
-    c.permission_misses = layers.permission_misses;
+    c.add(&layers);
     record(&hub, c);
     resp
 }
@@ -731,29 +757,30 @@ mod tests {
     fn routes_are_classed_for_shedding() {
         let g = Method::GET;
         let p = Method::POST;
-        let r = |m: &Method, path: &str| {
-            let (n, c) = route(m, path);
-            (n.as_deref().map(str::to_string), c)
-        };
+        let r = route;
         let a = Some("a".to_string());
-        assert_eq!(r(&g, "/v1/projects/a/q/search"), (a.clone(), Class::Search));
-        assert_eq!(r(&g, "/v1/projects/a/q/grep"), (a.clone(), Class::Search));
-        assert_eq!(r(&g, "/v1/projects/a/q/log"), (a.clone(), Class::Read));
-        assert_eq!(r(&p, "/v1/projects/a/q/ancestry"), (a.clone(), Class::Read));
-        assert_eq!(r(&g, "/v1/projects/a/tips"), (a.clone(), Class::Read));
-        assert_eq!(r(&p, "/v1/projects/a/history"), (a.clone(), Class::Read));
-        assert_eq!(r(&p, "/v1/projects/a/fetch"), (a.clone(), Class::Read));
-        assert_eq!(r(&p, "/v1/objects/a:batch"), (a.clone(), Class::Read));
-        assert_eq!(r(&g, "/v1/objects/a/00ff"), (a.clone(), Class::Read));
-        assert_eq!(r(&p, "/v1/projects/a/push"), (a.clone(), Class::Write));
-        assert_eq!(r(&p, "/v1/projects/a/changes"), (a.clone(), Class::Write));
-        assert_eq!(r(&p, "/v1/projects/a/objects"), (a.clone(), Class::Write));
-        assert_eq!(r(&p, "/v1/projects/a"), (a.clone(), Class::Write));
-        assert_eq!(r(&p, "/v1/auth/login"), (None, Class::Write));
-        assert_eq!(r(&g, "/v1/epochs"), (None, Class::Read));
-        assert_eq!(r(&g, "/p/a/search"), (a.clone(), Class::Search));
-        assert_eq!(r(&g, "/p/a/tree"), (a.clone(), Class::Read));
-        assert_eq!(r(&p, "/p/a/prs"), (a, Class::Write));
+        assert_eq!(r(&g, "/v1/projects/a/q/search"), (a.clone(), Class::Search, false));
+        assert_eq!(r(&g, "/v1/projects/a/q/grep"), (a.clone(), Class::Search, false));
+        assert_eq!(r(&g, "/v1/projects/a/q/log"), (a.clone(), Class::Read, false));
+        assert_eq!(r(&p, "/v1/projects/a/q/ancestry"), (a.clone(), Class::Read, false));
+        assert_eq!(r(&g, "/v1/projects/a/tips"), (a.clone(), Class::Read, false));
+        assert_eq!(r(&p, "/v1/projects/a/history"), (a.clone(), Class::Read, false));
+        assert_eq!(r(&p, "/v1/projects/a/fetch"), (a.clone(), Class::Read, false));
+        assert_eq!(r(&p, "/v1/objects/a:batch"), (a.clone(), Class::Read, true));
+        assert_eq!(r(&g, "/v1/objects/a/00ff"), (a.clone(), Class::Read, false));
+        assert_eq!(r(&p, "/v1/projects/a/push"), (a.clone(), Class::Write, false));
+        assert_eq!(r(&p, "/v1/projects/a/changes"), (a.clone(), Class::Write, false));
+        assert_eq!(r(&p, "/v1/projects/a/objects"), (a.clone(), Class::Write, false));
+        assert_eq!(r(&p, "/v1/projects/a"), (a.clone(), Class::Write, false));
+        assert_eq!(r(&p, "/v1/auth/login"), (None, Class::Write, false));
+        assert_eq!(r(&g, "/v1/epochs"), (None, Class::Read, false));
+        assert_eq!(r(&g, "/p/a/search"), (a.clone(), Class::Search, false));
+        assert_eq!(r(&g, "/p/a/tree"), (a.clone(), Class::Read, false));
+        for path in ["/v1/projects/a/tips", "/v1/objects/a/00ff", "/p/a/search", "/p/a/tree"] {
+            assert_eq!(r(&Method::HEAD, path), r(&g, path));
+        }
+        assert_eq!(r(&p, "/v1/objects/a%3Abatch"), r(&p, "/v1/objects/a:batch"));
+        assert_eq!(r(&p, "/p/a/prs"), (a, Class::Write, false));
     }
 
     #[test]
@@ -802,10 +829,23 @@ mod tests {
             .collect();
         assert!(held[0].is_some() && held[1].is_some(), "the first /64 opens its share");
         let open = held.iter().flatten().count();
-        assert!(open < 16, "eight /64s of one /56 opened all {open} of the server's 16 connections");
         assert_eq!(open, 2, "the /56 has one address's share (an eighth of 16)");
         let other: IpAddr = "2001:db8:0:100::1".parse().unwrap();
         assert!(c.open(other).is_some(), "another /56 still connects");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn small_pools_leave_room_for_another_project_when_possible() {
+        for (size, cap) in [(1, 1), (2, 1), (3, 2), (4, 3), (5, 3)] {
+            let l = Limits::new(Settings::default(), size);
+            let now = tokio::time::Instant::now();
+            let mut held = Vec::new();
+            for _ in 0..cap {
+                held.push(l.projects.place(gate::Key::Uncached, Class::Read, now).await.unwrap());
+            }
+            assert!(l.projects.place(gate::Key::Uncached, Class::Read, now).await.is_none());
+            assert!(l.projects.place(gate::Key::Server, Class::Read, now).await.is_some());
+        }
     }
 
     #[tokio::test]

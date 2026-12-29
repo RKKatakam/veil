@@ -9,7 +9,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use veil_core::{
     git_import::{
-        collect_tree_paths, default_dest_name, import_git, load_state, open_git_source, redact_git_url,
+        collect_tree_paths, default_dest_name, import_git_with_refs, load_state, open_git_source, redact_git_url,
         translate_gitignore, GitImportOptions, GitImportReport, GIT_IMPORT_STATE,
     },
     policy::{save_accepted, POLICY_FILE, SYNCED_SECRETS_POLICY},
@@ -21,7 +21,7 @@ use veil_core::{
 
 use crate::{
     cli::ImportCmd,
-    ctx::{self, load_identity, save_checkout, user_for, CheckoutState, Ctx},
+    ctx::{self, load_identity, user_for, CheckoutState, Ctx},
     hooks, hub, hub_cmd,
     render::{bold, cyan, dim, green, safe, warn, warn_untrusted, yellow},
 };
@@ -86,8 +86,7 @@ fn resolve_target(repo_arg: Option<&Path>, source: Option<&str>, dest: Option<&P
         if dest.is_some() {
             bail!("pass either `-R PATH` or `DEST`, not both");
         }
-        let root = ctx::find_root(r)
-            .ok_or_else(|| anyhow!("no Veil repository found in {} or its parents", r.display()))?;
+        let root = ctx::repo_root(Some(r))?;
         let src = match source {
             Some(s) => s.to_string(),
             None => saved_source_of(&root)?.ok_or_else(|| {
@@ -97,20 +96,11 @@ fn resolve_target(repo_arg: Option<&Path>, source: Option<&str>, dest: Option<&P
         return Ok(ImportTarget::Existing { root, source: src });
     }
 
-    if let Some(d) = dest {
+    if let (Some(src), Some(d)) = (source, dest) {
         if d.join(".veil").is_dir() {
             let root = d.canonicalize().with_context(|| format!("opening {}", d.display()))?;
-            let src = match source {
-                Some(s) => s.to_string(),
-                None => saved_source_of(&root)?.ok_or_else(|| {
-                    anyhow!("no previous Git import recorded in {}; pass SOURCE explicitly", root.display())
-                })?,
-            };
-            return Ok(ImportTarget::Existing { root, source: src });
+            return Ok(ImportTarget::Existing { root, source: src.to_string() });
         }
-        let Some(src) = source else {
-            bail!("{} is not an existing Veil repository; pass SOURCE to import a Git repository into it", d.display());
-        };
         if dir_is_non_empty(d)? {
             bail!(
                 "destination {} already exists and is not an empty directory or Veil repository",
@@ -184,24 +174,25 @@ fn cmd_import_git(
     let identity = load_identity()?;
     let user = user_for(&identity);
 
-    let (root, report, is_fresh, gi_rules_count, gi_negations) = match target {
-        ImportTarget::Fresh { dir, source } => {
-            let git_source = open_git_source(&source)?;
-            let existed = dir.exists();
-            if !existed {
-                std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            }
-            let root = dir.canonicalize().with_context(|| format!("resolving {}", dir.display()))?;
-            let fs = Arc::new(DiskBackend::new(&root));
+    let source = match &target {
+        ImportTarget::Fresh { source, .. } | ImportTarget::Existing { source, .. } => source,
+    };
+    let git_source = open_git_source(source)?;
+    let opts = GitImportOptions {
+        branches: branches.to_vec(),
+        import_tags,
+        source_label: Some(git_source.redacted_source().to_string()),
+    };
+    let import = |repo: &mut Repo| import_git_with_refs(repo, git_source.git_dir(), &opts);
 
-            let init_and_import = || -> Result<(GitImportReport, usize, usize)> {
+    let (root, report, selected, is_fresh, gi_rules_count, gi_negations) = match target {
+        ImportTarget::Fresh { dir, .. } => {
+            // Reserve .veil exclusively after opening the source. As with a
+            // clone, rollback owns only that directory, and only until checkout.
+            hub_cmd::clone_into(&dir, |root, _| {
+                let fs = Arc::new(DiskBackend::new(root));
                 let mut repo = Repo::init(fs.clone(), Some(identity.clone()), &user)?;
-                let opts = GitImportOptions {
-                    branches: branches.to_vec(),
-                    import_tags,
-                    source_label: Some(git_source.redacted_source().to_string()),
-                };
-                let report = import_git(&mut repo, git_source.git_dir(), &opts)?;
+                let (report, selected) = import(&mut repo)?;
 
                 let checkout_target = report
                     .default_branch
@@ -218,6 +209,14 @@ fn cmd_import_git(
                 let wc = repo
                     .new_change(DEFAULT_WORKSPACE, vec![checkout_target], "")
                     .context("starting working-copy change")?;
+                for entry in std::fs::read_dir(root)? {
+                    if entry?.file_name() != veil_core::repo::VEIL_DIR {
+                        bail!("destination {} is no longer empty", root.display());
+                    }
+                }
+                // An interrupted checkout may resume before this command runs
+                // again. Pin the safe policy before importing any working files.
+                save_accepted(&*fs, SYNCED_SECRETS_POLICY.as_bytes())?;
                 let (co_state, co_report) = repo
                     .check_out_new(&*fs, DEFAULT_WORKSPACE, wc, None)
                     .context("checking out imported tree")?;
@@ -273,45 +272,32 @@ fn cmd_import_git(
                     }
                     text.push_str(SYNCED_SECRETS_POLICY);
 
-                    fs.write(&policy_vpath, text.as_bytes())?;
-                    let out = repo.snapshot_workspace(DEFAULT_WORKSPACE, &*fs)?;
+                    if !fs.create_new(&policy_vpath, text.as_bytes())? {
+                        bail!("{POLICY_FILE} appeared during import; left it untouched");
+                    }
+                    let out = repo.snapshot_workspace_with(
+                        DEFAULT_WORKSPACE,
+                        &*fs,
+                        veil_core::workspace::SnapshotOptions {
+                            materialised: Some(&co_state.materialised),
+                            ..Default::default()
+                        },
+                    )?;
                     repo.capture_local_files(&*fs, &out.report)?;
-                    save_checkout(&fs, &CheckoutState::new(DEFAULT_WORKSPACE, out.snapshot, co_state.materialised))?;
+                    CheckoutState::new(DEFAULT_WORKSPACE, out.snapshot, co_state.materialised).save(&*fs)?;
                 } else {
-                    // Never auto-accept an untrusted `.veilpolicy` imported from Git (exact or case-folded on disk):
-                    // pin the safe default baseline so `guarded_policy` holds back any weakening rules until `vl policy accept`.
-                    save_accepted(&*fs, SYNCED_SECRETS_POLICY.as_bytes())?;
                     warn("the imported Git repository contains a `.veilpolicy`; review it with `vl policy show` and run `vl policy accept` to accept any relaxed rules");
                 }
 
-                Ok((report, gi_count, gi_negs))
-            };
-
-            match init_and_import() {
-                Ok((report, gi_count, gi_negs)) => (root, report, true, gi_count, gi_negs),
-                Err(e) => {
-                    if !existed {
-                        let _ = std::fs::remove_dir_all(&root);
-                    } else if let Ok(rd) = std::fs::read_dir(&root) {
-                        for entry in rd.flatten() {
-                            let _ = veil_core::vfs::remove_tree(&entry.path());
-                        }
-                    }
-                    return Err(e);
-                }
-            }
+                ctx::mark_clone_complete(&fs)?;
+                Ok((root.to_path_buf(), report, selected, true, gi_count, gi_negs))
+            })?
         }
-        ImportTarget::Existing { root, source } => {
-            let git_source = open_git_source(&source)?;
+        ImportTarget::Existing { root, .. } => {
             let fs = Arc::new(DiskBackend::new(&root));
             let mut repo = Repo::open(fs, Some(identity.clone()), &user)?;
-            let opts = GitImportOptions {
-                branches: branches.to_vec(),
-                import_tags,
-                source_label: Some(git_source.redacted_source().to_string()),
-            };
-            let report = import_git(&mut repo, git_source.git_dir(), &opts)?;
-            (root, report, false, 0, 0)
+            let (report, selected) = import(&mut repo)?;
+            (root, report, selected, false, 0, 0)
         }
     };
 
@@ -319,6 +305,22 @@ fn cmd_import_git(
 
     if let Some(url) = push_url {
         let mut ctx = Ctx::open(Some(&root), false)?;
+        let mut selected = selected;
+        if hub::is_hub_url(url) {
+            selected.retain(|name| {
+                if ctx.repo.view().tags.get(name).is_some_and(|tag| tag.annotation.is_some()) {
+                    warn(&format!("leaving annotated tag '{}' local because the Hub cannot store annotations", safe(name)));
+                    return false;
+                }
+                true
+            });
+        }
+        // An empty push filter means all local tags and pending deletions.
+        if selected.is_empty() {
+            ctx.finish()?;
+            println!("No Git branches or tags selected to push.");
+            return Ok(ExitCode::SUCCESS);
+        }
         match ctx.repo.config().remotes.get("origin") {
             Some(existing) if existing.url == url => {}
             Some(existing) => {
@@ -343,12 +345,12 @@ fn cmd_import_git(
         let code = {
             #[cfg(debug_assertions)]
             if crate::test_remotes::is_path_remote(&ctx, "origin") {
-                crate::test_remotes::push(&mut ctx, "origin", &[], false, &hooks::NoVerifyArgs::default())?
+                crate::test_remotes::push(&mut ctx, "origin", &selected, false, &hooks::NoVerifyArgs::default())?
             } else {
-                hub_cmd::push(&mut ctx, "origin", &[], false, &hooks::NoVerifyArgs::default())?
+                hub_cmd::push(&mut ctx, "origin", &selected, false, &hooks::NoVerifyArgs::default())?
             }
             #[cfg(not(debug_assertions))]
-            hub_cmd::push(&mut ctx, "origin", &[], false, &hooks::NoVerifyArgs::default())?
+            hub_cmd::push(&mut ctx, "origin", &selected, false, &hooks::NoVerifyArgs::default())?
         };
         ctx.finish()?;
         return Ok(code);
@@ -447,7 +449,7 @@ fn print_report(root: &Path, report: &GitImportReport, is_fresh: bool, gi_rules:
         warn_untrusted(w);
     }
 
-    if !is_fresh && !report.branches_updated.is_empty() {
+    if !is_fresh {
         if let Some((name, _, _)) = report.branches_updated.first() {
             println!(
                 "  {} run `vl new {}` or `vl edit {}` to work on an updated branch",

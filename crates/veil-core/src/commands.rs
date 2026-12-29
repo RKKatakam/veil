@@ -54,7 +54,7 @@ pub struct TagCheck {
     pub signer: Option<String>,
     /// A valid Veil signature by a known key.
     pub verified: bool,
-    /// The message, `None` if sealed for a scope you are not in.
+    /// The plain annotation message, including an empty message. Plain tags have no annotation.
     pub message: Option<String>,
 }
 
@@ -100,19 +100,7 @@ pub(crate) fn commit_in(tx: &mut Transaction, ws: &str, message: &str, advance: 
     ns.predecessors = vec![wc_id];
     ns.timestamp = now_millis();
     let committed = tx.rewrite(wc_id, ns)?;
-    let (mut advanced, mut kept) = (Vec::new(), Vec::new());
-    for (name, tag) in tx.view.tags.iter_mut() {
-        if s.parents.first() != Some(&tag.target) {
-            continue;
-        }
-        match tag_kept(tag, advance) {
-            None => {
-                tag.target = committed;
-                advanced.push(name.clone());
-            }
-            Some(why) => kept.push((name.clone(), why)),
-        }
-    }
+    let (advanced, kept) = advance_parent_tags(&mut tx.view.tags, s.parents.first(), committed, advance);
     let wc = tx.new_change(vec![committed], "")?;
     tx.set_workspace_wc(ws, wc)?;
     tx.set_description(format!("commit change {}", s.change_id.short()));
@@ -122,6 +110,28 @@ pub(crate) fn commit_in(tx: &mut Transaction, ws: &str, message: &str, advance: 
         advanced,
         kept,
     })
+}
+
+pub(crate) fn advance_parent_tags(
+    tags: &mut BTreeMap<String, Tag>,
+    parent: Option<&ObjectId>,
+    destination: ObjectId,
+    advance: bool,
+) -> (Vec<String>, Vec<(String, TagKept)>) {
+    let (mut advanced, mut kept) = (Vec::new(), Vec::new());
+    for (name, tag) in tags {
+        if parent != Some(&tag.target) {
+            continue;
+        }
+        match tag_kept(tag, advance) {
+            None => {
+                tag.target = destination;
+                advanced.push(name.clone());
+            }
+            Some(why) => kept.push((name.clone(), why)),
+        }
+    }
+    (advanced, kept)
 }
 
 /// What [`Repo::commit`] did.
@@ -165,7 +175,7 @@ pub struct ChangeParts {
     pub hidden: Vec<VPath>,
 }
 
-/// What [`Repo::split`] made. What [`Repo::drop_attempt`] wrote.
+/// What [`Repo::drop_attempt`] wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DroppedAttempt {
     /// The abandoned snapshot that records the attempt.
@@ -174,6 +184,7 @@ pub struct DroppedAttempt {
     pub change: ObjectId,
 }
 
+/// What [`Repo::split`] made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitResult {
     /// The new change with the chosen part, on the original's parents.
@@ -193,7 +204,7 @@ pub struct SquashResult {
     pub emptied: bool,
 }
 
-fn check_current(repo: &Repo, ids: &[ObjectId], parts: &ChangeParts, s: &Snapshot) -> Result<()> {
+fn check_visible(repo: &Repo, ids: &[ObjectId]) -> Result<()> {
     let visible = repo.exact().visible_among(&ids.iter().copied().collect())?;
     for i in ids {
         if !visible.contains(i) {
@@ -203,6 +214,11 @@ fn check_current(repo: &Repo, ids: &[ObjectId], parts: &ChangeParts, s: &Snapsho
             )));
         }
     }
+    Ok(())
+}
+
+fn check_current(repo: &Repo, ids: &[ObjectId], parts: &ChangeParts, s: &Snapshot) -> Result<()> {
+    check_visible(repo, ids)?;
     if s.tree != parts.tree || repo.parents_tree(&s.parents)?.tree != parts.base {
         return Err(VeilError::repo("the change moved while its parts were being chosen: run the command again"));
     }
@@ -221,10 +237,20 @@ fn moved_conflicts(store: &ObjectStore, s: &Snapshot, tree: &ObjectId) -> Vec<St
         .collect()
 }
 
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 pub fn validate_tag_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && !name.ends_with('-')
-        && !name.ends_with('@')
         && !name.contains("..")
         && name != "root"
         && name
@@ -279,7 +305,7 @@ impl Repo {
         Ok(new)
     }
 
-    /// Record change `id`'s content as an abandoned attempt with `reason`, and start the change again from its parents (`vl attempt drop`, `docs/design/server/phase-2-thin-clients.md` §5.6).
+    /// Record change `id`'s content as an abandoned attempt with `reason`, and start the change again from its parents (`vl attempt drop`).
     pub fn drop_attempt(&mut self, id: ObjectId, reason: &str) -> Result<DroppedAttempt> {
         if id == self.root_id {
             return Err(VeilError::repo("the root snapshot has no attempts"));
@@ -408,7 +434,7 @@ impl Repo {
         Ok(ChangeParts { id: *id, base, tree: s.tree, units, hidden })
     }
 
-    /// `vl split`: split change `parts.id` in two. The **first** change, on the original's parents, holds what `sel` chooses and gets a new change id and `message` (empty by default). The **second**, its child, holds the rest and stays the original change: the same change id, description, cloak, and the same tree, so its descendants, tags and working copies follow it with nothing to rebase. Nothing's audience changes (see [`selection`]); a renamed secret taken apart from the deletion of its old name is recorded as the ordinary file it then is (`Transaction::reconcile_sealing`, BUG-1911).
+    /// `vl split`: split change `parts.id` in two. The **first** change, on the original's parents, holds what `sel` chooses and gets a new change id and `message` (empty by default). The **second**, its child, holds the rest and stays the original change: the same change id, description and tree, so its descendants, tags and working copies follow it with nothing to rebase. Nothing's audience changes (see [`selection`]); a renamed secret taken apart from the deletion of its old name is recorded as the ordinary file it then is (`Transaction::reconcile_sealing`, BUG-1911).
     pub fn split(&mut self, parts: &ChangeParts, sel: &Selection, message: Option<&str>) -> Result<SplitResult> {
         let id = parts.id;
         let mut tx = self.transaction("split")?;
@@ -489,10 +515,9 @@ impl Repo {
                 }
                 (parts.base, h.chosen, h.rest, h.all)
             }
-            None if into_parent => (tx.repo().snapshot(&dest)?.tree, s.tree, s.tree, true),
             None => {
-                let base = tx.repo().parents_tree(&s.parents)?.tree;
-                check_current(tx.repo(), &[id, dest], &ChangeParts { id, base, tree: s.tree, units: vec![], hidden: vec![] }, &s)?;
+                check_visible(tx.repo(), &[id, dest])?;
+                let base = if into_parent { tx.repo().snapshot(&dest)?.tree } else { tx.repo().parents_tree(&s.parents)?.tree };
                 (base, s.tree, base, true)
             }
         };
@@ -515,14 +540,7 @@ impl Repo {
             let mut nd = (*now).clone();
             nd.tree = tree;
             nd.predecessors = vec![cur, id];
-            let mut conflicts = BTreeSet::new();
-            for c in &now.conflicts {
-                let Ok(path) = VPath::new(c) else { continue };
-                let before = lookup(&store, &now.tree, &path).ok().flatten();
-                if before.is_some() && before == lookup(&store, &nd.tree, &path).ok().flatten() {
-                    conflicts.insert(c.clone());
-                }
-            }
+            let mut conflicts: BTreeSet<_> = moved_conflicts(&store, &now, &nd.tree).into_iter().collect();
             conflicts.extend(moved_conflicts(&store, &s, &nd.tree));
             conflicts.extend(extra);
             nd.conflicts = conflicts.into_iter().collect();
@@ -770,14 +788,14 @@ impl Repo {
                     }
                     if !spec.force {
                         return Err(VeilError::repo(format!(
-                            "tag '{name}' is an annotated release tag, and release tags are immutable; replace it with                              `vl tag set {name} --force`, or delete it first with `vl tag delete {name}`"
+                            "tag '{name}' is an annotated release tag, and release tags are immutable; replace it with `vl tag set {name} --force`, or delete it first with `vl tag delete {name}`"
                         )));
                     }
                     old_annotation = Some(a);
                 }
                 None if spec.annotate.is_some() && !spec.force => {
                     return Err(VeilError::repo(format!(
-                        "tag '{name}' already exists as a plain tag; make it an annotated release tag                          with --force, or pick another name"
+                        "tag '{name}' already exists as a plain tag; make it an annotated release tag with --force, or pick another name"
                     )));
                 }
                 None => {}
@@ -798,7 +816,8 @@ impl Repo {
             None => None,
             Some(m) => {
                 let text = Text::Plain(m);
-                let tagger: String = tx.repo().user.chars().filter(|c| !c.is_control()).take(crate::tag_object::MAX_TAGGER).collect();
+                let user: String = tx.repo().user.chars().filter(|c| !c.is_control()).take(crate::tag_object::MAX_TAGGER).collect();
+                let tagger = truncate_utf8(&user, crate::tag_object::MAX_TAGGER);
                 let mut a = Atag::annotated(name, target, text, &tagger, now_millis());
                 if let Some(id) = tx.repo().identity() {
                     a.sign(id);
@@ -1029,12 +1048,11 @@ impl Repo {
     /// Undo the most recent operation by restoring the view before it.
     pub fn undo(&mut self) -> Result<ObjectId> {
         self.reload()?;
-        let op = self.ops.get(&self.op_id)?;
-        let undone = op.description.clone();
-        let release = self.check_undo_release(&undone)?;
-        let mut tx = self.transaction(format!("undo: {undone}"))?;
-        let op = tx.repo().ops.get(&tx.repo().op_id)?;
-        if op.description != undone {
+        let undone = self.op_id;
+        let op = self.ops.get(&undone)?;
+        let release = self.check_undo_release(&op.description)?;
+        let mut tx = self.transaction(format!("undo: {}", op.description))?;
+        if tx.repo().op_id != undone {
             return Err(VeilError::repo("another command ran meanwhile; run `vl undo` again"));
         }
         let parent = *op
@@ -1042,7 +1060,6 @@ impl Repo {
             .first()
             .ok_or_else(|| VeilError::repo("nothing to undo"))?;
         tx.view = tx.repo().ops.get(&parent)?.view;
-        let undone = tx.repo().op_id;
         tx.undo_of(undone);
         let id = tx.commit()?.expect("recorded");
         self.finish_undo_release(release)?;
@@ -1061,5 +1078,35 @@ impl Repo {
             self.keys().take_back_release(&e)?;
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{repo::DEFAULT_WORKSPACE, MemoryBackend};
+    use std::sync::Arc;
+
+    #[test]
+    fn whole_squash_rejects_a_rewritten_source() {
+        let mut repo = Repo::init(Arc::new(MemoryBackend::new()), None, "user").unwrap();
+        let source = repo.commit(DEFAULT_WORKSPACE, "parent", false).unwrap().wc;
+        let current = repo.describe(source, "rewritten").unwrap();
+        let op = repo.op_id();
+        let error = repo.squash_into(source, None, None).unwrap_err();
+        assert!(error.to_string().contains("no longer in the history"));
+        assert_eq!(repo.op_id(), op);
+        assert_eq!(repo.workspace_wc(DEFAULT_WORKSPACE).unwrap(), current);
+    }
+
+    #[test]
+    fn release_tagger_fits_the_byte_limit() {
+        let user = format!("a{}", "é".repeat(600));
+        let mut repo = Repo::init(Arc::new(MemoryBackend::new()), None, &user).unwrap();
+        let target = repo.workspace_wc(DEFAULT_WORKSPACE).unwrap();
+        let spec = TagSpec { annotate: Some("release".into()), ..TagSpec::default() };
+        repo.set_tag_with("v1", target, &spec).unwrap();
+        let tag = repo.tag_annotation("v1").unwrap().unwrap();
+        assert_eq!(tag.atag.tagger, user[..1023]);
     }
 }

@@ -12,11 +12,12 @@ use crate::{
     api::{
         self,
         shape::{parse_hunks_arg, Choice, Plan},
+        text::one_line,
     },
     cli::{JsonOut, PickArgs},
     ctx::Ctx,
     picker::{Picker, Purpose},
-    render::{one_line, safe},
+    render::safe,
 };
 
 fn choice(ctx: &Ctx, paths: &[String], pick: &PickArgs) -> Result<Choice> {
@@ -25,7 +26,7 @@ fn choice(ctx: &Ctx, paths: &[String], pick: &PickArgs) -> Result<Choice> {
         c.specs.push(parse_hunks_arg(h, |p| ctx.repo_path(p))?);
     }
     if let Some(file) = &pick.plan {
-        c.specs.extend(Plan::read(file)?.specs()?);
+        c.add_plan(Plan::read(file)?)?;
     }
     Ok(c)
 }
@@ -46,8 +47,8 @@ pub fn cmd_split(ctx: &mut Ctx, paths: &[String], rev: &str, message: Option<&st
     if out.json {
         return api::emit_json(&doc);
     }
-    println!("First part:  {}", one_line(&ctx.repo, &doc.ids.0));
-    println!("Second part: {}", one_line(&ctx.repo, &doc.ids.1));
+    println!("First part:  {}", one_line(&doc.first));
+    println!("Second part: {}", one_line(&doc.second));
     Ok(())
 }
 
@@ -58,10 +59,10 @@ pub fn cmd_squash(ctx: &mut Ctx, paths: &[String], rev: &str, into: Option<&str>
     if out.json {
         return api::emit_json(&doc);
     }
-    println!("Squashed into {}", one_line(&ctx.repo, &doc.ids.0));
-    if let Some(s) = doc.ids.1 {
+    println!("Squashed into {}", one_line(&doc.destination));
+    if let Some(s) = &doc.source {
         let n = doc.moved.len();
-        println!("Moved {n} file{} ({}); the rest stays in {}", if n == 1 { "" } else { "s" }, moved_list(&doc.moved), one_line(&ctx.repo, &s));
+        println!("Moved {n} file{} ({}); the rest stays in {}", if n == 1 { "" } else { "s" }, moved_list(&doc.moved), one_line(s));
     }
     Ok(())
 }

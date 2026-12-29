@@ -13,16 +13,10 @@ use veil_server::{
 };
 
 use crate::{
-    derived::{again, copy_for, policy, projections, random_history, text, viewers, Files, Hist, Rng},
+    derived::{again, copy_for, path_in as join, policy, projections, random_history, text, viewers, Files, Hist, Rng},
+    query::{ask as ask_as, seeds},
     support::*,
 };
-
-fn seeds(default: &[u64]) -> Vec<u64> {
-    match std::env::var("VEIL_PR_SEED").ok().and_then(|s| s.parse::<u64>().ok()) {
-        Some(s) => (s..s + default.len() as u64).collect(),
-        None => default.to_vec(),
-    }
-}
 
 fn person_row(th: &TestHub, prefix: &str) -> (i64, String) {
     let hub = th.hub();
@@ -40,14 +34,6 @@ fn caller(id: i64, name: &str) -> Caller {
             agent: None,
         }),
         epochs: Default::default(),
-    }
-}
-
-fn ask_as(th: &TestHub, h: &Hist, viewer: &Viewer) -> Ask {
-    Ask {
-        project: h.project(th),
-        viewer: viewer.clone(),
-        policy_version: 1,
     }
 }
 
@@ -72,14 +58,24 @@ fn strip(v: &mut Value) {
     }
 }
 
-fn norm(r: veil_server::error::Result<Value>) -> String {
+fn missing_pr(e: Error) -> String {
+    match e {
+        Error::Api { status, code: "not_found", message } if status.as_u16() == 404 && message == "no such PR that you can see" => {
+            format!("error {status} not_found {message}")
+        }
+        e => panic!("expected missing PR: {e:?}"),
+    }
+}
+
+fn norm(r: veil_server::error::Result<Value>, visible: bool) -> String {
     match r {
         Ok(mut v) => {
+            assert!(visible, "unexpectedly visible PR: {v}");
             strip(&mut v);
             v.to_string()
         }
-        Err(Error::Api { status, code, message }) => format!("error {status} {code} {message}"),
-        Err(e) => panic!("internal error: {e:?}"),
+        Err(e) if !visible => missing_pr(e),
+        Err(e) => panic!("visible PR request failed: {e:?}"),
     }
 }
 
@@ -99,14 +95,6 @@ fn differ(a: &Files, b: &Files) -> BTreeSet<String> {
 }
 
 const PR_DIRS: &[&str] = &["pub", "pub", "pub", "pub/sec", "fin", "carol-d", "", "pub/deep"];
-
-fn join(d: &str, n: &str) -> String {
-    if d.is_empty() {
-        n.to_string()
-    } else {
-        format!("{d}/{n}")
-    }
-}
 
 #[derive(Clone)]
 enum Op {
@@ -177,7 +165,7 @@ fn changed_text(h: &Hist, head: ObjectId) -> Vec<String> {
     now.keys().filter(|k| !k.ends_with('/') && before.get(*k) != now.get(*k)).cloned().collect()
 }
 
-fn make_prs(th: &TestHub, h: &mut Hist, rng: &mut Rng, author: (i64, &str), n: usize) -> Vec<Made> {
+fn make_prs(th: &TestHub, h: &mut Hist, rng: &mut Rng, n: usize) -> Vec<Made> {
     let line = main_line(h);
     let mut ts = 1_900_000_000_000i64;
     let mut out = Vec::new();
@@ -219,9 +207,8 @@ fn make_prs(th: &TestHub, h: &mut Hist, rng: &mut Rng, author: (i64, &str), n: u
             .take(1)
             .map(|path| AnchorRequest { change: None, path, side: Some("new".into()), start: 1, end: Some(1) })
             .collect();
-        out.push(Made { title: format!("PR {k} token{:04x}", rng.next() % 0xffff), heads, anchors, touched });
+        out.push(Made { title: format!("PR {k} token{k:04x}{:04x}", rng.next() % 0xffff), heads, anchors, touched });
     }
-    let _ = author;
     out
 }
 
@@ -250,18 +237,25 @@ fn replay(th: &TestHub, h: &Hist, who: &Caller, viewer: &Viewer, m: &Made, head_
     })
 }
 
-fn answers(th: &TestHub, h: &Hist, a: &Ask, id: &str) -> Vec<String> {
+fn answers(th: &TestHub, h: &Hist, a: &Ask, id: &str, visible: bool) -> Vec<String> {
     let hub = h.hub.clone();
     th.rt.block_on(async {
-        let mut out = vec![norm(prs::show(&hub, a, id).await), norm(prs::threads_json(&hub, a, id, None).await)];
-        out.push(norm(prs::diff(&hub, a, id, PrDiffParams::default()).await));
-        out.push(norm(prs::diff(&hub, a, id, PrDiffParams { stat: Some(true), revision: Some(1), ..Default::default() }).await));
-        if let Ok(v) = prs::show(&hub, a, id).await {
-            for r in v["revisions"].as_array().unwrap() {
-                for c in r["changes"].as_array().unwrap() {
-                    let p = PrDiffParams { revision: r["n"].as_i64().map(|n| n as i32), change: c["change_id"].as_str().map(str::to_string), stat: None };
-                    out.push(norm(prs::diff(&hub, a, id, p).await));
-                }
+        let show = prs::show(&hub, a, id).await;
+        let revisions = show.as_ref().ok().map(|v| v["revisions"].as_array().unwrap().clone()).unwrap_or_default();
+        let mut out = vec![
+            norm(show, visible),
+            norm(prs::threads_json(&hub, a, id, None).await, visible),
+            norm(prs::diff(&hub, a, id, PrDiffParams::default()).await, visible),
+            norm(prs::diff(&hub, a, id, PrDiffParams { stat: Some(true), revision: Some(1), ..Default::default() }).await, visible),
+        ];
+        for r in revisions {
+            for c in r["changes"].as_array().unwrap() {
+                let p = PrDiffParams {
+                    revision: Some(r["n"].as_i64().unwrap() as i32),
+                    change: Some(c["change_id"].as_str().unwrap().to_string()),
+                    stat: None,
+                };
+                out.push(norm(prs::diff(&hub, a, id, p).await, true));
             }
         }
         out
@@ -277,7 +271,7 @@ fn listed(th: &TestHub, h: &Hist, a: &Ask, q: ListParams) -> (Vec<String>, i64) 
 fn pr_projection_equivalence() {
     let th = TestHub::start();
     let mut collapsed = 0;
-    for seed in seeds(&[301, 302, 303]) {
+    for seed in seeds("VEIL_PR_SEED", &[301, 302, 303]) {
         let carol = 720_000 + seed as i64;
         let (policy_text, bindings) = policy(carol);
         let mut h = Hist::new(&th, &policy_text, &bindings);
@@ -285,7 +279,7 @@ fn pr_projection_equivalence() {
         random_history(&th, &mut h, &mut rng, 30);
         let (author, author_name) = person_row(&th, "author");
         let me = caller(author, &author_name);
-        let made = make_prs(&th, &mut h, &mut rng, (author, &author_name), 16);
+        let made = make_prs(&th, &mut h, &mut rng, 16);
         let project = h.project(&th);
         let ids: Vec<String> = made.iter().map(|m| replay(&th, &h, &me, &admin_of(author), m, &m.heads)).collect();
         let never = "pr-0badc0de";
@@ -303,11 +297,15 @@ fn pr_projection_equivalence() {
             for (m, s) in made.iter().zip(&sees) {
                 let token = m.title.rsplit(' ').next().unwrap();
                 let (found, n) = listed(&th, &h, &a, ListParams { state: Some("all".into()), q: Some(token.into()), ..Default::default() });
-                assert_eq!((found.len(), n), if *s { (1, 1) } else { (0, 0) }, "seed {seed}, {who}: search {token}");
+                let expected = if *s { vec![m.title.clone()] } else { vec![] };
+                assert_eq!(n, expected.len() as i64, "seed {seed}, {who}: count {token}");
+                assert_eq!(found, expected, "seed {seed}, {who}: search {token}");
             }
             let mut paged = Vec::new();
             let mut after = None;
+            let mut cursors = BTreeSet::new();
             loop {
+                assert!(cursors.insert(after.clone()) && cursors.len() <= made.len() + 1, "PR list did not finish at {after:?}");
                 let v = th.rt.block_on(prs::list(&h.hub, &a, ListParams { state: Some("all".into()), n: Some(1), after: after.clone(), ..Default::default() })).unwrap();
                 paged.extend(v["prs"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap().to_string()));
                 after = v["next"].as_str().map(str::to_string);
@@ -322,14 +320,14 @@ fn pr_projection_equivalence() {
             let copy_me = admin_of(author);
             let hidden_real: Vec<ObjectId> = h.order.iter().copied().filter(|s| p[s] != *s).collect();
             let hidden_paths: Vec<String> = made.iter().flat_map(|m| m.touched.iter().cloned()).filter(|k| !view.read(k)).collect();
-            let missing = answers(&th, &h, &a, never);
+            let missing = answers(&th, &h, &a, never, false);
             for ((m, s), id) in made.iter().zip(&sees).zip(&ids) {
-                let real = answers(&th, &h, &a, id);
+                let real = answers(&th, &h, &a, id, *s);
                 if *s {
                     shown_somewhere += 1;
                     let pheads: Vec<ObjectId> = m.heads.iter().map(|x| p[x]).collect();
                     let cid = replay(&th, &copy, &me, &copy_me, m, &pheads);
-                    let theirs = answers(&th, &copy, &ask_as(&th, &copy, &copy_me), &cid);
+                    let theirs = answers(&th, &copy, &ask_as(&th, &copy, &copy_me), &cid, true);
                     assert_eq!(real, theirs, "seed {seed}, {who}: {}", m.title);
                     compared += real.len();
                     let v = th.rt.block_on(prs::show(&h.hub, &a, id)).unwrap();
@@ -338,7 +336,6 @@ fn pr_projection_equivalence() {
                     }
                 } else {
                     hidden_somewhere += 1;
-                    assert_eq!(real.len(), missing.len());
                     assert_eq!(real, missing, "seed {seed}, {who}: hidden {}", m.title);
                 }
                 for ans in &real {
@@ -387,7 +384,13 @@ fn prs_follow_revisions_and_access_lines() {
     let r3 = h.commit(&th, &[b], f3, [2; 16], 4_000, None);
     let hub = h.hub.clone();
     let id = th.rt.block_on(prs::create(&hub, &admin, &me, CreatePr { head: r1.hex(), title: "union".into(), ..Default::default() })).unwrap()["id"].as_str().unwrap().to_string();
-    let sees = |v: &Viewer| th.rt.block_on(prs::show(&hub, &ask_as(&th, &h, v), &id)).is_ok();
+    let sees = |v: &Viewer| match th.rt.block_on(prs::show(&hub, &ask_as(&th, &h, v), &id)) {
+        Ok(_) => true,
+        Err(e) => {
+            missing_pr(e);
+            false
+        }
+    };
     assert!(sees(&dev), "revision 1 touches pub/ only");
     th.rt.block_on(prs::add_revision(&hub, &admin, &me, &id, RevisionRequest { head: r2.hex() })).unwrap();
     assert!(!sees(&dev), "revision 2 touched fin/");
@@ -405,7 +408,7 @@ fn prs_follow_revisions_and_access_lines() {
     set(&format!("{policy_text}pub/b.rs security\n"));
     assert_eq!(count(&dev), 0, "pub/b.rs is security's now");
     assert_eq!(count(&Viewer::default()), 0);
-    assert!(th.rt.block_on(prs::show(&hub, &ask_as(&th, &h, &dev), &id2)).is_err());
+    missing_pr(th.rt.block_on(prs::show(&hub, &ask_as(&th, &h, &dev), &id2)).unwrap_err());
     let sec = Viewer { person: Some(800_002), groups: [900_001, 900_002].into_iter().collect(), ..Viewer::default() };
     assert_eq!(count(&sec), 1);
     set(&policy_text);

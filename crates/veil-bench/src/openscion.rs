@@ -17,11 +17,11 @@ pub struct Args {
     pub runs: usize,
 }
 
-fn targets(files: usize) -> [f64; 4] {
+fn targets(files: usize) -> Option<[f64; 4]> {
     match files {
-        1_000 => [22.0, 51.0, 2.5, 6.1],
-        10_000 => [245.0, 544.0, 22.0, 25.0],
-        _ => [f64::NAN; 4],
+        1_000 => Some([22.0, 51.0, 2.5, 6.1]),
+        10_000 => Some([245.0, 544.0, 22.0, 25.0]),
+        _ => None,
     }
 }
 
@@ -39,9 +39,18 @@ fn run(cmd: &mut Command) -> Result<()> {
     time(cmd).map(|_| ())
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+pub(crate) fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
+}
+
+fn file_path(i: usize) -> String {
+    format!("d{:03}/f{:03}.txt", i / 100, i % 100)
+}
+
+fn sparse_folder(files: usize) -> (String, usize) {
+    let d = 5.min((files - 1) / 100);
+    (format!("d{d:03}"), (files - d * 100).min(100))
 }
 
 fn files_of(files: usize, seed: u64) -> Vec<(String, String)> {
@@ -57,7 +66,7 @@ fn files_of(files: usize, seed: u64) -> Vec<(String, String)> {
             }
             body.truncate(4095);
             body.push('\n');
-            (format!("d{:03}/f{:03}.txt", i / 100, i % 100), body)
+            (file_path(i), body)
         })
         .collect()
 }
@@ -93,12 +102,14 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
     };
     let server = crate::server::Server::start(&a.server, &a.dir.join("server"), 32)?;
     let hub = format!("veil://{}", server.authority);
-    let tag = server.pid();
-    run(vl(&a.dir).args(["login", &hub, "--name", &format!("bench{tag}"), "--ca"]).arg(&server.cert))?;
+    let tag = crate::run::run_name("bench");
+    run(vl(&a.dir).args(["login", &hub, "--name", &tag, "--ca"]).arg(&server.cert))?;
     let (mut cases, mut bytes) = (Vec::new(), Vec::new());
     let mut kept: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
     for &files in &a.sizes {
         let name = format!("os{files}-{tag}");
+        let edit = file_path(101.min(files - 1));
+        let (only, expected) = sparse_folder(files);
         let src = a.dir.join(format!("src-{files}"));
         generate(&src, files, files as u64)?;
         let mut veil = [vec![], vec![], vec![], vec![]];
@@ -119,7 +130,7 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         run(vl(&proj).args(["remote", "add", "origin", &format!("{hub}/{name}")]))?;
         run(vl(&proj).args(["commit", "-m", "import"]))?;
         run(vl(&proj).args(["tag", "set", "main", "-r", "@-"]))?;
-        let io = || crate::server::io_bytes(tag).unwrap_or_default();
+        let io = || crate::server::io_bytes(server.pid()).unwrap_or_default();
         let before = io();
         run(vl(&proj).args(["push"]))?;
         let after = io();
@@ -127,9 +138,9 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
         let gorigin = a.dir.join(format!("gimp-{files}-0"));
         run(git(&gorigin).args(["config", "uploadpack.allowFilter", "true"]))?;
         for r in 0..a.runs {
-            std::fs::write(proj.join("d001/f001.txt"), format!("change {r}\n"))?;
+            std::fs::write(proj.join(&edit), format!("change {r}\n"))?;
             veil[2].push(time(vl(&proj).args(["commit", "-m", &format!("one file {r}")]))?);
-            std::fs::write(gorigin.join("d001/f001.txt"), format!("change {r}\n"))?;
+            std::fs::write(gorigin.join(&edit), format!("change {r}\n"))?;
             gits[2].push(time(git(&gorigin).args(["commit", "-qam", &format!("one file {r}")]))?);
         }
         for r in 0..a.runs {
@@ -142,7 +153,7 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
                 push_io["clone_server_written_bytes"] = json!(after.1.saturating_sub(before.1));
             }
             let d = a.dir.join(format!("only-{files}-{r}"));
-            veil[3].push(time(vl(&a.dir).args(["clone", &format!("{hub}/{name}")]).arg(&d).args(["--only", "d005"]))?);
+            veil[3].push(time(vl(&a.dir).args(["clone", &format!("{hub}/{name}")]).arg(&d).args(["--only", &only]))?);
             let g = a.dir.join(format!("gclone-{files}-{r}"));
             gits[1].push(time(git(&a.dir).args(["clone", "-q", "--no-local", &format!("file://{}", gorigin.display())]).arg(&g))?);
             let g = a.dir.join(format!("gonly-{files}-{r}"));
@@ -150,11 +161,11 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             run(git(&a.dir)
                 .args(["clone", "-q", "--filter=blob:none", "--sparse", "--no-local", &format!("file://{}", gorigin.display())])
                 .arg(&g))?;
-            run(git(&g).args(["sparse-checkout", "set", "d005"]))?;
+            run(git(&g).args(["sparse-checkout", "set", &only]))?;
             gits[3].push(t.elapsed().as_secs_f64() * 1000.0);
             let files_out = count_files(&a.dir.join(format!("only-{files}-{r}")))?;
-            if files_out != 100 {
-                bail!("vl clone --only wrote {files_out} files, not 100");
+            if files_out != expected {
+                bail!("vl clone --only wrote {files_out} files, expected {expected}");
             }
         }
         kept.push((files, proj.clone(), gorigin.clone()));
@@ -166,11 +177,12 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
             .iter()
             .enumerate()
         {
+            let target = t.map(|targets| targets[i]);
             let v = median(veil[i].clone());
             let g = median(gits[i].clone());
             cases.push(json!({
-                "files": files, "case": case, "veil_ms": v, "git_ms": g, "target_ms": t[i],
-                "meets_target": v <= t[i], "beats_git": v <= g, "runs": a.runs,
+                "files": files, "case": case, "veil_ms": v, "git_ms": g, "target_ms": target,
+                "meets_target": target.map(|ms| v <= ms), "beats_git": v <= g, "runs": a.runs,
             }));
         }
     }
@@ -194,13 +206,14 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
     }
     run(vl(&a.dir).args(["daemon", "stop"]))?;
     for (files, proj, gorigin) in &kept {
+        let edit = file_path(101.min(*files - 1));
         let (mut vs, mut gs, mut vc, mut gc) = (vec![], vec![], vec![], vec![]);
         for r in 0..a.runs {
             vs.push(time(vl(proj).args(["status"]))?);
             gs.push(time(git(gorigin).args(["status"]))?);
-            std::fs::write(proj.join("d001/f001.txt"), format!("scan {r}\n"))?;
+            std::fs::write(proj.join(&edit), format!("scan {r}\n"))?;
             vc.push(time(vl(proj).args(["commit", "-m", &format!("scan {r}")]))?);
-            std::fs::write(gorigin.join("d001/f001.txt"), format!("scan {r}\n"))?;
+            std::fs::write(gorigin.join(&edit), format!("scan {r}\n"))?;
             gc.push(time(git(gorigin).args(["commit", "-qam", &format!("scan {r}")]))?);
         }
         extra(*files, "status, clean (daemon stopped: a scan)", vs, gs);
@@ -226,6 +239,8 @@ pub fn run_in_memory(sizes: &[usize], runs: usize) -> Result<serde_json::Value> 
     let mut cases = Vec::new();
     for &files in sizes {
         let tree = files_of(files, files as u64);
+        let edit = file_path(101.min(files - 1));
+        let probe = file_path(102.min(files - 1));
         let fill = |fs: &MemoryBackend| -> Result<()> {
             for (path, body) in &tree {
                 fs.write(&VPath::new(path)?, body.as_bytes())?;
@@ -249,7 +264,7 @@ pub fn run_in_memory(sizes: &[usize], runs: usize) -> Result<serde_json::Value> 
         repo.set_tag("main", c, false)?;
         for r in 0..runs {
             let t = Instant::now();
-            fs.write(&VPath::new("d001/f001.txt")?, format!("change {r}\n").as_bytes())?;
+            fs.write(&VPath::new(&edit)?, format!("change {r}\n").as_bytes())?;
             repo.snapshot_workspace_cached("default", &*fs, Some(&mut cache))?;
             repo.commit_working_copy("default", &format!("one file {r}"))?;
             commit.push(ms(t));
@@ -264,18 +279,19 @@ pub fn run_in_memory(sizes: &[usize], runs: usize) -> Result<serde_json::Value> 
             let target = c.snapshot(&main)?.tree;
             veil_core::checkout::checkout(c.store(), &*to, None, &target)?;
             clone.push(ms(t));
-            if !to.exists(&VPath::new("d001/f002.txt")?)? {
+            if !to.exists(&VPath::new(&probe)?)? {
                 bail!("the in-memory clone wrote no files");
             }
         }
         let t = targets(files);
-        for (case, v, target) in [
-            ("import a directory", import, t[0]),
-            ("clone everything", clone, t[1]),
-            ("commit one changed file", commit, t[2]),
+        for (case, v, i) in [
+            ("import a directory", import, 0),
+            ("clone everything", clone, 1),
+            ("commit one changed file", commit, 2),
         ] {
             let v = median(v);
-            cases.push(json!({ "files": files, "case": case, "veil_memory_ms": v, "target_ms": target, "meets_target": v <= target, "runs": runs }));
+            let target = t.map(|targets| targets[i]);
+            cases.push(json!({ "files": files, "case": case, "veil_memory_ms": v, "target_ms": target, "meets_target": target.map(|ms| v <= ms), "runs": runs }));
         }
     }
     Ok(json!({ "profile": "openscion-memory", "cases": cases }))
@@ -290,8 +306,8 @@ pub fn markdown_in_memory(v: &serde_json::Value) -> Result<String> {
             c["files"],
             c["case"].as_str().unwrap_or(""),
             c["veil_memory_ms"].as_f64().unwrap_or(f64::NAN),
-            c["target_ms"],
-            if c["meets_target"] == json!(true) { "yes" } else { "no" },
+            c["target_ms"].as_f64().map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+            if c["meets_target"] == json!(true) { "yes" } else if c["meets_target"].is_null() { "—" } else { "no" },
         ));
     }
     Ok(out)
@@ -348,7 +364,7 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
             c["case"].as_str().unwrap_or(""),
             c["veil_ms"].as_f64().unwrap_or(f64::NAN),
             c["git_ms"].as_f64().unwrap_or(f64::NAN),
-            c["target_ms"],
+            c["target_ms"].as_f64().map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
             if c["meets_target"] == json!(true) { "yes" } else if c["meets_target"].is_null() { "—" } else { "no" },
             if c["beats_git"] == json!(true) { "yes" } else { "no" },
         ));
@@ -366,4 +382,23 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_sizes_select_real_files_and_have_no_speed_target() {
+        assert_eq!(sparse_folder(550), ("d005".to_owned(), 50));
+        assert_eq!(sparse_folder(1), ("d000".to_owned(), 1));
+        assert_eq!(sparse_folder(1000), ("d005".to_owned(), 100));
+        let results = run_in_memory(&[10], 1).unwrap();
+        let cases = results["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 3);
+        for case in cases {
+            assert_eq!(case.get("meets_target"), Some(&serde_json::Value::Null));
+            assert_eq!(case.get("target_ms"), Some(&serde_json::Value::Null));
+        }
+    }
 }

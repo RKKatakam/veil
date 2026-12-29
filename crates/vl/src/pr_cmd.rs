@@ -12,20 +12,12 @@ use crate::{
     render::{bold, cyan, dim, fmt_time, green, red, safe, safe_content_line, yellow},
 };
 
-fn client(ctx: &Ctx) -> Result<Client> {
-    Ok(crate::hub_cmd::client_for(ctx, "origin")?.0)
+fn q(s: &str) -> String {
+    crate::hub::percent_encode(s, false)
 }
 
-fn q(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+fn short_id(id: &str) -> String {
+    safe(&id.chars().take(12).collect::<String>()).into_owned()
 }
 
 fn pr_path(id: &str, rest: &str) -> Result<String> {
@@ -83,9 +75,9 @@ fn print_pr(v: &Value, threads: Option<&Value>) {
         println!("  {}", dim(&safe(r.as_str().unwrap_or(""))));
     }
     if let Some(cur) = v["revisions"].as_array().and_then(|rs| rs.iter().find(|r| r["n"] == v["revision"])) {
-        println!("  {} files, base {}", v["files"], dim(&s(cur, "base")[..12.min(s(cur, "base").len())]));
+        println!("  {} files, base {}", v["files"], dim(&short_id(s(cur, "base"))));
         for c in cur["changes"].as_array().into_iter().flatten() {
-            println!("    {} {}", cyan(&s(c, "change_id")[..12.min(s(c, "change_id").len())]), dim(&s(c, "snapshot_id")[..12.min(s(c, "snapshot_id").len())]));
+            println!("    {} {}", cyan(&short_id(s(c, "change_id"))), dim(&short_id(s(c, "snapshot_id"))));
         }
     }
     let body = s(v, "body");
@@ -143,7 +135,7 @@ fn print_threads(t: &Value) {
                 format!("{}:{lines}{side} at revision {}{now}", safe(path), a["revision"])
             }
         };
-        println!("  thread {}  {}  {}", dim(s(th, "id")), place, if th["state"] == "resolved" { dim("resolved") } else { String::new() });
+        println!("  thread {}  {}  {}", dim(&safe(s(th, "id"))), place, if th["state"] == "resolved" { dim("resolved") } else { String::new() });
         for c in th["comments"].as_array().into_iter().flatten() {
             println!("    {} {}:", bold(&safe(s(c, "author"))), dim(&fmt_time(c["at"].as_i64().unwrap_or(0))));
             for l in s(c, "body").lines() {
@@ -192,7 +184,7 @@ fn emit(v: &Value, json_out: bool, text: impl FnOnce(&Value)) -> Result<()> {
 }
 
 pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
-    let c = client(ctx)?;
+    let (c, _) = crate::hub_cmd::client_for(ctx, "origin")?;
     match cmd {
         PrCmd::Create { rev, onto, title, body, land_at_release, out } => {
             let mut req = json!({ "head": head_of(ctx, rev)?, "title": title });
@@ -207,7 +199,7 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
             }
             let v = c.project_json("POST", "/prs", Some(&req)).map_err(hint_push)?;
             emit(&v, out.json, |v| {
-                println!("Created {}", bold(s(v, "id")));
+                println!("Created {}", bold(&safe(s(v, "id"))));
                 print_pr(v, None);
             })
         }
@@ -226,7 +218,7 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
                 for p in &prs {
                     println!(
                         "{}  {:<6} {:<6}  {}  {}",
-                        bold(s(p, "id")),
+                        bold(&safe(s(p, "id"))),
                         s(p, "state"),
                         risk(s(p, "risk")),
                         safe(s(p, "title")),
@@ -243,8 +235,8 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
             let t = if *threads { Some(all_threads(&c, id)?) } else { None };
             if out.json {
                 let mut v = v;
-                if *threads {
-                    v["threads"] = t.map(|t| t["threads"].clone()).unwrap_or_default();
+                if let Some(mut t) = t {
+                    v["threads"] = t["threads"].take();
                 }
                 return api::emit_json(&v);
             }
@@ -262,20 +254,28 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
             if *stat {
                 path.push_str("stat=true");
             }
-            let v = c.project_json("GET", &path, None)?;
+            let mut v = c.project_json("GET", &path, None)?;
+            if out.json {
+                // PR diff hunks contain prefixed strings, unlike the local diff's line objects.
+                let doc = v.as_object_mut().ok_or_else(|| anyhow!("the server returned an invalid PR diff"))?;
+                doc.insert("schema".into(), json!("veil.pr.diff/1"));
+            }
             emit(&v, out.json, print_diff)
         }
         PrCmd::Update { id, rev, out } => {
             let v = c.project_json("POST", &pr_path(id, "/revisions")?, Some(&json!({ "head": head_of(ctx, rev)? }))).map_err(hint_push)?;
             emit(&v, out.json, |v| {
-                println!("{} is at revision {}", bold(s(v, "id")), v["revision"]);
+                println!("{} is at revision {}", bold(&safe(s(v, "id"))), v["revision"]);
                 print_pr(v, None);
             })
         }
         PrCmd::Comment { id, message, path, line, end, old, change, thread, out } => {
+            if path.is_none() && (end.is_some() || *old || change.is_some() || line.is_some()) {
+                bail!("a line comment needs both --path and --line. Replies cannot have line anchors");
+            }
             let v = match (thread, path) {
                 (Some(t), None) => {
-                    if !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
                         bail!("no such thread in this PR");
                     }
                     c.project_json("POST", &pr_path(id, &format!("/threads/{t}"))?, Some(&json!({ "body": message })))?
@@ -292,8 +292,6 @@ pub fn run(ctx: &mut Ctx, cmd: &PrCmd) -> Result<()> {
                             "side": if *old { "old" } else { "new" },
                             "change": change,
                         });
-                    } else if line.is_some() {
-                        bail!("--line needs --path");
                     }
                     c.project_json("POST", &pr_path(id, "/threads")?, Some(&req))?
                 }
@@ -395,5 +393,18 @@ fn hint_push(e: anyhow::Error) -> anyhow::Error {
         anyhow!("{m}\n  hint: push the changes first (`vl push`): a PR is made from changes on the server")
     } else {
         e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_ids_respect_character_boundaries_and_escape_controls() {
+        assert_eq!(short_id("12345678901éz"), "12345678901é");
+        assert_eq!(short_id("a\nb"), "a\\nb");
+        assert_eq!(q("a/b ü"), "a%2Fb%20%C3%BC");
+        assert_eq!(q(".."), "..");
     }
 }

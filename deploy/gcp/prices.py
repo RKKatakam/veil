@@ -73,7 +73,8 @@ def main():
     lssd = find(r"^SSD backed Local Storage( in |$)")
     lssd_spot = find(r"^SSD backed Local Storage attached to Spot Preemptible VMs")
     if lssd is not None:
-        print(f"lssd_gb_month {lssd:.6f} {lssd_spot if lssd_spot is not None else lssd:.6f}")
+        spot = "" if lssd_spot is None else f"{lssd_spot:.6f}"
+        print(f"lssd_gb_month {lssd:.6f} {spot}")
     pd = find(r"^Balanced PD Capacity")
     if pd is not None:
         print(f"pd_gb_month {pd:.6f}")
@@ -83,7 +84,8 @@ def main():
     ip = find(r"^External IP Charge on a Standard VM")
     ip_spot = find(r"^External IP Charge on a Spot Preemptible VM")
     if ip is not None:
-        print(f"ip_hour {ip:.6f} {ip_spot if ip_spot is not None else ip:.6f}")
+        spot = "" if ip_spot is None else f"{ip_spot:.6f}"
+        print(f"ip_hour {ip:.6f} {spot}")
 
 
 if __name__ == "__main__":

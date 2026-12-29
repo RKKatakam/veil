@@ -1,5 +1,4 @@
-//! How the Veil server stores objects and sends them (`docs/HUB.md`
-//! §13.15, milestone S27): an object's **encoding** is either its canonical
+//! The Veil server stores and sends each object as either its canonical
 //! encoding itself, or a zstd frame of it, told apart by the first byte.
 //!
 //! ```text
@@ -94,16 +93,6 @@ pub fn within_ratio(enc: &[u8]) -> bool {
     }
 }
 
-fn frame_window(frame: &[u8]) -> Option<u64> {
-    let fhd = *frame.get(4)?;
-    if fhd & 0x20 != 0 {
-        return crate::pack::frame_content_size(frame);
-    }
-    let wd = *frame.get(5)?;
-    let base = 1u64 << (10 + u32::from(wd >> 3));
-    Some(base + (base / 8) * u64::from(wd & 7))
-}
-
 fn header_window(header: &[u8]) -> Option<u64> {
     let fhd = *header.get(4)?;
     if fhd & 0x20 != 0 {
@@ -159,6 +148,17 @@ pub fn decoded_len(enc: &[u8]) -> Option<u64> {
     }
 }
 
+fn checked_size(frame: &[u8], limit: u64, bad: impl Fn(&str) -> VeilError) -> Result<u64> {
+    let size = crate::pack::frame_content_size(frame).ok_or_else(|| bad("not one zstd frame that declares its size"))?;
+    if size > limit {
+        return Err(bad("compressed object expands past the limit"));
+    }
+    if header_window(frame).is_none_or(|w| w > MAX_WINDOW) {
+        return Err(bad("compressed object declares a window past 2^27 bytes"));
+    }
+    Ok(size)
+}
+
 /// The canonical encoding of object `id` from its encoding `enc`, at most `limit` bytes (the object size limit): checked against `id`. A zstd frame that declares more than `limit`, declares no size or a window past [`MAX_WINDOW`], is not exactly one frame, or decodes to anything else is refused before more than its declared size is produced.
 pub fn decode<'a>(id: &ObjectId, enc: &'a [u8], limit: u64) -> Result<Cow<'a, [u8]>> {
     let bad = |m: &str| VeilError::Corrupt(id.hex(), m.to_string());
@@ -171,13 +171,7 @@ pub fn decode<'a>(id: &ObjectId, enc: &'a [u8], limit: u64) -> Result<Cow<'a, [u
         }
         Some(&ZSTD) => {
             let frame = &enc[1..];
-            let size = crate::pack::frame_content_size(frame).ok_or_else(|| bad("not one zstd frame that declares its size"))?;
-            if size > limit {
-                return Err(bad("compressed object expands past the limit"));
-            }
-            if frame_window(frame).is_none_or(|w| w > MAX_WINDOW) {
-                return Err(bad("compressed object declares a window past 2^27 bytes"));
-            }
+            let size = checked_size(frame, limit, bad)?;
             Cow::Owned(crate::pack::decompress(frame, size, None, id).map_err(|e| bad(&e))?)
         }
         _ => return Err(bad("unknown object encoding")),
@@ -203,13 +197,7 @@ pub fn verify(id: &ObjectId, enc: &[u8], limit: u64) -> Result<()> {
         }
         Some(&ZSTD) => {
             let frame = &enc[1..];
-            let size = crate::pack::frame_content_size(frame).ok_or_else(|| bad("not one zstd frame that declares its size"))?;
-            if size > limit {
-                return Err(bad("compressed object expands past the limit"));
-            }
-            if frame_window(frame).is_none_or(|w| w > MAX_WINDOW) {
-                return Err(bad("compressed object declares a window past 2^27 bytes"));
-            }
+            let size = checked_size(frame, limit, bad)?;
             crate::pack::verify_zstd(frame, size, None, id).map_err(|e| bad(&e))
         }
         _ => Err(bad("unknown object encoding")),
@@ -240,19 +228,9 @@ pub fn decode_trusted<'a>(id: &ObjectId, enc: &'a [u8], limit: u64) -> Result<Co
 
 /// Split a body of encoded frames into ids and encodings, checking only the framing (each encoding at most [`super::wire::MAX_FRAME_OBJECT`]).
 pub fn split_frames(mut body: &[u8]) -> Result<Vec<(ObjectId, &[u8])>> {
-    let bad = |m: &str| VeilError::Corrupt("frames".into(), m.to_string());
     let mut out = Vec::new();
     while !body.is_empty() {
-        if body.len() < 36 {
-            return Err(bad("truncated frame header"));
-        }
-        let id = ObjectId(body[..32].try_into().unwrap());
-        let len = u32::from_be_bytes(body[32..36].try_into().unwrap()) as usize;
-        if len > super::wire::MAX_FRAME_OBJECT || body.len() - 36 < len {
-            return Err(bad("truncated or oversized object"));
-        }
-        out.push((id, &body[36..36 + len]));
-        body = &body[36 + len..];
+        out.push(super::wire::take_frame(&mut body)?);
     }
     Ok(out)
 }
@@ -311,7 +289,9 @@ mod tests {
         for first in [0u8, 1, b'x', 0x28, 0xff] {
             let mut e = encode(&raw).into_owned();
             e[0] = first;
-            assert!(decode(&id, &e, 1 << 20).is_err());
+            let matching = ObjectId::hash(&e);
+            assert!(decode(&matching, &e, 1 << 20).is_err());
+            assert!(verify(&matching, &e, 1 << 20).is_err());
         }
         assert!(decode(&id, b"", 1 << 20).is_err());
         assert!(decode(&id, b"z", 1 << 20).is_err());
@@ -422,24 +402,44 @@ mod tests {
         assert!(read_frames(&encoded[..35], 1 << 20).is_err());
     }
 
+    // A complete single-segment frame with checksum, also usable in decoder-only builds.
+    const PORTABLE: &[u8] = &[
+        ZSTD, 0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x72, 0x00, 0xd5, 0x00, 0x00, 0x98, 0x76, 0x65, 0x69, 0x6c, 0x3a, 0x62, 0x6c, 0x6f,
+        0x62, 0x0a, 0x70, 0x6f, 0x72, 0x74, 0x61, 0x62, 0x6c, 0x65, 0x20, 0x01, 0x00, 0xb9, 0xa8, 0x96, 0x30, 0x0c, 0xca, 0xa2, 0xb4,
+    ];
+
+    #[test]
+    fn compressed_objects_must_end_at_the_first_frame() {
+        let raw = blob(&b"portable ".repeat(40));
+        let id = ObjectId::hash(&raw);
+        let limit = raw.len() as u64;
+        assert_eq!(&*decode(&id, PORTABLE, limit).unwrap(), raw.as_slice());
+        verify(&id, PORTABLE, limit).unwrap();
+        for tail in [&b"x"[..], &PORTABLE[1..], &[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]] {
+            let extra = [PORTABLE, tail].concat();
+            assert!(decode(&id, &extra, limit).is_err());
+            assert!(verify(&id, &extra, limit).is_err());
+        }
+    }
+
     #[test]
     fn a_prefix_declares_what_an_encoding_decodes_to() {
-        let raw = [&b"veil:blob\n"[..], &b"abc ".repeat(4096)].concat();
+        let raw = blob(&b"portable ".repeat(40));
         let id = ObjectId::hash(&raw);
         let other = ObjectId::hash(b"veil:blob\nother");
-        let enc = encode(&raw);
-        assert!(is_compressed(&enc));
-        assert_eq!(declared_len(&enc[..HEADER.min(enc.len())], enc.len() as u64), Some(raw.len() as u64));
+        let enc = PORTABLE;
+        assert!(is_compressed(enc));
+        assert_eq!(declared_len(&enc[..HEADER], enc.len() as u64), Some(raw.len() as u64));
         assert_eq!(declared_len(&raw[..HEADER], raw.len() as u64), Some(raw.len() as u64));
         assert_eq!(declared_len(b"\x01xyz", 4), None);
-        assert_eq!(declared_window(&enc[..HEADER.min(enc.len())]), Some(raw.len() as u64));
+        assert_eq!(declared_window(&enc[..HEADER]), Some(raw.len() as u64));
         assert_eq!(declared_window(&raw[..HEADER]), Some(0));
         assert_eq!(declared_window(b"\x01xyz"), None);
-        assert!(verify(&id, &enc, raw.len() as u64).is_ok());
+        assert!(verify(&id, enc, raw.len() as u64).is_ok());
         assert!(verify(&id, &raw, raw.len() as u64).is_ok());
-        assert!(verify(&other, &enc, 1 << 20).is_err());
+        assert!(verify(&other, enc, 1 << 20).is_err());
         assert!(verify(&other, &raw, 1 << 20).is_err());
-        assert!(verify(&id, &enc, raw.len() as u64 - 1).is_err());
+        assert!(verify(&id, enc, raw.len() as u64 - 1).is_err());
         assert!(verify(&id, &raw, raw.len() as u64 - 1).is_err());
     }
 }

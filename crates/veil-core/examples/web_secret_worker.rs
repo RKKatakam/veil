@@ -1,5 +1,4 @@
-//! Dedicated Web Worker WASM module for S26 browser secrets (`docs/HUB.md`
-//! §13.40; `docs/design/server/phase-4-agent-scale.md` §4.12).
+//! Dedicated Web Worker WASM module for browser secrets.
 //!
 //! Served **only** on `/p/{p}/web/secret-worker.wasm` when a project admin has
 //! enabled `web_secrets`. Unseals the passkey-PRF-protected browser device
@@ -7,43 +6,17 @@
 //! fingerprints, checks content-addressed `ObjectId`s, and opens `Object::Sealed`
 //! secret files strictly on demand.
 
-use std::sync::Mutex;
+#[path = "support/clock.rs"]
+mod host_clock;
+use self::host_clock::install_clock;
+#[path = "support/random.rs"]
+mod random;
+#[path = "support/web.rs"]
+mod web;
+use self::web::{slice, utf8, write_out, OUT};
 
-use veil_core::{
-    clock,
-    hub::web_secrets::{open_secret_in_worker, verify_sealed_browser_device},
-};
-
-static OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-
-fn write_out<T: serde::Serialize>(val: Result<T, veil_core::VeilError>) -> i32 {
-    match val.and_then(|v| serde_json::to_vec(&v).map_err(Into::into)) {
-        Ok(bytes) => {
-            *OUT.lock().unwrap() = bytes;
-            0
-        }
-        Err(e) => {
-            *OUT.lock().unwrap() = e.to_string().into_bytes();
-            1
-        }
-    }
-}
-
-fn install_clock() {
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-    {
-        #[link(wasm_import_module = "env")]
-        unsafe extern "C" {
-            fn veil_now_ms() -> f64;
-        }
-        clock::set_clock(std::sync::Arc::new(|| unsafe { veil_now_ms() } as i64));
-    }
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    {
-        use veil_core::clock::Clock as _;
-        clock::set_clock(std::sync::Arc::new(|| clock::SystemClock.now_millis().max(1_700_000_000_000)));
-    }
-}
+use veil_core::hub::web_secrets::{open_secret_in_worker, verify_sealed_browser_device};
+use zeroize::Zeroize as _;
 
 #[derive(serde::Serialize)]
 struct Fixture {
@@ -52,6 +25,7 @@ struct Fixture {
     sealed_identity_hex: String,
     project_fp: String,
     rings_json: String,
+    revoked_rings_json: String,
     object_id: String,
     object_hex: String,
     rotated_object_id: String,
@@ -64,7 +38,6 @@ fn build_fixture() -> Result<Fixture, String> {
     use veil_core::{
         crypto::Envelope,
         hub::web::seal_new_browser_device,
-        identity::parse_public_identity,
         keychain::{project_fingerprint, Keychain},
         object::Object,
         vfs::MemoryBackend,
@@ -74,7 +47,6 @@ fn build_fixture() -> Result<Fixture, String> {
     let prf = [0x7bu8; 32];
     let cred_id = "cred-worker-fixture-1";
     let bundle = seal_new_browser_device("alice", cred_id, &prf).map_err(|e| e.to_string())?;
-    let _browser_pub = parse_public_identity(&bundle.public_identity).map_err(|e| e.to_string())?;
 
     let admin = Identity::generate("alice");
     let backend = Arc::new(MemoryBackend::new());
@@ -94,13 +66,16 @@ fn build_fixture() -> Result<Fixture, String> {
     let raw_obj = Object::Sealed(env).encode();
     let object_id = ObjectId::hash(&raw_obj).hex();
 
-    let ring_granted = kc.load_ring("team").map_err(|e| e.to_string())?.ok_or("missing team ring")?;
-    let mut rings_map = std::collections::BTreeMap::new();
-    rings_map.insert("team".to_string(), serde_json::to_string(&ring_granted).map_err(|e| e.to_string())?);
-    let rings_json = serde_json::to_string(&rings_map).map_err(|e| e.to_string())?;
+    let current_rings = || -> Result<String, String> {
+        let ring = kc.load_ring("team").map_err(|e| e.to_string())?.ok_or("missing team ring")?;
+        let encoded = serde_json::to_string(&ring).map_err(|e| e.to_string())?;
+        serde_json::to_string(&std::collections::BTreeMap::from([("team", encoded)])).map_err(|e| e.to_string())
+    };
+    let rings_json = current_rings()?;
 
-    // Revoke browser device -> rotates to generation 1; browser device must NOT open new secrets!
+    // The revoked ring must deny both generations, including the old object.
     kc.revoke("team", &bundle.public_identity).map_err(|e| e.to_string())?;
+    let revoked_rings_json = current_rings()?;
     let (rot_label, rot_key) = kc.sealing_key("team").map_err(|e| e.to_string())?;
     let rot_blob = Object::Blob(b"POST_REVOKE_SECRET\n".to_vec()).encode();
     let rot_env = Envelope::seal_deterministic(&rot_key, &rot_label, &rot_blob).map_err(|e| e.to_string())?;
@@ -113,6 +88,7 @@ fn build_fixture() -> Result<Fixture, String> {
         sealed_identity_hex: bundle.sealed_identity_hex,
         project_fp,
         rings_json,
+        revoked_rings_json,
         object_id,
         object_hex: hex::encode(raw_obj),
         rotated_object_id,
@@ -129,32 +105,24 @@ pub fn self_check() -> Result<String, String> {
     if !pub_dev.public_identity.starts_with("veil1") {
         return Err("unexpected public identity prefix".into());
     }
-    let opened = open_secret_in_worker(
-        &fx.credential_id,
-        &prf,
-        &fx.sealed_identity_hex,
-        &fx.rings_json,
-        Some(&fx.project_fp),
-        Some(&fx.object_id),
-        &raw,
-    )
-    .map_err(|e| e.to_string())?;
-    if opened.text.as_deref() != Some(fx.expected_plaintext.as_str()) {
+    let open = |rings: &str, id: &str, bytes: &[u8]| {
+        open_secret_in_worker(&fx.credential_id, &prf, &fx.sealed_identity_hex, rings, Some(&fx.project_fp), Some(id), bytes)
+    };
+    let mut opened = open(&fx.rings_json, &fx.object_id, &raw).map_err(|e| e.to_string())?;
+    let matches = opened.text.as_deref() == Some(fx.expected_plaintext.as_str());
+    opened.text.zeroize();
+    if !matches {
         return Err("decrypted plaintext mismatch".into());
     }
     let rot_raw = hex::decode(&fx.rotated_object_hex).map_err(|e| e.to_string())?;
-    if open_secret_in_worker(
-        &fx.credential_id,
-        &prf,
-        &fx.sealed_identity_hex,
-        &fx.rings_json,
-        Some(&fx.project_fp),
-        Some(&fx.rotated_object_id),
-        &rot_raw,
-    )
-    .is_ok()
-    {
-        return Err("revoked browser device opened a post-revocation secret".into());
+    for (rings, id, bytes) in [
+        (&fx.rings_json, &fx.rotated_object_id, &rot_raw),
+        (&fx.revoked_rings_json, &fx.object_id, &raw),
+        (&fx.revoked_rings_json, &fx.rotated_object_id, &rot_raw),
+    ] {
+        if !matches!(open(rings, id, bytes), Err(veil_core::VeilError::Redacted { .. })) {
+            return Err("expected redaction for stale or revoked ring".into());
+        }
     }
     Ok("web_secret_worker: self-check ok\n".into())
 }
@@ -191,24 +159,11 @@ pub extern "C" fn veil_worker_out_len() -> usize {
 }
 
 /// Zero and empty the answer: the Worker script calls it as soon as it has
-/// read the answer (the secret's plaintext), so no copy stays in WASM memory.
+/// read the answer (the secret's plaintext) from the output buffer.
 #[unsafe(no_mangle)]
 pub extern "C" fn veil_worker_clear_out() {
-    use zeroize::Zeroize as _;
     let mut out = OUT.lock().unwrap();
     out.zeroize();
-}
-
-unsafe fn slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
-    }
-}
-
-unsafe fn utf8<'a>(ptr: *const u8, len: usize) -> Result<&'a str, veil_core::VeilError> {
-    std::str::from_utf8(unsafe { slice(ptr, len) }).map_err(|e| veil_core::VeilError::Corrupt("utf8".into(), e.to_string()))
 }
 
 /// Verify a passkey-PRF-sealed browser device identity inside Worker WASM memory.
@@ -224,7 +179,6 @@ pub unsafe extern "C" fn veil_worker_verify_device(
     sealed_ptr: *const u8,
     sealed_len: usize,
 ) -> i32 {
-    install_clock();
     let res = (|| {
         let cred = unsafe { utf8(cred_ptr, cred_len) }?;
         let prf = unsafe { slice(prf_ptr, prf_len) };
@@ -256,7 +210,6 @@ pub unsafe extern "C" fn veil_worker_open_secret(
     obj_ptr: *const u8,
     obj_len: usize,
 ) -> i32 {
-    install_clock();
     let res = (|| {
         let cred = unsafe { utf8(cred_ptr, cred_len) }?;
         let prf = unsafe { slice(prf_ptr, prf_len) };
@@ -275,19 +228,14 @@ pub unsafe extern "C" fn veil_worker_open_secret(
             obj,
         )
     })();
-    write_out(res)
-}
-
-#[cfg(all(target_family = "wasm", target_os = "unknown", getrandom_backend = "custom"))]
-#[unsafe(no_mangle)]
-unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom::Error> {
-    #[link(wasm_import_module = "env")]
-    unsafe extern "C" {
-        fn veil_random_fill(ptr: *mut u8, len: usize) -> i32;
-    }
-    match unsafe { veil_random_fill(dest, len) } {
-        0 => Ok(()),
-        _ => Err(getrandom::Error::UNSUPPORTED),
+    // The host clears the serialized output separately after reading it.
+    match res {
+        Ok(mut opened) => {
+            let status = write_out(Ok(&opened));
+            opened.text.zeroize();
+            status
+        }
+        Err(err) => write_out::<()>(Err(err)),
     }
 }
 

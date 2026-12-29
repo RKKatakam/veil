@@ -1,4 +1,5 @@
-//! Per-rule history lists (phase-3 design §3.4): for each access line of the accepted policy, the snapshots that changed a path the line decides, so that a viewer's history is read from the lists of the lines they may read, never from hidden work.
+//! Each access rule has a history list of snapshots that changed paths it governs.
+//! Viewers read only the lists for the paths they may see.
 
 use std::collections::BTreeSet;
 
@@ -148,8 +149,9 @@ mod tests {
         let anon = View::anonymous(&p);
         assert_eq!(l.readable(&anon), vec![l.key_of("src/a", &f).to_string()]);
         let fin = View::new(&p, false, |_, n| n == "finance");
-        assert_eq!(l.readable(&fin).len(), 2);
-        assert!(!l.readable(&fin).contains(&l.key_of("README", &f).to_string()));
+        let mut expected = vec![l.key_of("src/a", &f).to_string(), l.key_of("billing/a", &f).to_string()];
+        expected.sort();
+        assert_eq!(l.readable(&fin), expected);
         assert_eq!(l.readable(&View::admin(&p)), l.all());
     }
 }

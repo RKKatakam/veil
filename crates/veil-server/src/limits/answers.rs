@@ -162,10 +162,8 @@ impl hyper::body::Body for Budgeted {
                     Poll::Ready(h) => h,
                 };
                 let (_, bytes) = this.waiting.take().expect("a piece waits");
-                let b = match hold {
-                    Some(h) => Bytes::from_owner(Owned { bytes, _hold: h }),
-                    None => bytes,
-                };
+                let hold = hold.expect("a piece waits without a deadline");
+                let b = Bytes::from_owner(Owned { bytes, _hold: hold });
                 return Poll::Ready(Some(Ok(hyper::body::Frame::data(b))));
             }
             match Pin::new(&mut this.inner).poll_frame(cx) {
@@ -194,10 +192,10 @@ impl hyper::body::Body for Budgeted {
     fn size_hint(&self) -> hyper::body::SizeHint {
         let mut h = self.inner.size_hint();
         if let Some((_, b)) = &self.waiting {
-            h.set_lower(h.lower() + b.len() as u64);
             if let Some(u) = h.upper() {
-                h.set_upper(u + b.len() as u64);
+                h.set_upper(u.saturating_add(b.len() as u64));
             }
+            h.set_lower(h.lower().saturating_add(b.len() as u64));
         }
         h
     }
@@ -242,15 +240,25 @@ mod tests {
         assert!(answer(&answers, B, 8 << 20).await.is_none(), "the budget is taken");
         let change = answers.budget(B, Response::new(Body::from(vec![b'c'; 8 << 20])), false).await;
         assert!(change.is_some(), "a change's answer is never refused once the change is made");
+        let body = change.unwrap().into_body();
+        assert_eq!(tokio::time::timeout(WAIT, read_all(body)).await.unwrap(), 8 << 20);
+        assert_eq!(answers.held_kib(), 12 << 10);
         drop(big);
         assert!(answers.held.lock().unwrap().is_empty());
     }
 
-    struct Pieces(usize);
+    struct Pieces(usize, bool);
 
     impl hyper::body::Body for Pieces {
         type Data = Bytes;
         type Error = std::io::Error;
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            if self.1 {
+                hyper::body::SizeHint::with_exact((self.0 as u64) << 20)
+            } else {
+                hyper::body::SizeHint::default()
+            }
+        }
         fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
             if self.0 == 0 {
                 return Poll::Ready(None);
@@ -261,10 +269,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_held_piece_blocks_the_next_and_preserves_the_pending_length() {
+        use hyper::body::Body as _;
+        for exact in [false, true] {
+            let answers = Answers::new(4 << 20);
+            let mut b = answers.budget(A, Response::new(Body::new(Pieces(2, exact))), true).await.unwrap().into_body();
+            let first = std::future::poll_fn(|cx| Pin::new(&mut b).poll_frame(cx)).await.unwrap().unwrap();
+            assert_eq!(answers.held_kib(), if exact { 2048 } else { 1024 });
+            std::future::poll_fn(|cx| {
+                assert!(Pin::new(&mut b).poll_frame(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(b.size_hint().lower(), 1 << 20);
+            assert_eq!(b.size_hint().exact(), exact.then_some(1 << 20));
+            drop(first);
+            assert_eq!(tokio::time::timeout(WAIT, read_all(b)).await.unwrap(), 1 << 20);
+            assert_eq!(answers.held_kib(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn streamed_answers_wait_for_their_pieces_shares() {
         let answers = Answers::new(4 << 20);
-        let x = answers.budget(A, Response::new(Body::new(Pieces(6))), true).await.unwrap();
-        let y = answers.budget(B, Response::new(Body::new(Pieces(6))), true).await.unwrap();
+        let x = answers.budget(A, Response::new(Body::new(Pieces(6, false))), true).await.unwrap();
+        let y = answers.budget(B, Response::new(Body::new(Pieces(6, false))), true).await.unwrap();
         let (x, y) = tokio::join!(read_all(x.into_body()), read_all(y.into_body()));
         assert_eq!((x, y), (6 << 20, 6 << 20));
         assert_eq!(answers.held_kib(), 0);

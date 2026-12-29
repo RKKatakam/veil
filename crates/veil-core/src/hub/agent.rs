@@ -1,4 +1,4 @@
-//! Agent sessions (`docs/HUB.md` §13.27; phase 2 §5.6): the messages of `POST /v1/sessions/agent` and the narrowing of a session to files.
+//! Messages for `POST /v1/sessions/agent` and narrowing an agent session to files.
 
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,7 @@ mod tests {
 
     #[test]
     fn narrowing_is_by_path_components() {
+        assert_eq!(normalize_only(&s(&["my docs/"])).unwrap(), s(&["my docs"]));
         let only = normalize_only(&s(&["src/api/", "src/api/x", "docs/a.md"])).unwrap();
         assert_eq!(only, s(&["docs/a.md", "src/api"]));
         assert!(within(&only, "src/api") && within(&only, "src/api/h.rs") && within(&only, "docs/a.md"));
@@ -110,7 +111,7 @@ mod tests {
 
     #[test]
     fn access_files_are_known_by_name_in_any_folder() {
-        for p in [".veilpolicy", ".veilrules", "src/.veilpolicy", "a/b/.veilrules"] {
+        for p in [".veilpolicy", ".veilrules", "src/.veilpolicy", "a/b/.veilrules", "src/.VEILRULES", "a/.veil\u{200c}policy"] {
             assert!(decides_access(p), "{p}");
         }
         for p in ["veilpolicy", ".veilpolicy.bak", "src/x.veilpolicy", ".veilpolicy/x"] {

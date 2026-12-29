@@ -1,26 +1,18 @@
-//! One branch's landing service (`docs/design/server/phase-4-agent-scale.md`
-//! §4.2): the lease, batches, the fast path, the landing check, pipelining
-//! and one database commit per batch.
+//! One branch's landing service. Each lease holder builds batches in queue order,
+//! up to MAX_BATCH tickets and a shared budget for new objects. The next batch
+//! builds on the in-flight batch's predicted tip, objects and landing records.
+//! A change to .veilpolicy or .veilrules lands alone.
 //!
-//! ```text
-//! loop:
-//!   entries := the ready queue rows not in the batch being committed, in order,
-//!              at most MAX_BATCH, and at most BATCH_BYTES of new objects held
-//!              (the batch being committed counted too)
-//!   build on the tip the batch being committed leaves (pipelined), in memory:
-//!     an entry that changes .veilpolicy or .veilrules ends the batch before it, and lands alone
-//!     access changed since the submit (epochs): write access first, before anything about the tip
-//!     for each change of an entry's stack:
-//!       on the tip already: it lands as it is
-//!       else: the fast path (every edited path as its base had it) or `conflict`;
-//!             apply its edits; the landing check; a new snapshot, signed by the server
-//!       access changed, or the tip's .veilpolicy differs from its base's: the push's
-//!       checks again (`sync::complete`) on the new parents
-//!     projections of every new snapshot, onto each kept view key's last memo (never a walk)
-//!   wait for the batch being committed; if it lost (the tip moved, the lease was lost): discard, start again
-//!   store the new objects, then one transaction: the lease's epoch (fencing), the queue rows
-//!   (still queued, or nothing lands), snapshots, projection memos, the branch's compare-and-swap
-//! ```
+//! Recheck access before disclosing anything about the tip. Reuse earlier
+//! landings, apply disjoint edits directly and try a content merge on overlap.
+//! Verify the edits and sign each new snapshot, including changes based on the
+//! tip. Recheck the push rules on the new parents when access, policy or the
+//! merge requires it. Project onto the kept view keys as the tip advances.
+//!
+//! Storage starts before waiting for the previous commit. Discard speculative
+//! work if it loses. One transaction fences the lease, rechecks reviews and
+//! queued tickets, records snapshots and projections, and compares and swaps
+//! the branch tip.
 //!
 //! **Projections without walks** (BUG-1100, BUG-1106). The service keeps,
 //! for each view key of the project's people (and anyone on Earth's), the
@@ -69,7 +61,7 @@ const IDLE: Duration = Duration::from_secs(5);
 const RENEW: Duration = Duration::from_millis(500);
 const MAX_KEYS: usize = 64;
 const RECENT: usize = 1024;
-/// Most bytes of new objects a batch holds, with the batch being committed (BUG-1107): an entry is left for the next batch past it (the first entry of a batch always goes). Decoded, a folder listing takes about three times its bytes, and each change in a big folder decodes several: 8 MiB keeps 400 changes in a 30,000-file folder near 200 MiB in all, while ordinary changes (a few KiB of listings each) still fill batches of hundreds.
+/// Most bytes of new objects a batch holds, with the batch being committed (BUG-1107): an entry is left for the next batch past it (the first entry of a batch always goes). Decoded, a folder listing takes about three times its bytes, and each change in a big folder decodes several: 8 MiB keeps 400 changes in a 30,000-file folder near 200 MiB in all, while ordinary changes (a few KiB of listings each) can still fill a batch of MAX_BATCH tickets.
 pub const BATCH_BYTES: usize = 8 << 20;
 /// Most projections one batch makes to attach view keys (each over what came after its memo on the recent line); a key past it is the background fill's.
 pub const ATTACH_BUDGET: usize = 256;
@@ -180,6 +172,12 @@ struct Row {
     agent_session: Option<String>,
 }
 
+impl Row {
+    fn user_entry(&self) -> bool {
+        !self.ticket.starts_with("revert-")
+    }
+}
+
 #[derive(Clone)]
 struct EntryReviewCheck {
     project: Arc<Project>,
@@ -241,6 +239,8 @@ struct State {
     /// The objects of the batch that made `tip`, which may not be stored yet while it commits: the next batch is built on them.
     made: Arc<HashMap<ObjectId, Bytes>>,
     made_bytes: usize,
+    /// The exact submitted-to-landed mapping this batch will commit, for the next speculative build.
+    pending_landings: Arc<BTreeMap<ObjectId, ObjectId>>,
 }
 
 #[derive(Default)]
@@ -268,10 +268,8 @@ struct Inputs {
     attach: Vec<(String, As, usize, ObjectId)>,
     /// Stored memos the batch may need, by `(view key, real)`.
     memo: HashMap<(String, ObjectId), ObjectId>,
-    /// Origins (`sync::push`) of the stack snapshots that have one.
-    origins: HashMap<ObjectId, ObjectId>,
     /// Stack changes that landed already, in the branch's lineage (`landings`).
-    landed: HashMap<ObjectId, Record>,
+    landed: HashMap<ObjectId, ObjectId>,
     /// Predecessors that exist in `snapshots` (committed).
     committed_preds: HashSet<ObjectId>,
     /// Predecessors belonging to an unreleased embargo (real or projected).
@@ -282,7 +280,7 @@ struct Inputs {
 #[derive(Clone)]
 struct Record {
     landed: ObjectId,
-    /// The change (its id) it landed, for `landed_changes` (BUG-1522); `None` for a record read back or a tip moved from.
+    /// The change id for `landed_changes` (BUG-1522).
     change: Option<String>,
 }
 
@@ -306,9 +304,9 @@ struct Built {
     snapshots: Vec<ObjectId>,
     /// The other parents of the merges landed: the lines they bring onto the branch, of snapshots the server already held (BUG-1524).
     merged: Vec<ObjectId>,
-    /// Stack changes landed: `(submitted, landed, record)`.
+    /// Stack changes landed: `(submitted, record)`.
     landings: Vec<(ObjectId, Record)>,
-    /// New memo rows `(view key, real, projected)`.
+    /// New memo rows `(view key, real, projected, collapsed)`.
     memos: Vec<(String, ObjectId, ObjectId, bool)>,
     /// Real snapshots already verified to have no embargo in their ancestry or attempts during this batch.
     clean_snaps: HashSet<ObjectId>,
@@ -497,6 +495,7 @@ pub(super) async fn run(hub: &Arc<Hub>, project: i64, branch: &str, wake: Arc<No
     r.map(|_| false)
 }
 
+#[derive(Clone)]
 struct Service {
     hub: Arc<Hub>,
     project: i64,
@@ -541,7 +540,7 @@ impl Service {
                 && self.cleaning.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()
             {
                 cleaned = Some(Instant::now());
-                let bg = self.clone_handle();
+                let bg = self.clone();
                 tokio::spawn(async move {
                     struct Reset(Arc<std::sync::atomic::AtomicBool>);
                     impl Drop for Reset {
@@ -620,31 +619,13 @@ impl Service {
                     Finished::Reloaded => continue,
                     Finished::Committed => {}
                 }
-                if state.tip != built.old_tip {
-                    continue;
-                }
-            }
-            if built.rows.is_empty() {
-                continue;
             }
             renewed = Instant::now();
             let seqs = built.rows.iter().map(|r| r.seq).collect();
             let (alone, after) = (built.alone, built.after.clone());
-            let s = Arc::new(self.clone_handle());
+            let s = self.clone();
             let task = tokio::spawn(async move { s.commit(built, stored).await });
             inflight = Some(InFlight { task, seqs, alone, after });
-        }
-    }
-
-    fn clone_handle(&self) -> Service {
-        Service {
-            hub: self.hub.clone(),
-            project: self.project,
-            name: self.name.clone(),
-            branch: self.branch.clone(),
-            epoch: self.epoch,
-            won: self.won.clone(),
-            cleaning: self.cleaning.clone(),
         }
     }
 
@@ -683,6 +664,7 @@ impl Service {
                 *state = f.after;
                 state.made = Arc::default();
                 state.made_bytes = 0;
+                state.pending_landings = Arc::default();
                 Ok(Finished::Committed)
             }
             Ok(Committed::Moved) => {
@@ -777,36 +759,8 @@ impl Service {
         let hub = &self.hub;
         let mut c = hub.db.acquire().await?;
         let Some(project) = crate::perm::load_project(&mut c, &self.name).await? else { return Ok(()) };
-        let admins: HashSet<i64> = sqlx::query_scalar("SELECT person_id FROM project_admins WHERE project_id = $1")
-            .bind(self.project)
-            .fetch_all(&mut *c)
-            .await?
-            .into_iter()
-            .collect();
-        let members: Vec<(i64, i64)> =
-            sqlx::query_as("SELECT m.person_id, g.id FROM group_members m JOIN groups g ON g.id = m.group_id WHERE g.project_id = $1")
-                .bind(self.project)
-                .fetch_all(&mut *c)
-                .await?;
-        drop(c);
-        let mut people: BTreeMap<i64, HashSet<i64>> = BTreeMap::new();
-        for (p, g) in members {
-            people.entry(p).or_default().insert(g);
-        }
-        for b in project.bindings.values() {
-            if let crate::perm::Binding::Person(p) = b {
-                people.entry(*p).or_default();
-            }
-        }
+        let viewers = crate::derive::non_admin_viewers(c, self.project, &project.bindings).await?;
         let project = Arc::new(project);
-        let mut viewers = vec![Viewer::default()];
-        viewers.extend(people.into_iter().filter(|(p, _)| !admins.contains(p)).map(|(p, groups)| Viewer {
-            person: Some(p),
-            admin: false,
-            groups,
-            only: None,
-            agent: false,
-        }));
         known.views.clear();
         for v in viewers {
             let view = project.view(&v);
@@ -904,12 +858,11 @@ impl Service {
                 review_check: None,
             });
         }
-        let is_user_entry = |ticket: &str| !ticket.starts_with("revert-");
         let asks = AtomicU64::new(0);
         let review_guard = if let Some(first_proj) = entries
             .iter()
-            .find(|e| is_user_entry(&e.row.ticket))
-            .and_then(|e| e.who.as_ref().ok().map(|a| a.project.clone()))
+            .filter(|e| e.row.user_entry())
+            .find_map(|e| e.who.as_ref().ok().map(|a| a.project.clone()))
         {
             let ctx = crate::prs::branch_review_context(hub, &first_proj, &self.branch, on.tip, on.made.clone()).await?;
             let is_protected = ctx.protected.contains(&self.branch);
@@ -922,7 +875,7 @@ impl Service {
                 let pending_stacks: Vec<(usize, Vec<Entry>)> = entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| is_user_entry(&e.row.ticket) && e.who.is_ok() && !e.row.stack.is_empty())
+                    .filter(|(_, e)| e.row.user_entry() && e.who.is_ok() && !e.row.stack.is_empty())
                     .map(|(i, e)| (i, e.row.stack.clone()))
                     .collect();
                 let diffs: Vec<(usize, crate::prs::StackReviewDiff)> = if pending_stacks.is_empty() {
@@ -1026,7 +979,7 @@ impl Service {
         }
         let stacks: Vec<ObjectId> = entries.iter().flat_map(|e| e.row.stack.iter().map(|x| x.id)).collect();
         let first_gap = attach.iter().map(|a| a.2 + 1).min().unwrap_or(recent.len());
-        let gap: Vec<ObjectId> = recent[first_gap.min(recent.len())..].to_vec();
+        let gap: Vec<ObjectId> = recent[first_gap..].to_vec();
         let (s2, g2) = (stacks.clone(), gap.clone());
         let (mut ids, mut preds): (Vec<ObjectId>, Vec<ObjectId>) =
             sync::blocking_with(hub, self.project, (*on.made).clone(), move |src| {
@@ -1091,8 +1044,7 @@ impl Service {
                 withh.into_iter().filter_map(|h| ObjectId::from_hex(&h).ok()).collect(),
             )
         };
-        let origins = HashMap::new();
-        let landed: HashMap<ObjectId, Record> = if ids.is_empty() {
+        let mut landed: HashMap<ObjectId, ObjectId> = if ids.is_empty() {
             HashMap::new()
         } else {
             let hex: Vec<String> = ids.iter().map(ObjectId::hex).collect();
@@ -1107,9 +1059,12 @@ impl Service {
             .bind(on.lineage)
             .fetch_all(&hub.db)
             .await?;
-            rows.into_iter().filter_map(|(s, l)| Some((ObjectId::from_hex(&s).ok()?, Record { landed: ObjectId::from_hex(&l).ok()?, change: None }))).collect()
+            rows.into_iter().filter_map(|(s, l)| Some((ObjectId::from_hex(&s).ok()?, ObjectId::from_hex(&l).ok()?))).collect()
         };
-        Ok(Inputs { entries, attach, memo, origins, landed, committed_preds, withheld_preds, review_guard })
+        // A SELECT can see either side of the in-flight commit. Its predicted records
+        // win in both cases, and finish discards this build if that commit failed.
+        landed.extend(on.pending_landings.iter().map(|(&submitted, &id)| (submitted, id)));
+        Ok(Inputs { entries, attach, memo, landed, committed_preds, withheld_preds, review_guard })
     }
 
     async fn build(&self, inputs: Inputs, on: State, threads: usize) -> Result<Built> {
@@ -1170,8 +1125,7 @@ impl Service {
         let new = b.after.tip.map(|t| t.hex());
         let seqs: Vec<i64> = b.rows.iter().map(|r| r.seq).collect();
         let snapshots: Vec<String> = b.snapshots.iter().map(ObjectId::hex).collect();
-        let from = b.old_tip.filter(|_| moved).map(|t| (t, Record { landed: t, change: None }));
-        let rows: BTreeMap<ObjectId, ObjectId> = b.landings.iter().chain(from.iter()).map(|(s, r)| (*s, r.landed)).collect();
+        let rows = &b.after.pending_landings;
         let ls: Vec<String> = rows.keys().map(ObjectId::hex).collect();
         let ll: Vec<String> = rows.values().map(ObjectId::hex).collect();
         let recorded: HashMap<ObjectId, (Vec<ObjectId>, i64)> = {
@@ -1248,22 +1202,27 @@ impl Service {
                 _ => None,
             })
             .collect();
-        let has_active_user_entries = b
-            .rows
-            .iter()
-            .zip(&b.outcomes)
-            .any(|(meta, o)| meta.user_entry && matches!(o, Outcome::Landed { .. }));
-        let active_review_checks: Vec<EntryReviewCheck> = b
-            .rows
-            .iter()
-            .zip(&b.outcomes)
-            .filter_map(|(meta, o)| match (o, &meta.review_check) {
-                (Outcome::Landed { .. }, Some(rc)) => Some(rc.clone()),
-                _ => None,
-            })
-            .collect();
-        let review_guard = b.review_guard.clone();
+        let mut active_review_checks = Vec::new();
+        let mut review_guard = None;
+        for (meta, outcome) in b.rows.iter().zip(&b.outcomes) {
+            if meta.user_entry && matches!(outcome, Outcome::Landed { .. }) {
+                // An invalid submitter may be rejected without a guard. Every user
+                // landing must have one, even on a currently unprotected branch.
+                let guard = b.review_guard.as_ref().ok_or_else(|| Error::Other(anyhow::anyhow!("missing landing review guard")))?;
+                review_guard = Some(guard);
+                if guard.protected || guard.reverted_twice {
+                    let check = meta.review_check.as_ref().ok_or_else(|| Error::Other(anyhow::anyhow!("missing landing review check")))?;
+                    active_review_checks.push(check.clone());
+                }
+            }
+        }
+        let review_guard = review_guard.cloned();
         let old_tip_id = b.old_tip;
+        let event_fields: Vec<_> = b.rows.iter().zip(&results).map(|(meta, r)| super::EventFields {
+            event_change_id: meta.change_id,
+            event_onto: if r.state == LandState::Landed { r.landed.last().copied().or(b.after.tip) } else { None },
+        }).collect();
+        let tx_fields = event_fields.clone();
         let tx_results = results.clone();
         let tx_asks = Arc::new(AtomicU64::new(0));
         let run_asks = tx_asks.clone();
@@ -1272,34 +1231,31 @@ impl Service {
         let tx_writers = writers_seen.clone();
         let tx_hub = hub.clone();
         let mut run = tx_fn(move |c| {
-            let (ls, ll, mc, cc, ca, cl, snapshot_authors, active_agents, rules_landing, active_review_checks, review_guard) = (
-                ls.clone(),
-                ll.clone(),
-                mc.clone(),
-                cc.clone(),
-                ca.clone(),
-                cl.clone(),
-                snapshot_authors.clone(),
-                active_agents.clone(),
-                rules_landing.clone(),
-                active_review_checks.clone(),
-                review_guard.clone(),
-            );
-            let (branch, holder, old, new, seqs, snapshots, mk, mr, mp, accept, policy_text_update, name, mut results) = (
-                branch.clone(),
-                holder.clone(),
-                old.clone(),
-                new.clone(),
-                seqs.clone(),
-                snapshots.clone(),
-                mk.clone(),
-                mr.clone(),
-                mp.clone(),
-                accept.clone(),
-                policy_text_update.clone(),
-                name.clone(),
-                tx_results.clone(),
-            );
+            let ls = ls.clone();
+            let ll = ll.clone();
+            let mc = mc.clone();
+            let cc = cc.clone();
+            let ca = ca.clone();
+            let cl = cl.clone();
+            let snapshot_authors = snapshot_authors.clone();
+            let active_agents = active_agents.clone();
+            let rules_landing = rules_landing.clone();
+            let active_review_checks = active_review_checks.clone();
+            let review_guard = review_guard.clone();
+            let branch = branch.clone();
+            let holder = holder.clone();
+            let old = old.clone();
+            let new = new.clone();
+            let seqs = seqs.clone();
+            let snapshots = snapshots.clone();
+            let mk = mk.clone();
+            let mr = mr.clone();
+            let mp = mp.clone();
+            let accept = accept.clone();
+            let policy_text_update = policy_text_update.clone();
+            let name = name.clone();
+            let mut results = tx_results.clone();
+            let fields = tx_fields.clone();
             let landed_prs = tx_landed_prs.clone();
             let run_asks = run_asks.clone();
             let stored = stored.clone();
@@ -1392,7 +1348,7 @@ impl Service {
                 };
                 if rules_change || accept.is_some() || policy_text_update.is_some() {
                     crate::prs::close_review_gate(&mut *c, pid).await?;
-                } else if has_active_user_entries && review_guard.is_some() {
+                } else if review_guard.is_some() {
                     let look = !writers_seen.lock().unwrap().1;
                     let writers = crate::prs::review_gate::share_review_gate(&mut *c, pid, look).await?;
                     if !writers.is_empty() {
@@ -1400,47 +1356,45 @@ impl Service {
                         return Err(Error::conflict(REVIEW_WRITERS));
                     }
                 }
-                if has_active_user_entries {
-                    if let Some(guard) = &review_guard {
-                        let cur_proj_epoch: i64 = sqlx::query_scalar(
-                            "SELECT COALESCE((SELECT epoch FROM access_epochs WHERE project_id = $1 AND person_id = 0), 0)",
+                if let Some(guard) = &review_guard {
+                    let cur_proj_epoch: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE((SELECT epoch FROM access_epochs WHERE project_id = $1 AND person_id = 0), 0)",
+                    )
+                    .bind(pid)
+                    .fetch_one(&mut *c)
+                    .await?;
+                    if cur_proj_epoch != guard.project_epoch {
+                        return Err(Error::conflict(MOVED));
+                    }
+                    if !crate::prs::rules_unchanged_in_tx(&mut *c, pid, &branch, old_tip_id, &guard.ctx).await? {
+                        return Err(Error::conflict(MOVED));
+                    }
+                    if !guard.reverted_twice && crate::bisect::has_reverted_twice(&mut *c, pid).await? {
+                        return Err(Error::conflict(MOVED));
+                    }
+                    if guard.protected || guard.reverted_twice {
+                        let items: Vec<crate::prs::LandingReview<'_>> = active_review_checks
+                            .iter()
+                            .map(|rc| crate::prs::LandingReview {
+                                project: &rc.project,
+                                viewer: &rc.viewer,
+                                diff: &rc.diff,
+                                claim: rc.claim.as_ref(),
+                            })
+                            .collect();
+                        let answers = crate::prs::verify_landing_reviews(
+                            &mut *c,
+                            pid,
+                            &branch,
+                            &guard.ctx.rules,
+                            &items,
+                            guard.protected,
+                            guard.reverted_twice,
+                            &run_asks,
                         )
-                        .bind(pid)
-                        .fetch_one(&mut *c)
                         .await?;
-                        if cur_proj_epoch != guard.project_epoch {
+                        if answers.len() != items.len() || answers.iter().any(|a| a.is_err()) {
                             return Err(Error::conflict(MOVED));
-                        }
-                        if !crate::prs::rules_unchanged_in_tx(&mut *c, pid, &branch, old_tip_id, &guard.ctx).await? {
-                            return Err(Error::conflict(MOVED));
-                        }
-                        if !guard.reverted_twice && crate::bisect::has_reverted_twice(&mut *c, pid).await? {
-                            return Err(Error::conflict(MOVED));
-                        }
-                        if guard.protected || guard.reverted_twice {
-                            let items: Vec<crate::prs::LandingReview<'_>> = active_review_checks
-                                .iter()
-                                .map(|rc| crate::prs::LandingReview {
-                                    project: &rc.project,
-                                    viewer: &rc.viewer,
-                                    diff: &rc.diff,
-                                    claim: rc.claim.as_ref(),
-                                })
-                                .collect();
-                            let answers = crate::prs::verify_landing_reviews(
-                                &mut *c,
-                                pid,
-                                &branch,
-                                &guard.ctx.rules,
-                                &items,
-                                guard.protected,
-                                guard.reverted_twice,
-                                &run_asks,
-                            )
-                            .await?;
-                            if answers.iter().any(|a| a.is_err()) {
-                                return Err(Error::conflict(MOVED));
-                            }
                         }
                     }
                 }
@@ -1464,9 +1418,11 @@ impl Service {
                 let now_ms = veil_core::now_millis();
                 let states: Vec<String> = results
                     .iter()
-                    .map(|r| state_name(r.state).to_string())
+                    .map(|r| crate::events::ticket_names(r.state).1.to_string())
                     .collect();
-                let texts: Vec<String> = results.iter().map(|r| serde_json::to_string(r).unwrap_or_default()).collect();
+                let texts: Vec<String> = results.iter().zip(fields)
+                    .map(|(result, event)| serde_json::to_string(&super::StoredResult { result, event }).map_err(|e| Error::Other(e.into())))
+                    .collect::<Result<_>>()?;
                 let dones: Vec<i64> = vec![now_ms; results.len()];
                 let n = sqlx::query(
                     "UPDATE landing_queue AS q \
@@ -1651,20 +1607,9 @@ impl Service {
             }
         }
         if hub.events.has_subscribers(self.project) {
-            for (meta, r) in b.rows.iter().zip(results.iter()) {
-                let (ev, st_str) = match r.state {
-                    LandState::Landed => ("land.landed", "landed"),
-                    LandState::Conflict => ("land.conflict", "conflict"),
-                    LandState::Rejected => ("land.rejected", "rejected"),
-                    LandState::Queued => ("land.queued", "queued"),
-                };
-                let mut ev_r = r.clone();
-                if ev_r.change_id.is_none() {
-                    ev_r.change_id = meta.change_id;
-                }
-                if ev_r.state == LandState::Landed && ev_r.onto.is_none() {
-                    ev_r.onto = ev_r.landed.last().copied().or(b.after.tip);
-                }
+            for ((meta, r), fields) in b.rows.iter().zip(&results).zip(event_fields) {
+                let (ev, st_str) = crate::events::ticket_names(r.state);
+                let ev_r = fields.apply(r.clone());
                 crate::events::emit_ticket(hub, self.project, &self.branch, meta.person_id, ev, st_str, ev_r).await;
             }
             if moved {
@@ -1748,15 +1693,6 @@ const STORE_FAILED: &str = "storing the batch's objects";
 const STORE_RETRY: Duration = Duration::from_millis(250);
 const MEMO_RACE: &str = "a projection memo was stored meanwhile with another value";
 
-fn state_name(s: LandState) -> &'static str {
-    match s {
-        LandState::Queued => "queued",
-        LandState::Landed => "landed",
-        LandState::Conflict => "conflict",
-        LandState::Rejected => "rejected",
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn project_onto(
     src: &Source,
@@ -1765,7 +1701,6 @@ fn project_onto(
     x: ObjectId,
     pp: ObjectId,
     memo: &HashMap<(String, ObjectId), ObjectId>,
-    origins: &HashMap<ObjectId, ObjectId>,
     committed_preds: &HashSet<ObjectId>,
     withheld_preds: &HashSet<ObjectId>,
     identity: &veil_core::Identity,
@@ -1801,7 +1736,7 @@ fn project_onto(
         pattempts.push(*q);
     }
     let view = who.project.view(&who.viewer);
-    let (px, raw) = sync::project_one(src, &view, x, &s, pparents, ppreds, pattempts, origins.get(&x).copied(), identity)?;
+    let (px, raw) = sync::project_one(src, &view, x, &s, pparents, ppreds, pattempts, None, identity)?;
     Ok(Some((px, raw, true)))
 }
 
@@ -1816,7 +1751,7 @@ fn read_entry(src: &Source, stack: &[Entry]) -> veil_core::Result<Read> {
     let mut sets: Vec<Vec<Change>> = Vec::new();
     let mut base_trees: Vec<ObjectId> = Vec::new();
     for (e, s) in stack.iter().zip(&snaps) {
-        let against = if s.parents.get(1..).is_some_and(|o| o.contains(&e.base)) { e.base } else { s.parents[0] };
+        let against = e.comparison_parent(s).ok_or_else(|| veil_core::VeilError::Corrupt(e.id.hex(), "landing without a parent".into()))?;
         let old = src.snapshot(&against)?.tree;
         sets.push(edits::edit_set(src, s.tree, old)?);
         base_trees.push(old);
@@ -1872,7 +1807,7 @@ fn build(
         pending: (*on.made).clone(),
         staged: None,
     };
-    let Inputs { entries, attach, mut memo, origins, landed, committed_preds, withheld_preds, review_guard } = inputs;
+    let Inputs { entries, attach, mut memo, landed, committed_preds, withheld_preds, review_guard } = inputs;
     let mut b = Built {
         rows: Vec::new(),
         outcomes: Vec::new(),
@@ -1900,7 +1835,7 @@ fn build(
         let mut made = Vec::new();
         let mut ok = true;
         for x in on.recent.iter().skip(at + 1) {
-            match project_onto(&src, &who, &k, *x, p, &memo, &origins, &committed_preds, &withheld_preds, &hub.identity)? {
+            match project_onto(&src, &who, &k, *x, p, &memo, &committed_preds, &withheld_preds, &hub.identity)? {
                 Some((px, raw, new)) => {
                     if let Some(raw) = &raw {
                         src.pending.insert(px, raw.clone());
@@ -1947,7 +1882,6 @@ fn build(
             Some(r) => r.snaps.last().map(|s| s.change_id),
             None => p.row.stack.last().and_then(|e| src.snapshot(&e.id).ok().map(|s| s.change_id)),
         };
-        let user_entry = !p.row.ticket.starts_with("revert-");
         let row = RowMeta {
             seq: p.row.seq,
             ticket: p.row.ticket.clone(),
@@ -1956,30 +1890,34 @@ fn build(
             change_id: last_cid,
             agent_session: p.row.agent_session.clone(),
             epochs: p.epochs,
-            user_entry,
+            user_entry: p.row.user_entry(),
             review_check: p.review_check.clone(),
             pr: match p.row.stack.first().and_then(|e| e.review.as_ref()) {
                 Some(super::ReviewClaim::Pr { id, revision, .. }) => Some((id.clone(), *revision)),
                 _ => None,
             },
         };
-        let rollback_objects = |b: &mut Built, src: &mut Source, mark: (usize, usize, usize, usize, usize, usize)| {
+        let rollback = |b: &mut Built, src: &mut Source| {
             if b.flushes == mark.5 {
                 let rolled = b.objects.split_off(mark.0);
                 for (id, _) in rolled {
-                    if !on.made.contains_key(&id) && !b.after.made.contains_key(&id) && !b.objects.iter().any(|(k, _)| *k == id) {
+                    if !on.made.contains_key(&id) && !b.objects.iter().any(|(k, _)| *k == id) {
                         src.pending.remove(&id);
                     }
                 }
                 b.bytes = mark.1;
             } else {
                 for (id, _) in b.objects.drain(..) {
-                    if !on.made.contains_key(&id) && !b.after.made.contains_key(&id) {
+                    if !on.made.contains_key(&id) {
                         src.pending.remove(&id);
                     }
                 }
                 b.bytes = 0;
             }
+            b.snapshots.truncate(mark.2);
+            b.merged.truncate(merged);
+            b.memos.truncate(mark.3);
+            b.landings.truncate(mark.4);
         };
         let outcome = match entry(
             &hub,
@@ -1990,7 +1928,6 @@ fn build(
             read,
             &mut b,
             &mut memo,
-            &origins,
             &landed,
             &committed_preds,
             &withheld_preds,
@@ -1998,11 +1935,7 @@ fn build(
         ) {
             Ok(Some(o)) => o,
             Ok(None) => {
-                rollback_objects(&mut b, &mut src, mark);
-                b.snapshots.truncate(mark.2);
-                b.merged.truncate(merged);
-                b.memos.truncate(mark.3);
-                b.landings.truncate(mark.4);
+                rollback(&mut b, &mut src);
                 break;
             }
             Err(e) => {
@@ -2011,11 +1944,7 @@ fn build(
             }
         };
         if !matches!(outcome, Outcome::Landed { .. }) {
-            rollback_objects(&mut b, &mut src, mark);
-            b.snapshots.truncate(mark.2);
-            b.merged.truncate(merged);
-            b.memos.truncate(mark.3);
-            b.landings.truncate(mark.4);
+            rollback(&mut b, &mut src);
             if b.alone && b.rows.is_empty() {
                 b.alone = false;
                 b.accept = None;
@@ -2046,6 +1975,11 @@ fn build(
         b.after.made = Arc::new(b.objects.iter().cloned().collect());
         b.after.made_bytes = b.bytes;
     }
+    let mut pending: BTreeMap<_, _> = b.landings.iter().map(|(submitted, r)| (*submitted, r.landed)).collect();
+    if let Some(old) = b.old_tip.filter(|_| b.old_tip != b.after.tip) {
+        pending.insert(old, old);
+    }
+    b.after.pending_landings = Arc::new(pending);
     Ok(b)
 }
 
@@ -2059,8 +1993,7 @@ fn entry(
     read: Option<Read>,
     b: &mut Built,
     memo: &mut HashMap<(String, ObjectId), ObjectId>,
-    origins: &HashMap<ObjectId, ObjectId>,
-    landed_before: &HashMap<ObjectId, Record>,
+    landed_before: &HashMap<ObjectId, ObjectId>,
     committed_preds: &HashSet<ObjectId>,
     withheld_preds: &HashSet<ObjectId>,
     before: usize,
@@ -2086,18 +2019,23 @@ fn entry(
             && s.parents.len() > 1
             && !s.parents[1..].contains(&base)
     };
+    let agent_rejection = |reason| {
+        let why = match reason {
+            sync::AgentTip::Narrowed => sync::NARROWED_MOVE,
+            sync::AgentTip::Access => sync::AGENT_ACCESS_MOVE,
+            sync::AgentTip::DefaultBranch => sync::AGENT_DEFAULT_BRANCH,
+        };
+        Outcome::Rejected(why.into())
+    };
     let view = who.project.view(&who.viewer);
     let default = branch == who.project.default_branch;
     let t = Instant::now();
     if p.recheck || p.row.merges > 0 || view.is_agent() {
         for ((s, set), e) in snaps.iter().zip(&sets).zip(&p.row.stack) {
-            let against = if s.parents.get(1..).is_some_and(|o| o.contains(&e.base)) { e.base } else { s.parents[0] };
+            let against = e.comparison_parent(s).ok_or_else(|| veil_core::VeilError::Corrupt(e.id.hex(), "landing without a parent".into()))?;
             if view.is_agent() {
-                match sync::agent_tip(src, &view, default, Some(against), e.id)? {
-                    Some(sync::AgentTip::Narrowed) => return Ok(Some(Outcome::Rejected(sync::NARROWED_MOVE.into()))),
-                    Some(sync::AgentTip::Access) => return Ok(Some(Outcome::Rejected(sync::AGENT_ACCESS_MOVE.into()))),
-                    Some(sync::AgentTip::DefaultBranch) => return Ok(Some(Outcome::Rejected(sync::AGENT_DEFAULT_BRANCH.into()))),
-                    None => {}
+                if let Some(reason) = sync::agent_tip(src, &view, default, Some(against), e.id)? {
+                    return Ok(Some(agent_rejection(reason)));
                 }
                 if let Some(c) = set.iter().find(|c| veil_core::hub::agent::decides_access(&c.path)) {
                     return Ok(Some(Outcome::Rejected(format!(
@@ -2150,7 +2088,7 @@ fn entry(
     let tip_tree = src.snapshot(&tip)?.tree;
     let mut chain_tree = tip_tree;
     let mut stack_base: Option<(ObjectId, ObjectId)> = None;
-    let mut landed: Vec<(ObjectId, Arc<Snapshot>)> = Vec::new();
+    let mut landed = Vec::new();
     let mut reals: Vec<ObjectId> = Vec::new();
     let last_cid = snaps.last().map(|s| s.change_id);
     let mut merged = false;
@@ -2163,19 +2101,19 @@ fn entry(
             .iter()
             .rev()
             .find(|l| l.0 == sid || (p.row.merges > 0 && s.predecessors.contains(&l.0)))
-            .map(|l| l.1.clone())
+            .map(|l| l.1.landed)
             .or_else(|| {
                 landed_before
                     .get(&sid)
-                    .cloned()
-                    .or_else(|| (p.row.merges > 0).then(|| s.predecessors.iter().find_map(|pr| landed_before.get(pr).cloned())).flatten())
+                    .copied()
+                    .or_else(|| (p.row.merges > 0).then(|| s.predecessors.iter().find_map(|pr| landed_before.get(pr).copied())).flatten())
             });
         if let Some(r) = earlier {
-            reals.push(r.landed);
+            reals.push(r);
             continue;
         }
         let parent_tree = base_trees[i];
-        let against = if s.parents.get(1..).is_some_and(|o| o.contains(&e.base)) { e.base } else { s.parents[0] };
+        let against = e.comparison_parent(s).ok_or_else(|| veil_core::VeilError::Corrupt(e.id.hex(), "landing without a parent".into()))?;
         let merge = as_merge(s, e.base);
         if merge && e.base != chain {
             return Ok(Some(Outcome::Rejected(
@@ -2183,6 +2121,23 @@ fn entry(
             )));
         }
         stack_base.get_or_insert((against, parent_tree));
+        let conflict = |who| {
+            let (against, parent_tree) = if chain == tip {
+                (against, parent_tree)
+            } else {
+                stack_base.unwrap_or((against, parent_tree))
+            };
+            ConflictAsk {
+                who,
+                against,
+                parent_tree,
+                chain: tip,
+                chain_tree: tip_tree,
+                set: sets[i].clone(),
+                merges: p.row.merges,
+                change_id: last_cid,
+            }
+        };
         let mut merged_set = None;
         if edits::fast_path(src, parent_tree, chain_tree, set)?.is_some() {
             let t = Instant::now();
@@ -2200,23 +2155,7 @@ fn entry(
                     merged_set = Some(m.set);
                     merged = true;
                 }
-                None => {
-                    let (conflict_against, conflict_parent_tree) = if chain == tip {
-                        (against, parent_tree)
-                    } else {
-                        stack_base.unwrap_or((against, parent_tree))
-                    };
-                    return Ok(Some(b.conflict(ConflictAsk {
-                        who,
-                        against: conflict_against,
-                        parent_tree: conflict_parent_tree,
-                        chain: tip,
-                        chain_tree: tip_tree,
-                        set: set.clone(),
-                        merges: p.row.merges,
-                        change_id: last_cid,
-                    })));
-                }
+                None => return Ok(Some(b.conflict(conflict(who)))),
             }
         }
         let merged_here = merged_set.is_some();
@@ -2225,23 +2164,7 @@ fn entry(
         let t = Instant::now();
         let tree = match edits::apply(src, chain_tree, set, &mut made)? {
             Ok(t) => t,
-            Err(edits::Blocked(_)) => {
-                let (conflict_against, conflict_parent_tree) = if chain == tip {
-                    (against, parent_tree)
-                } else {
-                    stack_base.unwrap_or((against, parent_tree))
-                };
-                return Ok(Some(b.conflict(ConflictAsk {
-                    who,
-                    against: conflict_against,
-                    parent_tree: conflict_parent_tree,
-                    chain: tip,
-                    chain_tree: tip_tree,
-                    set: sets[i].clone(),
-                    merges: p.row.merges,
-                    change_id: last_cid,
-                })));
-            }
+            Err(edits::Blocked(_)) => return Ok(Some(b.conflict(conflict(who)))),
         };
         for (id, (raw, _)) in made {
             b.object(src, id, Bytes::from(raw));
@@ -2259,76 +2182,14 @@ fn entry(
             )));
         }
         spent(&hub.landing.stats.apply_us, t);
-        let need_embargo_check = (s.embargo.is_none() && !p.row.ticket.starts_with("embargo-"))
-            && ((merge && s.parents.len() > 1) || !s.attempts.is_empty());
-        let check_embargo_line = |start: ObjectId, clean: &mut HashSet<ObjectId>| -> Result<bool> {
-            let root = sync::root_snapshot_id();
-            let mut seen: HashSet<ObjectId> = HashSet::new();
-            let mut frontier: std::collections::VecDeque<ObjectId> = std::collections::VecDeque::from([start]);
-            let mut has_embargo = false;
-            while !frontier.is_empty() && !has_embargo {
-                let mut batch = Vec::with_capacity(128);
-                while batch.len() < 128 {
-                    let Some(cur) = frontier.pop_front() else { break };
-                    if cur == root || clean.contains(&cur) || !seen.insert(cur) {
-                        continue;
-                    }
-                    if seen.len() > 8_192 {
-                        has_embargo = true;
-                        break;
-                    }
-                    batch.push(cur);
-                }
-                if has_embargo || batch.is_empty() {
-                    break;
-                }
-                let batch_hex: Vec<String> = batch.iter().map(ObjectId::hex).collect();
-                let db_rows: Vec<(String, i32)> = src
-                    .rt
-                    .block_on(
-                        sqlx::query_as("SELECT snapshot, flags FROM graph WHERE project_id = $1 AND snapshot = ANY($2)")
-                            .bind(src.project)
-                            .bind(&batch_hex)
-                            .fetch_all(&hub.db),
-                    )
-                    .map_err(Error::from)?;
-                let mut in_graph: HashMap<ObjectId, i32> = HashMap::with_capacity(db_rows.len());
-                for (h, f) in db_rows {
-                    if let Ok(oid) = ObjectId::from_hex(&h) {
-                        in_graph.insert(oid, f);
-                    }
-                }
-                for cur in batch {
-                    if let Some(&f) = in_graph.get(&cur) {
-                        if f & i32::from(veil_core::graph_index::FLAG_EMBARGO_LINE) != 0 {
-                            has_embargo = true;
-                            break;
-                        }
-                        clean.insert(cur);
-                        continue;
-                    }
-                    let asnap = src.snapshot(&cur)?;
-                    if asnap.embargo.is_some() {
-                        has_embargo = true;
-                        break;
-                    }
-                    frontier.extend(asnap.parents.iter().chain(&asnap.attempts).copied());
-                }
-            }
-            if !has_embargo {
-                clean.extend(seen);
-            }
-            Ok(has_embargo)
+        let check_embargo_line = |start, clean: &mut HashSet<ObjectId>| {
+            crate::embargo::check_embargo_line(src, start, clean, |e| Err(e.into()))
         };
         let mut parents = vec![chain];
         if merge {
-            if need_embargo_check {
-                for &mp in &s.parents[1..] {
-                    if check_embargo_line(mp, &mut b.clean_snaps)? {
-                        return Ok(Some(Outcome::Rejected(
-                            "cannot merge an embargo line onto a public branch".into(),
-                        )));
-                    }
+            for &mp in &s.parents[1..] {
+                if check_embargo_line(mp, &mut b.clean_snaps)? {
+                    return Ok(Some(Outcome::Rejected("cannot merge an embargo line onto a public branch".into())));
                 }
             }
             parents.extend(s.parents[1..].iter().copied());
@@ -2384,13 +2245,9 @@ fn entry(
                 b.landings.push((*pr, Record { landed: id, change: Some(s.change_id.to_string()) }));
             }
         }
-        let snap = Arc::new(n);
         if view.is_agent() {
-            match sync::agent_tip(src, &view, default, Some(chain), id)? {
-                Some(sync::AgentTip::Narrowed) => return Ok(Some(Outcome::Rejected(sync::NARROWED_MOVE.into()))),
-                Some(sync::AgentTip::Access) => return Ok(Some(Outcome::Rejected(sync::AGENT_ACCESS_MOVE.into()))),
-                Some(sync::AgentTip::DefaultBranch) => return Ok(Some(Outcome::Rejected(sync::AGENT_DEFAULT_BRANCH.into()))),
-                None => {}
+            if let Some(reason) = sync::agent_tip(src, &view, default, Some(chain), id)? {
+                return Ok(Some(agent_rejection(reason)));
             }
         }
         let t = Instant::now();
@@ -2414,13 +2271,13 @@ fn entry(
                 }
             }
             hub.landing.stats.rechecked.fetch_add(1, Ordering::Relaxed);
-            if let Err(why) = recheck(src, &who, &snap, &parents, set, &hub.identity)? {
+            if let Err(why) = recheck(src, &who, &n, &parents, set, &hub.identity)? {
                 return Ok(Some(Outcome::Rejected(why)));
             }
         }
         spent(&hub.landing.stats.recheck_us, t);
         reals.push(id);
-        landed.push((id, snap));
+        landed.push(id);
         chain = id;
         chain_tree = tree;
     }
@@ -2453,12 +2310,12 @@ fn entry(
     let mut memo_updates = Vec::new();
     let mut dropped = Vec::new();
     let mut keys = b.after.keys.clone();
-    for (x, _) in &landed {
+    for x in &landed {
         for (k, kept) in keys.iter_mut() {
             if dropped.contains(k) {
                 continue;
             }
-            match project_onto(src, &kept.who, k, *x, kept.at, memo, origins, committed_preds, withheld_preds, &hub.identity)? {
+            match project_onto(src, &kept.who, k, *x, kept.at, memo, committed_preds, withheld_preds, &hub.identity)? {
                 Some((px, raw, new)) => {
                     if let Some(raw) = &raw {
                         src.pending.insert(px, raw.clone());
@@ -2503,7 +2360,7 @@ fn entry(
     }
     b.after.keys = keys;
     spent(&hub.landing.stats.project_us, t);
-    for (x, _) in &landed {
+    for x in &landed {
         b.after.recent.push_back(*x);
         if b.after.recent.len() > RECENT {
             b.after.recent.pop_front();
@@ -2513,7 +2370,10 @@ fn entry(
     Ok(Some(Outcome::Landed { reals, merged }))
 }
 
-/// For tests (`landing_hold`): the batch `branch`'s service would build now, built with its entries read on one thread and on `threads`, each build told line by line: every object made (by id; its id is its bytes'), the snapshots, memos and landing records, the tip, and each entry's outcome as its submitter is answered. Nothing is stored, queued or committed.
+/// Compare serial and parallel reads of the same queue, including outcomes,
+/// tip, snapshots, memos, landings and the objects still held at build end.
+/// Use an isolated fixture. Preparation can settle reverts and either build
+/// can flush objects to storage. The normal landing commit is skipped.
 #[doc(hidden)]
 pub async fn build_both_ways(hub: &Arc<Hub>, project: i64, branch: &str, threads: usize) -> Result<[Vec<String>; 2]> {
     let name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = $1").bind(project).fetch_one(&hub.db).await?;

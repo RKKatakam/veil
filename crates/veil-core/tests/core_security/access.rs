@@ -1,4 +1,5 @@
 
+use crate::adversarial_support::{new_repo, p, WS};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -6,15 +7,10 @@ use veil_core::{
     remote,
     revset::resolve,
     tree::lookup,
-    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VPath,
+    Identity, MemoryBackend, ObjectId, Repo, StorageBackend, VeilError,
 };
 
-const WS: &str = "default";
 const RING: &str = ".veil/meta/keyrings/team.json";
-
-fn p(s: &str) -> VPath {
-    VPath::new(s).unwrap()
-}
 
 struct Peer {
     repo: Repo,
@@ -23,9 +19,7 @@ struct Peer {
 }
 
 fn peer(name: &str) -> Peer {
-    let fs = Arc::new(MemoryBackend::new());
-    let id = Identity::generate(name);
-    let repo = Repo::init(fs.clone(), Some(id.clone()), name).unwrap();
+    let (repo, fs, id) = new_repo(name);
     Peer { repo, fs, id }
 }
 
@@ -68,10 +62,11 @@ fn commit_cloaked(peer: &mut Peer, path: &str, content: &str, msg: &str) -> Obje
     c
 }
 
-fn read(repo: &Repo, rev: &ObjectId, path: &str) -> Option<Vec<u8>> {
+fn read(repo: &Repo, rev: &ObjectId, path: &str) -> veil_core::Result<Vec<u8>> {
     let tree = repo.snapshot(rev).unwrap().tree;
-    let e = lookup(repo.store(), &tree, &p(path)).unwrap()?;
-    repo.store().read_entry(&e).ok()
+    let e = lookup(repo.store(), &tree, &p(path)).unwrap().unwrap();
+    assert!(repo.store().has(&e.id), "missing {path}");
+    repo.store().read_entry(&e)
 }
 
 fn team_with_bob() -> (Peer, Identity, Arc<MemoryBackend>) {
@@ -129,8 +124,8 @@ fn revoked_member_reads_history_but_not_new_content() {
 
     let bob_repo = clone_as(&bob, &remote);
     assert_eq!(read(&bob_repo, &v1, "secret/.env.plan").unwrap(), b"v1 plan\n", "history stays readable");
-    assert_eq!(read(&bob_repo, &v2, "secret/.env.plan"), None, "changed file uses the new generation");
-    assert_eq!(read(&bob_repo, &v3, "secret/.env.new"), None, "new file uses the new generation");
+    assert!(matches!(read(&bob_repo, &v2, "secret/.env.plan"), Err(VeilError::Redacted { .. })));
+    assert!(matches!(read(&bob_repo, &v3, "secret/.env.new"), Err(VeilError::Redacted { .. })));
     assert!(!bob_repo.keys().is_member("team"));
 
     let mut v = read_json(&**bob_repo.backend(), RING);
@@ -138,11 +133,15 @@ fn revoked_member_reads_history_but_not_new_content() {
     log.truncate(2); // drop the revocation
     write_json(&**bob_repo.backend(), RING, &v);
     let bob_repo = Repo::open(bob_repo.backend().clone(), Some(bob.clone()), "bob").unwrap();
-    assert_eq!(read(&bob_repo, &v2, "secret/.env.plan"), None);
+    assert_eq!(members(&bob_repo), ["alice", "bob"]);
+    assert!(bob_repo.keys().is_member("team"));
+    assert_eq!(read(&bob_repo, &v1, "secret/.env.plan").unwrap(), b"v1 plan\n");
+    assert!(matches!(read(&bob_repo, &v2, "secret/.env.plan"), Err(VeilError::Redacted { .. })));
 
     let alice_clone = clone_as(&alice.id, &remote);
     assert_eq!(read(&alice_clone, &v1, "secret/.env.plan").unwrap(), b"v1 plan\n");
     assert_eq!(read(&alice_clone, &v2, "secret/.env.plan").unwrap(), b"v2 plan: after revocation\n");
+    assert_eq!(read(&alice_clone, &v3, "secret/.env.new").unwrap(), b"brand new\n");
 }
 
 #[test]

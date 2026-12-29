@@ -27,14 +27,12 @@ use crate::{
 
 const MAX_PATH: usize = 4096;
 
-#[derive(Clone)]
 struct Edit {
     path: String,
     parts: Vec<String>,
     put: Option<Content>,
 }
 
-#[derive(Clone)]
 enum Content {
     /// Inline text, made into a blob (held in memory until the checks pass).
     Made(ObjectId, u64, bool),
@@ -42,49 +40,45 @@ enum Content {
     Object(ObjectId, bool),
 }
 
-fn bad(m: impl Into<String>) -> Error {
-    Error::bad_request(m)
-}
-
 fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Result<Vec<Edit>> {
     if req.edits.is_empty() {
-        return Err(bad("a change needs at least one edit"));
+        return Err(Error::bad_request("a change needs at least one edit"));
     }
     if req.edits.len() > MAX_EDITS {
-        return Err(bad(format!("at most {MAX_EDITS} edits per change; upload larger changes with `vl push`")));
+        return Err(Error::bad_request(format!("at most {MAX_EDITS} edits per change; upload larger changes with `vl push`")));
     }
     let inline: usize = req.edits.iter().filter_map(|e| e.put.as_ref()?.text.as_ref().map(String::len)).sum();
     if inline > MAX_INLINE_TEXT {
-        return Err(bad(format!(
+        return Err(Error::bad_request(format!(
             "at most {} MiB of inline text per change; upload larger files as objects first",
             MAX_INLINE_TEXT >> 20
         )));
     }
     if let Some(o) = &req.onto {
-        veil_core::commands::validate_tag_name(&o.branch).map_err(|_| bad(format!("invalid branch name {:?}", o.branch)))?;
+        veil_core::commands::validate_tag_name(&o.branch).map_err(|_| Error::bad_request(format!("invalid branch name {:?}", o.branch)))?;
     }
     let mut out = Vec::with_capacity(req.edits.len());
     let mut paths = HashSet::new();
     for e in &req.edits {
         let p = &e.path;
         if p.is_empty() || p.len() > MAX_PATH || p.starts_with('/') || p.ends_with('/') {
-            return Err(bad("an edit's path is a file path from the project root (no leading or trailing '/')"));
+            return Err(Error::bad_request("an edit's path is a file path from the project root (no leading or trailing '/')"));
         }
         if veil_core::vpath::nfc(p) != p.as_str() {
-            return Err(bad(format!("'{p}' is not in Unicode normal form C")));
+            return Err(Error::bad_request(format!("'{p}' is not in Unicode normal form C")));
         }
         let parts: Vec<String> = p.split('/').map(str::to_string).collect();
         if parts.len() > MAX_TREE_DEPTH + 1 {
-            return Err(bad(format!("'{p}' is nested deeper than {MAX_TREE_DEPTH} folders")));
+            return Err(Error::bad_request(format!("'{p}' is nested deeper than {MAX_TREE_DEPTH} folders")));
         }
         for part in &parts {
-            validate_entry_name(part).map_err(|_| bad(format!("'{p}' is not a valid path")))?;
+            validate_entry_name(part).map_err(|_| Error::bad_request(format!("'{p}' is not a valid path")))?;
         }
         if !paths.insert(p.clone()) {
-            return Err(bad(format!("two edits of '{p}'")));
+            return Err(Error::bad_request(format!("two edits of '{p}'")));
         }
         let put = match (&e.put, e.delete) {
-            (Some(_), true) | (None, false) => return Err(bad(format!("'{p}': an edit is either a put or a delete"))),
+            (Some(_), true) | (None, false) => return Err(Error::bad_request(format!("'{p}': an edit is either a put or a delete"))),
             (None, true) => None,
             (Some(put), false) => Some(match (&put.object, &put.text) {
                 (Some(id), None) => Content::Object(*id, put.executable),
@@ -94,7 +88,7 @@ fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Resu
                     pending.insert(id, Bytes::from(raw));
                     Content::Made(id, text.len() as u64, put.executable)
                 }
-                _ => return Err(bad(format!("'{p}': a put has either an object or text"))),
+                _ => return Err(Error::bad_request(format!("'{p}': a put has either an object or text"))),
             }),
         };
         out.push(Edit { path: p.clone(), parts, put });
@@ -102,7 +96,7 @@ fn validate(req: &ChangeRequest, pending: &mut HashMap<ObjectId, Bytes>) -> Resu
     out.sort_by(|a, b| a.parts.cmp(&b.parts));
     for w in out.windows(2) {
         if w[1].parts.starts_with(&w[0].parts) {
-            return Err(bad(format!("'{}' and '{}' are both edited: one is a folder of the other", w[0].path, w[1].path)));
+            return Err(Error::bad_request(format!("'{}' and '{}' are both edited: one is a folder of the other", w[0].path, w[1].path)));
         }
     }
     Ok(out)
@@ -126,7 +120,7 @@ fn apply(
     entries: &HashMap<String, TreeEntry>,
     made: &mut HashMap<ObjectId, Bytes>,
     tree: Option<ObjectId>,
-    edits: &[&Edit],
+    edits: &[Edit],
     depth: usize,
 ) -> Result<Option<ObjectId>> {
     let (mut t, enc) = match tree {
@@ -144,18 +138,17 @@ fn apply(
             j += 1;
         }
         let here = t.get(name).cloned();
-        let e = edits[i];
+        let e = &edits[i];
         if e.parts.len() == depth + 1 {
             if here.as_ref().is_some_and(|h| h.kind == EntryKind::Dir) {
-                return Err(bad(format!("'{}' is a folder: edit its files", e.path)));
+                return Err(Error::bad_request(format!("'{}' is a folder: edit its files", e.path)));
             }
             match &e.put {
-                None if here.is_none() => return Err(bad(format!("nothing at '{}' to delete", e.path))),
+                None if here.is_none() => return Err(Error::bad_request(format!("nothing at '{}' to delete", e.path))),
                 None => {
                     t.remove(name);
                 }
                 Some(_) => {
-                    t.remove(name);
                     t.insert(TreeEntry {
                         name: name.clone(),
                         ..entries[&e.path].clone()
@@ -165,12 +158,11 @@ fn apply(
         } else {
             let sub = match &here {
                 Some(h) if h.kind == EntryKind::Dir => Some(h.id),
-                Some(_) => return Err(bad(format!("'{}' is a file, not a folder", e.parts[..=depth].join("/")))),
+                Some(_) => return Err(Error::bad_request(format!("'{}' is a file, not a folder", e.parts[..=depth].join("/")))),
                 None => None,
             };
             match apply(src, pr, entries, made, sub, &edits[i..j], depth + 1)? {
                 Some(id) => {
-                    t.remove(name);
                     t.insert(TreeEntry::dir(name, id));
                 }
                 None => {
@@ -216,7 +208,7 @@ fn entries(src: &Source, pr: &Projector, edits: &[Edit], uploaded: &HashSet<Obje
                         Object::Blob(b) => (b.len() as u64, Visibility::Public),
                         _ => unreachable!("a blob's encoding"),
                     },
-                    None => return Err(bad(format!("'{}': the object is not a file's content", e.path))),
+                    None => return Err(Error::bad_request(format!("'{}': the object is not a file's content", e.path))),
                 };
                 TreeEntry {
                     name: String::new(),
@@ -315,8 +307,7 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
         let pbase = pr.root(p.base_tree)?;
         let entries = entries(src, &pr, &p.edits, &p.uploaded, pbase)?;
         let mut made = HashMap::new();
-        let edits: Vec<&Edit> = p.edits.iter().collect();
-        let tree = apply(src, &pr, &entries, &mut made, Some(ptree), &edits, 0)?.expect("the root is never absent");
+        let tree = apply(src, &pr, &entries, &mut made, Some(ptree), &p.edits, 0)?.expect("the root is never absent");
         Ok(Shaped { tree, made, entries })
     })
     .await?;
@@ -340,8 +331,7 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
             attempts: vec![],
             signature: None,
         };
-        let mut known = p.uploaded.clone();
-        known.extend(src.pending.keys().copied());
+        let known = src.pending.keys().copied().collect();
         let (real_id, real, raw) = complete_signed(src, &w, &known, n, parent, &hub2.identity)?;
         let view = w.project.view(&w.viewer);
         let (mine, mine_raw) = sync::project_one(src, &view, real_id, &real, vec![pparent], ppredecessors, vec![], None, &hub2.identity)?;
@@ -397,8 +387,7 @@ async fn build(hub: &Arc<Hub>, plan: &Arc<Plan>, who: &Arc<Who>, parent: ObjectI
 
 fn complete_signed(src: &Source, who: &Who, known: &HashSet<ObjectId>, mut n: Snapshot, parent: ObjectId, identity: &veil_core::Identity) -> Result<(ObjectId, Snapshot, Bytes)> {
     n.sign(identity);
-    let attempts = n.attempts.clone();
-    let c = sync::complete(src, &who.project, &who.viewer, known, &n, &[parent], &attempts, identity, &mut sync::PushRows::default())?;
+    let c = sync::complete(src, &who.project, &who.viewer, known, &n, &[parent], &n.attempts, identity, &mut sync::PushRows::default())?;
     Ok(match c.raw {
         Some(raw) => match Object::decode(&raw)? {
             Object::Snapshot(s) => (c.real, s, raw),
@@ -609,16 +598,15 @@ async fn commit(
                         .bind(read_under)
                         .fetch_optional(&mut *c)
                         .await?;
-                let rows = u64::from(lineage.is_some());
-                if rows != 1 && !keep {
+                if lineage.is_none() && !keep {
                     return Err(Error::Other(anyhow::Error::new(BranchMovedError)));
                 }
                 if let Some(lineage) = lineage {
                     crate::landing::record_changes(&mut *c, pid, branch, lineage, &on_branch.0, &on_branch.1, &on_branch.2).await?;
                 }
-                moved = Some(rows == 1);
+                moved = Some(lineage.is_some());
                 let mut gate = false;
-                if rows == 1 && (accept.is_some() || policy_text_update.is_some()) {
+                if lineage.is_some() && (accept.is_some() || policy_text_update.is_some()) {
                     crate::prs::close_review_gate(&mut *c, pid).await?;
                     if let Some(text) = &accept {
                         crate::perm::accept_policy(&mut *c, pid, text).await?;
@@ -630,7 +618,7 @@ async fn commit(
                             .await?;
                     }
                 }
-                if let (1, Some(l)) = (rows, &rules_landing) {
+                if let (Some(_), Some(l)) = (lineage, &rules_landing) {
                     gate = crate::prs::state::record_landing(&mut *c, pid, l).await?;
                 }
                 if gate {
@@ -793,13 +781,7 @@ async fn store_objects(hub: &Arc<Hub>, project: i64, objects: Vec<(ObjectId, Byt
 }
 
 async fn tip(hub: &Hub, project: i64, branch: &str) -> Result<Option<ObjectId>> {
-    let t: Option<String> =
-        sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND name = $2 AND hidden_for_embargo IS NULL")
-            .bind(project)
-            .bind(branch)
-            .fetch_optional(&hub.db)
-            .await?;
-    t.map(|t| ObjectId::from_hex(&t).map_err(|e| Error::Other(e.into()))).transpose()
+    Ok(crate::branches::tip_of(hub, project, branch).await?.map(|(id, _)| id))
 }
 
 async fn resolve_base(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, mut base: ObjectId, onto: Option<&str>, landing: bool) -> Result<ObjectId> {
@@ -837,27 +819,22 @@ async fn resolve_change(
             .fetch_optional(&hub.db)
             .await?;
     let narrowed = viewer.only.is_some();
-    let Some((s_hex, by)) = row else {
-        return if narrowed {
+    let refused = || {
+        if narrowed {
             Err(sync::agent_refusal(sync::NARROWED_WRITE))
         } else {
             Err(Error::not_found(format!("no change {cid} of yours")))
-        };
+        }
+    };
+    let Some((s_hex, by)) = row else {
+        return refused();
     };
     if by != person_id {
-        return if narrowed {
-            Err(sync::agent_refusal(sync::NARROWED_WRITE))
-        } else {
-            Err(Error::not_found(format!("no change {cid} of yours")))
-        };
+        return refused();
     }
     let prev = ObjectId::from_hex(&s_hex).map_err(|e| Error::Other(e.into()))?;
     if crate::embargo::is_withheld_from_viewer(hub, project, viewer, &prev).await? {
-        return if narrowed {
-            Err(sync::agent_refusal(sync::NARROWED_WRITE))
-        } else {
-            Err(Error::not_found(format!("no change {cid} of yours")))
-        };
+        return refused();
     }
     if viewer.agent || narrowed {
         let v = viewer.clone();
@@ -900,7 +877,7 @@ const MAX_STACK: usize = 64;
 async fn stack_on(hub: &Arc<Hub>, who: &Arc<Who>, person: i64, base_real: ObjectId, t: ObjectId) -> Result<std::result::Result<(Vec<ObjectId>, ObjectId), String>> {
     let mut chain = Vec::new();
     let mut r = base_real;
-    for _ in 0..=MAX_STACK {
+    loop {
         if sync::projected(hub, &who.project, &who.viewer, r).await? == t {
             chain.reverse();
             let (w, c2) = (who.clone(), chain.clone());
@@ -940,7 +917,19 @@ async fn stack_on(hub: &Arc<Hub>, who: &Arc<Who>, person: i64, base_real: Object
         let s = r;
         r = sync::blocking(hub, who.project.id, move |src| Ok(src.snapshot(&s)?.parents[0])).await?;
     }
-    Ok(Err(NOT_ON_TIP.into()))
+}
+
+/// The move introduces either the original held chain or its replacements, then the new change.
+fn review_stack(tip: ObjectId, held: &[ObjectId], restacked: &[(ObjectId, ObjectId, ObjectId)], head: ObjectId) -> Vec<crate::landing::Entry> {
+    let mut base = tip;
+    let introduced = held.iter().copied().chain(restacked.iter().map(|r| r.0)).chain([head]);
+    introduced
+        .map(|id| {
+            let entry = crate::landing::Entry::plain(id, base);
+            base = id;
+            entry
+        })
+        .collect()
 }
 
 const NOT_ON_TIP: &str = "not a fast-forward: the change is not on the branch's tip, or on your own unlanded changes on it";
@@ -961,7 +950,7 @@ pub(crate) async fn create_with(
 ) -> Result<ChangeResult> {
     let person = caller.not_runner()?.clone();
     if land.is_some() && req.onto.is_some() {
-        return Err(bad("a landing names its branch once (`onto` of the landing)"));
+        return Err(Error::bad_request("a landing names its branch once (`onto` of the landing)"));
     }
     if !project.participant(viewer) {
         return Err(Error::forbidden("you are not in this project"));
@@ -984,7 +973,7 @@ pub(crate) async fn create_with(
         let (uploaded, staged, staged_packs, _held) = sync::take_uploads(hub, project.id, person.id, &req.receipts).await?;
         pending.extend(staged);
         let mut cur = match &onto {
-            Some(o) => Some(tip(hub, project.id, &o.branch).await?.ok_or_else(|| bad(format!("no branch '{}'", o.branch)))?),
+            Some(o) => Some(tip(hub, project.id, &o.branch).await?.ok_or_else(|| Error::bad_request(format!("no branch '{}'", o.branch)))?),
             None => None,
         };
     let target = onto.as_ref().map(|o| o.branch.clone()).or_else(|| land.as_ref().map(|(_, q)| q.branch.clone()));
@@ -996,12 +985,12 @@ pub(crate) async fn create_with(
         }
     }
     if base_eids.len() > 1 {
-        return Err(bad("a change cannot build on multiple active embargoes"));
+        return Err(Error::bad_request("a change cannot build on multiple active embargoes"));
     }
     let base_embargo: Option<String> = base_eids.into_iter().next();
     if let (Some(eid), Some((_, q))) = (&base_embargo, &land) {
         if veil_core::embargo::embargo_id_of_branch(&q.branch) != Some(eid.as_str()) {
-            return Err(bad(format!("cannot land work built on unreleased embargo {eid} onto '{}'", q.branch)));
+            return Err(Error::bad_request(format!("cannot land work built on unreleased embargo {eid} onto '{}'", q.branch)));
         }
     }
     let base_proj = if req.base == ObjectId([0; 32]) {
@@ -1017,7 +1006,7 @@ pub(crate) async fn create_with(
         let pred_eids = crate::embargo::active_embargoes_of(hub, project.id, &predecessors, &HashMap::new(), None).await?;
         for eid in pred_eids {
             if base_embargo.as_deref() != Some(eid.as_str()) {
-                return Err(bad(format!(
+                return Err(Error::bad_request(format!(
                     "cannot move a change from unreleased embargo {eid} onto a different or public base"
                 )));
             }
@@ -1028,7 +1017,7 @@ pub(crate) async fn create_with(
         let b = base_real;
         let base = sync::blocking(hub, project.id, move |src| Ok(src.snapshot(&b)?)).await?;
         if base.abandoned.is_some() {
-            return Err(bad("the base is an abandoned attempt: nothing is built on it"));
+            return Err(Error::bad_request("the base is an abandoned attempt: nothing is built on it"));
         }
         base.tree
     };
@@ -1053,14 +1042,13 @@ pub(crate) async fn create_with(
         }
     }
     if let (None, Some(o)) = (&rejected, &onto) {
-        let default_tip = tip(hub, project.id, &project.default_branch).await?;
-        let protected = sync::blocking(hub, project.id, move |src| crate::landing::protected(src, default_tip)).await?;
-        if protected.contains(&o.branch) {
+        if crate::embargo::is_protected_branch(hub, project.id, &project.default_branch, &o.branch).await? {
             rejected = Some(format!("'{}' is protected: land the change instead (`vl land`, `POST …/land`)", o.branch));
         }
     }
     let (mut parent, mut pparent) = (base_real, base_proj);
     let mut restacked = Vec::new();
+    let mut held_chain = Vec::new();
     if let (None, Some(o), Some(c)) = (&rejected, &onto, cur) {
         if let Expected::Tip(t) = o.expected {
             if sync::projected(hub, project, viewer, c).await? != t {
@@ -1068,7 +1056,7 @@ pub(crate) async fn create_with(
             } else if c != base_real {
                 match stack_on(hub, &who, person.id, base_real, t).await? {
                     Err(why) => rejected = Some(why),
-                    Ok((_, fork)) if fork == c => {}
+                    Ok((chain, fork)) if fork == c => held_chain = chain,
                     Ok((chain, _)) => {
                         let (rows, objects) = restack(hub, &who, chain, c).await?;
                         sync::put_all(hub, project.id, objects).await?;
@@ -1107,7 +1095,7 @@ pub(crate) async fn create_with(
         let tip_refused = match (&onto, cur, &rejected) {
             (Some(o), Some(c), None) => {
                 let made: HashMap<ObjectId, Bytes> = built.store.iter().cloned().collect();
-                sync::agent_tip_of(hub, &who.project, &who.viewer, &o.branch, Some(c), built.real, made).await?
+                sync::agent_tip_of_in(hub, &who.project, &who.viewer, &o.branch, Some(c), built.real, made, None).await?
             }
             _ => None,
         };
@@ -1121,7 +1109,7 @@ pub(crate) async fn create_with(
                     stack: vec![crate::landing::Entry::plain(built.real, parent)],
                     ..j
                 },
-                Err(why) => return Err(bad(why)),
+                Err(why) => return Err(Error::bad_request(why)),
             };
             crate::landing::agent_stack(hub, &who.project, &who.viewer, &q.branch, &judged, built.real, false, held.clone()).await?;
             *q.skipped.lock().unwrap() = judged.skipped;
@@ -1133,10 +1121,9 @@ pub(crate) async fn create_with(
                 if !named.is_empty() {
                     msg = format!("{msg}; {}", named.join("; "));
                 }
-                return Err(bad(msg));
+                return Err(Error::bad_request(msg));
             }
-            let default_tip = tip(hub, project.id, &project.default_branch).await?;
-            let protected = sync::blocking(hub, project.id, move |src| crate::landing::protected(src, default_tip)).await?;
+            let protected = crate::embargo::is_protected_branch(hub, who.project.id, &who.project.default_branch, &q.branch).await?;
             let claim = crate::prs::check_landing_review(
                 hub,
                 &who.project,
@@ -1144,7 +1131,7 @@ pub(crate) async fn create_with(
                 &q.branch,
                 &q.stack,
                 held.clone(),
-                protected.contains(&q.branch),
+                protected,
             )
             .await?;
             if let (Some(first), Some(claim)) = (q.stack.first_mut(), claim) {
@@ -1164,11 +1151,11 @@ pub(crate) async fn create_with(
         };
         if let (None, Some(o), Some(c), None) = (&land, &onto, cur, &rejected) {
             if crate::bisect::branch_has_reverted_twice(hub, project.id, &o.branch).await? {
-                let stack = [crate::landing::Entry::plain(built.real, c)];
-                if let Err(Error::Api { message, .. }) =
-                    crate::prs::check_landing_review(hub, &who.project, &who.viewer, &o.branch, &stack, held.clone(), false).await
-                {
-                    rejected = Some(message);
+                let stack = review_stack(c, &held_chain, &restacked, built.real);
+                match crate::prs::check_landing_review(hub, &who.project, &who.viewer, &o.branch, &stack, held.clone(), false).await {
+                    Ok(_) => {}
+                    Err(Error::Api { message, .. }) => rejected = Some(message),
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -1295,12 +1282,8 @@ pub(crate) async fn create_with(
                 who = Arc::new(Who { project, viewer });
                 pparent = sync::projected(hub, &who.project, &who.viewer, parent).await?;
                 ppredecessors = project_predecessors(hub, &who.project, &who.viewer, &plan.predecessors).await?;
-                if rejected.is_none() {
-                    let default_tip = tip(hub, who.project.id, &who.project.default_branch).await?;
-                    let protected = sync::blocking(hub, who.project.id, move |src| crate::landing::protected(src, default_tip)).await?;
-                    if protected.contains(branch) {
-                        rejected = Some(format!("'{branch}' is protected: land the change instead (`vl land`, `POST …/land`)"));
-                    }
+                if rejected.is_none() && crate::embargo::is_protected_branch(hub, who.project.id, &who.project.default_branch, branch).await? {
+                    rejected = Some(format!("'{branch}' is protected: land the change instead (`vl land`, `POST …/land`)"));
                 }
             }
         }
@@ -1366,4 +1349,19 @@ async fn project_predecessors(hub: &Arc<Hub>, project: &Project, viewer: &Viewer
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::landing::Entry;
+
+    #[test]
+    fn review_covers_each_change_in_the_chain_being_moved() {
+        let [tip, a, b, new_a, new_b, head] = [1, 2, 3, 4, 5, 6].map(|i| ObjectId([i; 32]));
+        assert_eq!(review_stack(tip, &[], &[], head), [Entry::plain(head, tip)]);
+        assert_eq!(review_stack(tip, &[a, b], &[], head), [Entry::plain(a, tip), Entry::plain(b, a), Entry::plain(head, b)]);
+        let restacked = [(new_a, a, a), (new_b, b, b)];
+        assert_eq!(review_stack(tip, &[], &restacked, head), [Entry::plain(new_a, tip), Entry::plain(new_b, new_a), Entry::plain(head, new_b)]);
+    }
 }

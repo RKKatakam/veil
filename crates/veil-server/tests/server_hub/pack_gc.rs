@@ -1,7 +1,6 @@
 
 use std::time::Duration;
 
-use bytes::Bytes;
 use serde_json::json;
 use veil_core::{
     object::{EntryKind, Object, Tree, Visibility},
@@ -10,24 +9,13 @@ use veil_core::{
 
 use crate::support::*;
 
-fn project_id(hub: &TestHub, name: &str) -> i64 {
-    hub.rt
-        .block_on(sqlx::query_scalar::<_, i64>("SELECT id FROM projects WHERE name = $1").bind(name).fetch_one(&hub.hub().db))
-        .unwrap()
-}
-
-fn make_blob(text: &str) -> (ObjectId, Bytes) {
-    let raw = Bytes::from(Object::Blob(text.as_bytes().to_vec()).encode());
-    (ObjectId::hash(&raw), raw)
-}
-
-fn victim_directory(hub: &TestHub, p: &Project, pid: i64, content: &str) -> (ObjectId, Tree, ObjectId) {
+fn victim_directory(hub: &TestHub, p: &Project, pid: i64, content: &str) -> Tree {
     let api = hub.api();
     let h = hub.hub();
     let mut c = Craft::new(&api, &p.admin, &p.name, "main");
     c.file("src/victim/deep/file.txt", content);
     let before = c.tip;
-    let (main1, r) = c.push_edited("main", Some(before), |_| {});
+    let (main1, r) = c.push_to("main", Some(before), "to main");
     assert_eq!(r.status, 200, "push main: {}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["results"][0]["ok"], json!(true), "push main ok: {}", String::from_utf8_lossy(&r.body));
     let get = |id: &ObjectId| Object::decode(&hub.rt.block_on(h.objects.get(pid, id)).unwrap().expect("stored")).unwrap();
@@ -38,7 +26,7 @@ fn victim_directory(hub: &TestHub, p: &Project, pid: i64, content: &str) -> (Obj
         at = t.get(part).unwrap_or_else(|| panic!("no {part}")).id;
     }
     let Object::Tree(deep) = get(&at) else { panic!("a tree") };
-    (main1, deep, make_blob(content).0)
+    deep
 }
 
 #[test]
@@ -48,12 +36,12 @@ fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_
     let pid = project_id(&hub, &p.name);
     let api = hub.api();
     let dev_tok = p.dev.token();
-    let (_main1, deep, _blob) = victim_directory(&hub, &p, pid, "VICTIM-2622-KINDS\n");
+    let deep = victim_directory(&hub, &p, pid, "VICTIM-2622-KINDS\n");
     let branches = || api.tips(Some(&dev_tok), &p.name).unwrap().branches;
 
     let mut ok = Craft::new(&api, &p.dev, &p.name, "main");
     ok.file("src/ordinary-2622.txt", "ORDINARY-2622\n");
-    let (_, r) = ok.push_edited("ordinary-2622", None, |_| {});
+    let (_, r) = ok.push_to("ordinary-2622", None, "to ordinary-2622");
     assert_eq!(r.status, 200, "an ordinary push: {}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["results"][0]["ok"], json!(true), "an ordinary push is accepted: {}", String::from_utf8_lossy(&r.body));
 
@@ -66,20 +54,20 @@ fn bug_2622_a_push_or_an_api_commit_of_an_entry_whose_object_is_not_of_its_kind_
     for (what, kind, branch) in [("a file entry naming a tree", EntryKind::File, "forge-file-2622"), ("a symlink entry naming a tree", EntryKind::Symlink, "forge-link-2622")] {
         let mut forge = Craft::new(&api, &p.dev, &p.name, "main");
         forge.set_kind("src/aaa-forged", Object::Tree(deep.clone()), kind, Visibility::Public);
-        let (_, r) = forge.push_edited(branch, None, |_| {});
+        let (_, r) = forge.push_to(branch, None, &format!("to {branch}"));
         refused(what, branch, r, "'src/aaa-forged': a file entry names something that is not a file's content");
     }
     {
         let mut forge = Craft::new(&api, &p.dev, &p.name, "main");
         let id = forge.put(Object::Blob(b"NOT-A-DIRECTORY-2622\n".to_vec()));
         forge.refer_dir("src/aaa-notadir", id);
-        let (_, r) = forge.push_edited("forge-dir-2622", None, |_| {});
+        let (_, r) = forge.push_to("forge-dir-2622", None, "to forge-dir-2622");
         refused("a directory entry naming a blob", "forge-dir-2622", r, "'src/aaa-notadir': a directory entry names something that is not a directory");
     }
     {
         let mut forge = Craft::new(&api, &p.dev, &p.name, "main");
         forge.set_kind("src/aaa-conflict", Object::Blob(b"NOT-A-CONFLICT-2622\n".to_vec()), EntryKind::Conflict, Visibility::Public);
-        let (_, r) = forge.push_edited("forge-conflict-2622", None, |_| {});
+        let (_, r) = forge.push_to("forge-conflict-2622", None, "to forge-conflict-2622");
         refused("a conflict entry naming a blob", "forge-conflict-2622", r, "'src/aaa-conflict': a conflict entry names something else");
     }
     {
@@ -142,10 +130,9 @@ fn bug_2770_discard_on_listed_pack_does_not_tombstone_staged_cache() {
         h.objects.packs().staged_cached(pid, &listed_pack).is_some(),
         "already-listed pack must not be tombstoned to None in staged cache"
     );
-    assert!(
-        hub.rt.block_on(h.objects.staged_slots(pid, &listed_pack, &[id1])).unwrap().is_some(),
-        "already-listed pack must still resolve via staged_slots"
-    );
+    let resolved = hub.rt.block_on(h.objects.staged_slots(pid, &listed_pack, &[id1])).unwrap().expect("listed pack");
+    assert_eq!(resolved.slots.len(), 1);
+    assert_eq!(resolved.slots[0].0, id1);
 }
 
 #[test]
@@ -167,7 +154,7 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
 
     let mut c = Craft::new(&api, &p.admin, &p.name, "main");
     c.file("src/stop-2635.txt", "hello-2635\n");
-    let (snap_b, r) = c.push_edited("b_stop", None, |_| {});
+    let (snap_b, r) = c.push_to("b_stop", None, "to b_stop");
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["results"][0]["ok"], serde_json::json!(true));
 
@@ -226,6 +213,8 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
         .unwrap();
     assert_eq!(pre_vg_snap_b, 0, "snap_b must not be in view_graph before fills start");
 
+    let rows_before = h.query.fills_started(pid);
+    let files_before = h.query.file_fills_started(pid);
     hub.rt
         .block_on(veil_server::query::graph::prefill_rows(&h, &project, &anyone, &[snap_b]))
         .unwrap();
@@ -234,7 +223,7 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
         .unwrap();
 
     let wait_until = std::time::Instant::now() + Duration::from_secs(5);
-    while h.query.fills_started(pid) == 0 || h.query.file_fills_started(pid) == 0 {
+    while h.query.fills_started(pid) <= rows_before || h.query.file_fills_started(pid) <= files_before {
         assert!(std::time::Instant::now() < wait_until, "both row and file fills must start");
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -250,6 +239,7 @@ fn bug_2635_clean_stop_stops_and_waits_for_deriver_and_viewer_graph_fills() {
         "derive::resume was still running after Running::stop returned"
     );
 
+    hub.rt.block_on(resume_handle).expect("derive::resume completed without panicking");
     hub.rt.block_on(async {
         let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
             .bind(lock_key)

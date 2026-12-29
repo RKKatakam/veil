@@ -5,9 +5,8 @@
 //!
 //! Many CLI tests check what a second person's client does with what it
 //! received: a non-member's history tools, a public mirror's clone, a
-//! policy held back after a pull, a mount under a key grant. The Veil
-//! server does not run embargoes in S1, so those tests move
-//! repositories with the engine's in-process transfer instead
+//! policy held back after a pull, a mount under a key grant. They exercise
+//! the engine's in-process transfer without running a server
 //! (`veil_core::remote::push`/`pull`): `vl remote add NAME PATH [--public]`,
 //! `vl clone PATH [DEST]`, `vl push [NAME] [-t TAG]… [--force]` and
 //! `vl pull [NAME]`, as the path remotes before the server did.
@@ -18,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use veil_core::{
     remote,
     repo::{RemoteConfig, DEFAULT_WORKSPACE},
@@ -72,7 +71,7 @@ pub fn clone(source: &str, dest: Option<&Path>) -> Result<ExitCode> {
         Some(d) => d.to_path_buf(),
         None => PathBuf::from(path.file_name().ok_or_else(|| anyhow!("cannot derive a directory name"))?),
     };
-    clone_into(Arc::new(DiskBackend::new(&path)), shown.clone(), shown, &dest)
+    crate::hub_cmd::clone_into(&dest, |dest, _| clone_populate(Arc::new(DiskBackend::new(&path)), shown, dest))
 }
 
 fn record_pushed_tags(local: &mut Repo, remote_name: &str, backend: Arc<dyn StorageBackend>, only: &[String]) -> Result<()> {
@@ -98,48 +97,14 @@ fn record_pushed_tags(local: &mut Repo, remote_name: &str, backend: Arc<dyn Stor
     Ok(())
 }
 
-fn clone_into(backend: Arc<dyn StorageBackend>, url: String, shown: String, dest: &Path) -> Result<ExitCode> {
-    if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
-        bail!("destination {} is not empty", dest.display());
-    }
-    let created = !dest.exists();
-    std::fs::create_dir_all(dest)?;
-    let dest = dest.canonicalize()?;
-    let result = clone_populate(backend, url, shown, &dest);
-    if result.is_err() {
-        let cleaned = if created {
-            std::fs::remove_dir_all(&dest)
-        } else {
-            empty_dir(&dest)
-        };
-        if let Err(e) = cleaned {
-            warn(&format!("could not remove the partial clone in {}: {e}", dest.display()));
-        }
-    }
-    result
-}
-
-fn empty_dir(dir: &Path) -> std::io::Result<()> {
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        if e.file_type()?.is_dir() {
-            std::fs::remove_dir_all(e.path())?;
-        } else {
-            std::fs::remove_file(e.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn clone_populate(backend: Arc<dyn StorageBackend>, url: String, shown: String, dest: &Path) -> Result<ExitCode> {
+fn clone_populate(backend: Arc<dyn StorageBackend>, url: String, dest: &Path) -> Result<ExitCode> {
     let identity = load_identity()?;
     let fs = Arc::new(DiskBackend::new(dest));
     let source_config = veil_core::repo::read_config(&*backend)?;
     source_config.check_supported()?;
-    ctx::mark_clone_incomplete(&fs)?;
     let mut repo = Repo::init_for_clone_at(fs.clone(), Some(identity.clone()), &user_for(&identity), source_config.format)?;
     let mut config = repo.config().clone();
-    config.remotes.insert("origin".into(), RemoteConfig { url, public: false, only: None, unknown: Default::default() });
+    config.remotes.insert("origin".into(), RemoteConfig { url: url.clone(), public: false, only: None, unknown: Default::default() });
     repo.save_config(config)?;
     let report = remote::pull(&mut repo, "origin", backend)?;
     for w in &report.warnings {
@@ -156,7 +121,7 @@ fn clone_populate(backend: Arc<dyn StorageBackend>, url: String, shown: String, 
     ctx::mark_clone_complete(&fs)?;
     println!(
         "Cloned {} into {} ({} objects, {} files)",
-        safe(&shown),
+        safe(&url),
         dest.display(),
         report.objects_copied,
         co.written

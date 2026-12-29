@@ -1,14 +1,11 @@
 
-use crate::adversarial_support;
-
 use std::{
-    io::Write as _,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
-use adversarial_support::*;
+use super::{exec, ino, paths};
+use crate::adversarial_support::*;
 
 fn files_dir(proj: &Path, ws: &str) -> PathBuf {
     proj.join(".veil/local/sandboxes").join(ws).join("files")
@@ -20,36 +17,6 @@ fn project(env: &Env) -> PathBuf {
     env.ok("alice", &proj, &["commit", "-m", "env"]);
     env.ok("alice", &proj, &["ws", "new", "agent", "-r", "@-"]);
     proj
-}
-
-fn exec(env: &Env, proj: &Path, args: &[&str]) -> String {
-    let mut all = vec!["ws", "exec", "agent"];
-    all.extend_from_slice(args);
-    env.ok("alice", proj, &all)
-}
-
-fn ws_write(env: &Env, proj: &Path, ws: &str, path: &str, data: &str) {
-    let mut c = env
-        .cmd("alice", proj, &["ws", "write", ws, path])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    c.stdin.take().unwrap().write_all(data.as_bytes()).unwrap();
-    let o = c.wait_with_output().unwrap();
-    assert!(o.status.success(), "{}", text(&o));
-}
-
-fn paths(env: &Env, proj: &Path, rev: &str) -> Vec<String> {
-    env.stdout("alice", proj, &["files", "-r", rev])
-        .lines()
-        .filter_map(|l| l.split_whitespace().rfind(|t| *t != "*").map(str::to_string))
-        .collect()
-}
-
-fn ino(p: &Path) -> u64 {
-    std::fs::metadata(p).unwrap().ino()
 }
 
 #[test]
@@ -79,8 +46,8 @@ fn a_run_rewrites_only_what_the_workspace_changed() {
     exec(&env, &proj, &["--", "true"]);
     let dir = files_dir(&proj, "agent");
     let untouched = ino(&dir.join("src/lib.rs"));
-    ws_write(&env, &proj, "agent", "a.txt", "changed elsewhere\n");
-    ws_write(&env, &proj, "agent", "new/n.txt", "n\n");
+    write_stdin(&env, "alice", &proj, &["ws", "write", "agent", "a.txt"], b"changed elsewhere\n");
+    write_stdin(&env, "alice", &proj, &["ws", "write", "agent", "new/n.txt"], b"n\n");
     let out = exec(&env, &proj, &["--", "sh", "-c", "cat a.txt new/n.txt"]);
     assert!(out.contains("changed elsewhere\nn\n"), "{out}");
     assert!(out.contains("synced sandbox: 2 files written, 0 removed"), "{out}");
@@ -97,6 +64,10 @@ fn edits_creations_and_deletions_are_recorded_exactly() {
         &proj,
         &["-m", "agent work", "--", "sh", "-c", "echo b >> a.txt; mkdir -p d && echo n > d/new.txt; rm gone.txt; chmod +x src/lib.rs"],
     );
+    let ls = json_ok(&env, "alice", &proj, &["ls", "-r", "agent@", "--json"]);
+    let lib = ls["entries"].as_array().unwrap().iter().find(|e| e["path"] == "src/lib.rs").unwrap();
+    assert_eq!(lib["executable"], true, "{lib}");
+    assert_eq!(env.stdout("alice", &proj, &["ws", "cat", "agent", "d/new.txt"]), "n\n");
     let p = paths(&env, &proj, "agent@");
     assert_eq!(p, vec![".veilpolicy", "a.txt", "d/new.txt", "src/lib.rs"], "{p:?}");
     assert_eq!(env.stdout("alice", &proj, &["ws", "cat", "agent", "a.txt"]), "a\nb\n");

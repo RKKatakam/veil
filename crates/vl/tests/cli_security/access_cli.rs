@@ -1,61 +1,5 @@
 
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
-
-struct Env {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-}
-
-impl Env {
-    fn new() -> Env {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().to_path_buf();
-        Env { _tmp: tmp, root }
-    }
-
-    fn vl(&self, user: &str, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vl"))
-            .env("VEIL_TEST_PATH_REMOTES", "1")
-            .args(args)
-            .current_dir(cwd)
-            .env("VEIL_HOME", self.root.join(format!("home-{user}")))
-            .env("VEIL_USER", user)
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap()
-    }
-
-    fn ok(&self, user: &str, cwd: &Path, args: &[&str]) -> String {
-        let out = self.vl(user, cwd, args);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "vl {args:?} failed:\n{text}");
-        text
-    }
-
-    fn public_key(&self, user: &str) -> String {
-        let out = self.ok(user, &self.root, &["identity", "show"]);
-        out.lines()
-            .find(|l| l.starts_with("public key"))
-            .unwrap()
-            .split_whitespace()
-            .last()
-            .unwrap()
-            .to_string()
-    }
-}
-
-fn write(dir: &Path, rel: &str, content: &str) {
-    let p = dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
+use crate::adversarial_support::*;
 
 #[test]
 fn revoke_rotates_and_survives_push_and_pull() {
@@ -95,7 +39,15 @@ fn revoke_rotates_and_survives_push_and_pull() {
     let list = env.ok("bob", &bob_dir, &["scope", "list"]);
     assert!(list.contains("revoked (history only)") && !list.contains("bob "), "{list}");
     assert_eq!(env.ok("bob", &bob_dir, &["cat", "internal/.env.plan", "-r", "main-"]), "v1 plan\n");
-    assert!(!env.vl("bob", &bob_dir, &["cat", "internal/.env.plan", "-r", "main"]).status.success());
+    let ls = json_ok(&env, "bob", &bob_dir, &["ls", "-r", "main", "--json"]);
+    let plan = ls["entries"].as_array().unwrap().iter().find(|e| e["path"] == "internal/.env.plan").unwrap();
+    assert_eq!(plan["recorded"], true);
+    assert_eq!(plan["tier"], "redacted");
+    assert_eq!(plan["redaction"]["reason"], "no_key");
+    let denied = env.vl("bob", &bob_dir, &["cat", "internal/.env.plan", "-r", "main"]);
+    assert_eq!(denied.status.code(), Some(1), "{}", text(&denied));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("internal/.env.plan is cloaked under scope 'team' and you hold no key"));
+    assert!(!text(&denied).contains("v2 plan"));
 
     let log = env.ok("alice", &proj, &["scope", "log", "team"]);
     assert!(log.contains("grant bob") && log.contains("revoke bob → generation 1"), "{log}");
@@ -104,4 +56,30 @@ fn revoke_rotates_and_survives_push_and_pull() {
     assert!(show.contains("Signature : good, signed by alice"), "{show}");
     let vlog = env.ok("alice", &proj, &["log"]);
     assert!(vlog.contains("alice ✓"), "{vlog}");
+}
+
+#[test]
+fn access_separates_the_path_from_grantees_when_adding_and_replacing_rules() {
+    use veil_core::hub::access::AccessPolicy;
+
+    let env = Env::new();
+    let proj = env.project("alice", "proj", &[("README", "hi\n")]);
+    for len in [22, 23, 24, 48] {
+        let path = "z".repeat(len);
+        let folder = format!("{path}/");
+        env.ok("alice", &proj, &["access", &folder, "public"]);
+        let added = AccessPolicy::parse(&read(&proj, ".veilpolicy"));
+        let rule = &added.rules[added.deciding(&path).expect("the new rule covers its folder")];
+        assert_eq!(rule.path, path);
+        assert!(rule.public && rule.names.is_empty(), "{rule:?}");
+
+        env.ok("alice", &proj, &["access", &folder, "finance", "carol"]);
+        let updated = AccessPolicy::parse(&read(&proj, ".veilpolicy"));
+        assert_eq!(updated.rules.len(), added.rules.len(), "the old rule was replaced");
+        let current = &updated.rules[updated.deciding(&format!("{folder}file")).unwrap()];
+        assert_eq!(current.line, rule.line);
+        assert_eq!(current.path, path);
+        assert!(!current.public);
+        assert_eq!(current.names, ["finance", "carol"]);
+    }
 }

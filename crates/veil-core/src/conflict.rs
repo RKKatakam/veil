@@ -67,7 +67,9 @@ impl Merge {
         Merge { adds, removes }
     }
 
-    /// Cancel every add that equals a remove (jj's `simplify`), keeping the order of what is left so that `adds[0]` stays "ours".
+    /// Cancel equal terms. Each base is paired with the add immediately after it
+    /// for content merging. Its partner fills the cancelled add's slot, so
+    /// surviving sides can reorder. A surviving "ours" stays first.
     pub fn simplify(mut self) -> Merge {
         let mut i = 0;
         while i < self.adds.len() {
@@ -223,10 +225,10 @@ fn shown_in(v: Option<&Visibility>, result: &Visibility) -> bool {
     }
 }
 
-fn redaction_line(store: &ObjectStore, s: &Seen, audience: Audience, other_audience: bool) -> Vec<u8> {
+fn redaction_line(store: &ObjectStore, s: &Seen, audience: Audience) -> Vec<u8> {
     let why = match (audience, s.vis()) {
         (Audience::Public, _) => "this version is not public".to_string(),
-        (_, _) if s.content.is_some() && other_audience => {
+        (_, _) if s.content.is_some() => {
             format!("this version is {}, another audience than this file's", s.vis().label())
         }
         (_, v) if !store.has(&s.id) => format!("this version ({}) is not in this repository", v.label()),
@@ -328,7 +330,7 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         let s = adds[kept].as_ref().expect("present");
         let content = match &s.content {
             Some(b) => b.clone(),
-            None => redaction_line(store, s, audience, false),
+            None => redaction_line(store, s, audience),
         };
         return Ok(Materialized {
             content,
@@ -363,7 +365,7 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
             Some(b) if shown(s) => b.clone(),
             _ => {
                 out.redacted = true;
-                redaction_line(store, s, audience, s.content.is_some())
+                redaction_line(store, s, audience)
             }
         };
         return Ok(out);
@@ -383,20 +385,23 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
             Some(s) => s.content.clone().expect("shown"),
             None => {
                 let s = adds.iter().flatten().next().expect("a side");
-                redaction_line(store, s, audience, s.content.is_some())
+                redaction_line(store, s, audience)
             }
         };
         return Ok(out);
     }
 
     if c.adds.len() == 2 && all_shown {
-        let (ours, theirs) = (adds[0].as_ref().expect("present"), adds[1].as_ref().expect("present"));
         let base = removes[0].as_ref();
         let base_shown = base.is_none_or(shown);
-        let empty = Vec::new();
+        out.redacted = !base_shown;
+        if !text {
+            return Ok(out);
+        }
+        let (ours, theirs) = (adds[0].as_ref().expect("present"), adds[1].as_ref().expect("present"));
         let base_text: &[u8] = match base {
             Some(b) if base_shown => b.content.as_deref().expect("shown"),
-            _ => &empty,
+            _ => &[],
         };
         let (o, t) = (ours.content.as_deref().expect("shown"), theirs.content.as_deref().expect("shown"));
         let n = marker_len([o, t, base_text]);
@@ -405,11 +410,6 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         } else {
             crate::textmerge::Style::Merge
         };
-        out.redacted = !base_shown;
-        if !text {
-            out.style = Style::Diff3 { marker_len: n, base_shown };
-            return Ok(out);
-        }
         match crate::textmerge::merge(base_text, o, t, n, style) {
             Ok(clean) => out.content = clean,
             Err(marked) => {
@@ -423,6 +423,10 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
         return Ok(out);
     }
 
+    if !text {
+        out.redacted = !all_shown || !removes.iter().flatten().all(shown);
+        return Ok(out);
+    }
     let shown_parts: Vec<&[u8]> = adds.iter().chain(removes.iter()).flatten().filter(|s| shown(s)).map(|s| s.content.as_deref().expect("shown")).collect();
     let n = marker_len(shown_parts);
     let two = c.adds.len() == 2;
@@ -452,7 +456,7 @@ fn render(store: &ObjectStore, c: &Conflict, audience: Audience, text: bool) -> 
             }
             Some(s) => {
                 *redacted = true;
-                body.extend(redaction_line(store, s, audience, s.content.is_some()));
+                body.extend(redaction_line(store, s, audience));
             }
         }
     };
@@ -483,10 +487,6 @@ pub fn shown_side(c: &Conflict) -> Option<(usize, &crate::object::ConflictTerm)>
 }
 
 fn describe_special(store: &ObjectStore, c: &Conflict, audience: Audience) -> Result<Materialized> {
-    let mut unreadable_side = false;
-    for t in c.adds.iter().flatten() {
-        unreadable_side |= see(store, t, audience)?.content.is_none();
-    }
     let Some((i, t)) = shown_side(c) else {
         return Ok(Materialized {
             content: Vec::new(),
@@ -494,11 +494,15 @@ fn describe_special(store: &ObjectStore, c: &Conflict, audience: Audience) -> Re
             visibility: Visibility::Public,
             winner: None,
             redacted: false,
-            unreadable_side,
+            unreadable_side: false,
             style: Style::Whole,
         });
     };
     let s = see(store, t, audience)?;
+    let mut unreadable_side = s.content.is_none();
+    for other in c.adds.iter().skip(i + 1).flatten() {
+        unreadable_side |= see(store, other, audience)?.content.is_none();
+    }
     Ok(Materialized {
         content: Vec::new(),
         executable: t.kind == crate::object::TermKind::File && t.executable,
@@ -520,7 +524,12 @@ pub fn publicly_renders_as(store: &ObjectStore, c: &TreeEntry, file: &TreeEntry)
     if !file.visibility.is_public() {
         return Ok(false);
     }
-    let m = match materialize_entry(store, c, Audience::Public) {
+    let rendered = match store.conflict(&c.id) {
+        Ok(conflict) if conflict.has_special_terms() => return Ok(false),
+        Ok(conflict) => materialize(store, &conflict, Audience::Public),
+        Err(e) => Err(e),
+    };
+    let m = match rendered {
         Ok(m) => m,
         Err(e) if e.is_unreadable() || e.is_not_found() || matches!(e, VeilError::Corrupt(..)) => return Ok(false),
         Err(e) => return Err(e),
@@ -760,30 +769,7 @@ pub fn set_entry(store: &ObjectStore, tree: &ObjectId, path: &VPath, entry: Opti
         };
         chain.push(next);
     }
-    let mut leaf = chain.pop().expect("non-empty");
-    match entry {
-        Some(e) => leaf.insert(TreeEntry {
-            name: last.to_string(),
-            ..e
-        }),
-        None => {
-            leaf.remove(last);
-        }
-    }
-    let mut child: Option<ObjectId> = (!leaf.is_empty()).then(|| store.put_tree(&leaf)).transpose()?;
-    for (mut t, name) in chain.into_iter().rev().zip(dirs.iter().rev()) {
-        match child {
-            Some(id) => t.insert(TreeEntry::dir(name, id)),
-            None => {
-                t.remove(name);
-            }
-        }
-        child = (!t.is_empty()).then(|| store.put_tree(&t)).transpose()?;
-    }
-    match child {
-        Some(id) => Ok(id),
-        None => store.empty_tree(),
-    }
+    crate::tree::rebuild_path(store, chain, dirs, last, entry)
 }
 
 impl crate::repo::Repo {
@@ -793,7 +779,7 @@ impl crate::repo::Repo {
         let wc_id = tx.view.workspace(ws)?.wc;
         let wc = tx.repo().snapshot(&wc_id)?;
         let store = tx.repo().store.clone();
-        let under = |p: &VPath| paths.iter().any(|f| f.is_root() || p == f || p.as_str().starts_with(&f.child_prefix()));
+        let under = |p: &VPath| paths.iter().any(|f| p.starts_with(f));
         let found: Vec<VPath> = conflict_paths(&store, &wc.tree)?.into_iter().filter(|p| under(p)).collect();
         if found.is_empty() {
             let names: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
@@ -878,15 +864,47 @@ mod tests {
     }
 
     #[test]
-    fn simplify_keeps_ours_first() {
+    fn simplify_preserves_base_pairings() {
         let m = Merge {
             adds: vec![t(2), t(3), t(4)],
             removes: vec![t(1), t(2)],
         }
         .simplify();
-        assert_eq!(m.adds.len(), 2);
+        assert_eq!(m.adds, vec![t(4), t(3)]);
         assert_eq!(m.removes, vec![t(1)]);
-        assert!(m.adds.contains(&t(3)) && m.adds.contains(&t(4)));
+
+        let m = Merge {
+            adds: vec![t(1), t(2), t(3), t(4)],
+            removes: vec![t(5), t(6), t(2)],
+        }
+        .simplify();
+        assert_eq!(m.adds, vec![t(1), t(4), t(3)]);
+        assert_eq!(m.removes, vec![t(5), t(6)]);
+    }
+
+    #[test]
+    fn merge_keeps_a_symlink_conflict_when_the_other_side_edits_a_different_file() {
+        use crate::{merge::merge_trees, object::Tree, MemoryBackend, Repo};
+        let repo = Repo::init(std::sync::Arc::new(MemoryBackend::new()), None, "user").unwrap();
+        let store = repo.store();
+        let file = |name, contents: &[u8]| TreeEntry {
+            kind: EntryKind::File,
+            size: contents.len() as u64,
+            ..TreeEntry::dir(name, store.store_file(contents, &Visibility::Public).unwrap())
+        };
+        let tree = |x, y| store.put_tree(&Tree { entries: vec![x, y] }).unwrap();
+        let x = file("x", b"base");
+        let y = file("y", b"other");
+        let link = TreeEntry { kind: EntryKind::Symlink, ..file("x", b"y") };
+        let conflict = Conflict {
+            adds: vec![Some(ConflictTerm::of(&link)), Some(ConflictTerm::of(&file("x", b"changed")))],
+            removes: vec![Some(ConflictTerm::of(&x))],
+        };
+        let c = TreeEntry::conflict("x", store.put_conflict(&conflict).unwrap());
+        let edit = file("y", b"edited");
+        let base = tree(x.clone(), y.clone());
+        let outcome = merge_trees(store, Some(base), tree(c.clone(), y), tree(x, edit.clone())).unwrap();
+        assert_eq!(outcome.tree, tree(c, edit));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Edit sets, the fast path and the landing check (`docs/design/server/phase-4-agent-scale.md` §4.2), on real trees.
+//! Edit sets, the fast path and the landing check on real trees.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -123,12 +123,7 @@ fn diff_entry(
         }
     };
     let leaf = |old: Option<&TreeEntry>, new: Option<&TreeEntry>, out: &mut Vec<Change>| {
-        let same = match (old, new) {
-            (Some(a), Some(b)) => a.kind == b.kind && a.same_content(b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
+        if !same(old, new) {
             out.push(Change { path: child.clone(), old: old.cloned(), new: new.cloned() });
         }
     };
@@ -148,7 +143,7 @@ fn diff_entry(
     Ok(())
 }
 
-fn same(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
+pub(super) fn same(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a.same_content(b),
@@ -207,7 +202,7 @@ pub struct Blocked(pub String);
 
 type Edit<'a> = (Vec<&'a str>, &'a Change);
 
-/// Apply edit set `edits` to real root tree `root`: the new root, with every tree made on the way in `made` (id → raw object, decoded tree, encoding). Folders are made where an added path needs them, and left out once empty, as trees never record empty folders.
+/// Apply edit set `edits` to real root tree `root`: the new root, with every tree made on the way in `made` (id → raw object and decoded tree). Folders are made where an added path needs them, and left out once empty, as trees never record empty folders.
 pub fn apply(
     src: &dyn TreeSource,
     root: ObjectId,
@@ -216,23 +211,7 @@ pub fn apply(
 ) -> Result<std::result::Result<ObjectId, Blocked>> {
     let mut list: Vec<Edit<'_>> = edits.iter().map(|c| (c.path.split('/').collect(), c)).collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(match dir(src, Some(root), &list, 0, made)? {
-        Ok(Some(id)) => Ok(id),
-        Ok(None) => {
-            let raw = Object::Tree(Tree::default()).encode();
-            let id = ObjectId::hash(&raw);
-            made.insert(id, (raw, Arc::new(Tree::default())));
-            Ok(id)
-        }
-        Err(b) => Err(b),
-    })
-}
-
-fn load(src: &dyn TreeSource, id: &ObjectId) -> Result<Option<(Arc<Tree>, TreeEncoding)>> {
-    Ok(match src.node(id)? {
-        Node::Tree(t, enc) => Some((t, enc)),
-        Node::Leaf => None,
-    })
+    Ok(dir(src, Some(root), &list, 0, made)?.map(|id| id.expect("the root is encoded even when empty")))
 }
 
 fn dir(
@@ -243,10 +222,10 @@ fn dir(
     made: &mut HashMap<ObjectId, (Vec<u8>, Arc<Tree>)>,
 ) -> Result<std::result::Result<Option<ObjectId>, Blocked>> {
     let (mut t, enc) = match tree {
-        Some(id) => match load(src, &id)? {
-            Some((t, _)) if t.entries.is_empty() => (Tree::default(), TreeEncoding::Binary),
-            Some((t, enc)) => ((*t).clone(), enc),
-            None => return Ok(Err(Blocked(edits[0].1.path.clone()))),
+        Some(id) => match src.node(&id)? {
+            Node::Tree(t, _) if t.entries.is_empty() => (Tree::default(), TreeEncoding::Binary),
+            Node::Tree(t, enc) => ((*t).clone(), enc),
+            Node::Leaf => return Ok(Err(Blocked(edits.first().map_or_else(String::new, |e| e.1.path.clone())))),
         },
         None => (Tree::default(), TreeEncoding::Binary),
     };
@@ -383,6 +362,10 @@ mod tests {
         list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
     }
 
+    fn clean(f: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        f.iter().filter(|(p, _)| !f.keys().any(|q| q.starts_with(&format!("{p}/")))).map(|(a, b)| (a.clone(), b.clone())).collect()
+    }
+
     #[test]
     fn the_fast_path_is_exact_per_path() {
         let m = Mem::default();
@@ -446,7 +429,11 @@ mod tests {
         let old = m.build(&files(&[("a/x", "1"), ("a/y", "2"), ("b/z/q", "3"), ("b/z/r", "3"), ("c", "4"), ("d/e", "5")]));
         let new = m.build(&files(&[("a/x", "9"), ("b/z", "7"), ("c/in", "8"), ("d/e", "5")]));
         let paths = |cs: Vec<Change>| cs.into_iter().map(|c| c.path).collect::<Vec<_>>();
+        // A full diff filtered after the fact would try to read the changed b subtree.
+        let unrelated = root(&m, &old).unwrap().get("b").unwrap().id;
+        let withheld = m.0.borrow_mut().remove(&unrelated).unwrap();
         assert_eq!(paths(touching(&m, new, old, "a/x").unwrap()), ["a/x"]);
+        m.0.borrow_mut().insert(unrelated, withheld);
         assert_eq!(paths(touching(&m, new, old, "a").unwrap()), ["a/x", "a/y"]);
         assert_eq!(paths(touching(&m, new, old, "b/z/q").unwrap()), ["b/z/q", "b/z"]);
         assert_eq!(paths(touching(&m, new, old, "b/z").unwrap()), ["b/z/q", "b/z/r", "b/z"]);
@@ -466,18 +453,10 @@ mod tests {
             new in proptest::collection::btree_map("[a-c]/[a-c]/[a-b]|[a-c]/[a-c]|[a-d]", "[xy@]", 0..10),
         ) {
             let m = Mem::default();
-            let clean = |f: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-                f.iter().filter(|(p, _)| !f.keys().any(|q| q.starts_with(&format!("{p}/")))).map(|(a, b)| (a.clone(), b.clone())).collect()
-            };
             let (old_t, new_t) = (m.build(&clean(&old)), m.build(&clean(&new)));
             let want = edit_set_as_the_push(&m, new_t, old_t).unwrap();
             let got = edit_set(&m, new_t, old_t).unwrap();
-            proptest::prop_assert_eq!(got.len(), want.len(), "{:?} against {:?}", got.iter().map(|c| &c.path).collect::<Vec<_>>(), want.iter().map(|c| &c.path).collect::<Vec<_>>());
-            for (g, w) in got.iter().zip(&want) {
-                proptest::prop_assert_eq!(&g.path, &w.path);
-                proptest::prop_assert_eq!(&g.old, &w.old);
-                proptest::prop_assert_eq!(&g.new, &w.new);
-            }
+            proptest::prop_assert_eq!(got, want);
         }
 
         #[test]
@@ -487,18 +466,10 @@ mod tests {
             path in "[a-c]/[a-c]/[a-b]/[a-b]|[a-c]/[a-c]/[a-b]|[a-c]/[a-c]|[a-d]",
         ) {
             let m = Mem::default();
-            let clean = |f: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-                f.iter().filter(|(p, _)| !f.keys().any(|q| q.starts_with(&format!("{p}/")))).map(|(a, b)| (a.clone(), b.clone())).collect()
-            };
             let (old_t, new_t) = (m.build(&clean(&old)), m.build(&clean(&new)));
             let want: Vec<Change> = edit_set_as_the_push(&m, new_t, old_t).unwrap().into_iter().filter(|c| paths_overlap(&path, &c.path)).collect();
             let got = touching(&m, new_t, old_t, &path).unwrap();
-            proptest::prop_assert_eq!(got.len(), want.len(), "{:?} against {:?}", got.iter().map(|c| &c.path).collect::<Vec<_>>(), want.iter().map(|c| &c.path).collect::<Vec<_>>());
-            for (g, w) in got.iter().zip(&want) {
-                proptest::prop_assert_eq!(&g.path, &w.path);
-                proptest::prop_assert_eq!(&g.old, &w.old);
-                proptest::prop_assert_eq!(&g.new, &w.new);
-            }
+            proptest::prop_assert_eq!(got, want);
         }
     }
 
@@ -510,14 +481,12 @@ mod tests {
             changes in proptest::collection::vec(proptest::collection::btree_map("[a-c]/[a-c]|[a-d]", proptest::option::of("[xyz]"), 1..4), 1..6),
         ) {
             let m = Mem::default();
-            let clean = |f: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-                f.iter().filter(|(p, _)| !f.keys().any(|q| q.starts_with(&format!("{p}/")))).map(|(a, b)| (a.clone(), b.clone())).collect()
-            };
             let start = clean(&start);
             let base_t = m.build(&start);
             let mut tip = start.clone();
             let mut tip_t = base_t;
-            for ch in changes {
+            let disjoint = BTreeMap::from([("z".to_string(), Some("always".to_string()))]);
+            for ch in changes.into_iter().chain([disjoint]) {
                 let mut mine = start.clone();
                 for (p, c) in &ch {
                     match c {
@@ -530,10 +499,7 @@ mod tests {
                 if edits.is_empty() || fast_path(&m, base_t, tip_t, &edits).unwrap().is_some() {
                     continue;
                 }
-                let landed = match m.land(&edits, tip_t) {
-                    Ok(l) => l,
-                    Err(_) => continue,
-                };
+                let landed = m.land(&edits, tip_t).expect("edits cleared by the fast path must apply");
                 proptest::prop_assert!(same_edits(&edit_set(&m, landed, tip_t).unwrap(), &edits));
                 for c in &edits {
                     match &c.new {
@@ -544,6 +510,7 @@ mod tests {
                 proptest::prop_assert_eq!(landed, m.build(&tip));
                 tip_t = landed;
             }
+            proptest::prop_assert_eq!(tip.get("z").map(String::as_str), Some("always"));
         }
     }
 }

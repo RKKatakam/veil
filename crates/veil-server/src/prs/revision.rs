@@ -57,23 +57,12 @@ pub struct Computed {
     pub rules_key: String,
 }
 
-fn refuse(m: impl Into<String>) -> Error {
-    Error::bad_request(m)
-}
-
-fn tree_of(src: &dyn TreeSource, id: &ObjectId) -> Result<Option<std::sync::Arc<veil_core::object::Tree>>> {
-    Ok(match src.node(id)? {
-        Node::Tree(t, _) => Some(t),
-        Node::Leaf => None,
-    })
-}
-
 /// The entry at `path` under real tree `root`.
 pub fn entry_at(src: &dyn TreeSource, root: ObjectId, path: &str) -> Result<Option<TreeEntry>> {
     let mut dir = root;
     let mut parts = path.split('/').peekable();
     while let Some(name) = parts.next() {
-        let Some(t) = tree_of(src, &dir)? else { return Ok(None) };
+        let Node::Tree(t, _) = src.node(&dir)? else { return Ok(None) };
         let Some(e) = t.entries.iter().find(|e| e.name == name) else { return Ok(None) };
         if parts.peek().is_none() {
             return Ok(Some(e.clone()));
@@ -119,30 +108,43 @@ pub fn compute(cx: &Cx, g: &G, head: ObjectId, onto: ObjectId, rules: &Review) -
     while !g.is_ancestor(x, onto)? {
         let s = g.snapshot(&x)?;
         if s.parents.len() != 1 {
-            return Err(refuse(format!(
+            return Err(Error::bad_request(format!(
                 "{} is a merge (or the root): a PR is a stack of changes with one parent each; rebase it onto the target",
                 s.change_id.short()
             )));
         }
         if !seen.insert(s.change_id) {
-            return Err(refuse(format!("change {} is in the stack twice", s.change_id.short())));
+            return Err(Error::bad_request(format!("change {} is in the stack twice", s.change_id.short())));
         }
         if chain.len() == MAX_STACK {
-            return Err(refuse(format!("a PR holds at most {MAX_STACK} changes")));
+            return Err(Error::bad_request(format!("a PR holds at most {MAX_STACK} changes")));
         }
         chain.push((x, s.parents[0], s.change_id, s.tree));
         x = s.parents[0];
     }
+    finish(cx, g, head, x, &chain, rules, |parent| Ok(g.snapshot(parent)?.tree))
+}
+
+/// Both walks collect the stack from head to base. Only the ordinary walk
+/// charges graph work for its parent reads.
+pub(super) fn finish(
+    cx: &Cx,
+    g: &G,
+    head: ObjectId,
+    base: ObjectId,
+    chain: &[(ObjectId, ObjectId, ChangeId, ObjectId)],
+    rules: &Review,
+    parent_tree: impl Fn(&ObjectId) -> Result<ObjectId>,
+) -> Result<Computed> {
     if chain.is_empty() {
-        return Err(refuse(format!("{NOTHING_TO_REVIEW}: that revision is already part of the target")));
+        return Err(Error::bad_request(format!("{NOTHING_TO_REVIEW}: that revision is already part of the target")));
     }
-    chain.reverse();
     let mut touched = BTreeSet::new();
     let mut files: BTreeMap<String, FileChange> = BTreeMap::new();
     let mut patch = blake3::Hasher::new_derive_key("veil 2026 hub pr patch v1");
     let mut out = Vec::new();
-    for (snap, parent, change, tree) in &chain {
-        let ptree = g.snapshot(parent)?.tree;
+    for (snap, parent, change, tree) in chain.iter().rev() {
+        let ptree = parent_tree(parent)?;
         let (leaves, dirs) = changes::diff(&cx.src, ptree, *tree)?;
         if !leaves.is_empty() {
             patch.update(&change.0);
@@ -150,22 +152,11 @@ pub fn compute(cx: &Cx, g: &G, head: ObjectId, onto: ObjectId, rules: &Review) -
         }
         for c in &leaves {
             g.tick()?;
-            patch.update(&(c.path.len() as u64).to_le_bytes());
-            patch.update(c.path.as_bytes());
-            entry_bytes(&mut patch, c.old.as_ref());
-            entry_bytes(&mut patch, c.new.as_ref());
-            let secret = [&c.old, &c.new].iter().any(|e| e.as_ref().is_some_and(|e| !e.visibility.is_public()));
-            let executable = c.new.as_ref().is_some_and(|e| e.executable);
-            let regular = [&c.old, &c.new].iter().all(|e| e.as_ref().is_none_or(|e| e.kind == EntryKind::File));
-            let f = files.entry(c.path.clone()).or_insert(FileChange { path: c.path.clone(), secret, executable, regular });
-            f.secret |= secret;
-            f.executable |= executable;
-            f.regular &= regular;
-            touched.insert(c.path.clone());
+            patch_leaf(&mut patch, &mut files, &mut touched, c);
         }
         touched.extend(dirs.into_iter().filter(|d| !d.is_empty()));
         if touched.len() > MAX_PATHS {
-            return Err(refuse(format!("a PR touches at most {MAX_PATHS} paths; land larger changes in parts")));
+            return Err(Error::bad_request(format!("a PR touches at most {MAX_PATHS} paths; land larger changes in parts")));
         }
         out.push(StackChange {
             change: change.to_string(),
@@ -176,7 +167,7 @@ pub fn compute(cx: &Cx, g: &G, head: ObjectId, onto: ObjectId, rules: &Review) -
     let files: Vec<FileChange> = files.into_values().collect();
     let (risk, reasons) = classify(&files, rules);
     Ok(Computed {
-        base: x,
+        base,
         head,
         changes: out,
         touched,
@@ -186,6 +177,27 @@ pub fn compute(cx: &Cx, g: &G, head: ObjectId, onto: ObjectId, rules: &Review) -
         reasons,
         rules_key: rules.risk_key(),
     })
+}
+
+/// The persisted patch encoding and cumulative risk flags used by revisions and landing.
+pub(super) fn patch_leaf(
+    patch: &mut blake3::Hasher,
+    files: &mut BTreeMap<String, FileChange>,
+    touched: &mut BTreeSet<String>,
+    c: &Change,
+) {
+    patch.update(&(c.path.len() as u64).to_le_bytes());
+    patch.update(c.path.as_bytes());
+    entry_bytes(patch, c.old.as_ref());
+    entry_bytes(patch, c.new.as_ref());
+    let secret = [&c.old, &c.new].iter().any(|e| e.as_ref().is_some_and(|e| !e.visibility.is_public()));
+    let executable = c.new.as_ref().is_some_and(|e| e.executable);
+    let regular = [&c.old, &c.new].iter().all(|e| e.as_ref().is_none_or(|e| e.kind == EntryKind::File));
+    let f = files.entry(c.path.clone()).or_insert(FileChange { path: c.path.clone(), secret, executable, regular });
+    f.secret |= secret;
+    f.executable |= executable;
+    f.regular &= regular;
+    touched.insert(c.path.clone());
 }
 
 /// The leaf changes one change of a stack made (for anchors).

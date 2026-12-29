@@ -1,4 +1,4 @@
-//! The regional cache (milestone S9, `docs/HUB.md` §13.18; design: `docs/design/server/phase-2-thin-clients.md` §4.1–§4.4): `veil-server cache --upstream URL`.
+//! Regional object cache for `veil-server cache --upstream URL`.
 
 pub(crate) mod deadline;
 pub mod disk;
@@ -40,6 +40,8 @@ use veil_core::{
 use crate::{
     error::Error,
     grant::{grant_invalid, header, not_reached, parse_chain, parse_range, parse_signature},
+    limits::body::next_chunk,
+    sync::FrameStream as Chunks,
     tls::TlsSource,
 };
 
@@ -74,7 +76,7 @@ pub struct Config {
     pub size: u64,
     /// About the most memory it holds beyond its fixed costs.
     pub memory: u64,
-    /// Most connections open at once; the next waits until one closes. Each may hold its TLS and HTTP buffers outside `memory` (about 368 KiB, `docs/HUB.md` §13.18).
+    /// Most connections open at once; the next waits until one closes. Each may hold its TLS and HTTP buffers outside `memory` (about 368 KiB).
     pub max_connections: usize,
 }
 
@@ -204,7 +206,7 @@ pub async fn start(c: Config) -> anyhow::Result<Running> {
     tokio::spawn(poll(cache.clone(), rx.clone()));
     let pace = deadline::Pace { stall: WRITE_DEADLINE, grace: WRITE_DEADLINE, min_rate: MIN_RATE };
     let limits = crate::ConnectionLimits { pace, max_connections: c.max_connections, buffer: HTTP_BUFFER };
-    let task = tokio::spawn(crate::serve_tls(listener, tls, app, rx, Some(limits)));
+    let task = tokio::spawn(crate::serve(listener, tls, app, rx, limits, None));
     Ok(Running {
         addr,
         cert_pem,
@@ -440,20 +442,6 @@ async fn decide_joined(
 
 type Item = std::io::Result<Bytes>;
 
-struct Chunks(tokio::sync::mpsc::Receiver<Item>);
-
-impl hyper::body::Body for Chunks {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<std::io::Result<hyper::body::Frame<Bytes>>>> {
-        self.0.poll_recv(cx).map(|o| o.map(|r| r.map(hyper::body::Frame::data)))
-    }
-}
-
 fn body(rx: tokio::sync::mpsc::Receiver<Item>) -> axum::body::Body {
     axum::body::Body::new(Chunks(rx))
 }
@@ -596,10 +584,6 @@ impl Out {
         self.buf.len() < SLICE || self.flush(hold).await
     }
 
-    async fn fail(mut self, e: std::io::Error) {
-        self.end_unfinished(e).await;
-    }
-
     async fn end_unfinished(&mut self, e: std::io::Error) {
         self.buf.clear();
         self.permit = None;
@@ -616,14 +600,15 @@ impl Cache {
         ((REQUEST_FACTOR * len).div_ceil(1024).max(1)).min(self.requests_kib as u64) as u32
     }
 
-    async fn keep(self: &Arc<Self>, project: &str, kept: Vec<(ObjectId, Vec<u8>)>) {
+    async fn keep(self: &Arc<Self>, project: &str, kept: Vec<relay::Keeping>) {
         if kept.is_empty() {
             return;
         }
         let (c, p) = (self.clone(), project.to_string());
         let _ = tokio::task::spawn_blocking(move || {
-            for (id, raw) in kept {
-                c.store.put(&p, &id, &raw);
+            for k in kept {
+                // Keep the buffer charged to the memory budget until its write finishes.
+                c.store.put(&p, &k.id, &k.bytes);
             }
         })
         .await;
@@ -635,7 +620,7 @@ impl Cache {
         }
         let all = std::mem::take(kept);
         let ids: Vec<ObjectId> = all.iter().map(|k| k.id).collect();
-        self.keep(project, all.into_iter().map(|k| (k.id, k.bytes)).collect()).await;
+        self.keep(project, all).await;
         ids.iter().for_each(|id| hold.done(project, id));
     }
 
@@ -736,7 +721,7 @@ impl Cache {
                 let chunk = match resp.chunk().await {
                     Ok(Some(c)) => c,
                     Ok(None) => break,
-                    Err(e) => return out.fail(broken(&format!("{e}"))).await,
+                    Err(e) => return out.end_unfinished(broken(&format!("{e}"))).await,
                 };
                 if !out.reserve(chunk.len() as u64, &mut hold).await {
                     return;
@@ -747,7 +732,6 @@ impl Cache {
                         Ok(Some(f)) => {
                             self.stats.upstream.fetch_add(1, Relaxed);
                             self.keep_whole(project, &mut kept, &mut hold).await;
-                            hold.keeping = None;
                             if let Some(&i) = at.get(&f.id).filter(|i| **i >= next) {
                                 if !self.locals(project, &plan[next..i], &mut out, &mut hold).await {
                                     return;
@@ -762,7 +746,7 @@ impl Cache {
                             }
                         }
                         Ok(None) => break,
-                        Err(e) => return out.fail(broken(e)).await,
+                        Err(e) => return out.end_unfinished(broken(e)).await,
                     }
                 }
                 self.keep_whole(project, &mut kept, &mut hold).await;
@@ -770,12 +754,11 @@ impl Cache {
                     return;
                 }
             }
-            hold.let_go();
-            if !r.whole() {
-                return out.fail(broken("the server's answer ended inside a frame")).await;
-            }
         }
         hold.let_go();
+        if !r.whole() {
+            return out.end_unfinished(broken("the server's answer ended inside a frame")).await;
+        }
         if self.locals(project, &plan[next..], &mut out, &mut hold).await {
             out.flush(&mut hold).await;
         }
@@ -810,14 +793,13 @@ impl Cache {
 }
 
 fn head_of(resp: &reqwest::Response) -> (StatusCode, HeaderMap) {
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = HeaderMap::new();
-    for h in [header::CONTENT_TYPE, header::CONTENT_RANGE] {
+    for h in [header::CONTENT_TYPE, header::CONTENT_RANGE, header::RETRY_AFTER] {
         if let Some(v) = resp.headers().get(h.as_str()).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
             headers.insert(h, v);
         }
     }
-    (status, headers)
+    (resp.status(), headers)
 }
 
 fn pass_on(cache: &Arc<Cache>, resp: reqwest::Response) -> Response {
@@ -837,7 +819,7 @@ fn pass_on(cache: &Arc<Cache>, resp: reqwest::Response) -> Response {
                     }
                 }
                 Ok(None) => return,
-                Err(e) => return out.fail(broken(&format!("{e}"))).await,
+                Err(e) => return out.end_unfinished(broken(&format!("{e}"))).await,
             }
         }
     });
@@ -857,19 +839,6 @@ struct Forwarded<'a> {
     wants: &'a [ChainWant],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skip: Vec<ObjectId>,
-}
-
-async fn next_chunk(body: &mut axum::body::Body) -> Option<Result<Bytes, axum::Error>> {
-    use hyper::body::Body as _;
-    loop {
-        match std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await? {
-            Ok(f) => match f.into_data() {
-                Ok(d) if !d.is_empty() => return Some(Ok(d)),
-                _ => continue,
-            },
-            Err(e) => return Some(Err(e)),
-        }
-    }
 }
 
 struct Arrival {
@@ -1058,7 +1027,7 @@ async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String
                             out.flush(&mut Hold::default()).await;
                         }
                         Streamed::Stopped => {}
-                        Streamed::Gone | Streamed::Damaged => out.fail(broken("an object left the store, or turned out damaged, since its check")).await,
+                        Streamed::Gone | Streamed::Damaged => out.end_unfinished(broken("an object left the store, or turned out damaged, since its check")).await,
                     }
                 });
                 return (status, head, body(rx)).into_response();
@@ -1086,7 +1055,7 @@ async fn get_object(State(cache): State<Arc<Cache>>, Path((p, id)): Path<(String
                         out.buf = slice(raw);
                         out.flush(&mut Hold::default()).await;
                     }
-                    _ => out.fail(broken("an object left the store since its check")).await,
+                    _ => out.end_unfinished(broken("an object left the store since its check")).await,
                 }
             });
             (status, head, body(rx)).into_response()
@@ -1167,11 +1136,11 @@ async fn forward_get(cache: Arc<Cache>, p: String, id: ObjectId, headers: Header
                     }
                 }
                 Ok(None) => break,
-                Err(e) => return out.fail(broken(&format!("{e}"))).await,
+                Err(e) => return out.end_unfinished(broken(&format!("{e}"))).await,
             }
         }
         if let Some(k) = hold.keeping.take() {
-            cache.keep(&p, vec![(id, k.bytes)]).await;
+            cache.keep(&p, vec![k]).await;
         }
         drop(hold);
     });
@@ -1204,6 +1173,113 @@ pub fn stats_json(cache: &Cache) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_preserves_retry_after_and_filters_other_headers() {
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
+            let response = axum::http::Response::builder().status(status)
+                .header(header::RETRY_AFTER, "7")
+                .header(header::SET_COOKIE, "private")
+                .body("").unwrap();
+            let (got, headers) = head_of(&response.into());
+            assert_eq!(got, status);
+            assert_eq!(headers[header::RETRY_AFTER], "7");
+            assert!(!headers.contains_key(header::SET_COOKIE));
+        }
+    }
+
+    fn local_cache(dir: &std::path::Path) -> Arc<Cache> {
+        Arc::new(Cache {
+            up: reqwest::Client::new(),
+            base: String::new(),
+            token: String::new(),
+            store: disk::Store::open(dir, 1 << 20, 10, 1 << 20).unwrap(),
+            trees: LruCache::new(1 << 20),
+            epochs: epochs::Tracker::default(),
+            budget: Arc::new(tokio::sync::Semaphore::new(1024)),
+            budget_kib: 1024,
+            requests: Arc::new(tokio::sync::Semaphore::new(1024)),
+            requests_kib: 1024,
+            flights: Default::default(),
+            stats: Stats::default(),
+        })
+    }
+
+    #[test]
+    fn queued_batch_writes_keep_their_memory_permits() {
+        use std::future::Future;
+        let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = local_cache(dir.path());
+            let bytes = vec![42; 1024];
+            let id = ObjectId::hash(&bytes);
+            let before = cache.budget.available_permits();
+            let share = Some(cache.budget.clone().try_acquire_owned().unwrap());
+            let mut kept = vec![relay::Keeping { id, bytes, share }];
+            let mut hold = Hold::default();
+
+            // Occupy the only blocking worker, so the write is queued when we check the budget.
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.blocking_recv();
+            });
+            running.await.unwrap();
+            let mut write = std::pin::pin!(cache.keep_whole("p", &mut kept, &mut hold));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(cache.budget.available_permits(), before - 1);
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            write.await;
+            assert_eq!(cache.store.has("p", &id), Some(1024));
+            assert_eq!(cache.budget.available_permits(), before);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_local_range_ends_in_error_on_damage_after_the_range() {
+        use veil_core::{hub::grant::GrantBody, identity::SeedSigner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = local_cache(dir.path());
+        let mut raw = vec![42; 3 * SLICE];
+        let id = ObjectId::hash(&raw);
+        assert!(cache.store.put("p", &id, &raw));
+        let key = SeedSigner::from_seed(&[7; 32]);
+        let grant = GrantBody { project: "p".into(), device: None, root: id, epoch: 3, person_epoch: 0, expires: i64::MAX };
+        assert!(!cache.epochs.current(&grant, Instant::now()));
+        cache.epochs.apply(&cache.epochs.to_ask(Instant::now()), &feed::FeedAnswer {
+            grant_key: key.verifying_hex(),
+            projects: [("p".into(), 3)].into(),
+            devices: Default::default(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("veil-grant", Grant::issue(&key, &grant).parse().unwrap());
+        headers.insert(header::RANGE, "bytes=0-65535".parse().unwrap());
+        for damaged in [false, true] {
+            if damaged {
+                raw[2 * SLICE] ^= 1;
+                let name = hex::encode(disk::key("p", &id));
+                std::fs::write(dir.path().join("objects").join(&name[..2]).join(&name), &raw).unwrap();
+            }
+            let response = get_object(State(cache.clone()), Path(("p".into(), id.hex())), headers.clone()).await;
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            let mut body = response.into_body();
+            assert_eq!(next_chunk(&mut body).await.unwrap().unwrap(), &raw[..SLICE]);
+            let end = tokio::time::timeout(Duration::from_secs(5), next_chunk(&mut body)).await.unwrap();
+            if damaged {
+                assert!(end.unwrap().is_err(), "damage must abort the HTTP body");
+                assert!(next_chunk(&mut body).await.is_none());
+                assert_eq!(cache.store.has("p", &id), None);
+            } else {
+                assert!(end.is_none());
+                assert_eq!(cache.store.has("p", &id), Some(raw.len() as u64));
+            }
+        }
+    }
 
     #[test]
     fn an_upstream_that_is_not_https_is_refused() {

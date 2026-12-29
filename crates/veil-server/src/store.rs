@@ -64,7 +64,7 @@ pub trait BlobStore: Send + Sync {
         Ok(self.get(key).await?.map(|b| b.len() as u64))
     }
     async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<(Bytes, u64)>> {
-        Ok(self.get(key).await?.map(|b| (slice(&b, start, end), b.len() as u64)))
+        Ok(self.get(key).await?.map(|b| detached_range(b, start, end)))
     }
     fn get_blocking(&self, _key: &str) -> Option<Result<Option<Bytes>>> {
         None
@@ -83,10 +83,18 @@ pub trait BlobStore: Send + Sync {
 /// Bytes `start..=end` of `b`, clamped.
 pub(crate) fn slice(b: &Bytes, start: u64, end: u64) -> Bytes {
     let len = b.len() as u64;
-    if start >= len {
+    if start > end || start >= len {
         return Bytes::new();
     }
     b.slice(start as usize..=end.min(len - 1) as usize)
+}
+
+// A range can outlive a full decode or a store's whole-object fallback.
+// Keep only the bytes the caller budgets for.
+fn detached_range(bytes: Bytes, start: u64, end: u64) -> (Bytes, u64) {
+    let part = slice(&bytes, start, end);
+    let part = if part.len() < bytes.len() { owned(&part) } else { part };
+    (part, bytes.len() as u64)
 }
 
 /// Object key of `id` in `project`.
@@ -216,7 +224,7 @@ fn file_range(path: &std::path::Path, start: u64, end: u64) -> Result<Option<(By
         Err(e) => return Err(e.into()),
     };
     let len = f.metadata()?.len();
-    if start >= len {
+    if start > end || start >= len {
         return Ok(Some((Bytes::new(), len)));
     }
     f.seek(std::io::SeekFrom::Start(start))?;
@@ -243,6 +251,7 @@ pub struct S3Store {
 
 const S3_SIGN_FOR: Duration = Duration::from_secs(300);
 const S3_RETRY_FOR: Duration = Duration::from_secs(10);
+const S3_READ_TIMEOUT: Duration = Duration::from_secs(300);
 const S3_START_RETRY_FOR: Duration = Duration::from_secs(60);
 const S3_FIRST_WAIT: Duration = Duration::from_millis(25);
 const S3_MOST_WAIT: Duration = Duration::from_secs(1);
@@ -301,32 +310,28 @@ async fn s3_send_inner(
             }
             Err(e) => Err(e),
         };
-        if let Ok((status, headers, body)) = answer {
-            if !(status.is_server_error() || matches!(status.as_u16(), 429 | 499)) {
-                return Ok((status.as_u16(), headers, body));
+        let failure = match answer {
+            Ok((status, headers, body)) => {
+                if !(status.is_server_error() || matches!(status.as_u16(), 429 | 499)) {
+                    return Ok((status.as_u16(), headers, body));
+                }
+                if matches!(status.as_u16(), 503 | 429) {
+                    S3_SLOW_DOWN.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(status)
             }
-            if matches!(status.as_u16(), 503 | 429) {
-                S3_SLOW_DOWN.fetch_add(1, Ordering::Relaxed);
-            }
-            let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + retry_for);
-            let jitter = Duration::from_millis(u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>())) % (wait.as_millis() as u64 + 1));
-            if tokio::time::Instant::now() + wait + jitter >= dl {
-                S3_GAVE_UP.fetch_add(1, Ordering::Relaxed);
-                return Err(StoreUnavailable { what: format!("S3 {} answered HTTP {} {tries} times", method(&make), status.as_u16()), source: None }.into());
-            }
-            tokio::time::sleep(wait + jitter).await;
-            wait = (wait * 2).min(S3_MOST_WAIT);
-            continue;
-        }
-        let e = answer.unwrap_err();
+            Err(e) if e.is_builder() => return Err(anyhow::Error::new(e).context("S3 request")),
+            Err(e) => Err(e),
+        };
         let dl = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + retry_for);
         let jitter = Duration::from_millis(u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>())) % (wait.as_millis() as u64 + 1));
-        if e.is_builder() {
-            return Err(anyhow::Error::new(e).context("S3 request"));
-        }
         if tokio::time::Instant::now() + wait + jitter >= dl {
             S3_GAVE_UP.fetch_add(1, Ordering::Relaxed);
-            return Err(StoreUnavailable { what: format!("S3 {} failed {tries} times", method(&make)), source: Some(e) }.into());
+            let error = match failure {
+                Ok(status) => StoreUnavailable::new(format!("S3 {} answered HTTP {} {tries} times", method(&make), status.as_u16())),
+                Err(e) => StoreUnavailable { what: format!("S3 {} failed {tries} times", method(&make)), source: Some(e) },
+            };
+            return Err(error.into());
         }
         tokio::time::sleep(wait + jitter).await;
         wait = (wait * 2).min(S3_MOST_WAIT);
@@ -344,7 +349,13 @@ impl S3Store {
         let url = endpoint.parse().context("S3 endpoint")?;
         let bucket = rusty_s3::Bucket::new(url, rusty_s3::UrlStyle::Path, bucket.to_string(), region.to_string())
             .map_err(|e| anyhow!("S3 bucket: {e}"))?;
-        let mut http = reqwest::Client::builder().pool_max_idle_per_host(256).pool_idle_timeout(Duration::from_secs(15));
+        // Bound connection and response stalls. Allow a large PUT to send its
+        // body before the first response, and reset the read timer per chunk.
+        let mut http = reqwest::Client::builder()
+            .connect_timeout(S3_RETRY_FOR)
+            .read_timeout(S3_READ_TIMEOUT)
+            .pool_max_idle_per_host(256)
+            .pool_idle_timeout(Duration::from_secs(15));
         if let Some(ca) = std::env::var_os("VEIL_S3_CA").filter(|v| !v.is_empty()) {
             let pem = std::fs::read(&ca).with_context(|| format!("reading VEIL_S3_CA ({})", PathBuf::from(&ca).display()))?;
             let certs = reqwest::Certificate::from_pem_bundle(&pem).context("VEIL_S3_CA: PEM certificates")?;
@@ -366,6 +377,7 @@ impl S3Store {
     /// Create the bucket if it does not exist (development and tests).
     pub async fn ensure_bucket(&self) -> Result<()> {
         use rusty_s3::S3Action;
+        let _permit = self.in_flight.acquire(0).await;
         let url = self.bucket.create_bucket(&self.credentials).sign(S3_SIGN_FOR);
         let (status, _, _) = s3_send_inner(|| self.http.put(url.clone()), false, S3_START_RETRY_FOR).await?;
         if (200..300).contains(&status) || status == 409 {
@@ -400,8 +412,8 @@ impl BlobStore for S3Store {
         };
         match status {
             206 => Ok(Some((body, len()?))),
-            416 => Ok(self.len(key).await?.map(|l| (Bytes::new(), l))),
-            200 => Ok(Some((slice(&body, start, end), body.len() as u64))),
+            416 => Ok(self.len_with_permit(key).await?.map(|l| (Bytes::new(), l))),
+            200 => Ok(Some(detached_range(body, start, end))),
             404 => Ok(None),
             s => bail!("S3 GET with a range: HTTP {s}"),
         }
@@ -441,6 +453,7 @@ impl BlobStore for S3Store {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
+            let _permit = self.in_flight.acquire(s3_key_project(prefix)).await;
             let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
             action.with_prefix(prefix);
             if let Some(t) = &token {
@@ -465,6 +478,7 @@ impl BlobStore for S3Store {
 
     async fn exists(&self, key: &str) -> Result<bool> {
         use rusty_s3::S3Action;
+        let _permit = self.in_flight.acquire(s3_key_project(key)).await;
         let url = self.bucket.head_object(Some(&self.credentials), key).sign(S3_SIGN_FOR);
         match s3_send(|| self.http.head(url.clone())).await?.0 {
             200 => Ok(true),
@@ -474,6 +488,13 @@ impl BlobStore for S3Store {
     }
 
     async fn len(&self, key: &str) -> Result<Option<u64>> {
+        let _permit = self.in_flight.acquire(s3_key_project(key)).await;
+        self.len_with_permit(key).await
+    }
+}
+
+impl S3Store {
+    async fn len_with_permit(&self, key: &str) -> Result<Option<u64>> {
         use rusty_s3::S3Action;
         let url = self.bucket.head_object(Some(&self.credentials), key).sign(S3_SIGN_FOR);
         let (status, headers, _) = s3_send_with_headers(|| self.http.head(url.clone())).await?;
@@ -519,11 +540,9 @@ impl ReadAhead {
 ///
 /// Objects are stored, cached and sent in their encoding
 /// ([`veil_core::hub::encoding`], S27): compressed with zstd when that is
-/// smaller. An object is in one of a project's listed packs (S28,
-/// [`crate::pack`]: what pushes store) or loose under its own key (the id
-/// of the uncompressed object: objects stored before S28, and what grants,
-/// API commits and the deriver store). Every object read from the store is
-/// decoded (bounded by the object size limit) and checked against its id
+/// smaller. Each new object has its own key under its uncompressed id.
+/// Legacy listed packs ([`crate::pack`]) also remain readable. Every whole
+/// object is decoded within the object size limit and checked against its id
 /// before it is cached or served, whichever way it was stored.
 ///
 /// A **staged** pack (what an upload wrote) is no project's: its objects
@@ -673,6 +692,25 @@ fn count_write(o: &Objects, bytes: usize) {
 }
 
 type Run = Vec<(ObjectId, Slot)>;
+
+/// Group slots sorted by offset into reads of at most `span` bytes, except
+/// that a single larger object always has a run of its own.
+fn slot_runs(slots: Run, span: u64) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut run = Run::new();
+    for (id, s) in slots {
+        if let (Some(first), Some(last)) = (run.first(), run.last()) {
+            if s.offset > last.1.last().saturating_add(1 + PREFETCH_GAP) || s.last() - first.1.offset >= span {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+        run.push((id, s));
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    runs
+}
 
 /// [`Objects::prefetch`]: the most bytes between two neighbours read in
 /// one request, the most bytes one request reads, and requests at once.
@@ -891,6 +929,7 @@ impl Objects {
     async fn stored(&self, project: i64, id: &ObjectId) -> Result<bool> {
         let since = Instant::now();
         if let Some((n, _)) = self.in_pack(project, id, false, since).await? {
+            bump(&self.reads);
             if self.store.exists(&crate::pack::key(project, &n)).await? {
                 return Ok(true);
             }
@@ -922,7 +961,7 @@ impl Objects {
             None => {
                 bump(&self.cache_misses);
                 let enc = self.load_encoding(project, id).await?;
-                self.load(project, ck, id, enc)
+                Ok(self.load(project, ck, id, enc)?.map(|(_, raw)| raw))
             }
         }
     }
@@ -931,21 +970,15 @@ impl Objects {
     pub async fn get_encoded(&self, project: i64, id: &ObjectId) -> Result<Option<Bytes>> {
         let ck = self.cache_key(project, id);
         if let Some(enc) = self.cache.get(&ck) {
+            bump(&self.cache_hits);
             return Ok(Some(enc));
         }
-        let Some(enc) = self.load_encoding(project, id).await? else {
-            return Ok(None);
-        };
-        let enc = owned(&enc);
-        let raw = decoded(id, &enc)?;
-        self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
-        if raw.len() <= RAW_CACHE_MAX_OBJECT {
-            self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
-        }
-        Ok(Some(enc))
+        bump(&self.cache_misses);
+        let enc = self.load_encoding(project, id).await?;
+        Ok(self.load(project, ck, id, enc)?.map(|(enc, _)| enc))
     }
 
-    fn load(&self, project: i64, ck: ObjectId, id: &ObjectId, enc: Option<Bytes>) -> Result<Option<Bytes>> {
+    fn load(&self, project: i64, ck: ObjectId, id: &ObjectId, enc: Option<Bytes>) -> Result<Option<(Bytes, Bytes)>> {
         let Some(enc) = enc else { return Ok(None) };
         let enc = owned(&enc);
         let raw = decoded(id, &enc)?;
@@ -953,7 +986,7 @@ impl Objects {
         if raw.len() <= RAW_CACHE_MAX_OBJECT {
             self.raw_cache.insert_scoped(ck, project, raw.clone(), raw.len());
         }
-        Ok(Some(raw))
+        Ok(Some((enc, raw)))
     }
 
     /// [`Objects::get`] from a blocking thread: a local store is read directly where this server knows where the object is; any other through `rt`.
@@ -986,6 +1019,7 @@ impl Objects {
                     Some(crate::pack::entry(id, s, &b).map(|_| Some(b.slice(crate::pack::ENTRY_HEAD as usize..))))
                 }
                 Ok(None) => {
+                    bump(&self.reads);
                     self.packs.forget(project, &[n]);
                     None
                 }
@@ -993,7 +1027,10 @@ impl Objects {
                 Err(e) => Some(Err(e)),
             }),
             Found::Absent => self.store.get_blocking(&object_key(project, id)).and_then(|r| match r {
-                Ok(None) => None,
+                Ok(None) => {
+                    bump(&self.reads);
+                    None
+                }
                 r => Some(r),
             }),
             Found::Paged | Found::Unloaded => None,
@@ -1004,7 +1041,7 @@ impl Objects {
             };
             bump(&self.cache_misses);
             bump(&self.reads);
-            self.load(project, ck, id, r?)
+            Ok(self.load(project, ck, id, r?)?.map(|(_, raw)| raw))
         } else {
             bump(&self.cache_misses);
             let enc = match direct {
@@ -1046,30 +1083,56 @@ impl Objects {
 
     /// Write `objects` (encodings the caller has checked or made) as one staged pack of `project` in one storage write: its name, index and length. Recorded staged for `person` before it is written, so the database names every container in storage. Its index is held under a share of the server's bound on indexes (BUG-1496), taken before it is built.
     pub async fn put_pack(&self, project: i64, person: i64, objects: Vec<(ObjectId, Bytes)>) -> Result<(Arc<str>, Held)> {
-        self.write_pack(project, objects, true, Some(person)).await
+        self.write_pack(project, person, objects, None).await
     }
 
-    async fn write_pack(&self, project: i64, objects: Vec<(ObjectId, Bytes)>, record: bool, staged_by: Option<i64>) -> Result<(Arc<str>, Held)> {
-        let share = self.packs.bound().take_for(Some(project), Index::write_weight_of(objects.len()) as u64).await?;
-        let name: Arc<str> = match (staged_by, &self.receipt_key) {
-            (Some(person), Some(key)) => crate::pack::new_staged_name(key, project, person).into(),
-            _ => crate::pack::new_name().into(),
+    async fn write_pack(
+        &self,
+        project: i64,
+        person: i64,
+        objects: Vec<(ObjectId, Bytes)>,
+        reservation: Option<crate::tenants::StorageReservation>,
+    ) -> Result<(Arc<str>, Held)> {
+        let name: Arc<str> = match &self.receipt_key {
+            Some(key) => crate::pack::new_staged_name(key, project, person).into(),
+            None => crate::pack::new_name().into(),
         };
-        if staged_by.is_some() {
+        let prepared = async {
+            let share = self.packs.bound().take_for(Some(project), Index::write_weight_of(objects.len()) as u64).await?;
             for (id, enc) in &objects {
                 self.cache.insert_scoped(Self::staged_key(project, &name, id, false), project, enc.clone(), enc.len());
             }
-        }
-        let (bytes, index) = crate::pack::build(objects)?;
-        let size = bytes.len() as u64;
-        if record {
-            self.packs.record_staged_by(project, staged_by, &name, size, index.len()).await?;
+            let (bytes, index) = crate::pack::build(objects)?;
+            self.packs.record_staged_by(project, Some(person), &name, bytes.len() as u64, index.len()).await?;
             bump(&self.pack_rows);
+            Ok::<_, anyhow::Error>((share, bytes, index))
+        }.await;
+        let (share, bytes, index) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(r) = reservation {
+                    r.release().await;
+                }
+                return Err(e);
+            }
+        };
+        let size = bytes.len() as u64;
+        // Once recorded, the row owns the charge. Only its transition to
+        // DISCARDED can return it, including when a failed PUT needs sweeping.
+        let charged = reservation.is_some();
+        if let Some(r) = reservation {
+            let count = index.len() as i64;
+            r.commit(crate::pack::payload_bytes(size as i64, count), count).await;
         }
         count_write(self, size as usize);
         if let Err(e) = self.store.put(&crate::pack::key(project, &name), bytes).await {
-            if record && staged_by.is_some() {
-                let _ = self.packs.clear_staged_owner(project, &name).await;
+            let cleanup = if charged {
+                self.discard_refused(project, std::slice::from_ref(&name)).await
+            } else {
+                self.packs.clear_staged_owner(project, &name).await
+            };
+            if let Err(cleanup) = cleanup {
+                return Err(e.context(format!("cleaning up failed upload {name}: {cleanup:#}")));
             }
             return Err(e);
         }
@@ -1084,7 +1147,21 @@ impl Objects {
     /// Stage `objects` as a newly written temporary upload container without reusing an existing pack.
     pub async fn stage_new(&self, project: i64, person: i64, objects: Vec<(ObjectId, Bytes)>) -> Result<Arc<str>> {
         bump(&self.uploads);
-        let (name, held) = self.write_pack(project, objects, true, Some(person)).await?;
+        let (name, held) = self.put_pack(project, person, objects).await?;
+        self.packs.staged_index_here(project, &name, held);
+        Ok(name)
+    }
+
+    /// Stage an upload with its quota reservation in the caller's detached task.
+    pub(crate) async fn stage_reserved(
+        &self,
+        project: i64,
+        person: i64,
+        objects: Vec<(ObjectId, Bytes)>,
+        reservation: crate::tenants::StorageReservation,
+    ) -> Result<Arc<str>> {
+        bump(&self.uploads);
+        let (name, held) = self.write_pack(project, person, objects, Some(reservation)).await?;
         self.packs.staged_index_here(project, &name, held);
         Ok(name)
     }
@@ -1100,17 +1177,6 @@ impl Objects {
 
     /// Keep the objects a push, an API commit or a landing batch retains: those in `touched` from `containers` (staged uploads) and those in `made` (canonical encodings built on the server). Writes every unique kept object under its own key `p/<project>/<2 hex>/<62 hex>`, always writing (never skipping when already stored: `object-layout.md` §3.2 fact 2 and §5.2 threat 4), at most `BlobStore::writes_at_once` at a time, with container reads and in-flight buffers held under [`DECODED_IN_FLIGHT`].
     pub async fn keep(
-        &self,
-        project: i64,
-        containers: &[(Arc<str>, StagedSlots)],
-        touched: &std::collections::HashSet<ObjectId>,
-        made: Vec<(ObjectId, Bytes)>,
-        opts: KeepOpts,
-    ) -> std::result::Result<(), KeepError> {
-        self.keep_objects(project, containers, touched, made, opts).await
-    }
-
-    async fn keep_objects(
         &self,
         project: i64,
         containers: &[(Arc<str>, StagedSlots)],
@@ -1189,21 +1255,7 @@ impl Objects {
                 )
                 .await?;
             } else {
-                let mut runs: Vec<Run> = Vec::new();
-                let mut run: Run = Vec::new();
-                for (id, s) in uncached {
-                    if let (Some(first), Some(last)) = (run.first(), run.last()) {
-                        let near = s.offset <= last.1.last() + 1 + PREFETCH_GAP;
-                        if !(near && s.last() + 1 - first.1.offset <= WHOLE_CONTAINER_MAX) {
-                            runs.push(std::mem::take(&mut run));
-                        }
-                    }
-                    run.push((id, s));
-                }
-                if !run.is_empty() {
-                    runs.push(run);
-                }
-                for run in runs {
+                for run in slot_runs(uncached, WHOLE_CONTAINER_MAX) {
                     self.keep_uncached_entries(cx, (name, sp.size), &run, None, &mut set)
                         .await?;
                 }
@@ -1428,19 +1480,23 @@ impl Objects {
         self.packs.release_recent(project, person, names);
     }
 
+    fn index_reader(&self) -> crate::pack::IndexReader<'_> {
+        crate::pack::IndexReader(&*self.store, &self.reads)
+    }
+
     /// The index and length of staged pack `name` of `project`, held under its share of the bound on indexes; `None` if it is not in the store (discarded).
     pub async fn staged_index(&self, project: i64, name: &str) -> Result<Option<Arc<Held>>> {
-        self.packs.staged_index(&*self.store, project, name).await
+        self.packs.staged_index_counted(self.index_reader(), project, name).await
     }
 
     /// What a push or API commit keeps of staged pack `name` of `project`: its object count, length and the slots of `ids` ([`crate::pack::Packs::staged_slots`]); `None` if it is not in the store (discarded).
     pub async fn staged_slots(&self, project: i64, name: &str, ids: &[ObjectId]) -> Result<Option<StagedSlots>> {
-        self.packs.staged_slots(&*self.store, project, name, ids).await
+        self.packs.staged_slots_counted(self.index_reader(), project, name, ids, true).await
     }
 
     /// Like [`Objects::staged_slots`], without requiring every id in `ids` to exist in `name` (`PushRequest::packs`, `BUG-2870`).
     pub async fn staged_slots_optional(&self, project: i64, name: &str, ids: &[ObjectId]) -> Result<Option<StagedSlots>> {
-        self.packs.staged_slots_optional(&*self.store, project, name, ids).await
+        self.packs.staged_slots_counted(self.index_reader(), project, name, ids, false).await
     }
 
     /// Synchronous cache-only check for one object across `PushRequest::packs` (`BUG-2870`).
@@ -1456,34 +1512,21 @@ impl Objects {
         gone: bool,
         id: &ObjectId,
     ) -> Result<crate::pack::StagedLookup> {
-        self.packs.find_staged_slot_uncached(&*self.store, project, uncached, gone, id).await
+        self.packs.find_uncached(self.index_reader(), project, uncached, gone, id).await
     }
 
     /// On-demand lookup of `id` across `PushRequest::packs` (`BUG-2870`).
     pub async fn find_staged_slot(&self, project: i64, names: &[Arc<str>], id: &ObjectId) -> Result<crate::pack::StagedLookup> {
-        self.packs.find_staged_slot(&*self.store, project, names, id).await
+        self.packs.find_staged_counted(self.index_reader(), project, names, id).await
     }
 
     /// Object `id` at slot `s` of staged pack `name` of `project`: its encoding and the object, checked against its id; `None` if the pack is gone (discarded).
     pub async fn get_staged(&self, project: i64, name: &str, s: Slot, id: &ObjectId) -> Result<Option<(Bytes, Bytes)>> {
-        if self.packs.is_discarded_here(project, name) {
-            return Ok(None);
-        }
-        let ck = Self::staged_key(project, name, id, false);
-        if let Some(enc) = self.cache.get(&ck) {
-            let raw = decoded(id, &enc)?;
-            return Ok(Some((enc, raw)));
-        }
-        bump(&self.reads);
-        let Some((b, _)) = self.store.get_range(&crate::pack::key(project, name), s.offset, s.last()).await? else {
-            return Ok(None);
-        };
-        if b.len() != s.len as usize {
-            return Ok(None);
-        }
-        let enc = Bytes::copy_from_slice(crate::pack::entry(id, s, &b)?);
+        let Some((enc, insert)) = self.read_staged(project, name, s, id).await? else { return Ok(None) };
         let raw = decoded(id, &enc)?;
-        self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
+        if let Some(ck) = insert {
+            self.cache.insert_scoped(ck, project, enc.clone(), enc.len());
+        }
         Ok(Some((enc, raw)))
     }
 
@@ -1502,21 +1545,10 @@ impl Objects {
         let mut runs: Vec<(Arc<str>, Run)> = Vec::new();
         for (name, mut slots) in by_pack {
             slots.sort_by_key(|(_, s)| s.offset);
-            let mut run: Run = Vec::new();
-            for (id, s) in slots {
-                if let (Some(first), Some(last)) = (run.first(), run.last()) {
-                    let near = s.offset <= last.1.last() + 1 + PREFETCH_GAP;
-                    if !(near && s.last() + 1 - first.1.offset <= PREFETCH_SPAN) {
-                        runs.push((name.clone(), std::mem::take(&mut run)));
-                    }
-                }
-                run.push((id, s));
-            }
-            if !run.is_empty() {
-                runs.push((name, run));
+            for run in slot_runs(slots, PREFETCH_SPAN).into_iter().filter(|r| r.len() > 1) {
+                runs.push((name.clone(), run));
             }
         }
-        runs.retain(|(_, r)| r.len() > 1);
         let mut it = runs.into_iter();
         let mut set = tokio::task::JoinSet::new();
         loop {
@@ -1578,11 +1610,17 @@ impl Objects {
 
     /// The encoding of object `id` at slot `s` of staged pack `name` of `project`, its entry's head checked but not decoded (the caller decodes it, checked against the id, within its share of the bound on decoded bytes); `None` if the pack is gone.
     pub async fn staged_encoding(&self, project: i64, name: &str, s: Slot, id: &ObjectId) -> Result<Option<Bytes>> {
+        Ok(self.read_staged(project, name, s, id).await?.map(|(enc, _)| enc))
+    }
+
+    /// Only insert a miss into this cache after the caller verifies the encoding.
+    async fn read_staged(&self, project: i64, name: &str, s: Slot, id: &ObjectId) -> Result<Option<(Bytes, Option<ObjectId>)>> {
         if self.packs.is_discarded_here(project, name) {
             return Ok(None);
         }
-        if let Some(enc) = self.cache.get(&Self::staged_key(project, name, id, false)) {
-            return Ok(Some(enc));
+        let ck = Self::staged_key(project, name, id, false);
+        if let Some(enc) = self.cache.get(&ck) {
+            return Ok(Some((enc, None)));
         }
         bump(&self.reads);
         let Some((b, _)) = self.store.get_range(&crate::pack::key(project, name), s.offset, s.last()).await? else {
@@ -1591,7 +1629,7 @@ impl Objects {
         if b.len() != s.len as usize {
             return Ok(None);
         }
-        Ok(Some(Bytes::copy_from_slice(crate::pack::entry(id, s, &b)?)))
+        Ok(Some((Bytes::copy_from_slice(crate::pack::entry(id, s, &b)?), Some(ck))))
     }
 
     /// Packs of `project` a transaction listed and committed: their objects are the project's from now on (cached ones under the project's keys).
@@ -1625,9 +1663,7 @@ impl Objects {
 
     /// Discard staged containers `names` after a push or API commit was refused by its checks (`BUG-930`, `BUG-1155`): keeps `objects >= 0` on the `DISCARDED` row so re-presenting those receipts still answers `400`.
     pub async fn discard_refused(&self, project: i64, names: &[Arc<str>]) -> Result<()> {
-        self.packs
-            .discard_with(&*self.store, project, names, (false, false), (&self.deletes, &self.pack_rows))
-            .await
+        self.discard(project, names).await
     }
 
     /// Discard staged containers `names` consumed by a committing push or API commit (`BUG-2661`), marking `objects = -1` and purging the `packs` row once deleted from storage so a concurrent or replayed request naming them answers `409 Conflict`.
@@ -1681,7 +1717,7 @@ impl Objects {
         }
         let cost = self.read_cost(project, id, 0).await?;
         let _held = ReadAhead::wait(cost).await;
-        Ok(self.get(project, id).await?.map(|raw| (slice(&raw, start, end), raw.len() as u64)))
+        Ok(self.get(project, id).await?.map(|raw| detached_range(raw, start, end)))
     }
 
     async fn head(&self, project: i64, id: &ObjectId) -> Result<Option<(Bytes, Place)>> {
@@ -1733,8 +1769,55 @@ impl Objects {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    pub(crate) struct Counting {
+        fs: FsStore,
+        pub(crate) ranges: Mutex<Vec<(String, u64, u64)>>,
+        reads: Mutex<Vec<String>>,
+        pub(crate) fail_delete: AtomicBool,
+    }
+
+    impl Counting {
+        pub(crate) fn new(root: &std::path::Path) -> Self {
+            Self {
+                fs: FsStore::new(root),
+                ranges: Default::default(),
+                reads: Default::default(),
+                fail_delete: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BlobStore for Counting {
+        async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+            self.reads.lock().unwrap().push(key.to_owned());
+            self.fs.get(key).await
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<()> {
+            self.fs.put(key, data).await
+        }
+        async fn exists(&self, key: &str) -> Result<bool> {
+            self.reads.lock().unwrap().push(key.to_owned());
+            self.fs.exists(key).await
+        }
+        async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Option<(Bytes, u64)>> {
+            self.ranges.lock().unwrap().push((key.to_owned(), start, end));
+            self.fs.get_range(key, start, end).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            if self.fail_delete.swap(false, Ordering::SeqCst) {
+                bail!("the store is unreachable");
+            }
+            self.fs.delete(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.fs.list(prefix).await
+        }
+    }
 
     #[tokio::test]
     async fn fs_store_round_trip_and_keys() {
@@ -1749,11 +1832,20 @@ mod tests {
         assert_eq!(s.get(&object_key(1, &id)).await.unwrap().unwrap(), raw);
         assert!(!s.exists(&object_key(2, &id)).await.unwrap());
         assert!(s.get("p/../../etc/passwd").await.is_err());
-        std::fs::write(dir.path().join(object_key(3, &id)).parent().unwrap().join("x"), b"").ok();
         let path = dir.path().join(object_key(3, &id));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"veil:blob\nbad").unwrap();
         assert!(objects.get(3, &id).await.is_err());
+    }
+
+    #[test]
+    fn a_small_range_does_not_pin_the_full_decode() {
+        let raw = Bytes::from(vec![42; 8 << 20]);
+        let original = raw.clone();
+        let (part, len) = detached_range(raw, 123, 123);
+        assert_eq!(len, 8 << 20);
+        assert_eq!(&part[..], &[42]);
+        assert!(original.is_unique(), "the range still owns the decoded allocation");
     }
 
     #[tokio::test]
@@ -1795,6 +1887,25 @@ mod tests {
         assert_eq!(objects.get_range(1, &id, 0, 3).await.unwrap(), Some((raw.slice(0..4), raw.len() as u64)));
         objects.get(1, &id).await.unwrap();
         assert_eq!(objects.get_range(1, &id, 0, 3).await.unwrap(), Some((raw.slice(0..4), raw.len() as u64)));
+    }
+
+    #[tokio::test]
+    async fn cold_plain_range_reads_only_the_header_and_requested_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Counting::new(dir.path()));
+        let objects = Objects::new(store.clone(), 1 << 20);
+        let raw = Bytes::from([&b"veil:blob\n"[..], &b"abcdefghij".repeat(1000)].concat());
+        let id = ObjectId::hash(&raw);
+        let key = object_key(1, &id);
+        store.put(&key, raw.clone()).await.unwrap();
+        assert_eq!(objects.get_range(1, &id, 100, 114).await.unwrap(), Some((raw.slice(100..115), raw.len() as u64)));
+        assert!(store.reads.lock().unwrap().is_empty());
+        assert_eq!(*store.ranges.lock().unwrap(), [(key.clone(), 0, encoding::HEADER as u64 - 1), (key, 100, 114)]);
+        for _ in 0..2 {
+            assert_eq!(objects.get_encoded(1, &id).await.unwrap().unwrap(), raw);
+        }
+        assert_eq!(objects.cache_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(objects.cache_misses.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1850,7 +1961,8 @@ mod tests {
         objects.put(1, &loose, loose_raw).await.unwrap();
         let name = objects.stage(1, 7, vec![(packed, encode(packed_raw))]).await.unwrap();
         let index = objects.staged_index(1, &name).await.unwrap().unwrap().index.clone();
-        let fresh = Objects::new(Arc::new(FsStore::new(dir.path())), 1 << 20);
+        let store = Arc::new(Counting::new(dir.path()));
+        let fresh = Objects::new(store.clone(), 1 << 20);
         fresh.listed_here(1, vec![(name, index)]);
         let reads = || fresh.reads.load(Ordering::Relaxed);
         let before = reads();
@@ -1859,10 +1971,14 @@ mod tests {
         assert!(!fresh.exists_loose(1, &packed).await.unwrap(), "only a pack holds it: not loose");
         assert!(!fresh.exists_loose(2, &loose).await.unwrap(), "another project's object");
         assert_eq!(reads() - before, 4, "one question to the store each, no pack searched");
+        assert_eq!(*store.reads.lock().unwrap(), [object_key(1, &loose), object_key(1, &nowhere), object_key(1, &packed), object_key(2, &loose)]);
+        assert!(store.ranges.lock().unwrap().is_empty());
         assert!(fresh.exists(1, &packed).await.unwrap(), "the whole store holds it");
         assert!(fresh.get(1, &loose).await.unwrap().is_some());
         let before = reads();
+        store.reads.lock().unwrap().clear();
         assert!(fresh.exists_loose(1, &loose).await.unwrap());
+        assert!(store.reads.lock().unwrap().is_empty() && store.ranges.lock().unwrap().is_empty());
         assert_eq!(reads(), before, "answered from the cache");
     }
 
@@ -1885,6 +2001,9 @@ mod tests {
         let cold = Objects::new(Arc::new(FsStore::new(dir.path())), 1 << 20);
         assert!(cold.get_staged(1, &name, index.get(&pid).unwrap(), &bid).await.is_err());
         objects.listed_here(1, vec![(name.clone(), index.clone())]);
+        let before = objects.reads.load(Ordering::Relaxed);
+        assert_eq!(objects.get_encoded(1, &pid).await.unwrap().unwrap(), plain);
+        assert_eq!(objects.reads.load(Ordering::Relaxed), before, "the staged entry was promoted");
         let fresh = Objects::new(Arc::new(FsStore::new(dir.path())), 1 << 20);
         fresh.listed_here(1, vec![(name.clone(), index.clone())]);
         assert_eq!(fresh.get(1, &pid).await.unwrap().unwrap(), plain);
@@ -1929,11 +2048,12 @@ mod tests {
         bytes[at + 32..at + 40].copy_from_slice(&hs.offset.to_be_bytes());
         bytes[at + 40..at + 44].copy_from_slice(&hs.len.to_be_bytes());
         assert_ne!(os, hs);
+        assert!(crate::pack::parse_index(&bytes, Some(bytes.len() as u64)).is_err());
+        let other = bytes.windows(32).position(|w| w == hid.0).unwrap();
+        bytes[other + 32..other + 40].copy_from_slice(&os.offset.to_be_bytes());
+        bytes[other + 40..other + 44].copy_from_slice(&os.len.to_be_bytes());
         std::fs::write(&path, &bytes).unwrap();
-        let damaged = match crate::pack::parse_index(&bytes, Some(bytes.len() as u64)) {
-            Err(_) => return,
-            Ok(i) => Arc::new(i),
-        };
+        let damaged = Arc::new(crate::pack::parse_index(&bytes, Some(bytes.len() as u64)).unwrap());
         let fresh = Objects::new(Arc::new(FsStore::new(dir.path())), 1 << 20);
         fresh.listed_here(1, vec![(name.clone(), damaged)]);
         assert!(fresh.get(1, &oid).await.is_err(), "a whole read checks the id");
@@ -1968,11 +2088,13 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         let at = bytes.windows(32).position(|w| w == oid.0).expect("the open object's index entry");
         bytes[at + 40..at + 44].copy_from_slice(&(os.len + hs.len).to_be_bytes());
+        assert!(crate::pack::parse_index(&bytes, Some(bytes.len() as u64)).is_err());
+        let other = bytes.windows(32).position(|w| w == hid.0).unwrap();
+        bytes[at + 40..at + 44].copy_from_slice(&(os.len + 1).to_be_bytes());
+        bytes[other + 32..other + 40].copy_from_slice(&(hs.offset + 1).to_be_bytes());
+        bytes[other + 40..other + 44].copy_from_slice(&(hs.len - 1).to_be_bytes());
         std::fs::write(&path, &bytes).unwrap();
-        let damaged = match crate::pack::parse_index(&bytes, Some(bytes.len() as u64)) {
-            Err(_) => return,
-            Ok(i) => Arc::new(i),
-        };
+        let damaged = Arc::new(crate::pack::parse_index(&bytes, Some(bytes.len() as u64)).unwrap());
         let fresh = Objects::new(Arc::new(FsStore::new(dir.path())), 1 << 20);
         fresh.listed_here(1, vec![(name.clone(), damaged)]);
         assert!(fresh.get(1, &oid).await.is_err(), "a whole read checks the object against its id");

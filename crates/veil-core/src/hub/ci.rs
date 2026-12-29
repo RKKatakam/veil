@@ -1,4 +1,4 @@
-//! CI through the API and `main@tested` (`docs/HUB.md` §13.35; `docs/design/server/phase-4-agent-scale.md` §4.6, §4.7, §5.2):
+//! CI check results, runner sessions and `main@tested`.
 
 use serde::{Deserialize, Serialize};
 
@@ -120,13 +120,13 @@ pub struct CiSessionRequest {
     pub attribution: Option<Attribution>,
 }
 
-/// Validate a check name (`ci/test`, `build`, ...): 1..=128 ASCII letters, digits, `-`, `_`, `.`, `/`, no leading or trailing `/`, no `//` or `..`.
+/// A check name has 1..=128 ASCII letters, digits, `-`, `_`, `.` or `/`. No slash-separated component may be empty, `.` or `..`.
 pub fn validate_check_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_CHECK_NAME {
         return Err(format!("a check name is 1 to {MAX_CHECK_NAME} characters"));
     }
-    if name.starts_with('/') || name.ends_with('/') || name.contains("//") || name.split('/').any(|s| s == "." || s == "..") {
-        return Err("a check name may not start or end with '/' or contain '..'".to_string());
+    if name.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return Err("a check name may not have empty, '.' or '..' components separated by '/'".to_string());
     }
     if !name
         .bytes()
@@ -181,7 +181,8 @@ mod tests {
     fn check_field_validation() {
         assert!(validate_check_name("ci/test").is_ok());
         assert!(validate_check_name("build_linux-x86.64").is_ok());
-        for bad in ["", "/ci", "ci/", "ci//test", "ci/../x", "ci test", "ci\x1b[2J"] {
+        assert!(validate_check_name("build..linux").is_ok());
+        for bad in ["", "/ci", "ci/", "ci//test", "ci/./test", "ci/../x", "ci test", "ci\x1b[2J"] {
             assert!(validate_check_name(bad).is_err(), "{bad:?}");
         }
         assert!(validate_check_name(&"a".repeat(MAX_CHECK_NAME + 1)).is_err());

@@ -10,4 +10,8 @@ deploy/do/state/
 deploy/do/.env
 deploy/do/.env.*
 !deploy/do/.env.example
+deploy/gcp/state/
+deploy/gcp/.env
+deploy/gcp/.env.*
+!deploy/gcp/.env.example
 deploy/results/

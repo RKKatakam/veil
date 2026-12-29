@@ -1,4 +1,6 @@
-//! Blame values (milestone S14; phase-3 design §3.1, §3.6): who introduced each line of one version of a file, computed **from the blames of the versions it came from and one line diff each**, and stored as one object per version (`veil-derived blame 1` then JSON), addressed by its hash.
+//! Blame tracks the origin of each line using a diff against each parent version.
+//! The `blame_memo` table stores `veil-derived blame 2` followed by JSON,
+//! keyed by project, view, path, follow mode and snapshot.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -185,25 +187,15 @@ impl Blame {
         64 + self.lines.len() * 8 + self.origins.len() * 64
     }
 
+    fn ranges(&self) -> impl Iterator<Item = [u32; 3]> + '_ {
+        self.lines
+            .chunk_by(|&(o, l), &(next_o, next_l)| o == next_o && l.checked_add(1) == Some(next_l))
+            .map(|range| [range.len() as u32, range[0].0, range[0].1])
+    }
+
     /// About the bytes its stored form takes (for spacing checkpoints).
     pub fn stored_estimate(&self) -> usize {
-        let mut ranges = 0usize;
-        let mut i = 0;
-        let len = self.lines.len();
-        while i < len {
-            let (o, l0) = self.lines[i];
-            let mut count = 1u32;
-            while i + (count as usize) < len {
-                let (no, nl) = self.lines[i + (count as usize)];
-                if no == o && nl == l0 + count {
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-            ranges += 1;
-            i += count as usize;
-        }
+        let ranges = self.ranges().count();
         let mut origins_bytes = 0usize;
         let mut changes_bytes = 0usize;
         for (_, _, m) in &self.origins {
@@ -227,23 +219,7 @@ impl Blame {
 
     /// The stored bytes, origins' paths named by `key`.
     pub fn encode(&self, key: impl Fn(&str) -> String) -> Vec<u8> {
-        let mut ranges: Vec<[u32; 3]> = Vec::new();
-        let mut i = 0;
-        let len = self.lines.len();
-        while i < len {
-            let (o, l0) = self.lines[i];
-            let mut count = 1u32;
-            while i + (count as usize) < len {
-                let (no, nl) = self.lines[i + (count as usize)];
-                if no == o && nl == l0 + count {
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-            ranges.push([count, o, l0]);
-            i += count as usize;
-        }
+        let ranges: Vec<_> = self.ranges().collect();
         let mut changes: Vec<(ObjectId, &Meta)> = self.origins.iter().map(|(id, _, m)| (*id, &**m)).collect();
         changes.sort_unstable_by_key(|a| a.0);
         changes.dedup_by(|a, b| a.0 == b.0);
@@ -260,9 +236,9 @@ impl Blame {
             }
             out.push_str("[\"");
             write_hex(&mut out, &id.0);
-            out.push_str("\",\"");
-            out.push_str(&key(p));
-            out.push_str("\"]");
+            out.push_str("\",");
+            write_json_str(&mut out, &key(p));
+            out.push(']');
         }
         out.push_str("],\"ranges\":[");
         for (idx, &[c, o, l0]) in ranges.iter().enumerate() {
@@ -314,7 +290,10 @@ impl Blame {
         let s: Stored = serde_json::from_slice(body).map_err(|e| bad(&e.to_string()))?;
         let mut lines = Vec::new();
         for [count, o, first] in s.ranges {
-            if o as usize >= s.origins.len() || lines.len() + count as usize > max_lines {
+            if o as usize >= s.origins.len()
+                || count as usize > max_lines - lines.len()
+                || (count != 0 && first.checked_add(count - 1).is_none())
+            {
                 return Err(bad("out of bounds"));
             }
             lines.extend((0..count).map(|k| (o, first + k)));
@@ -492,6 +471,48 @@ pub fn step_mapped(me: &Origin, n: usize, parents: &[Option<(&Blame, ParentMap)>
     step_mapped_with_counts(me, n, parents, &mut counts)
 }
 
+fn compact_counted_origins(cur: &mut Blame, counts: &mut Vec<u32>) {
+    let mut remap = vec![0u32; cur.origins.len()];
+    let mut new_origins = Vec::with_capacity(cur.origins.len());
+    let mut new_counts = Vec::with_capacity(cur.origins.len());
+    for (old_o, orig) in std::mem::take(&mut cur.origins).into_iter().enumerate() {
+        if counts[old_o] > 0 {
+            remap[old_o] = new_origins.len() as u32;
+            new_origins.push(orig);
+            new_counts.push(counts[old_o]);
+        }
+    }
+    for (lo, _) in &mut cur.lines {
+        *lo = remap[*lo as usize];
+    }
+    cur.origins = new_origins;
+    *counts = new_counts;
+}
+
+fn replace_lines(cur: &mut Blame, me: &Origin, diffs: &[usize], counts: &mut Vec<u32>) {
+    let o = if let Some(pos) = cur.origins.iter().position(|x| x.0 == me.0 && Arc::ptr_eq(&x.1, &me.1)) {
+        pos as u32
+    } else {
+        let idx = cur.origins.len() as u32;
+        cur.origins.push(me.clone());
+        counts.push(0);
+        idx
+    };
+    let mut any_dead = false;
+    for &d in diffs {
+        let old_o = cur.lines[d].0;
+        counts[old_o as usize] -= 1;
+        if counts[old_o as usize] == 0 {
+            any_dead = true;
+        }
+        counts[o as usize] += 1;
+        cur.lines[d] = (o, d as u32 + 1);
+    }
+    if any_dead {
+        compact_counted_origins(cur, counts);
+    }
+}
+
 /// [`step_mapped_with_counts`], mutating `cur` in place when stepping from a single parent (`cur` itself) via `Same` or `Replaced` so neither `lines` nor `origins` is cloned unless a checkpoint needs an `Arc<Blame>`.
 pub fn step_mapped_in_place(
     cur: &mut Blame,
@@ -507,21 +528,7 @@ pub fn step_mapped_in_place(
             counts[o as usize] += 1;
         }
         if counts.contains(&0) {
-            let mut remap = vec![0u32; cur.origins.len()];
-            let mut new_origins = Vec::with_capacity(cur.origins.len());
-            let mut new_counts = Vec::with_capacity(cur.origins.len());
-            for (old_o, orig) in std::mem::take(&mut cur.origins).into_iter().enumerate() {
-                if counts[old_o] > 0 {
-                    remap[old_o] = new_origins.len() as u32;
-                    new_origins.push(orig);
-                    new_counts.push(counts[old_o]);
-                }
-            }
-            for (lo, _) in &mut cur.lines {
-                *lo = remap[*lo as usize];
-            }
-            cur.origins = new_origins;
-            *counts = new_counts;
+            compact_counted_origins(cur, counts);
         }
     }
     match pm {
@@ -538,41 +545,7 @@ pub fn step_mapped_in_place(
                 }
                 return *cost;
             }
-            let o = if let Some(pos) = cur.origins.iter().position(|x| x.0 == me.0 && Arc::ptr_eq(&x.1, &me.1)) {
-                pos as u32
-            } else {
-                let idx = cur.origins.len() as u32;
-                cur.origins.push(me.clone());
-                counts.push(0);
-                idx
-            };
-            let mut any_dead = false;
-            for &d in diffs {
-                let old_o = cur.lines[d].0;
-                counts[old_o as usize] -= 1;
-                if counts[old_o as usize] == 0 {
-                    any_dead = true;
-                }
-                counts[o as usize] += 1;
-                cur.lines[d] = (o, d as u32 + 1);
-            }
-            if any_dead {
-                let mut remap = vec![0u32; cur.origins.len()];
-                let mut new_origins = Vec::with_capacity(cur.origins.len());
-                let mut new_counts = Vec::with_capacity(cur.origins.len());
-                for (old_o, orig) in std::mem::take(&mut cur.origins).into_iter().enumerate() {
-                    if counts[old_o] > 0 {
-                        remap[old_o] = new_origins.len() as u32;
-                        new_origins.push(orig);
-                        new_counts.push(counts[old_o]);
-                    }
-                }
-                for (lo, _) in &mut cur.lines {
-                    *lo = remap[*lo as usize];
-                }
-                cur.origins = new_origins;
-                *counts = new_counts;
-            }
+            replace_lines(cur, me, diffs, counts);
             return *cost;
         }
         _ => {}
@@ -624,41 +597,7 @@ pub fn step_mapped_with_counts(
                         origins: pb.origins.clone(),
                         lines: pb.lines.clone(),
                     };
-                    let o = if let Some(pos) = out.origins.iter().position(|x| x.0 == me.0 && Arc::ptr_eq(&x.1, &me.1)) {
-                        pos as u32
-                    } else {
-                        let idx = out.origins.len() as u32;
-                        out.origins.push(me.clone());
-                        counts.push(0);
-                        idx
-                    };
-                    let mut any_dead = false;
-                    for &d in diffs {
-                        let old_o = out.lines[d].0;
-                        counts[old_o as usize] -= 1;
-                        if counts[old_o as usize] == 0 {
-                            any_dead = true;
-                        }
-                        counts[o as usize] += 1;
-                        out.lines[d] = (o, d as u32 + 1);
-                    }
-                    if any_dead {
-                        let mut remap = vec![0u32; out.origins.len()];
-                        let mut new_origins = Vec::with_capacity(out.origins.len());
-                        let mut new_counts = Vec::with_capacity(out.origins.len());
-                        for (old_o, orig) in std::mem::take(&mut out.origins).into_iter().enumerate() {
-                            if counts[old_o] > 0 {
-                                remap[old_o] = new_origins.len() as u32;
-                                new_origins.push(orig);
-                                new_counts.push(counts[old_o]);
-                            }
-                        }
-                        for (lo, _) in &mut out.lines {
-                            *lo = remap[*lo as usize];
-                        }
-                        out.origins = new_origins;
-                        *counts = new_counts;
-                    }
+                    replace_lines(&mut out, me, diffs, counts);
                     return (out, *cost);
                 }
                 ParentMap::Trimmed { old_len, p, mid, s, coarse, cost } if *old_len == pb.lines.len() => {
@@ -735,14 +674,13 @@ pub fn step_mapped_with_counts(
         index.insert(key, i);
         i
     };
-    let mut cost = 0u64;
+    // All parent diffs have been computed, even if an earlier parent covers every line.
+    let cost = parents.iter().flatten().fold(0u64, |sum, (_, pm)| sum.saturating_add(pm.cost()));
     let mut open: Vec<usize> = (0..n).collect();
     for (pb, pm) in parents.iter().flatten() {
         if open.is_empty() {
             break;
         }
-        cost = cost.saturating_add(pm.cost());
-        out.coarse |= pm.coarse();
         let mut mine: Vec<Option<u32>> = vec![None; pb.origins.len()];
         open.retain(|&i| {
             let j = match pm {
@@ -841,6 +779,44 @@ mod tests {
     }
 
     #[test]
+    fn all_computed_parent_diffs_count_even_when_the_first_covers_every_line() {
+        let (a, b) = (text("red\n"), text("blue\n"));
+        let origin = |n| (id(n), Arc::from("f"), meta(n));
+        let (first, _) = step(&origin(1), &a, &[]);
+        let (second, _) = step(&origin(2), &b, &[]);
+        let (out, cost) = step(&origin(3), &a, &[Some((&a, &first)), Some((&b, &second))]);
+        assert_eq!(who(&out), who(&first));
+        assert!(cost > 0);
+        assert_eq!(cost, diff_parent(&b, &a).cost());
+    }
+
+    #[test]
+    fn stored_v2_fixture_and_checked_line_numbers() {
+        const RAW: &str = concat!(
+            "veil-derived blame 2\n",
+            r#"{"vd":3,"coarse":false,"origins":[["0101010101010101010101010101010101010101010101010101010101010101","k\"\\\n"]],"ranges":[[2,0,4]],"#,
+            r#""changes":[["0101010101010101010101010101010101010101010101010101010101010101",{"c":"c","a":"a\t","t":-42,"s":"qu\"ote","g":-5}]]}"#,
+        );
+        let key = "k\"\\\n";
+        let path = |k: &str| (k == key).then(|| Arc::from("f"));
+        let meta = Meta { change_id: "c".into(), author: "a\t".into(), timestamp: -42, summary: "qu\"ote".into(), generation: -5 };
+        let expected = Blame {
+            vd: 3, coarse: false,
+            origins: vec![(id(1), Arc::from("f"), Arc::new(meta))],
+            lines: vec![(0, 4), (0, 5)],
+        };
+        assert_eq!(Blame::decode(RAW.as_bytes(), 2, path).unwrap(), expected);
+        assert_eq!(expected.encode(|_| key.into()), RAW.as_bytes());
+        let bad = RAW.replace("[2,0,4]", "[2,0,4294967295]");
+        let Error::Other(e) = Blame::decode(bad.as_bytes(), 2, path).unwrap_err() else { panic!("wrong error") };
+        assert_eq!(e.to_string(), "blame object: out of bounds");
+        let last = RAW.replace("[2,0,4]", "[1,0,4294967295],[1,0,1]");
+        let boundary = Blame::decode(last.as_bytes(), 2, path).unwrap();
+        assert_eq!(boundary.lines, [(0, u32::MAX), (0, 1)]);
+        assert_eq!(boundary.encode(|_| key.into()), last.as_bytes());
+    }
+
+    #[test]
     fn stored_blames_round_trip_and_stay_bounded() {
         let mut paths = Paths(HashMap::new());
         let f = paths.get("f");
@@ -855,7 +831,10 @@ mod tests {
         assert_eq!(Blame::keys(&raw).unwrap(), ["k-f", "k-f"]);
         assert!(Blame::decode(&raw, 3, path).is_err(), "more lines than allowed");
         assert!(Blame::decode(&raw, 4, |_| None).is_err(), "a path not stored");
-        assert!(Blame::decode(b"veil-derived changed-paths 1\n{}", 10, path).is_err());
+        let mut wrong_header = raw;
+        wrong_header[0] ^= 1;
+        let Error::Other(e) = Blame::decode(&wrong_header, 10, path).unwrap_err() else { panic!("wrong error") };
+        assert_eq!(e.to_string(), "blame object: not a blame object");
         let long: Arc<str> = Arc::from("d/".repeat(2000).as_str());
         let quoted = "\"".repeat(400);
         let m = |i: u32| {

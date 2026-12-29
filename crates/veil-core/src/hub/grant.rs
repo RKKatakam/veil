@@ -1,4 +1,4 @@
-//! Read grants and the chain check (`docs/HUB.md` §13.16; design: `docs/design/server/phase-2-thin-clients.md` §4.3–§4.5).
+//! Read grants, signed requests and object chain checks.
 
 use std::{
     collections::HashMap,
@@ -170,7 +170,7 @@ impl<'a> Chains<'a> {
         Ok(self.check(chain, id)?.is_some())
     }
 
-    /// [`Chains::allows`], with the size the naming entry records when it allows (0 when it records none: a tree, a conflict's term). A server bounds what it reads ahead by it.
+    /// [`Chains::allows`] with the size recorded by the naming entry or conflict term. The root itself has size zero. The server uses this to bound read-ahead.
     pub fn check(&mut self, chain: &[ObjectId], id: &ObjectId) -> Result<Option<u64>> {
         let Some(last) = chain.len().checked_sub(1) else {
             return Ok((*id == self.root).then_some(0));
@@ -347,7 +347,12 @@ mod tests {
             assert!(!c.allows(&chain, &id).unwrap(), "{chain:?} → {id:?}");
         }
         assert!(s.reads.borrow().iter().all(|r| [root, sub, conflict].contains(r)), "{:?}", s.reads.borrow());
-        assert!(!Chains::new(&s, root).allows(&vec![root; MAX_CHAIN + 1], &a).unwrap());
+        s.reads.borrow_mut().clear();
+        let mut bounded = Chains::new(&s, root);
+        assert!(!bounded.allows(&[root; MAX_CHAIN + 1], &a).unwrap());
+        assert!(s.reads.borrow().is_empty(), "a chain over the limit must be rejected before lookup");
+        assert!(!bounded.allows(&[root; MAX_CHAIN], &a).unwrap());
+        assert_eq!(&*s.reads.borrow(), &[root]);
         let mut indexed = Chains::new(&s, root);
         for _ in 0..INDEX_AFTER {
             indexed.check(&[root, sub], &a).unwrap();
@@ -383,14 +388,22 @@ mod tests {
         let raw = serde_json::to_vec(&g.body).unwrap();
         let login = format!("{}.{}", hex::encode(&raw), key.sign(crate::crypto::domains::SIG_CONTEXT_HUB_LOGIN, &raw));
         assert!(Grant::verify(&login, &key.verifying_hex()).is_none());
-        let mut t = token.clone().into_bytes();
-        t[5] ^= 1;
-        assert!(Grant::verify(std::str::from_utf8(&t).unwrap(), &key.verifying_hex()).is_none());
+        let mut changed = g.body.clone();
+        changed.project = "acme2".into();
+        let (_, signature) = token.split_once('.').unwrap();
+        let altered = format!("{}.{signature}", hex::encode(serde_json::to_vec(&changed).unwrap()));
+        assert_ne!(changed, g.body);
+        assert_eq!(Grant::read_unverified(&altered), Some(changed));
+        assert!(Grant::verify(&altered, &key.verifying_hex()).is_none());
         let mut v = serde_json::to_value(&g.body).unwrap();
         v["only"] = "src".into();
         let raw = serde_json::to_vec(&v).unwrap();
         assert!(Grant::verify(&format!("{}.{}", hex::encode(&raw), key.sign(SIG_CONTEXT_HUB_GRANT, &raw)), &key.verifying_hex()).is_none());
-        for junk in ["", ".", "zz.zz", &"a".repeat(MAX_GRANT_TOKEN + 1)] {
+        let mut at_limit = format!("00.{}", "a".repeat(MAX_GRANT_TOKEN - 3));
+        assert!(split(&at_limit).is_some());
+        at_limit.push('a');
+        assert!(split(&at_limit).is_none());
+        for junk in ["", ".", "zz.zz", &at_limit] {
             assert!(Grant::verify(junk, &key.verifying_hex()).is_none());
         }
         assert!(g.usable("acme", 999_999, 41, -9) && g.usable("acme", 0, 41, -9));
