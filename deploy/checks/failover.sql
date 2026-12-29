@@ -37,7 +37,10 @@ line AS (SELECT c.project_id, c.snapshot, c.n, g.change_id,
                 EXISTS (SELECT 1 FROM lc WHERE lc.project_id = c.project_id AND lc.landed = c.snapshot) AS ticketed
          FROM chain c LEFT JOIN graph g ON g.project_id = c.project_id AND g.snapshot = c.snapshot),
 oldest AS (SELECT project_id, max(n) AS n FROM line WHERE ticketed GROUP BY project_id),
-root AS (SELECT project_id, max(n) AS n FROM chain GROUP BY project_id),
+-- Only the universal root (depth zero) legitimately lacks a graph row.
+-- Its distance from the tip must equal the tip's first-parent depth.
+root AS (SELECT b.project_id, g.depth FROM branches b LEFT JOIN graph g
+         ON g.project_id = b.project_id AND g.snapshot = b.target WHERE b.name = 'main'),
 done AS (SELECT done_at::BIGINT * 1000 AS t FROM q WHERE state = 'landed' AND done_at IS NOT NULL),
 gaps AS (SELECT t, t - lag(t) OVER (ORDER BY t) AS gap FROM done)
 SELECT 'projects', (SELECT count(*) FROM p)::TEXT
@@ -51,7 +54,7 @@ UNION ALL SELECT 'landed_without_record', (SELECT count(*) FROM sub WHERE NOT EX
 UNION ALL SELECT 'recorded_not_on_main', (SELECT count(*) FROM l WHERE NOT EXISTS (SELECT 1 FROM line WHERE line.project_id = l.project_id AND line.snapshot = l.landed))::TEXT
 UNION ALL SELECT 'landed_twice', (SELECT count(*) FROM (SELECT landed FROM lc GROUP BY project_id, landed HAVING count(*) > 1) x)::TEXT
 UNION ALL SELECT 'main_snapshots', (SELECT count(*) FROM line)::TEXT
-UNION ALL SELECT 'main_not_derived', (SELECT count(*) FROM line JOIN root r USING (project_id) WHERE line.change_id IS NULL AND line.n < r.n)::TEXT
+UNION ALL SELECT 'main_not_derived', (SELECT count(*) FROM line JOIN root r USING (project_id) WHERE line.change_id IS NULL AND line.n IS DISTINCT FROM r.depth)::TEXT
 UNION ALL SELECT 'change_twice_on_main', (SELECT coalesce(sum(n - 1), 0) FROM (SELECT count(*) AS n FROM line WHERE change_id IS NOT NULL GROUP BY project_id, change_id HAVING count(*) > 1) x)::TEXT
 UNION ALL SELECT 'setup_snapshots', (SELECT count(*) FROM line JOIN oldest o USING (project_id) WHERE NOT line.ticketed AND line.n > o.n)::TEXT
 UNION ALL SELECT 'main_without_ticket', (SELECT count(*) FROM line JOIN oldest o USING (project_id) WHERE NOT line.ticketed AND line.n < o.n)::TEXT

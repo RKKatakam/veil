@@ -95,22 +95,17 @@ IMAGE=ubuntu-24-04-x64
 . "$DO_ROOT/deploy/versions.env"
 STATE=$DO_HERE/state/$NAME
 STATE_FILE=$STATE/state.env
+BUCKET=
 [ -f "$STATE_FILE" ] && . "$STATE_FILE"
 BUCKET=${VEIL_DO_BUCKET:-${BUCKET:-}}
 SPACES_ENDPOINT=${VEIL_DO_SPACES_ENDPOINT:-https://$REGION.digitaloceanspaces.com}
+# A single bucket name, never a path. Teardown must still be able to
+# remove compute resources if an older state file has an unsafe value.
+valid_bucket_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; }
 
 # The approval gate. Nothing is created, changed or deleted at
 # DigitalOcean without `--approve` on the command line.
-APPROVED=0
-ARGS=()
-for a in "$@"; do
-    case "$a" in
-        --approve) APPROVED=1 ;;
-        --dry-run) ;;
-        *) ARGS+=("$a") ;;
-    esac
-done
-set -- "${ARGS[@]+"${ARGS[@]}"}"
+. "$DO_ROOT/deploy/kit.sh"
 if [ $APPROVED = 1 ]; then
     : "${VEIL_DO_TOKEN:?--approve needs VEIL_DO_TOKEN in $ENV_FILE}"
     export DIGITALOCEAN_ACCESS_TOKEN=$VEIL_DO_TOKEN
@@ -126,22 +121,6 @@ run_do() { # doctl arguments...
 # The servers' object layout: this kit has no setting for it (deploy/gcp
 # has, VEIL_GCP_OBJECT_LAYOUT); its servers run the server's default.
 OBJECT_LAYOUT=
-# ssh, scp, the state file, addresses, the database URL: shared with deploy/gcp.
-. "$DO_ROOT/deploy/kit.sh"
-# The droplets of this topology: role, name, size. The first server keeps
-# the name NAME-hub; the others are NAME-hub2 and NAME-hub3.
-droplets() {
-    local i
-    for i in $(seq "$HUBS"); do echo "hub $(hub_name "$i") $SIZE_HUB"; done
-    [ "$HUBS" -gt 1 ] && echo "lb $NAME-lb $SIZE_LB"
-    if [ "$YB_NODES" -gt 0 ]; then
-        for i in $(seq "$YB_NODES"); do echo "yb $NAME-yb$i $SIZE_DB"; done
-    else echo "db $NAME-db $SIZE_DB"; fi
-    for i in $(seq "$DRIVERS"); do echo "driver $NAME-driver$i $SIZE_DRIVER"; done
-    [ "$OBJECTS" = minio ] && echo "minio $NAME-minio $SIZE_OBJECTS"
-    [ "$WITH_CACHE" = 1 ] && echo "cache $NAME-cache $SIZE_CACHE"
-    return 0
-}
 # The storage droplet's volume (when OBJECTS_VOLUME_GB > 0) and the device
 # it appears as on the droplet.
 VOLUME_NAME=$NAME-minio-data

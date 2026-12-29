@@ -133,16 +133,7 @@ BUCKET=${BUCKET:-}
 
 # The approval gate. Nothing is created, changed, deleted or even read at
 # Google Cloud without `--approve` on the command line.
-APPROVED=0
-ARGS=()
-for a in "$@"; do
-    case "$a" in
-        --approve) APPROVED=1 ;;
-        --dry-run) ;;
-        *) ARGS+=("$a") ;;
-    esac
-done
-set -- "${ARGS[@]+"${ARGS[@]}"}"
+. "$DO_ROOT/deploy/kit.sh"
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 if [ $APPROVED = 1 ]; then
     [ -n "$PROJECT" ] || { echo "gcp: --approve needs VEIL_GCP_PROJECT in $ENV_FILE" >&2; exit 2; }
@@ -164,22 +155,7 @@ fi
 run_gcloud() { # gcloud arguments...   (the project is added)
     if [ $APPROVED = 1 ]; then gcloud "$@" --project="$PROJECT"; else echo "would run: gcloud $* --project=${PROJECT:-PROJECT}" >&2; fi
 }
-. "$DO_ROOT/deploy/kit.sh"
 
-# The machines of this topology: role, name, machine type (the shared steps
-# call them droplets). The first server is NAME-hub; the others NAME-hub2, NAME-hub3.
-droplets() {
-    local i
-    for i in $(seq "$HUBS"); do echo "hub $(hub_name "$i") $SIZE_HUB"; done
-    [ "$HUBS" -gt 1 ] && echo "lb $NAME-lb $SIZE_LB"
-    if [ "$YB_NODES" -gt 0 ]; then
-        for i in $(seq "$YB_NODES"); do echo "yb $NAME-yb$i $SIZE_DB"; done
-    else echo "db $NAME-db $SIZE_DB"; fi
-    for i in $(seq "$DRIVERS"); do echo "driver $NAME-driver$i $SIZE_DRIVER"; done
-    echo "minio $NAME-minio $SIZE_OBJECTS"
-    [ "$WITH_CACHE" = 1 ] && echo "cache $NAME-cache $SIZE_CACHE"
-    return 0
-}
 is_spot() { # role [model]: is this role's machine a Spot VM?
     case ${2:-$SPOT} in
         all) return 0 ;;
@@ -195,9 +171,6 @@ data_gb() { # role: its data disk's GB (the database machines'), else 0
 }
 # The data disk's device name on the machine (/dev/disk/by-id/google-NAME).
 DB_DISK_DEVICE=veil-db-data
-# Exactly the names the kit gives (never a prefix: NAME=veil must not reach veil-big's machines).
-OWN_RE="^$NAME-(hub[23]?|lb|db|yb[0-9]|driver[0-9]|minio|cache)(-data)?\$"
-OWN_FILTER="labels.$LABEL=$NAME OR name~'$OWN_RE'"
 # The remote command that gives MinIO its data directory on the storage
 # machine's local NVMe SSD (configure.sh, VEIL_KIT=gcp): a file system is
 # made only on a device that has none (it is blank after every stop). One

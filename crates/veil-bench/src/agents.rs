@@ -1,5 +1,3 @@
-//! The N-agents profile: N concurrent loops of
-
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -110,7 +108,9 @@ fn agent_loop(b: &Shared<'_>, i: usize, sub: &(String, Vec<String>), iters: usiz
         let exec = match env.run(repo, &args, traced) {
             Ok(o) => o,
             Err(e) => {
-                out.lock().unwrap().errors.push(format!("exec: {e}"));
+                let mut s = out.lock().unwrap();
+                s.failures += 1;
+                s.errors.push(format!("exec: {e}"));
                 continue;
             }
         };
@@ -142,6 +142,7 @@ fn agent_loop(b: &Shared<'_>, i: usize, sub: &(String, Vec<String>), iters: usiz
                 }
             }
             Err(e) => {
+                s.failures += 1;
                 s.errors.push(format!("tag: {e}"));
                 continue;
             }

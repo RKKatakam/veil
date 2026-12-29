@@ -25,7 +25,7 @@
 #   the gates' sizes (DURATION, LANDING_AGENTS, …): small defaults below
 #
 # Memory: every container has a limit (docker-compose.yml); the defaults add
-# up to 11.5 GB with YugabyteDB. Results: deploy/compose/results/<stamp>/,
+# up to 11.5 GB with YugabyteDB. Results: deploy/compose/results/<name>-<stamp>-<suffix>/,
 # one directory per gate laid out as the paid run's (docs/DEPLOY.md §6),
 # plus each container's log.
 set -euo pipefail
@@ -41,6 +41,8 @@ LATENCY_MS=${LATENCY_MS:-0}
 [[ "$LATENCY_MS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "rehearsal: LATENCY_MS must be a number of milliseconds" >&2; exit 2; }
 PROJECT=veil-dokit-$NAME
 STEP_LIMIT=${STEP_LIMIT:-1200}
+[[ "$STEP_LIMIT" =~ ^[1-9][0-9]*$ ]] || { echo "rehearsal: STEP_LIMIT must be positive seconds" >&2; exit 2; }
+command -v timeout >/dev/null || { echo "rehearsal: GNU timeout is required" >&2; exit 2; }
 # The gates' sizes, small (the paid run's are deploy/gates.sh's defaults).
 : "${DURATION:=5}" "${WARMUP:=1}"
 : "${PULL_CLIENTS:=10,50}" "${PULL_BACKGROUND:=2}" "${LAND_PROJECTS:=1,10}" "${LAND_CLIENTS:=1}"
@@ -82,8 +84,8 @@ TLS_DIR=$HERE/.tls/$NAME
 LB_CFG=$HERE/.tls/$NAME-haproxy.cfg
 HAPROXY_DNS=127.0.0.11:53 "$ROOT/deploy/lb/haproxy-cfg.sh" hub1:8443 hub2:8443 > "$LB_CFG"; chmod 644 "$LB_CFG"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT=$HERE/results/$STAMP
-mkdir -p "$OUT"; chmod 1777 results "$OUT"   # the bench runs as uid 10002
+OUT=$(mktemp -d "$HERE/results/$NAME-$STAMP-XXXXXXXX")
+chmod 1777 results "$OUT"   # the bench runs as uid 10002
 ENV_FILE=$HERE/.env.$NAME
 DB_PASSWORD=$(openssl rand -hex 16)
 if [ "$DB" = yb ]; then
@@ -125,6 +127,7 @@ export COMPOSE_PROFILES=$DB,bench
 C() { D compose -p "$PROJECT" --env-file "$ENV_FILE" "$@"; }
 
 cleanup() {
+    local status=$? failed=0 filter="label=com.docker.compose.project=$PROJECT" found
     for s in hub1 hub2 lb migrate minio $([ "$DB" = yb ] && echo yb1 yb2 yb3 || echo postgres); do
         C logs --no-color "$s" > "$OUT/$s.log" 2>&1 || true
     done
@@ -133,12 +136,25 @@ cleanup() {
         return
     fi
     echo "== tearing down $PROJECT (containers, network, volumes)"
-    C down -v --remove-orphans --timeout 20 >/dev/null 2>&1 || true
-    if D ps -aq --filter "label=com.docker.compose.project=$PROJECT" | grep -q . ||
-       D volume ls -q --filter "label=com.docker.compose.project=$PROJECT" | grep -q . ||
-       D network ls -q --filter "label=com.docker.compose.project=$PROJECT" | grep -q .; then
-        echo "rehearsal: WARNING something of $PROJECT remains (docker ps -a / volume ls / network ls --filter label=com.docker.compose.project=$PROJECT)"
-    else echo "   nothing of $PROJECT remains (containers, volumes, networks)"; fi
+    C down -v --remove-orphans --timeout 20 > "$OUT/down.log" 2>&1 || failed=1
+    for kind in containers volumes networks; do
+        case "$kind" in
+            containers) query=(ps -aq) ;;
+            volumes) query=(volume ls -q) ;;
+            networks) query=(network ls -q) ;;
+        esac
+        if ! found=$(D "${query[@]}" --filter "$filter"); then
+            echo "rehearsal: could not verify $kind for $PROJECT" >&2; failed=1
+        elif [ -n "$found" ]; then
+            echo "rehearsal: $kind remain for $PROJECT: $found" >&2; failed=1
+        fi
+    done
+    if [ "$failed" = 1 ]; then
+        echo "rehearsal: cleanup incomplete. Retry with COMPOSE_PROFILES=$COMPOSE_PROFILES docker compose -p $PROJECT --env-file $ENV_FILE down -v --remove-orphans (see $OUT/down.log)" >&2
+        [ "$status" != 0 ] || status=1
+        exit "$status"
+    fi
+    echo "   nothing of $PROJECT remains (containers, volumes, networks)"
     rm -f "$ENV_FILE"
 }
 trap cleanup EXIT
@@ -205,22 +221,32 @@ fi
 echo "== smoke: the balancer answers HTTPS with the rehearsal certificate"
 code=000
 for i in $(seq 30); do
-    code=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 --cacert "$TLS_DIR/ca.pem" --resolve "lb:$LB_PORT:127.0.0.1" "https://lb:$LB_PORT/v1/epochs" || echo 000)
-    [ "$code" != 000 ] && break; sleep 1
+    code=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 3 --cacert "$TLS_DIR/ca.pem" --resolve "lb:$LB_PORT:127.0.0.1" "https://lb:$LB_PORT/v1/epochs") || code=000
+    [[ "$code" =~ ^[1-5][0-9]{2}$ ]] && break; sleep 1
 done
 echo "   https://lb:$LB_PORT/v1/epochs -> HTTP $code (a 4xx is expected: the route needs a grant)"
-case "$code" in 2*|4*) ;; *) echo "rehearsal: unexpected HTTPS answer ($code)"; diagnose; exit 1;; esac
+case "$code" in [24][0-9][0-9]) ;; *) echo "rehearsal: unexpected HTTPS answer ($code)"; diagnose; exit 1;; esac
 
-# Run a command with a deadline (a function, so `timeout` cannot wrap it):
-# only the process started here is ever killed.
-bounded() { # seconds, command...
-    local limit=$1; shift
-    "$@" & local pid=$! waited=0
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$waited" -ge "$limit" ]; then kill "$pid" 2>/dev/null || true; sleep 5; kill -9 "$pid" 2>/dev/null || true; wait "$pid" || true; return 124; fi
-        sleep 1; waited=$((waited + 1))
-    done
-    wait "$pid"
+# Bound the Compose client and its process group. The daemon can outlive
+# the client, so remove only this invocation's one-off container as well.
+bounded_bench() {
+    local name rc=0
+    name="$PROJECT-bench-$(openssl rand -hex 8)" || return 1
+    local cmd=(docker compose -p "$PROJECT" --env-file "$ENV_FILE" run --name "$name" --rm -T --no-deps bench "$@")
+    if ! docker info >/dev/null 2>&1; then cmd=(sg docker -c "$(printf '%q ' "${cmd[@]}")"); fi
+    timeout --kill-after=5 "$STEP_LIMIT" "${cmd[@]}" || rc=$?
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+        if ! D rm -f "$name" >/dev/null 2>&1; then
+            local remaining
+            if ! remaining=$(D ps -aq --filter "name=^/$name$") || [ -n "$remaining" ]; then
+                echo "rehearsal: could not confirm removal of timed-out $name" >&2
+                touch "$OUT/cleanup-required"
+            fi
+        fi
+        touch "$G_OUT/timed-out"
+        return 124
+    fi
+    return "$rc"
 }
 
 # 4. The gates (deploy/gates.sh), each in its own results directory.
@@ -232,7 +258,6 @@ OWN_BUCKET=veil-rehearsal
 # No Spaces bucket here: the `spaces` gate's flow, against the MinIO.
 SPACES_OWN=("${OWN[@]}")
 SPACES_BUCKET=veil-rehearsal-spaces
-DRIVERS=1
 record() { cat > "$G_OUT/$1"; }
 bench() { # driver|drivers|hub, label, veil-bench arguments...
     local where=$1 label=$2 a args=(); shift 2
@@ -241,13 +266,15 @@ bench() { # driver|drivers|hub, label, veil-bench arguments...
     [ "$where" = drivers ] && label=$label@1
     printf 'bench %s veil-bench %s\n' "$label" "${args[*]}" >> "$G_OUT/commands.txt"
     echo "   [$label] veil-bench ${args[*]}"
-    bounded "$STEP_LIMIT" C run --rm -T --no-deps bench "${args[@]}" > "$G_OUT/$label.log" 2>&1
+    [ ! -e "$OUT/cleanup-required" ] || return 124
+    bounded_bench "${args[@]}" > "$G_OUT/$label.log" 2>&1
 }
 hub_ctl() { # server number, stop|kill|start
     case $2 in
         stop) C stop -t 30 "hub$1" >/dev/null 2>&1 && echo "   server $1 stopped" ;;
         kill) C kill "hub$1" >/dev/null 2>&1 && echo "   server $1 killed" ;;
-        start) C start "hub$1" >/dev/null 2>&1; healthy "hub$1" && echo "   server $1 healthy" ;;
+        start) C start "hub$1" >/dev/null 2>&1 && healthy "hub$1" && echo "   server $1 healthy" ;;
+        *) return 2 ;;
     esac
 }
 hub_stats() { C kill -s USR1 "hub$1" >/dev/null 2>&1; sleep 1; C exec -T "hub$1" cat /var/lib/veil/stats.json 2>/dev/null || true; }
@@ -279,9 +306,11 @@ for GATE in $GATES; do
     # A gate is only valid on a store that stayed up (BUG-2432).
     mr=$(D inspect -f '{{.RestartCount}}' "$(C ps -aq minio)" 2>/dev/null || echo '?')
     [ "$mr" = 0 ] || { echo "   MinIO restarted ($mr times so far): the gate's results are not valid"; rc=1; }
-    if [ $rc = 0 ]; then r=ok; else r="FAIL (exit $rc)"; status=1; fi
+    if [ -e "$G_OUT/timed-out" ]; then rc=124; status=124; fi
+    if [ $rc = 0 ]; then r=ok; else r="FAIL (exit $rc)"; [ "$status" != 0 ] || status=1; fi
     echo "   $GATE: $r in $((SECONDS - t0)) s ($G_OUT)"
     summary+=("$GATE: $r in $((SECONDS - t0)) s")
+    [ ! -e "$OUT/cleanup-required" ] || break
     for md in "$G_OUT"/*.md; do [ -f "$md" ] && sed 's/^/   /' "$md" || true; done
     grep -hiE 'gate missed|error|panick' "$G_OUT"/*.log 2>/dev/null | head -10 | sed 's/^/   | /' || true
 done

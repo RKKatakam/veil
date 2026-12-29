@@ -17,6 +17,15 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 
+pub fn certificates(pem: &str) -> Vec<ureq::tls::Certificate<'static>> {
+    ureq::tls::parse_pem(pem.as_bytes())
+        .filter_map(|i| match i {
+            Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
 /// How to start the server (flattened into the subcommands that start one).
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct ServerArgs {
@@ -222,13 +231,42 @@ impl CacheProc {
 /// its RSS now, in KiB. The peak restarts at this RSS, not below it: a
 /// server keeps the memory it has used (its caches, the allocator's).
 pub fn reset_peak(pid: u32) -> Option<u64> {
-    let _ = std::fs::write(format!("/proc/{pid}/clear_refs"), "5");
+    std::fs::write(format!("/proc/{pid}/clear_refs"), "5").ok()?;
     status_kib(pid, "VmRSS:")
 }
 
 /// Peak RSS of `pid` since the last [`reset_peak`], in KiB.
-pub fn peak_kib(pid: u32) -> Option<u64> {
+pub fn peak_kib(pid: impl std::fmt::Display) -> Option<u64> {
     status_kib(pid, "VmHWM:")
+}
+
+/// Publish a case peak only if every repetition had a fresh, readable window.
+#[derive(Default)]
+pub struct Rss {
+    pub before: Option<u64>,
+    pub peak: Option<u64>,
+    unavailable: bool,
+}
+
+impl Rss {
+    pub fn begin(&mut self, pid: Option<u32>) {
+        if let Some(k) = pid.and_then(reset_peak) {
+            self.before.get_or_insert(k);
+        } else {
+            self.unavailable = true;
+        }
+    }
+
+    pub fn end(&mut self, pid: Option<u32>) {
+        self.peak = if self.unavailable {
+            None
+        } else if let Some(k) = pid.and_then(peak_kib) {
+            Some(self.peak.unwrap_or_default().max(k))
+        } else {
+            self.unavailable = true;
+            None
+        };
+    }
 }
 
 /// Bytes `pid` has read and written through system calls so far (`rchar`
@@ -260,7 +298,7 @@ pub fn stats_layout(data: &Path) -> Option<String> {
     None
 }
 
-fn status_kib(pid: u32, field: &str) -> Option<u64> {
+fn status_kib(pid: impl std::fmt::Display, field: &str) -> Option<u64> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     s.lines().find(|l| l.starts_with(field))?.split_whitespace().nth(1)?.parse().ok()
 }

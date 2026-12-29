@@ -15,7 +15,7 @@
 # stopped (a Spot VM stops, keeping its disk: images, configuration and
 # containers, which restart themselves); its containers are started and the
 # server's health awaited. A database or storage machine (Spot only with
-# VEIL_GCP_SPOT=all), or any private address that changed, means
+# VEIL_GCP_SPOT=all), a new private address or a new public front means
 # configure.sh --approve again (MinIO's local SSD comes back empty).
 #
 #   bench.sh [--approve] GATE [veil-bench flags...]     (gates: deploy/gates.sh, not `spaces`)
@@ -45,42 +45,64 @@ preempted_ops() {
     done
 }
 spots_down() {
-    local name status
-    run_gcloud compute instances list --filter="labels.$LABEL=$NAME" --format='csv[no-heading](name,status)' |
-        while IFS=, read -r name status; do
-            if [[ " ${SPOTS[*]} " == *" $name "* ]] && [ "$status" != RUNNING ]; then echo "$name"; fi
-        done
+    local name status rows
+    local -A found=()
+    rows=$(run_gcloud compute instances list --filter="labels.$LABEL=$NAME" --format='csv[no-heading](name,status)') || return 1
+    [ "$APPROVED" = 1 ] || return 0
+    while IFS=, read -r name status; do
+        [ -n "$name" ] && [[ " ${SPOTS[*]} " == *" $name "* ]] || continue
+        [ -n "$status" ] && [ -z "${found[$name]:-}" ] || return 1
+        found[$name]=$status
+        [ "$status" = RUNNING ] || echo "$name"
+    done <<<"$rows"
+    [ "${#found[@]}" = "${#SPOTS[@]}" ] || { echo "bench: incomplete Spot status inventory" >&2; return 1; }
 }
 note() { # results directory, line: kept in its run.txt
     if [ $APPROVED = 1 ]; then echo "$2" >> "$1/run.txt"; else echo "would add to run.txt: $2" >&2; fi
 }
 NOTES=()   # what happened before the gate, for its run.txt
-recover() { # names...: start each again, refresh the addresses, bring its services back
-    local n i st full=0 name pub priv old
+recover() { # stopped list, affected names... (operation history may signal an already restarted VM)
+    [ "$APPROVED" = 1 ] || return 1
+    local stopped=$1 n i st full=0 name pub priv rows front; shift
+    local -A pubs=() privs=()
+    front=$(front_host public)
     for n in "$@"; do
+        case ${ROLE[$n]} in yb|db|minio) full=1 ;; esac
+        grep -qxF "$n" <<<"$stopped" || continue
         echo "   spot: starting $n again (it was reclaimed)"
         for i in 1 2 3 4 5 6; do
             run_gcloud compute instances start "$n" --zone="$ZONE" && break
-            [ $APPROVED = 1 ] || break
             [ "$i" = 6 ] && { echo "bench: could not start $n again (no Spot capacity?); try later, or VEIL_GCP_SPOT=none" >&2; return 1; }
             sleep 60
         done
-        case ${ROLE[$n]} in yb|db|minio) full=1 ;; esac
     done
-    if [ $APPROVED = 1 ]; then
-        while IFS=, read -r name pub priv st; do
-            [ -n "${ROLE[$name]:-}" ] || continue
-            old=$(priv_of "$name")
-            [ -n "$old" ] && [ "$old" != "$priv" ] && full=1
-            [ -n "$pub" ] && save_state "IP_${name//-/_}" "$pub"; [ -n "$priv" ] && save_state "PRIV_${name//-/_}" "$priv"
-        done < <(run_gcloud compute instances list --filter="labels.$LABEL=$NAME" \
-            --format='csv[no-heading](name,networkInterfaces[0].accessConfigs[0].natIP,networkInterfaces[0].networkIP,status)')
-    else echo "would save the restarted machines' new public addresses to $STATE_FILE" >&2; fi
+    rows=$(run_gcloud compute instances list --filter="labels.$LABEL=$NAME" \
+        --format='csv[no-heading](name,networkInterfaces[0].accessConfigs[0].natIP,networkInterfaces[0].networkIP,status)') || return 1
+    while IFS=, read -r name pub priv st; do
+        [ -n "$name" ] && [ -n "${ROLE[$name]:-}" ] || continue
+        if [ "$st" != RUNNING ] || [ -z "$pub" ] || [ -z "$priv" ] || [ -n "${pubs[$name]:-}" ]; then
+            echo "bench: $name is not uniquely running with both addresses" >&2; return 1
+        fi
+        pubs[$name]=$pub; privs[$name]=$priv
+    done <<<"$rows"
+    for n in "${!ROLE[@]}"; do
+        [ -n "${pubs[$n]:-}" ] || { echo "bench: no refreshed addresses for $n" >&2; return 1; }
+    done
+    for name in "${!pubs[@]}"; do
+        [ "$(priv_of "$name")" = "${privs[$name]}" ] || full=1
+        save_state "IP_${name//-/_}" "${pubs[$name]}" || return 1
+        save_state "PRIV_${name//-/_}" "${privs[$name]}" || return 1
+    done
+    [ "$front" = "$(front_host public)" ] || full=1
     for n in "$@"; do
-        for i in $(seq 36); do remote "$(ip_of "$n")" 'cloud-init status --wait >/dev/null 2>&1; docker info >/dev/null' 2>/dev/null && break; [ $APPROVED = 1 ] || break; sleep 5; done
+        for i in $(seq 36); do
+            remote "$(ip_of "$n")" 'cloud-init status --wait >/dev/null 2>&1 && docker info >/dev/null' 2>/dev/null && break
+            [ "$i" != 36 ] || { echo "bench: Docker did not become ready on $n" >&2; return 1; }
+            sleep 5
+        done
     done
     if [ $full = 1 ]; then
-        echo "   spot: a database or storage machine, or a private address, changed: configure.sh again"
+        echo "   spot: a database or storage machine, or a private or public front address, changed: configure.sh again"
         NOTES+=("spot_reconfigured=yes")
         VEIL_KIT=gcp bash "$GCP_HERE/../do/configure.sh" "${APPROVE[@]+"${APPROVE[@]}"}" "$TAG" || return 1
         return 0
@@ -93,26 +115,23 @@ recover() { # names...: start each again, refresh the addresses, bring its servi
         esac
     done
 }
-run_once() { # stamp, veil-bench flags...: the shared steps, results in $RESULTS/stamp-GATE
-    local rc=0 s=$1; shift
-    VEIL_KIT=gcp BENCH_STAMP=$s bash "$SHARED" "${APPROVE[@]+"${APPROVE[@]}"}" "$GATE" "$@" || rc=$?
-    return $rc
-}
 stamp() { date -u +%Y%m%dT%H%M%SZ; }
 
 echo "== spot: ${#SPOTS[@]} Spot VM(s) (${SPOTS[*]:-none}); checking them before $GATE"
 down=$(spots_down)
 if [ -n "$down" ]; then
     # shellcheck disable=SC2086
-    recover $down || exit 1
+    recover "$down" $down || exit 1
     NOTES+=("spot_restarted_before=$(echo $down)")
 fi
 seen=$(preempted_ops | awk '{print $1}')
 [ $APPROVED = 1 ] || echo "would note in run.txt which Spot VMs were reclaimed during the gate (result_valid=yes|no), and rerun it once if any was" >&2
 
 rc=0; attempt=1; prev=""; S=$(stamp)
+[ ! -e "$RESULTS/$S-$GATE" ] || S=$S-$$
 while :; do
-    rc=0; run_once "$S" "$@" || rc=$?
+    rc=0
+    VEIL_KIT=gcp BENCH_STAMP=$S bash "$SHARED" "${APPROVE[@]+"${APPROVE[@]}"}" "$GATE" "$@" || rc=$?
     OUT=$RESULTS/$S-$GATE
     # No directory: the shared steps refused before the gate and said why
     # (e.g. the servers' object layout unknown or not the one set).
@@ -128,7 +147,9 @@ while :; do
     hit=$( { awk -v seen=" $(echo $seen) " 'index(seen, " " $1 " ") == 0 {print $2}' <<<"$now"; echo "$down"; } | awk 'NF && !s[$0]++' | tr '\n' ' ')
     seen=$(awk '{print $1}' <<<"$now")
     if [ -z "${hit// /}" ]; then
-        note "$OUT" "spot_reclaimed_during=none"; note "$OUT" "result_valid=yes"
+        note "$OUT" "spot_reclaimed_during=none"
+        if [ "$APPROVED" = 1 ] && grep -q '^result_valid=no' "$OUT/run.txt"; then exit 1; fi
+        note "$OUT" "result_valid=yes"
         [ $APPROVED = 1 ] && echo "== spot: no Spot VM was reclaimed during $GATE; the result stands (exit $rc)"
         exit $rc
     fi
@@ -139,9 +160,10 @@ while :; do
         exit 3
     fi
     next=$(stamp)-rerun
+    [ ! -e "$RESULTS/$next-$GATE" ] || next=$(stamp)-$$-rerun
     note "$OUT" "rerun=$next-$GATE"
     echo "== spot: ${hit% } reclaimed during $GATE: its result is invalid; recovering, then running $GATE once more"
     # shellcheck disable=SC2086
-    recover $hit || exit 1
+    recover "$down" $hit || exit 1
     prev=$S-$GATE; S=$next; attempt=2
 done

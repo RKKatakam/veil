@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# The scale benchmark (docs/design/scale/9-scale-benchmark.md): builds the
+# The scale benchmark builds the
 # release `vl` and `veil-bench`, generates a repository, times every local
 # case, runs the N-agents profile, writes RESULTS.json and RESULTS.md, and
 # deletes what it generated.
 #
-# Push, clone and pull go through the Veil server: scripts/bench-server.sh
-# (path and SFTP remotes are being removed, so their phases are skipped
-# here).
+# Push, clone and pull go through the Veil server: scripts/bench-server.sh.
 #
 #   scripts/bench-scale.sh                 # the 1 GB profile
 #   scripts/bench-scale.sh 5g              # ~5 GB: only when nothing else builds
@@ -64,7 +62,9 @@ if [[ "$PROFILE" == "5g" && "${FORCE:-}" != "1" ]]; then
 fi
 
 echo "== building release vl and veil-bench"
-cargo build --release -p vl -p veil-bench
+target_dir=${CARGO_TARGET_DIR:-$ROOT/target}
+cargo build --release --target-dir "$target_dir" -p vl -p veil-bench
+release=$(cd "$target_dir/release" && pwd)
 
 echo "== disk before the run"
 df -h /
@@ -72,19 +72,21 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 NAME="${PROFILE}${CLOAKED:+-cloaked}-seed${SEED}-${STAMP}"
 OUT="$OUT_DIR/$NAME.json"
 
-AGENTS=(--agents 4,16,64)
+AGENTS=() # Use the defaults from veil-bench except for the 5g profile.
 PACK=()
 if [[ "$PROFILE" == "5g" ]]; then
     AGENTS=(--agents 4,16)
+    for arg in "${EXTRA[@]}"; do
+        case "$arg" in --agents|--agents=*) AGENTS=(); break ;; esac
+    done
     # Its loose store would pass 15 GB before the first `vl gc`.
     PACK=(--pack-every 5000)
 fi
 
-"$ROOT/target/release/veil-bench" run \
+"$release/veil-bench" run \
     --profile "$PROFILE" "${CLOAKED[@]}" --seed "$SEED" \
-    --dir "$BENCH_DIR" --vl "$ROOT/target/release/vl" \
+    --dir "$BENCH_DIR" --vl "$release/vl" \
     --out "$OUT" --min-free-gb "$MIN_FREE_GB" --src "$ROOT" \
-    --skip-phase remote-path,sftp \
     "${AGENTS[@]}" "${PACK[@]}" "${EXTRA[@]}"
 
 echo "== disk after the run"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The benchmarks through the Veil server, in one command: starts PostgreSQL
-# 17 and MinIO in Docker, builds the release `vl`, `veil-server` and
+# 17 and optionally MinIO in Docker, builds the release `vl`, `veil-server` and
 # `veil-bench`, runs one profile against a server it starts, prints the
 # table, and removes the containers and everything generated.
 #
@@ -53,19 +53,21 @@ D() {
 
 TAG=veil-bench-$$
 PG=$TAG-pg S3=$TAG-minio
+containers=()
+OBJECTS=${OBJECTS:-s3}
 WORK=$ROOT/.scratch/bench-server-$$
 cleanup() {
     # The server and MinIO logs go with the results (they name what failed, BUG-2630).
     for l in "$WORK"/*/server.log "$WORK"/*/*/server.log; do
         [[ -f "$l" && -n "${OUT:-}" ]] && cp "$l" "${OUT%.json}-$(basename "$(dirname "$l")")-server.log"
     done
-    if [[ "${OBJECTS:-s3}" != "local" && -n "${OUT:-}" ]]; then
+    if [[ "$OBJECTS" != "local" && -n "${OUT:-}" ]]; then
         {
             D inspect -f 'Status={{.State.Status}} RestartCount={{.RestartCount}} OOMKilled={{.State.OOMKilled}} ExitCode={{.State.ExitCode}}' "$S3"
             D logs "$S3"
         } > "${OUT%.json}-minio.log" 2>&1 || true
     fi
-    D rm -fv "$PG" "$S3" >/dev/null 2>&1
+    if (( ${#containers[@]} )); then D rm -fv "${containers[@]}" >/dev/null 2>&1; fi
     # Only ever inside the worktree's .scratch/.
     [[ -n "$WORK" && "$WORK" == "$ROOT/.scratch/"* ]] && rm -rf "$WORK"
 }
@@ -85,7 +87,7 @@ wait_for() { # what, seconds, command...
 echo "== disk"
 df -h "$ROOT" | tail -1
 
-echo "== starting PostgreSQL and MinIO ($TAG)"
+echo "== starting PostgreSQL ($TAG)"
 # The memory settings of the deployment's database (deploy/do/configure.sh:
 # 4 GB of shared buffers): with PostgreSQL's default 128 MB a landing run's
 # database (1.5 GB after three minutes) is written out by the backends
@@ -98,14 +100,10 @@ D run -d --name "$PG" -e POSTGRES_PASSWORD=veil -e POSTGRES_USER=veil -e POSTGRE
     postgres:17-alpine -c max_connections=500 -c shared_preload_libraries=pg_stat_statements \
     -c shared_buffers=4GB -c effective_cache_size=12GB -c synchronous_commit=on \
     -c max_wal_size=16GB -c checkpoint_timeout=15min >/dev/null || exit 1
-D run -d --name "$S3" -e MINIO_ROOT_USER=veilminio -e MINIO_ROOT_PASSWORD=veilminio-secret -p 127.0.0.1::9000 \
-    bitnamilegacy/minio:latest >/dev/null || exit 1
-PG_PORT=$(port "$PG" 5432) S3_PORT=$(port "$S3" 9000)
-wait_for PostgreSQL 120 D exec "$PG" pg_isready -U veil
-# Bitnami starts a temporary setup MinIO, stops it, and starts the real one (BUG-1953).
-minio_started() { D logs "$S3" 2>&1 | grep -q '\*\* Starting MinIO \*\*'; }
-wait_for MinIO 120 minio_started
-# pg_isready answers before the init scripts' restart; wait for a query.
+containers+=("$PG")
+PG_PORT=$(port "$PG" 5432) || exit 1
+# The temporary initialization server only accepts Unix socket connections.
+wait_for PostgreSQL 120 D exec "$PG" pg_isready -h 127.0.0.1 -U veil
 wait_for PostgreSQL 60 D exec "$PG" psql -U veil -d veil -c "select 1"
 D exec "$PG" psql -q -U veil -d veil -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements" >/dev/null || exit 1
 PG_ID=$(D inspect -f '{{.Id}}' "$PG")
@@ -120,18 +118,29 @@ if [[ -n "$PG_ADDR" ]] && timeout 2 bash -c "exec 3<>/dev/tcp/$PG_ADDR/5432" 2>/
 else
     DB_URL=postgres://veil:veil@127.0.0.1:$PG_PORT/veil
 fi
-S3_ADDR=$(D inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$S3")
-if [[ -n "$S3_ADDR" ]] && timeout 2 bash -c "exec 3<>/dev/tcp/$S3_ADDR/9000" 2>/dev/null; then
-    S3_URL=http://$S3_ADDR:9000
-else
-    S3_URL=http://127.0.0.1:$S3_PORT
-fi
-wait_for MinIO 120 curl -sf "$S3_URL/minio/health/live"
-echo "   postgres :$PG_PORT ($DB_URL)  minio :$S3_PORT ($S3_URL)"
+echo "   postgres :$PG_PORT ($DB_URL)"
 
+target_dir=${CARGO_TARGET_DIR:-$ROOT/target}
+[[ "$target_dir" = /* ]] || target_dir="$ROOT/$target_dir"
+release=$target_dir/release
 OBJECT_LAYOUT=${OBJECT_LAYOUT:-objects}
-SERVER_ARGS=(--server "${SERVER_BIN:-$ROOT/target/release/veil-server}" --database-url "$DB_URL" --object-layout "$OBJECT_LAYOUT")
-if [[ "${OBJECTS:-s3}" != "local" ]]; then
+SERVER_ARGS=(--server "${SERVER_BIN:-$release/veil-server}" --database-url "$DB_URL" --object-layout "$OBJECT_LAYOUT")
+if [[ "$OBJECTS" != "local" ]]; then
+    D run -d --name "$S3" -e MINIO_ROOT_USER=veilminio -e MINIO_ROOT_PASSWORD=veilminio-secret -p 127.0.0.1::9000 \
+        bitnamilegacy/minio:latest >/dev/null || exit 1
+    containers+=("$S3")
+    S3_PORT=$(port "$S3" 9000) || exit 1
+    # Bitnami starts a temporary setup MinIO, stops it, and starts the real one (BUG-1953).
+    minio_started() { D logs "$S3" 2>&1 | grep -F '** Starting MinIO **'; }
+    wait_for MinIO 120 minio_started
+    S3_ADDR=$(D inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$S3")
+    if [[ -n "$S3_ADDR" ]] && timeout 2 bash -c "exec 3<>/dev/tcp/$S3_ADDR/9000" 2>/dev/null; then
+        S3_URL=http://$S3_ADDR:9000
+    else
+        S3_URL=http://127.0.0.1:$S3_PORT
+    fi
+    wait_for MinIO 120 curl -sf --max-time 5 "$S3_URL/minio/health/live"
+    echo "   minio :$S3_PORT ($S3_URL)"
     export VEIL_S3_ACCESS_KEY=veilminio VEIL_S3_SECRET_KEY=veilminio-secret
     SERVER_ARGS+=(--s3-endpoint "$S3_URL" --s3-bucket veil-bench)
     echo "   objects in MinIO (layout: $OBJECT_LAYOUT)"
@@ -140,16 +149,16 @@ else
 fi
 
 echo "== building release vl, veil-server and veil-bench"
-timeout --kill-after=30 1800 cargo build -q --release -p vl -p veil-server -p veil-bench || { echo "build failed or timed out" >&2; exit 1; }
+timeout --kill-after=30 1800 cargo build -q --release --target-dir "$target_dir" -p vl -p veil-server -p veil-bench || { echo "build failed or timed out" >&2; exit 1; }
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 COMMIT=$(git rev-parse --short HEAD)
 OUT=$OUT_DIR/server-$PROFILE-$COMMIT-$STAMP.json
-BENCH=$ROOT/target/release/veil-bench
+BENCH=$release/veil-bench
 mkdir -p "$WORK"
 run() { # the profile's run, bounded
-    if [[ "${OBJECTS:-s3}" != "local" ]]; then
-        wait_for MinIO 60 curl -sf "$S3_URL/minio/health/live"
+    if [[ "$OBJECTS" != "local" ]]; then
+        wait_for MinIO 60 curl -sf --max-time 5 "$S3_URL/minio/health/live"
     fi
     timeout --kill-after=30 "$STEP_LIMIT" "$@"
     local rc=$?
@@ -161,7 +170,7 @@ echo "== $PROFILE through the server (commit $COMMIT, layout $OBJECT_LAYOUT)"
 status=0
 case "$PROFILE" in
     openscion)
-        run "$BENCH" openscion --vl "$ROOT/target/release/vl" "${SERVER_ARGS[@]}" \
+        run "$BENCH" openscion --vl "$release/vl" "${SERVER_ARGS[@]}" \
             --dir "$WORK/openscion" --out "$OUT" "${EXTRA[@]}" || status=$?
         if ((status == 0)); then
             echo "== the same workloads in one process, in memory (as OpenScion measures)"
@@ -169,7 +178,7 @@ case "$PROFILE" in
         fi
         ;;
     daemon)
-        run "$BENCH" daemon --vl "$ROOT/target/release/vl" "${SERVER_ARGS[@]}" \
+        run "$BENCH" daemon --vl "$release/vl" "${SERVER_ARGS[@]}" \
             --dir "$WORK/daemon" --out "$OUT" "${EXTRA[@]}" || status=$?
         [[ -f "${OUT%.json}.md" ]] && cat "${OUT%.json}.md"
         ;;
@@ -216,11 +225,15 @@ case "$PROFILE" in
         ;;
     *)
         # Generation, the checkout, the server phase (push, clone, pull,
-        # clone one directory) and the client's gc; the local, path, SFTP
-        # and agents phases are scripts/bench-scale.sh's.
+        # clone one directory) and the client's gc. Keep the transient
+        # repository until cleanup copies server.log beside the results.
+        keep=(--keep)
+        for arg in "${EXTRA[@]}"; do
+            if [[ "$arg" == --keep ]]; then keep=(); break; fi
+        done
         run "$BENCH" run --profile "$PROFILE" --seed "${SEED:-1}" --dir "$WORK/scale" \
-            --vl "$ROOT/target/release/vl" --src "$ROOT" --out "$OUT" "${SERVER_ARGS[@]}" \
-            --skip-phase import,local,remote-path,packed,sftp,agents "${EXTRA[@]}" || status=$?
+            --vl "$release/vl" --src "$ROOT" --out "$OUT" "${SERVER_ARGS[@]}" \
+            --skip-phase import,local,packed,agents "${keep[@]}" "${EXTRA[@]}" || status=$?
         [[ -f "${OUT%.json}.md" ]] && cat "${OUT%.json}.md"
         ;;
 esac

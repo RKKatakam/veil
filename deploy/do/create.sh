@@ -32,6 +32,7 @@ fi
 echo "== plan: $NAME in $REGION"
 droplets | while read -r role name size; do printf '   %-10s %-22s %s\n' "$role" "$name" "$size"; done
 BUCKET=${BUCKET:-$NAME-objects-$(openssl rand -hex 3)}
+valid_bucket_name "$BUCKET" || { echo "create: invalid VEIL_DO_BUCKET (expected a single bucket name)" >&2; exit 2; }
 if [ "$OBJECTS" = minio ]; then
     echo "   objects: MinIO on $NAME-minio ($SIZE_OBJECTS$([ "$OBJECTS_VOLUME_GB" -gt 0 ] && echo ", volume $VOLUME_NAME of $OBJECTS_VOLUME_GB GB")), bucket $BUCKET (created by the server at first start)"
     echo "   Spaces bucket $BUCKET-spaces at $SPACES_ENDPOINT for the spaces gate (created by its server)"
@@ -43,8 +44,9 @@ printf '%s\n' "$est" | grep -E '^(hourly rate|planned|24 hours|a whole month)' |
 [ $APPROVED = 1 ] || echo "== dry run: the commands that --approve would run follow"
 
 if [ $APPROVED = 1 ]; then
-    ensure_state_dir
     save_state BUCKET "$BUCKET"
+    # A new run reuses the machine names, but gets new host keys.
+    rm -f "$STATE/known_hosts"
 fi
 
 # 1. SSH key for this run.
@@ -93,10 +95,19 @@ if [ $APPROVED = 1 ]; then
         [ "$st" = active ] || { echo "create: droplet $id is '$st' after 5 minutes; destroy.sh --approve and try again" >&2; exit 1; }
     done
     # 5. Addresses.
-    while read -r id name pub priv; do
+    addresses=$(run_do compute droplet list --tag-name "$NAME" --format ID,Name,PublicIPv4,PrivateIPv4 --no-header)
+    i=0
+    while read -r role name size; do
+        row=$(awk -v id="${IDS[$i]}" -v name="$name" '$1 == id && $2 == name' <<<"$addresses")
+        read -r id found pub priv <<<"$row"
+        if [[ "$row" == *$'\n'* || ! "$pub" =~ ^([0-9]+\.){3}[0-9]+$ || ! "$priv" =~ ^([0-9]+\.){3}[0-9]+$ ]]; then
+            echo "create: missing or ambiguous addresses for $name; destroy.sh --approve and try again" >&2
+            exit 1
+        fi
         save_state "IP_${name//-/_}" "$pub"; save_state "PRIV_${name//-/_}" "$priv"
         printf '   %-22s public %-16s private %s\n' "$name" "$pub" "$priv"
-    done < <(run_do compute droplet list --tag-name "$NAME" --format ID,Name,PublicIPv4,PrivateIPv4 --no-header)
+        i=$((i + 1))
+    done < <(droplets)
     echo "== created. Next: deploy/do/configure.sh --approve   (state: $STATE_FILE)"
 else
     echo "would wait for ${#IDS[@]} droplets, save their addresses to $STATE_FILE, and save BUCKET=$BUCKET" >&2

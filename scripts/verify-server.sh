@@ -6,19 +6,24 @@
 # Steps: the migrations, once per database; the server's unit tests and
 # clippy; the container test suite
 # (`--features containers`) on PostgreSQL + MinIO and on YugabyteDB + MinIO,
-# and its hostile-size reproductions in steps of their own;
 # then the concurrency tests under load (several copies of the test binary
 # at once, as the veil-review skill's lens 3 asks).
 #
 # Usage: scripts/verify-server.sh            (from anywhere in the repository)
 # Kept out of verify-fast.sh, which must stay fast and need no Docker.
-set -u
-cd "$(dirname "$0")/.."
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only
 
 # docker, or through the docker group when this login session lacks it.
 D() {
-  if docker info >/dev/null 2>&1; then docker "$@"; else sg docker -c "docker $(printf '%q ' "$@")"; fi
+  local limit=()
+  if [[ -n "${PROBE_LIMIT:-}" ]]; then limit=(timeout --kill-after=3 "$PROBE_LIMIT"); fi
+  if "${limit[@]}" docker info >/dev/null 2>&1; then
+    "${limit[@]}" docker "$@"
+  else
+    "${limit[@]}" sg docker -c "docker $(printf '%q ' "$@")"
+  fi
 }
 
 # By default the three services are long-lived containers shared by every
@@ -35,13 +40,13 @@ YB_IMAGE=yugabytedb/yugabyte:2025.2.8.1-b8
 S3_IMAGE=bitnamilegacy/minio:latest
 RUN=$$
 LOGS=${TMPDIR:-/tmp}/veil-server-verify-$RUN
-mkdir -p "$LOGS"
+mkdir -p "$LOGS" || exit 1
 # The tests' temporary files go in a short directory of this run's own, on
 # disk: a worktree's TMPDIR made the daemons' socket paths longer than
 # SUN_LEN (108 bytes) and failed the socket tests in every T3 worktree.
 # Removed at the end; the logs above stay.
 mkdir -p "$HOME/.vt"
-VT=$(mktemp -d "$HOME/.vt/XXXXXX")
+VT=$(mktemp -d "$HOME/.vt/XXXXXX") || exit 1
 export TMPDIR="$VT"
 if [ "${VEIL_VERIFY_FRESH:-0}" = 1 ]; then
   TAG=veil-verify-$RUN SHARED=0
@@ -50,6 +55,7 @@ else
 fi
 PG=$TAG-pg YB=$TAG-yb S3=$TAG-minio
 PG_DB=veil YB_DB=yugabyte
+PG_CLAIMED=0 YB_CLAIMED=0
 # YugabyteDB is supported in v1 and runs by default; VEIL_VERIFY_YB=0 skips it.
 WITH_YB=${VEIL_VERIFY_YB:-1}
 YB_STARTED_NOW=0
@@ -62,7 +68,7 @@ export VEIL_TEST_DB_PREFIX=r${RUN}x
 # one directory per object, so buckets left behind fill the disk's inodes
 # (all 244 million, 2026-11-08): each run removes its own, and the next run
 # removes those of runs that died first.
-BUCKETS="veil-pg veil-yb veil-hpg veil-hyb veil-load-pg veil-load-yb"
+BUCKETS="veil-pg veil-yb veil-load-pg veil-load-yb"
 remove_buckets() { # names in the shared MinIO's data directory
   [ $# -gt 0 ] && D exec "$S3" sh -c 'cd /bitnami/minio/data && for b; do case "$b" in ""|.*|*/*) continue;; esac; rm -rf -- "$b" ".minio.sys/buckets/$b"; done' sh "$@" >/dev/null 2>&1
 }
@@ -72,7 +78,7 @@ kill_vt_orphans() { # detached children (`vl share-keys`, `vl daemon`) left unde
 import os, signal, sys
 vt, me = b'TMPDIR=' + sys.argv[1].encode(), int(sys.argv[2])
 for e in os.listdir('/proc'):
-    if not e.isdigit() or int(e) == me: continue
+    if not e.isdigit() or int(e) in (me, os.getpid()): continue
     try:
         env = open(f'/proc/{e}/environ', 'rb').read().split(b'\0')
         if vt in env:
@@ -82,19 +88,44 @@ for e in os.listdir('/proc'):
 PY
 }
 
+# Match only names generated here and by server_hub/support.rs (unique
+# appends a hex counter and eight random hex digits). Check again in Bash
+# before using a catalog value as an unquoted SQL identifier.
+run_db='^veil_run_([1-9][0-9]*)$'
+test_db='^r([1-9][0-9]*)xveil_(epochs|index|own_store)_[0-9a-f]{9,}$'
+drop_run_databases() { # engine, own or stale
+  local engine=$1 which=$2 db pid q
+  q="SELECT datname FROM pg_database WHERE datname ~ '$run_db' OR datname ~ '$test_db'"
+  local list=() drop=()
+  if [ "$engine" = pg ]; then
+    list=(D exec "$PG" psql -U veil -d veil -tAc)
+    drop=(D exec "$PG" psql -U veil -d veil -c)
+  else
+    list=(ysql_at)
+    drop=(ysql)
+  fi
+  while IFS= read -r db; do
+    [[ "$db" =~ $run_db || "$db" =~ $test_db ]] || continue
+    pid=${BASH_REMATCH[1]}
+    if [ "$which" = own ]; then
+      [ "$pid" = "$RUN" ] || continue
+    else
+      [ ! -d "/proc/$pid" ] || continue
+    fi
+    "${drop[@]}" "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1
+  done < <("${list[@]}" "$q" 2>/dev/null)
+}
+
 cleanup() {
   kill_vt_orphans
   case "$VT" in "$HOME"/.vt/??????) rm -rf -- "$VT" 2>/dev/null ;; esac
   if [ $SHARED = 1 ]; then
-    remove_buckets $(for k in $BUCKETS; do echo "$k-$RUN"; done)
-    local db q="SELECT datname FROM pg_database WHERE datname LIKE 'r${RUN}x%'"
-    for db in $PG_DB $(D exec "$PG" psql -U veil -d veil -tAc "$q" 2>/dev/null); do
-      D exec "$PG" psql -U veil -d veil -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1
-    done
-    if [ "$WITH_YB" = 1 ]; then
-      for db in $YB_DB $(ysql_at "$q" 2>/dev/null); do
-        ysql "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1
-      done
+    if [ "$PG_CLAIMED" = 1 ]; then
+      remove_buckets $(for k in $BUCKETS; do echo "$k-$RUN"; done)
+      drop_run_databases pg own
+    fi
+    if [ "$YB_CLAIMED" = 1 ]; then
+      drop_run_databases yb own
     fi
   else
     D rm -fv "$PG" "$YB" "$S3" >/dev/null 2>&1
@@ -127,9 +158,24 @@ start_yb() {
   D run -d --name "$YB" -p 127.0.0.1::5433 "$YB_IMAGE" bin/yugabyted start --background=false --ui=false \
     --tserver_flags=yb_enable_read_committed_isolation=true,memory_limit_hard_bytes=3221225472,ysql_num_shards_per_tserver=1,enable_ysql_operation_lease=false \
     --master_flags=memory_limit_hard_bytes=1073741824,enforce_tablet_replica_limits=false,enable_ysql_operation_lease=false >/dev/null || return 1
+  ready_yb
+}
+
+wait_for() { # service, seconds, delay, probe...
+  local name=$1 end=$((SECONDS + $2)) delay=$3
+  shift 3
+  while (( SECONDS < end )); do
+    PROBE_LIMIT=5 "$@" >/dev/null 2>&1 && return 0
+    sleep "$delay"
+  done
+  echo "$name did not become ready" >&2
+  return 1
+}
+
+ready_yb() {
   YB_PORT=$(port "$YB" 5433)
-  for i in $(seq 180); do ysql "select 1" >/dev/null 2>&1 && break; sleep 2; done
-  ysql "select 1" >/dev/null 2>&1 || return 1
+  [[ "$YB_PORT" =~ ^[0-9]+$ ]] || return 1
+  wait_for YugabyteDB 360 2 ysql "select 1" || return 1
   lift_yb_tablet_limit
 }
 
@@ -139,15 +185,13 @@ start_services() {
   running "$PG" || { D rm -fv "$PG" >/dev/null 2>&1; D run -d --name "$PG" --shm-size=1g -e POSTGRES_PASSWORD=veil -e POSTGRES_USER=veil -e POSTGRES_DB=veil -p 127.0.0.1::5432 "$PG_IMAGE" -c max_connections=1500 >/dev/null || return 1; }
   running "$S3" || { D rm -fv "$S3" >/dev/null 2>&1; D run -d --name "$S3" -e MINIO_ROOT_USER=veilminio -e MINIO_ROOT_PASSWORD=veilminio-secret -p 127.0.0.1::9000 "$S3_IMAGE" >/dev/null || return 1; }
   PG_PORT=$(port "$PG" 5432) S3_PORT=$(port "$S3" 9000) YB_PORT=-
+  [[ "$PG_PORT" =~ ^[0-9]+$ && "$S3_PORT" =~ ^[0-9]+$ ]] || return 1
   # Over TCP: a new container first runs a set-up server on its socket only.
-  for i in $(seq 120); do D exec "$PG" pg_isready -h 127.0.0.1 -U veil >/dev/null 2>&1 && break; sleep 1; done
-  for i in $(seq 120); do curl -sf "http://127.0.0.1:$S3_PORT/minio/health/live" >/dev/null && break; sleep 1; done
+  wait_for PostgreSQL 120 1 D exec "$PG" pg_isready -h 127.0.0.1 -U veil || return 1
+  wait_for MinIO 120 1 curl -sf --max-time 5 "http://127.0.0.1:$S3_PORT/minio/health/live" || return 1
   [ "$WITH_YB" = 1 ] || return 0
   if running "$YB"; then
-    YB_PORT=$(port "$YB" 5433)
-    for i in $(seq 180); do ysql "select 1" >/dev/null 2>&1 && break; sleep 2; done
-    ysql "select 1" >/dev/null 2>&1 || return 1
-    lift_yb_tablet_limit
+    ready_yb || return 1
   else
     start_yb || return 1
     YB_STARTED_NOW=1
@@ -157,16 +201,10 @@ start_services() {
 # Databases left by runs that were killed before their cleanup ran: each
 # name carries its run's pid (veil_run_PID, or rPIDx… for the tests' own).
 drop_dead_runs() {
-  local q="SELECT datname FROM pg_database WHERE datname LIKE 'veil_run_%' OR datname LIKE 'r%x%'" db pid
-  for db in $(D exec "$PG" psql -U veil -d veil -tAc "$q" 2>/dev/null); do
-    pid=$(echo "$db" | sed -E 's/^r([0-9]+)x.*/\1/; s/^veil_run_([0-9]+)$/\1/')
-    [ -d "/proc/$pid" ] || D exec "$PG" psql -U veil -d veil -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1
-  done
-  [ "$WITH_YB" = 1 ] && for db in $(ysql_at "$q" 2>/dev/null); do
-    pid=$(echo "$db" | sed -E 's/^r([0-9]+)x.*/\1/; s/^veil_run_([0-9]+)$/\1/')
-    [ -d "/proc/$pid" ] || ysql "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1
-  done
-  local b dead=()
+  [ -d "/proc/$RUN" ] || return 0
+  drop_run_databases pg stale
+  [ "$WITH_YB" = 1 ] && drop_run_databases yb stale
+  local b pid dead=()
   for b in $(D exec "$S3" ls /bitnami/minio/data 2>/dev/null); do
     pid=$(echo "$b" | sed -nE 's/^veil-(pg|yb|opg|oyb|hpg|hyb|load-pg|load-yb)-([0-9]+)$/\2/p')
     [ -n "$pid" ] && [ ! -d "/proc/$pid" ] && dead+=("$b")
@@ -182,10 +220,11 @@ drop_dead_runs() {
 # or active client session on it.
 recreate_yb_if_idle() {
   local live_dbs live_conns
-  live_dbs=$(ysql_at "SELECT count(*) FROM pg_database WHERE datname LIKE 'veil_run_%' OR datname LIKE 'r%x%'" 2>/dev/null)
+  # Any remaining non-system database, including an unrelated one, vetoes recreation.
+  live_dbs=$(ysql_at "SELECT count(*) FROM pg_database WHERE datname NOT IN ('yugabyte', 'postgres', 'template0', 'template1', 'system_platform')" 2>/dev/null) || return 1
   # Exclude yugabyted's own UI collector (which holds an idle connection on
   # `yugabyte` from the container's own IP on pre-`--ui=false` containers).
-  live_conns=$(ysql_at "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' AND (datname <> 'yugabyte' OR client_addr IS DISTINCT FROM inet_server_addr())" 2>/dev/null)
+  live_conns=$(ysql_at "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' AND (datname <> 'yugabyte' OR client_addr IS DISTINCT FROM inet_server_addr())" 2>/dev/null) || return 1
   if [ "$live_dbs" = 0 ] && [ "$live_conns" = 0 ]; then
     start_yb || return 1
   fi
@@ -194,8 +233,8 @@ recreate_yb_if_idle() {
 if [ $SHARED = 1 ]; then
   echo "== shared containers (VEIL_VERIFY_FRESH=1 for private ones)"
   # One run at a time starts, recreates when idle, or claims a run database.
-  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/veil-shared-services.lock"
-  flock 9
+  exec 9>"${XDG_RUNTIME_DIR:-/tmp}/veil-shared-services.lock" || exit 1
+  flock 9 || { echo "cannot lock shared services" >&2; exit 1; }
   start_services || { echo "starting containers failed"; exit 1; }
   drop_dead_runs
   if [ "$WITH_YB" = 1 ] && [ "$YB_STARTED_NOW" = 0 ]; then
@@ -203,8 +242,12 @@ if [ $SHARED = 1 ]; then
   fi
   PG_DB=veil_run_$RUN YB_DB=veil_run_$RUN
   D exec "$PG" psql -U veil -d veil -c "CREATE DATABASE $PG_DB" >/dev/null || { echo "creating $PG_DB failed"; exit 1; }
-  [ "$WITH_YB" = 1 ] && { ysql "CREATE DATABASE $YB_DB" >/dev/null || { echo "creating $YB_DB on YugabyteDB failed"; exit 1; }; }
-  flock -u 9
+  PG_CLAIMED=1
+  if [ "$WITH_YB" = 1 ]; then
+    ysql "CREATE DATABASE $YB_DB" >/dev/null || { echo "creating $YB_DB on YugabyteDB failed"; exit 1; }
+    YB_CLAIMED=1
+  fi
+  exec 9>&-
 else
   echo "== starting containers"
   start_services || { echo "starting containers failed"; exit 1; }
@@ -212,10 +255,26 @@ fi
 echo "   postgres :$PG_PORT/$PG_DB  yugabyte :$YB_PORT/$YB_DB  minio :$S3_PORT"
 
 echo "== building"
-cargo build -q -p vl -p veil-server || exit 1
-BIN=$(cargo test -p veil-server --features containers --test server_hub --no-run 2>&1 | grep -o 'target/debug/deps/server_hub-[0-9a-f]*' | head -1)
-[ -x "$BIN" ] || { echo "no test binary"; exit 1; }
-export VEIL_TEST_VL=$PWD/target/debug/vl
+artifact() { # cargo JSON file, target kind, target name
+  python3 - "$@" <<'PY'
+import json, os, sys
+path, kind, name = sys.argv[1:]
+with open(path) as stream:
+    outputs = [m["executable"] for m in map(json.loads, stream)
+               if m["reason"] == "compiler-artifact" and m["target"]["name"] == name
+               and kind in m["target"]["kind"] and m.get("executable")]
+if len(outputs) != 1 or not os.access(outputs[0], os.X_OK):
+    sys.exit(f"expected one executable for {kind} {name} in {path}")
+print(outputs[0])
+PY
+}
+cargo build -q -p vl -p veil-server --message-format=json-render-diagnostics > "$LOGS/build.jsonl" || exit 1
+cargo test -p veil-server --features containers --test server_hub --no-run \
+  --message-format=json-render-diagnostics > "$LOGS/tests.jsonl" || exit 1
+BIN=$(artifact "$LOGS/tests.jsonl" test server_hub) || exit 1
+SERVER=$(artifact "$LOGS/build.jsonl" bin veil-server) || exit 1
+VEIL_TEST_VL=$(artifact "$LOGS/build.jsonl" bin vl) || exit 1
+export VEIL_TEST_VL
 export VEIL_TEST_S3_ENDPOINT=http://127.0.0.1:$S3_PORT VEIL_TEST_S3_KEY=veilminio VEIL_TEST_S3_SECRET=veilminio-secret
 PG_URL=postgres://veil:veil@127.0.0.1:$PG_PORT/$PG_DB
 YB_URL=postgres://yugabyte@127.0.0.1:$YB_PORT/$YB_DB
@@ -225,7 +284,7 @@ YB_URL=postgres://yugabyte@127.0.0.1:$YB_PORT/$YB_DB
 # never change the catalog under one another.
 URLS=("$PG_URL"); [ "$WITH_YB" = 1 ] && URLS+=("$YB_URL")
 for url in "${URLS[@]}"; do
-  timeout 300 target/debug/veil-server migrate --database-url "$url" || { echo "migrating $url failed"; exit 1; }
+  timeout 300 "$SERVER" migrate --database-url "$url" || { echo "migrating $url failed"; exit 1; }
 done
 
 status=0
@@ -326,7 +385,7 @@ step() { # name, command...
 }
 
 echo "== unit tests and lints"
-step unit cargo test -p veil-server
+step unit env VEIL_TEST_DATABASE_URL="$PG_URL" cargo test --locked -p veil-server --lib --features containers
 step clippy cargo clippy -q -p veil-server --all-targets --features containers -- -D warnings
 
 echo "== container suite"
@@ -335,25 +394,37 @@ step postgres env VEIL_TEST_DATABASE_URL="$PG_URL" VEIL_TEST_S3_BUCKET=veil-pg-$
 [ "$WITH_YB" = 1 ] && STEP_LIMIT=1800 step yugabyte env VEIL_TEST_DATABASE_URL="$YB_URL" VEIL_TEST_S3_BUCKET=veil-yb-$RUN "$BIN" --test-threads=8
 
 echo "== multitenant & limits load (several copies at once)"
-load() { # url, bucket, copies (each copy bounded like a step)
-  local pids=() rc=0
-  for i in $(seq "$3"); do
-    timeout --kill-after=30 "$STEP_LIMIT" env VEIL_TEST_DATABASE_URL="$1" VEIL_TEST_S3_BUCKET="$2" "$BIN" tenants:: > "$LOGS/load-$2-$i.log" 2>&1 &
+load() { # url, bucket, copies, module
+  local pids=() logs=() rc=0 log i
+  for ((i=0; i<$3; i++)); do
+    log="$LOGS/load-$2-$4-$i.log"
+    logs+=("$log")
+    timeout --kill-after=30 "$STEP_LIMIT" env VEIL_TEST_DATABASE_URL="$1" VEIL_TEST_S3_BUCKET="$2" \
+      "$BIN" "$4::" --color never > "$log" 2>&1 &
     pids+=($!)
   done
-  for p in "${pids[@]}"; do wait "$p" || rc=1; done
-  grep -h '^test result:' "$LOGS"/load-"$2"-*.log | head -3
+  for i in "${!pids[@]}"; do
+    if ! wait "${pids[i]}" || ! grep -E '^test result: ok\. [1-9][0-9]* passed' "${logs[i]}"; then
+      echo "failed or empty $4 suite: ${logs[i]}"
+      rc=1
+    fi
+  done
   return $rc
 }
-load_step() { # name, url, bucket, copies: the copies are bounded, not the function
+load_step() { # name, url, bucket, copies, module
   local name=$1 t0 dt; shift
   t0=$(date +%s)
   if load "$@" > "$LOGS/$name.log" 2>&1; then dt=$(( $(date +%s) - t0 )); echo "   ok    $name (${dt}s)"
   else dt=$(( $(date +%s) - t0 )); echo "   FAIL  $name (${dt}s)  ($LOGS/$name.log)"; status=1; fi
   cat "$LOGS/$name.log" | sed 's/^/         /'
 }
-load_step load-postgres "$PG_URL" veil-load-pg-$RUN 8
-[ "$WITH_YB" = 1 ] && load_step load-yugabyte "$YB_URL" veil-load-yb-$RUN 3
+load_step load-postgres "$PG_URL" veil-load-pg-$RUN 8 tenants
+# Each limits copy has its own 64-thread flood. Run two together per backend.
+load_step limits-postgres "$PG_URL" veil-load-pg-$RUN 2 limits
+if [ "$WITH_YB" = 1 ]; then
+  load_step load-yugabyte "$YB_URL" veil-load-yb-$RUN 3 tenants
+  load_step limits-yugabyte "$YB_URL" veil-load-yb-$RUN 2 limits
+fi
 
 echo "== result"
 if [ $status = 0 ]; then echo "verify-server: all green"; else echo "verify-server: FAILED (logs in $LOGS)"; fi

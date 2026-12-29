@@ -59,10 +59,11 @@ echo "== 3b. OS Login"
 # The kit reaches its machines as root with the run's own key, which an
 # organisation policy enforcing OS Login would refuse (configure.sh could
 # not connect).
-pol=$(run_gcloud resource-manager org-policies describe compute.requireOsLogin --effective --format='value(booleanPolicy.enforced)' 2>/dev/null || true)
+pol=$(run_gcloud resource-manager org-policies describe compute.requireOsLogin --effective --format='value(booleanPolicy.enforced)') || pol=unknown
 if [ $APPROVED = 1 ]; then
     case "$pol" in True|true) say "the organisation enforces OS Login (compute.requireOsLogin): the kit cannot reach its machines; use a project outside that policy"; fail=1 ;;
-        *) say "OS Login not enforced by policy: the run's key can reach its machines" ;; esac
+        False|false) say "OS Login not enforced by policy: the run's key can reach its machines" ;;
+        *) say "could not verify OS Login policy"; fail=1 ;; esac
 fi
 echo "== 4. machine types in $ZONE"
 for t in "${types[@]}"; do

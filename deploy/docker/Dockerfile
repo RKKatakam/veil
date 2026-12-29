@@ -10,20 +10,25 @@
 # environment at run time (VEIL_S3_ACCESS_KEY, VEIL_S3_SECRET_KEY,
 # VEIL_DATABASE_URL) and the TLS key from a mounted file.
 
-# ---- build: the same toolchain as the repository (rust-toolchain: 1.99.1) ----
 FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
 # jemalloc (the server's allocator) is built from source: make and a C
 # compiler, both in this image. `--locked` keeps the build at Cargo.lock.
 WORKDIR /src
 COPY . .
 ENV CARGO_INCREMENTAL=0 CARGO_NET_RETRY=10
+RUN rustup target add wasm32-unknown-unknown
 # Parallel compile jobs (build.sh passes CARGO_BUILD_JOBS as VEIL_BUILD_JOBS; empty: one per core).
 ARG VEIL_BUILD_JOBS=
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --locked --release ${VEIL_BUILD_JOBS:+-j $VEIL_BUILD_JOBS} -p vl -p veil-server -p veil-bench \
     && mkdir -p /out && cp target/release/vl target/release/veil-server target/release/veil-bench /out/ \
-    && strip /out/vl /out/veil-server /out/veil-bench
+    && strip /out/vl /out/veil-server /out/veil-bench \
+    && RUSTFLAGS='--cfg getrandom_backend="custom"' cargo build --locked --release ${VEIL_BUILD_JOBS:+-j $VEIL_BUILD_JOBS} \
+        -p veil-core --target wasm32-unknown-unknown --no-default-features --features ruzstd \
+        --example web_wasm --example web_secret_worker \
+    && cp target/wasm32-unknown-unknown/release/examples/web_wasm.wasm \
+          target/wasm32-unknown-unknown/release/examples/web_secret_worker.wasm /out/
 
 # ---- server: veil-server (the Hub), also `veil-server cache` and `migrate` ----
 FROM debian:12.12-slim@sha256:d5d3f9c23164ea16f31852f95bd5959aad1c5e854332fe00f7b3a20fcc9f635c AS server
@@ -39,6 +44,9 @@ RUN apt-get update \
     && useradd -u 10001 -g veil -d /var/lib/veil -m -s /usr/sbin/nologin veil \
     && mkdir -p /var/lib/veil-cache && chown veil:veil /var/lib/veil-cache
 COPY --from=build /out/veil-server /usr/local/bin/veil-server
+COPY --from=build /out/web_wasm.wasm /out/web_secret_worker.wasm /usr/local/share/veil/
+ENV VEIL_WEB_WASM_PATH=/usr/local/share/veil/web_wasm.wasm \
+    VEIL_WEB_SECRET_WORKER_WASM_PATH=/usr/local/share/veil/web_secret_worker.wasm
 USER veil:veil
 WORKDIR /var/lib/veil
 VOLUME ["/var/lib/veil"]
@@ -73,10 +81,7 @@ RUN apt-get update \
     && useradd -u 10002 -g bench -d /work -m -s /usr/sbin/nologin bench \
     && mkdir -p /work/tmp /work/results && chown -R bench:bench /work
 COPY --from=build /out/vl /out/veil-server /out/veil-bench /usr/local/bin/
-# Git commits in the OpenScion reference need an author.
-ENV GIT_AUTHOR_NAME=veil-bench GIT_AUTHOR_EMAIL=bench@veil.invalid \
-    GIT_COMMITTER_NAME=veil-bench GIT_COMMITTER_EMAIL=bench@veil.invalid \
-    HOME=/work TMPDIR=/work/tmp
+ENV HOME=/work TMPDIR=/work/tmp
 USER bench:bench
 WORKDIR /work
 VOLUME ["/work"]

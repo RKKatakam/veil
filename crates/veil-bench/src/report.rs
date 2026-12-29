@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-fn f(v: &Value, d: usize) -> String {
+pub(crate) fn f(v: &Value, d: usize) -> String {
     match v.as_f64() {
         Some(x) => format!("{x:.d$}"),
         None => "–".into(),
@@ -12,30 +12,17 @@ fn f(v: &Value, d: usize) -> String {
 /// The server's memory gate (`docs/design/server/storage-and-cost.md` §9): on the 1 GB profile and smaller, no case may take the server's peak RSS to 1 GB (1,024 MiB) or more.
 pub const SERVER_GATE_MIB: f64 = 1024.0;
 
-/// Cases over the server gate because of a known, filed bug: still marked ⛔ with "known: BUG-NNN", but they do not fail the run. Remove an entry when its bug is fixed. (BUG-1000's two clone cases were here until S28 fixed it.)
-pub const SERVER_GATE_KNOWN: &[(&str, &str)] = &[];
-
-fn known_over_gate(case: &str) -> Option<&'static str> {
-    SERVER_GATE_KNOWN.iter().find(|(c, _)| *c == case).map(|(_, bug)| *bug)
-}
-
 fn server_over(r: &Value, c: &Value) -> Option<f64> {
     let m = c["server_maxrss_mib"].as_f64()?;
     (r["manifest"]["profile"].as_str() != Some("5g") && m >= SERVER_GATE_MIB).then_some(m)
 }
 
-/// The cases whose server peak RSS misses the gate, as "case: N MiB", split into those that fail the run and those a known bug excuses.
-pub fn server_over_gate(r: &Value) -> (Vec<String>, Vec<String>) {
-    let (mut failing, mut known) = (Vec::new(), Vec::new());
-    for c in r["cases"].as_array().into_iter().flatten() {
-        let Some(m) = server_over(r, c) else { continue };
-        let name = c["name"].as_str().unwrap_or("?");
-        match known_over_gate(name) {
-            Some(bug) => known.push(format!("{name}: {m:.0} MiB (known: {bug})")),
-            None => failing.push(format!("{name}: {m:.0} MiB")),
-        }
-    }
-    (failing, known)
+/// Names and measured peaks of cases over the server memory gate.
+pub fn server_over_gate(r: &Value) -> Vec<String> {
+    r["cases"].as_array().into_iter().flatten().filter_map(|c| {
+        let m = server_over(r, c)?;
+        Some(format!("{}: {m:.0} MiB", c["name"].as_str().unwrap_or("?")))
+    }).collect()
 }
 
 pub fn markdown(r: &Value) -> String {
@@ -75,7 +62,7 @@ pub fn markdown(r: &Value) -> String {
         man["generate_seconds"].as_f64().unwrap_or(0.0),
     ));
     o.push_str(&format!(
-        "Peak RSS is the child's `ru_maxrss`; it cannot read below the harness's own peak ({} MiB): values at that floor mean \"at most this\". ⛔ marks a case over the 512 MiB gate (the client's) or the 1 GB gate (the server's, `storage-and-cost.md` §9; not on the 5 GB profile; \"known: BUG-NNN\" marks a case a filed bug excuses, which does not fail the run). The server's RSS is its `VmRSS` before the case's first run and its `VmHWM` during the case's runs (reset before each run; it cannot restart below the RSS the server keeps).\n\n",
+        "Peak RSS is the child's `ru_maxrss`; it cannot read below the harness's own peak ({} MiB): values at that floor mean \"at most this\". ⛔ marks a case over the 512 MiB gate (the client's) or the 1 GB gate (the server's, `storage-and-cost.md` §9; not on the 5 GB profile). The server's RSS is its `VmRSS` before the case's first run and its `VmHWM` during the case's runs (reset before each run; it cannot restart below the RSS the server keeps).\n\n",
         f(&r["rss_floor_mib"], 0)
     ));
     o.push_str("| case | group | median | spread | runs | peak RSS | layout | server RSS before → peak | snapshots read | local lock held | remote lock held | ok |\n");
@@ -86,7 +73,9 @@ pub fn markdown(r: &Value) -> String {
         }
         let t = &c["trace"];
         let spread = c["spread"].as_f64().unwrap_or(0.0);
-        let snaps = if t.is_null() {
+        let snaps = if c["trace_error"].is_string() {
+            "trace failed".to_string()
+        } else if t.is_null() {
             "".to_string()
         } else if t["store_packed"].as_bool() == Some(true) {
             "n/a (packed)".to_string()
@@ -122,11 +111,7 @@ pub fn markdown(r: &Value) -> String {
             if c["maxrss_mib"].as_f64().is_some_and(|m| m > 512.0) { " ⛔" } else { "" },
             case_layout,
             c["server_maxrss_mib"].as_f64().map(|m| format!("{} → {m:.0} MiB", f(&c["server_rss_before_mib"], 0))).unwrap_or_default(),
-            match (server_over(r, c), known_over_gate(c["name"].as_str().unwrap_or(""))) {
-                (None, _) => String::new(),
-                (Some(_), None) => " ⛔".into(),
-                (Some(_), Some(bug)) => format!(" ⛔ (known: {bug})"),
-            },
+            if server_over(r, c).is_some() { " ⛔" } else { "" },
             snaps,
             lock("local_lock"),
             lock("remote_lock"),
@@ -197,6 +182,7 @@ pub fn any_markdown(r: &Value) -> anyhow::Result<String> {
     match r["profile"].as_str() {
         Some("load") => crate::load::markdown(r),
         Some("openscion") => crate::openscion::markdown(r),
+        Some("openscion-memory") => crate::openscion::markdown_in_memory(r),
         Some("daemon") => crate::daemon::markdown(r),
         _ => Ok(markdown(r)),
     }
@@ -225,6 +211,25 @@ pub fn effective_layout(v: &Value) -> anyhow::Result<Option<&str>> {
     Ok(has_server.then_some("packs"))
 }
 
+fn profile(v: &Value) -> Option<&str> {
+    v["profile"].as_str().or_else(|| v["manifest"]["profile"].as_str())
+}
+
+/// Existing result files encode gate names and measurements together.
+/// Compare the metric, retaining exact matching for unknown legacy formats.
+fn gate_name(message: &str) -> &str {
+    for metric in [
+        "database commits per landing", "database commits per push", "database commits per branch landing",
+        "storage writes per push", "own storage writes per op", "of objects from the cache's store",
+        "the cache's peak memory", "statements per up-to-date pull",
+    ] {
+        if message.contains(metric) {
+            return metric;
+        }
+    }
+    message
+}
+
 /// Compare `after` against `before` for regressions (`object-layout.md` §8.2, §8.3), refusing when the two results come from different `object_layout`s.
 pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<String>)> {
     let (lb, la) = (effective_layout(before)?, effective_layout(after)?);
@@ -235,15 +240,16 @@ pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<Str
             la.unwrap_or("none")
         );
     }
-    if before["profile"] != after["profile"] {
-        anyhow::bail!("refusing to compare different benchmark profiles ({} vs {})", before["profile"], after["profile"]);
+    if profile(before) != profile(after) {
+        anyhow::bail!("refusing to compare different benchmark profiles ({} vs {})", profile(before).unwrap_or("?"), profile(after).unwrap_or("?"));
     }
     let mut out = String::new();
     if let Some(l) = la {
         out.push_str(&format!("Object layout: `{l}`.\n\n"));
     }
     let mut regressions = Vec::new();
-    if after["profile"].as_str() == Some("load") {
+    let mut matched = 0;
+    if profile(after) == Some("load") {
         out.push_str(
             "| Mode | Layout | Projects | Clients | Rate | Before (/s) | After (/s) | Before p99 (ms) | After p99 (ms) | Own writes/op (before → after) | Deletes/op (before → after) | Listings/op (before → after) | Gates missed (before → after) |\n\
              |---|---|---:|---:|---|---:|---:|---:|---:|---|---|---|---|\n",
@@ -252,17 +258,19 @@ pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<Str
         let a_runs = after["runs"].as_array().ok_or_else(|| anyhow::anyhow!("after: no runs"))?;
         let key_of = |r: &Value| {
             format!(
-                "{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}",
                 r["mode"].as_str().unwrap_or(""),
                 r["via"].as_str().unwrap_or(""),
                 r["projects"],
                 r["clients"],
-                r["rate"]
+                r["rate"],
+                r["steps"].as_array().filter(|v| !v.is_empty()).map(|_| r["steps"].to_string()).unwrap_or_default()
             )
         };
         for ar in a_runs {
             let k = key_of(ar);
             let Some(br) = b_runs.iter().find(|r| key_of(r) == k) else { continue };
+            matched += 1;
             let layout = la.unwrap_or("–");
             let bm = br["gates_missed"].as_array().map_or(0, Vec::len);
             let am = ar["gates_missed"].as_array().map_or(0, Vec::len);
@@ -287,7 +295,7 @@ pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<Str
                 am,
             ));
             for m in ar["gates_missed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                let had = br["gates_missed"].as_array().is_some_and(|xs| xs.iter().any(|x| x.as_str() == Some(m)));
+                let had = br["gates_missed"].as_array().is_some_and(|xs| xs.iter().filter_map(Value::as_str).any(|x| gate_name(x) == gate_name(m)));
                 if !had {
                     regressions.push(format!("{k}: newly missed gate: {m}"));
                 }
@@ -313,7 +321,8 @@ pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<Str
         let a_cases = after["cases"].as_array().ok_or_else(|| anyhow::anyhow!("after: no cases"))?;
         let name_of = |c: &Value| {
             format!(
-                "{}:{}:{}",
+                "{}:{}:{}:{}",
+                c["group"].as_str().unwrap_or(""),
                 c["name"].as_str().or_else(|| c["case"].as_str()).unwrap_or(""),
                 c["mode"].as_str().unwrap_or(""),
                 c["files"]
@@ -324,14 +333,17 @@ pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<Str
                 .as_f64()
                 .map(|s| (s * 1000.0, format!("{s:.3} s")))
                 .or_else(|| c["veil_ms"].as_f64().map(|m| (m, format!("{m:.1} ms"))))
+                .or_else(|| c["veil_memory_ms"].as_f64().map(|m| (m, format!("{m:.1} ms"))))
                 .or_else(|| c["ms"].as_f64().map(|m| (m, format!("{m:.1} ms"))))
         };
         for ac in a_cases.iter().filter(|c| !c.is_null()) {
             let k = name_of(ac);
             let Some(bc) = b_cases.iter().filter(|c| !c.is_null()).find(|c| name_of(c) == k) else { continue };
+            matched += 1;
             let (bm, bt) = metric(bc).unwrap_or((f64::NAN, "–".into()));
             let (am, at) = metric(ac).unwrap_or((f64::NAN, "–".into()));
-            let label = ac["name"].as_str().or_else(|| ac["case"].as_str()).unwrap_or("");
+            let name = ac["name"].as_str().or_else(|| ac["case"].as_str()).unwrap_or("");
+            let label = ac["group"].as_str().map_or_else(|| name.to_string(), |g| format!("{name} ({g})"));
             out.push_str(&format!("| {} | {} | {} | {} |\n", label, la.unwrap_or("–"), bt, at));
             if bm >= 1.0 && am > bm * 1.10 {
                 regressions.push(format!("{label}: latency rose from {bt} to {at} (> 10 %)"));
@@ -340,13 +352,17 @@ pub fn compare(before: &Value, after: &Value) -> anyhow::Result<(String, Vec<Str
                 regressions.push(format!("{label}: case failed in after"));
             }
         }
-        let (b_over, _) = server_over_gate(before);
-        let (a_over, _) = server_over_gate(after);
-        for g in a_over {
-            if !b_over.contains(&g) {
-                regressions.push(format!("server memory gate newly missed: {g}"));
+        for ac in a_cases {
+            if let Some(peak) = server_over(after, ac) {
+                if !b_cases.iter().any(|bc| server_over(before, bc).is_some() && name_of(bc) == name_of(ac)) {
+                    let name = ac["name"].as_str().unwrap_or("?");
+                    regressions.push(format!("server memory gate newly missed: {name}: {peak:.0} MiB"));
+                }
             }
         }
+    }
+    if matched == 0 {
+        anyhow::bail!("inconclusive comparison: no matching benchmark rows");
     }
     Ok((out, regressions))
 }
@@ -370,10 +386,9 @@ mod tests {
                 ],
             })
         };
-        let (failing, known) = server_over_gate(&r("1g"));
+        let failing = server_over_gate(&r("1g"));
         assert_eq!(failing, vec!["push, initial (all tags): 1100 MiB".to_string(), "clone, full: 1579 MiB".to_string()]);
-        assert!(known.is_empty(), "BUG-1000 is fixed: no case is excused");
-        assert_eq!(server_over_gate(&r("5g")), (vec![], vec![]));
+        assert!(server_over_gate(&r("5g")).is_empty());
         let md = markdown(&r("1g"));
         assert!(md.contains("→ 1100 MiB ⛔ |"), "{md}");
         assert!(md.contains("→ 1579 MiB ⛔ |"), "{md}");
@@ -427,5 +442,50 @@ mod tests {
 
         let (_, reg_slow) = compare(&load_res(Some("objects"), 100.0, 20.0), &load_res(Some("objects"), 80.0, 30.0)).unwrap();
         assert_eq!(reg_slow.len(), 2, "{reg_slow:?}");
+    }
+
+    #[test]
+    fn compare_scale_matches_profile_group_and_memory_gate() {
+        let scale = |profile: &str, rss: u32| json!({
+            "manifest": {"profile": profile},
+            "cases": [
+                {"group": "loose", "name": "status", "median_secs": 0.01},
+                {"group": "packed", "name": "status", "median_secs": 0.02},
+                {"group": "server", "name": "clone", "server_maxrss_mib": rss},
+            ],
+        });
+        let before = scale("1g", 1200);
+        assert!(compare(&before, &scale("tiny", 1100)).unwrap_err().to_string().contains("different benchmark profiles"));
+        let mut after = scale("1g", 1100);
+        after["cases"].as_array_mut().unwrap().reverse();
+        let (md, regressions) = compare(&before, &after).unwrap();
+        assert!(md.contains("status (packed)"));
+        assert!(regressions.is_empty(), "{regressions:?}");
+        assert_eq!(compare(&scale("1g", 900), &after).unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn memory_results_render_and_compare() {
+        let memory = |ms: u32| json!({"profile":"openscion-memory", "cases":[
+            {"case":"clone", "files":1000, "veil_memory_ms":ms}
+        ]});
+        assert!(any_markdown(&memory(10)).unwrap().contains("10.00"));
+        assert_eq!(compare(&memory(10), &memory(20)).unwrap().1.len(), 1);
+        let mut other = memory(10);
+        other["cases"][0]["files"] = json!(2000);
+        assert!(compare(&memory(10), &other).unwrap_err().to_string().contains("no matching"));
+    }
+
+    #[test]
+    fn comparison_uses_the_identity_of_a_load_gate() {
+        let load = |clients: usize, cost: f64| json!({"profile":"load", "runs":[{
+            "mode":"branches", "clients":clients, "gates_missed":[format!("branches: {cost} database commits per push")]
+        }]});
+        let before = load(10, 3.0);
+        assert!(compare(&before, &load(10, 2.0)).unwrap().1.is_empty());
+        assert!(compare(&before, &load(20, 2.0)).unwrap_err().to_string().contains("no matching"));
+        let mut changed = load(10, 3.0);
+        changed["runs"][0]["gates_missed"] = json!(["branches: 4 storage writes per push"]);
+        assert_eq!(compare(&before, &changed).unwrap().1.len(), 1);
     }
 }

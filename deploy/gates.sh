@@ -83,8 +83,8 @@ GATES_DIR=${GATES_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 : "${SPACES_AGENTS:=100}" "${SPACES_RATE:=20}" "${SPACES_DURATION:=300}"
 
 # yb-scale: multi-project horizontal scaling across YugabyteDB nodes (3 vs 6).
-# Drives 60-100 projects across branches, landing, pull, api and land from
-# every driver at once. Reported by deploy/yb-scale-table.py (single run, or
+# YB_SCALE_PROJECTS is per driver (60 each, 120 total with two drivers)
+# for each of branches, landing, pull, api and land. Reported by deploy/yb-scale-table.py (single run, or
 # 3-vs-6 >= 1.6x pass/fail verdict when YB_COMPARE_DIR is set).
 : "${YB_SCALE_PROJECTS:=60}" "${YB_SCALE_DURATION:=60}" "${YB_SCALE_PEOPLE:=60}"
 : "${YB_SCALE_BRANCH_CLIENTS:=300}" "${YB_SCALE_LANDING_CLIENTS:=300}"
@@ -110,15 +110,17 @@ GATE_SETTINGS="DURATION WARMUP PULL_CLIENTS PULL_BACKGROUND LAND_PROJECTS LAND_C
  YB_SCALE_API_CLIENTS YB_SCALE_LAND_CLIENTS YB_ONEREPO_DURATION YB_ONEREPO_CLIENTS
  YB_ONEREPO_MERGE_CLIENTS YB_ONEREPO_MERGE_EVERY"
 
-db_one() { db_sql | head -1; }
-db_now_us() { echo "select (extract(epoch from clock_timestamp()) * 1000000)::bigint" | db_one; }
-stat_of() { python3 -c 'import json,sys
-try: print(int(json.load(sys.stdin).get(sys.argv[1], 0)))
-except Exception: print(0)' "$1"; }
+db_now_us() {
+    local t
+    t=$(echo "select (extract(epoch from clock_timestamp()) * 1000000)::bigint" | db_sql) || return 1
+    if [ "$DRY" = 1 ]; then echo 0
+    elif [[ "$t" =~ ^[1-9][0-9]*$ ]]; then echo "$t"
+    else echo "failover: invalid database clock" >&2; return 1; fi
+}
 pause() { [ "$DRY" = 1 ] || sleep "$1"; }
 # A check's SQL with the run's database-clock times put in.
-check_sql() { # file, t0_us, stop_us
-    sed -e "s/:T0/${2:-0}/g" -e "s/:STOP/${3:-0}/g" "$GATES_DIR/checks/$1"
+check_sql() { # file, t0_us, [stop_us], [require active lease]
+    sed -e "s/:T0/$2/g" -e "s/:STOP/${3:-0}/g" -e "s/:ACTIVE/${4:-false}/g" "$GATES_DIR/checks/$1"
 }
 
 # run_gate GATE [extra veil-bench flags…]: 0 when every run of the gate
@@ -177,7 +179,7 @@ run_gate() {
         objects)
             bench hub objects load "${OWN[@]}" --s3-bucket "$OWN_BUCKET-objects" --mode objects --via server,cache --projects 1 --clients "$OBJECT_CLIENTS" --background "$PULL_BACKGROUND" --duration "$DURATION" --warmup "$WARMUP" --dir /work/objects --out "$R/objects.json" "$@" || rc=1 ;;
         openscion)
-            bench hub openscion openscion --vl /usr/local/bin/vl "${OWN[@]}" --s3-bucket "$OWN_BUCKET-openscion" --files "$OPENSCION_FILES" --runs "$OPENSCION_RUNS" --dir /work/openscion --out "$R/openscion.json" "$@" || rc=1 ;;
+            bench hub openscion openscion --vl /usr/local/bin/vl "${OWN[@]}" --s3-bucket "$OWN_BUCKET-openscion" --files "$OPENSCION_FILES" --runs "$OPENSCION_RUNS" --dir "/work/openscion-${STAMP:-$$}" --out "$R/openscion.json" "$@" || rc=1 ;;
         scale)
             bench hub scale run --profile "$SCALE_PROFILE" --runs "$SCALE_RUNS" --vl /usr/local/bin/vl "${OWN[@]}" --s3-bucket "$OWN_BUCKET-scale" --dir /work/scale --out "$R/scale-$SCALE_PROFILE.json" --skip-phase import,local,remote-path,packed,sftp,agents "$@" || rc=1 ;;
         # Its own server on the first server's machine, objects on Spaces;
@@ -198,16 +200,23 @@ run_gate() {
 # started again at the end. deploy/scaling-table.py makes the table.
 gate_scaling() {
     local n i rc=0 load=(load --url "$URL" --ca /tls/ca.pem --warmup "$WARMUP" --duration "$SCALING_DURATION")
+    local ready
     for n in $SCALING_SERVERS; do
+        [[ "$n" =~ ^[1-9][0-9]*$ ]] || { rc=1; break; }
         [ "$n" -le "$SERVERS" ] || { echo "   scaling: skipping $n servers (the deployment has $SERVERS)"; continue; }
         echo "   scaling: $n of $SERVERS servers running"
-        for i in $(seq "$SERVERS"); do if [ "$i" -le "$n" ]; then hub_ctl "$i" start; else hub_ctl "$i" stop; fi; done
+        ready=1
+        for i in $(seq "$SERVERS"); do
+            if [ "$i" -le "$n" ]; then hub_ctl "$i" start || ready=0
+            else hub_ctl "$i" stop || ready=0; fi
+        done
+        [ "$ready" = 1 ] || { echo "scaling: failed to establish $n healthy servers" >&2; rc=1; break; }
         pause 5
         bench drivers "scaling-${n}servers-pull" "${load[@]}" --mode pull --projects 1 --clients "$SCALING_PULL_CLIENTS" --background "$PULL_BACKGROUND" --dir /work/scaling@D --out "$R/scaling-${n}servers-pull@D.json" "$@" || rc=1
         bench drivers "scaling-${n}servers-branches" "${load[@]}" --mode branches --projects 1 --clients "$SCALING_BRANCH_CLIENTS" --rates max --dir /work/scaling@D --out "$R/scaling-${n}servers-branches@D.json" "$@" || rc=1
         bench drivers "scaling-${n}servers-landing" "${load[@]}" --mode landing --projects "$SCALING_LANDING_PROJECTS" --clients "$SCALING_LANDING_CLIENTS" --people "$LANDING_PEOPLE" --rates max --dir /work/scaling@D --out "$R/scaling-${n}servers-landing@D.json" "$@" || rc=1
     done
-    for i in $(seq "$SERVERS"); do hub_ctl "$i" start; done
+    for i in $(seq "$SERVERS"); do hub_ctl "$i" start || rc=1; done
     return $rc
 }
 
@@ -222,17 +231,19 @@ gate_scaling() {
 # server picked by its counters, which count every project's batches since
 # it started (BUG-2940).
 gate_failover() {
-    local i rc=0 pid t0 stop holder=0 row id landed seen= waited=0 names st before after left=
+    local i rc=0 pid t0 stop holder=0 row id landed seen= waited=0 names st before stopped count
     [ "$SERVERS" -ge 2 ] || { echo "gates: failover needs at least two servers behind one address (VEIL_DO_HUBS=2 or 3)" >&2; return 2; }
-    t0=$(db_now_us)
+    case "$FAILOVER_HOW" in stop|kill) ;; *) echo "failover: FAILOVER_HOW must be stop or kill" >&2; return 2 ;; esac
+    t0=$(db_now_us) || return 1
     bench driver failover load --url "$URL" --ca /tls/ca.pem --warmup "$WARMUP" --duration "$FAILOVER_DURATION" --mode landing --projects 1 --clients "$FAILOVER_AGENTS" --people "$FAILOVER_PEOPLE" --rates "$FAILOVER_RATE" --dir /work/failover --out "$R/failover.json" "$@" &
     pid=$!
     pause "$FAILOVER_AFTER"
     # Wait until the lease is held and the run's landed tickets rise between
     # two looks 2 s apart, at most FAILOVER_WAIT seconds.
     while [ "$DRY" != 1 ]; do
-        row=$(check_sql failover-held.sql "$t0" | db_one); id=${row%%|*}; landed=${row#*|}
-        [[ "$landed" =~ ^[0-9]+$ ]] || landed=0
+        row=$(check_sql failover-held.sql "$t0" | db_sql) && [[ "$row" =~ ^[^|]*\|[0-9]+$ ]] ||
+            { echo "failover: cannot read the lease and landing count" >&2; wait "$pid" || true; return 1; }
+        id=${row%%|*}; landed=${row#*|}
         if [ -n "$id" ] && [ -n "$seen" ] && [ "$landed" -gt "$seen" ]; then break; fi
         [ -n "$id" ] && seen=$landed || seen=
         if [ "$waited" -ge "$FAILOVER_WAIT" ] || ! kill -0 "$pid" 2>/dev/null; then
@@ -258,32 +269,55 @@ except Exception: print("")' <<<"$st")
             wait "$pid" || true; return 1
         fi
     fi
-    before=$(check_sql failover-lease.sql "$t0" | db_one)
-    stop=$(db_now_us)
+    if ! before=$(check_sql failover-lease.sql "$t0" 0 true | db_sql) ||
+       { [ "$DRY" != 1 ] && { [[ "$before" != "$id epoch "* ]] || ! [[ "$before" =~ ^[^[:space:]]+\ epoch\ [0-9]+$ ]]; }; }; then
+        echo "failover: the selected server no longer holds the lease; nothing stopped" >&2
+        wait "$pid" || true; return 1
+    fi
+    stop=$(db_now_us) || { wait "$pid" || true; return 1; }
     echo "   failover: server $holder holds the lease ($before); $FAILOVER_HOW it"
-    hub_ctl "$holder" "$FAILOVER_HOW"
-    { echo "t0_us=$t0"; echo "holder_server=$holder"; echo "how=$FAILOVER_HOW"; echo "lease_before=$before"; echo "stop_us=$stop"; echo "stopped_by_us=$(db_now_us)"; } | record failover-run.txt
-    wait "$pid" || rc=1
+    if hub_ctl "$holder" "$FAILOVER_HOW" && stopped=$(db_now_us) &&
+       row=$(check_sql failover-held.sql "$t0" | db_sql) &&
+       { [ "$DRY" = 1 ] || [[ "$row" =~ ^[^|]*\|[0-9]+$ ]]; }; then
+        # Count committed tickets after confirmed shutdown. Timestamps alone
+        # may include the old server draining requests or clock skew.
+        count=${row#*|}
+        { echo "t0_us=$t0"; echo "holder_server=$holder"; echo "how=$FAILOVER_HOW"; echo "lease_before=$before"; echo "stop_us=$stop"; echo "stopped_by_us=$stopped"; echo "landed_at_shutdown=$count"; } | record failover-run.txt || rc=1
+        wait "$pid" || rc=1
+        failover_checks "$t0" "$stop" || rc=1
+    else
+        echo "failover: could not confirm shutdown and landing count" >&2
+        hub_ctl "$holder" start || echo "failover: server $holder could not be restored" >&2
+        wait "$pid" || true; return 1
+    fi
+    hub_ctl "$holder" start || rc=1
+    return $rc
+}
+
+failover_checks() {
+    local t0=$1 stop=$2 i left a after
     # Tickets the stopped server had accepted are still in the queue: the
     # server that took the lease lands them. Wait until none is left.
-    for i in $(seq $((FAILOVER_SETTLE / 2))); do
-        left=$(check_sql failover-unfinished.sql "$t0" | db_one)
-        [ "${left:-0}" = 0 ] && break; [ "$DRY" = 1 ] && break; pause 2
+    for i in $(seq $((FAILOVER_SETTLE / 2 + 1))); do
+        left=$(check_sql failover-unfinished.sql "$t0" | db_sql) || return 1
+        [ "$DRY" = 1 ] && break
+        [[ "$left" =~ ^[0-9]+$ ]] || return 1
+        [ "$left" = 0 ] && break; pause 2
     done
     # The checks walk `main`'s history in the derived graph: wait until the
     # tip is derived.
     for i in $(seq 60); do
-        a=$(check_sql failover-derived.sql "$t0" | db_one)
-        [ "${a:-}" = t ] && break; [ "$DRY" = 1 ] && break; pause 2
+        a=$(check_sql failover-derived.sql "$t0" | db_sql) || return 1
+        [ "$DRY" = 1 ] && break
+        case "$a" in t) break ;; f) pause 2 ;; *) return 1 ;; esac
     done
-    after=$(check_sql failover-lease.sql "$t0" | db_one)
-    check_sql failover.sql "$t0" "$stop" | db_sql | record failover-check.txt
+    after=$(check_sql failover-lease.sql "$t0" | db_sql) || return 1
+    [ "$DRY" = 1 ] || [[ "$after" =~ ^[^[:space:]]+\ epoch\ [0-9]+$ ]] || return 1
+    check_sql failover.sql "$t0" "$stop" | db_sql | record failover-check.txt || return 1
     # `main`'s first-parent line, for the verdict to hold against the tool's
     # per-change log (failover.landings.jsonl, beside failover.json).
-    check_sql failover-line.sql "$t0" | db_sql | record failover-line.txt
+    check_sql failover-line.sql "$t0" | db_sql | record failover-line.txt || return 1
     { echo "lease_after=$after"; echo "unfinished_after_settling=${left:-}"; echo "tip_derived=${a:-}"; } | record failover-after.txt
-    hub_ctl "$holder" start
-    return $rc
 }
 
 # The head of run.txt, beside every result: `gate_meta COMMIT TAG`. The

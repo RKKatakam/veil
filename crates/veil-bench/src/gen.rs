@@ -19,7 +19,7 @@ pub struct Profile {
     pub files: usize,
     /// Bytes in the final tree (approximately).
     pub bytes: u64,
-    /// Snapshots on `main` (imports, edits and merges).
+    /// History steps, including side-branch edits and merges.
     pub snapshots: usize,
     pub merge_every: usize,
     pub tags: usize,
@@ -34,65 +34,27 @@ pub struct Profile {
 impl Profile {
     pub fn named(name: &str, cloaked: bool, plain: bool) -> Result<Profile> {
         let mb = 1u64 << 20;
-        let mut p = match name {
-            "tiny" => Profile {
-                name: name.into(),
-                files: 400,
-                bytes: 10 * mb,
-                snapshots: 200,
-                merge_every: 50,
-                tags: 4,
-                big_binaries: vec![],
-                cloaked: 0.03,
-                plain: false,
-            },
-            "small" => Profile {
-                name: name.into(),
-                files: 3_500,
-                bytes: 100 * mb,
-                snapshots: 1_000,
-                merge_every: 50,
-                tags: 20,
-                big_binaries: vec![],
-                cloaked: 0.03,
-                plain: false,
-            },
-            "1g" => Profile {
-                name: name.into(),
-                files: 35_000,
-                bytes: 1024 * mb,
-                snapshots: 10_000,
-                merge_every: 50,
-                tags: 20,
-                big_binaries: vec![],
-                cloaked: 0.03,
-                plain: false,
-            },
-            "5g" => Profile {
-                name: name.into(),
-                files: 150_000,
-                bytes: 4 * 1024 * mb,
-                snapshots: 20_000,
-                merge_every: 50,
-                tags: 20,
-                big_binaries: vec![200 * mb, 260 * mb, 330 * mb, 400 * mb],
-                cloaked: 0.03,
-                plain: false,
-            },
+        let (files, bytes, snapshots, tags, big_binaries) = match name {
+            "tiny" => (400, 10 * mb, 200, 4, vec![]),
+            "small" => (3_500, 100 * mb, 1_000, 20, vec![]),
+            "1g" => (35_000, 1024 * mb, 10_000, 20, vec![]),
+            "5g" => (150_000, 4 * 1024 * mb, 20_000, 20, vec![200 * mb, 260 * mb, 330 * mb, 400 * mb]),
             other => return Err(anyhow!("unknown profile {other:?} (tiny, small, 1g, 5g)")),
         };
         if cloaked && plain {
             return Err(anyhow!("--cloaked and --plain exclude each other"));
         }
-        if cloaked {
-            p.cloaked = 0.85;
-            p.name = format!("cloaked-{}", p.name);
-        }
-        if plain {
-            p.cloaked = 0.0;
-            p.plain = true;
-        }
-        Ok(p)
+        Ok(Profile {
+            name: if cloaked { format!("cloaked-{name}") } else { name.into() },
+            files,
+            bytes,
+            snapshots,
+            merge_every: 50,
+            tags,
+            big_binaries,
+            cloaked: if cloaked { 0.85 } else if plain { 0.0 } else { 0.03 },
+            plain,
+        })
     }
 }
 
@@ -179,9 +141,9 @@ fn plan(p: &Profile, seed: u64) -> Layout {
                 Kind::Source => (*rng.pick(&["rs", "rs", "py", "ts"]), rng.pick(&dirs)),
                 Kind::Config => (
                     *rng.pick(&["json", "yaml"]),
-                    if rng.chance(0.5) && !config_dirs.is_empty() { rng.pick(&config_dirs) } else { rng.pick(&dirs) },
+                    if rng.chance(0.5) { rng.pick(&config_dirs) } else { rng.pick(&dirs) },
                 ),
-                Kind::Binary => (*rng.pick(&["bin", "png"]), if asset_dirs.is_empty() { rng.pick(&dirs) } else { rng.pick(&asset_dirs) }),
+                Kind::Binary => (*rng.pick(&["bin", "png"]), rng.pick(&asset_dirs)),
             };
             let word = rng.pick(WORDS_DIR);
             files.push(File {
@@ -239,10 +201,6 @@ fn plan_cloak(rng: &mut Rng, dirs: &[String], files: &[File], fraction: f64) -> 
     chosen
 }
 
-pub struct Generated {
-    pub manifest: serde_json::Value,
-}
-
 struct Live {
     /// Path → index into `files`.
     by_path: BTreeMap<String, usize>,
@@ -272,7 +230,7 @@ fn commit_ws(repo: &mut Repo, ws: &veil_core::workspace::EphemeralWorkspace, msg
 }
 
 /// Generate the repository at `root` (already `vl init`ed, scopes `a` and `b` created, identity in `home`).
-pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: usize, log: &mut dyn FnMut(&str)) -> Result<Generated> {
+pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: usize, log: &mut dyn FnMut(&str)) -> Result<()> {
     let t0 = Instant::now();
     let layout = plan(p, seed);
     let id_json = std::fs::read_to_string(home.join("identity.json")).context("identity.json")?;
@@ -292,8 +250,8 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     }
     let mut live = Live {
         by_path: BTreeMap::new(),
-        files: layout.files.clone(),
         edits: vec![0; layout.files.len()],
+        files: layout.files,
     };
 
     let mut tip = repo.root_id();
@@ -331,14 +289,14 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
 
     let is_cloaked = |p: &str| layout.cloak_rules.iter().any(|(d, _)| p.starts_with(&format!("{d}/")));
     let hot: Vec<String> = live.text_paths().into_iter().filter(|p| !is_cloaked(p)).take(20).collect();
-    let blame_path = hot[0].clone();
+    let blame_path = hot.first().context("no public text files in the import")?;
     let needle = format!("VEILBENCH_NEEDLE_{seed}");
     let needle_at = p.snapshots * 3 / 10;
     let edit_steps = p.snapshots.saturating_sub(chunks);
     let add_rate = later.len() as f64 / edit_steps.max(1) as f64;
     let mut add_acc = 0.0;
     let mut extra = 0usize;
-    let mut tags: Vec<(String, usize)> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
     let tag_every = (p.snapshots / p.tags.max(1)).max(1);
     let release_at = p.snapshots * 9 / 10;
     let mut release_base: Option<ObjectId> = None;
@@ -388,6 +346,7 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
         let branch_dir = branch.as_ref().map(|b| format!("{}/", b.1));
         let ws = repo.ephemeral_workspace(base)?;
         let mut msg = format!("step {step}");
+        let mut planted = None;
         let paths = live.text_paths();
         let n_edits = (1.0 + rng.log_normal(2.5, 0.9)).min(20.0) as usize;
         for e in 0..n_edits {
@@ -408,9 +367,13 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
                     }
                 }
             };
-            let i = live.by_path[&path];
+            // Earlier edits in this step may have renamed or deleted this candidate.
+            let Some(&i) = live.by_path.get(&path) else { continue };
+            if planted.as_ref() == Some(&path) {
+                continue;
+            }
             let plant = step == needle_at && e == 0;
-            let structural = !on_branch && branch.is_none() && !hot.contains(&path) && !plant;
+            let structural = branch.is_none() && !hot.contains(&path) && !plant;
             if structural && rng.chance(0.02) {
                 let dir = rng.pick(&layout.dirs).clone();
                 let name = path.rsplit('/').next().unwrap().to_string();
@@ -449,6 +412,7 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
             ws.write(&path, new)?;
             live.edits[i] += 1;
             if plant {
+                planted = Some(path);
                 msg.push_str(" (needle)");
             }
         }
@@ -483,7 +447,7 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
             if step.is_multiple_of(tag_every) && tags.len() < p.tags {
                 let name = format!("rel-{:03}", tags.len() + 1);
                 repo.set_tag(&name, tip, false)?;
-                tags.push((name, step));
+                tags.push(name);
             }
             if step >= release_at && release_base.is_none() {
                 release_base = Some(tip);
@@ -516,35 +480,28 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     repo.set_tag("main", tip, false)?;
 
     let mut rtip = release_base.unwrap_or(tip);
-    let paths = hot.clone();
     for k in 0..20 {
         let ws = repo.ephemeral_workspace(rtip)?;
-        let path = rng.pick(&paths).clone();
-        let data = ws.read(&path)?;
-        let ext = live.files[live.by_path[&path]].ext;
-        ws.write(&path, content::edit_text(&mut Rng::fork(seed, 900_000 + k), &data, ext, None))?;
+        let path = rng.pick(&hot);
+        let data = ws.read(path)?;
+        let ext = live.files[live.by_path[path]].ext;
+        ws.write(path, content::edit_text(&mut Rng::fork(seed, 900_000 + k), &data, ext, None))?;
         rtip = commit_ws(&mut repo, &ws, &format!("release fix {k}"), &mut all)?;
     }
     repo.set_tag("release", rtip, false)?;
     let mut ftip = None;
     if !p.plain {
-        ftip = Some(fix_line(&mut repo, &mut rng, seed, rtip, &hot, &live, &layout, &mut all)?);
+        ftip = Some(fix_line(&mut repo, &mut rng, seed, rtip, &hot, &live, &mut all)?);
     }
 
-    let (mut bytes, mut nfiles) = (0u64, 0usize);
-    {
-        for &i in live.by_path.values() {
-            bytes += live.files[i].size as u64;
-            nfiles += 1;
-        }
-    }
+    let nfiles = live.by_path.len();
+    let bytes: u64 = live.by_path.values().map(|&i| live.files[i].size as u64).sum();
     let most_edited = live
         .by_path
         .iter()
         .max_by_key(|(_, &i)| live.edits[i])
         .map(|(p, &i)| (p.clone(), live.edits[i]))
         .unwrap();
-    let blame_edits = live.by_path.get(&blame_path).map(|&i| live.edits[i]).unwrap_or(0);
     let mut snaps = String::new();
     for id in &all {
         snaps.push_str(&id.hex());
@@ -553,7 +510,7 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     let manifest = serde_json::json!({
         "profile": p.name,
         "seed": seed,
-        "snapshots_main": p.snapshots,
+        "snapshots_main": mainline.len(),
         "snapshots_total": all.len(),
         "files_planned": nfiles,
         "bytes_planned": bytes,
@@ -561,10 +518,10 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
         "merges": merges,
         "renames": renames,
         "deletes": deletes,
-        "tags": tags.iter().map(|t| &t.0).collect::<Vec<_>>(),
-        "oldest_tag": tags.first().map(|t| t.0.clone()),
-        "blame_path": if live.by_path.contains_key(&blame_path) { blame_path.clone() } else { most_edited.0.clone() },
-        "blame_path_edits": blame_edits,
+        "tags": tags,
+        "oldest_tag": tags.first(),
+        "blame_path": blame_path,
+        "blame_path_edits": live.edits[live.by_path[blame_path]],
         "most_edited": most_edited.0,
         "most_edited_edits": most_edited.1,
         "renamed_away": old_path,
@@ -581,23 +538,14 @@ pub fn generate(p: &Profile, seed: u64, root: &Path, home: &Path, pack_every: us
     std::fs::write(dir.join("snapshots.txt"), snaps)?;
     std::fs::write(dir.join("mainline.txt"), mainline.iter().map(|id| format!("{}\n", id.hex())).collect::<String>())?;
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
-    Ok(Generated { manifest })
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fix_line(repo: &mut Repo, rng: &mut Rng, seed: u64, rtip: ObjectId, hot: &[String], live: &Live, layout: &Layout, all: &mut Vec<ObjectId>) -> Result<ObjectId> {
-    let paths = hot.to_vec();
+fn fix_line(repo: &mut Repo, rng: &mut Rng, seed: u64, rtip: ObjectId, hot: &[String], live: &Live, all: &mut Vec<ObjectId>) -> Result<ObjectId> {
     let fix_base = repo.create_workspace("fix-sec", vec![rtip])?;
     all.push(fix_base);
     let mut ftip = fix_base;
-    let public: Vec<String> = live
-        .text_paths()
-        .into_iter()
-        .filter(|p| !layout.cloak_rules.iter().any(|(d, _)| p.starts_with(&format!("{d}/"))))
-        .filter(|p| hot.contains(p))
-        .collect();
-    let public = if public.is_empty() { paths.clone() } else { public };
-    let fix_files: Vec<String> = (0..5).map(|_| rng.pick(&public).clone()).collect();
+    let fix_files: Vec<String> = (0..5).map(|_| rng.pick(hot).clone()).collect();
     for k in 0..50u64 {
         let ws = repo.ephemeral_workspace(ftip)?;
         let path = &fix_files[k as usize % fix_files.len()];
@@ -634,12 +582,29 @@ mod tests {
         let p = Profile::named("small", false, true).unwrap();
         assert!(p.plain && p.cloaked == 0.0);
         assert!(plan(&p, 3).cloak_rules.is_empty());
+        let dir = std::env::temp_dir().join(crate::run::run_name("plain"));
+        let root = dir.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let id = Identity::generate("bench");
+        std::fs::write(dir.join("identity.json"), id.to_json()).unwrap();
+        let fs = Arc::new(DiskBackend::new(&root));
+        Repo::init(fs.clone(), Some(id.clone()), "bench").unwrap();
+        let fixture = Profile { files: 40, bytes: 100_000, snapshots: 10, ..p };
+        generate(&fixture, 3, &root, &dir, 0, &mut |_| {}).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.get("fix_tip"), Some(&serde_json::Value::Null));
+        assert_eq!(manifest["snapshots_main"], std::fs::read_to_string(dir.join("mainline.txt")).unwrap().lines().count());
+        let repo = Repo::open(fs, Some(id), "bench").unwrap();
+        let ws = repo.ephemeral_workspace(repo.view().tags["main"].target).unwrap();
+        let policy = ws.read(".veilpolicy").unwrap();
+        assert!(!String::from_utf8_lossy(&policy).contains("*.env isolate"));
+        std::fs::remove_dir_all(dir).unwrap();
         assert!(Profile::named("small", true, true).is_err(), "--cloaked and --plain exclude each other");
     }
 
     #[test]
     fn cloak_rules_cover_about_the_fraction() {
-        for (cloaked, lo, hi) in [(false, 0.0, 0.08), (true, 0.70, 0.95)] {
+        for (cloaked, lo, hi) in [(false, 0.02, 0.05), (true, 0.70, 0.95)] {
             let p = Profile::named("small", cloaked, false).unwrap();
             let l = plan(&p, 3);
             let n = l

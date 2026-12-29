@@ -48,7 +48,11 @@ echo "   objects: MinIO on $NAME-minio, bucket $BUCKET (made by the server at fi
 est=$("$GCP_HERE/estimate.sh" 2>/dev/null) || { "$GCP_HERE/estimate.sh" >/dev/null; exit 1; }
 printf '%s\n' "$est" | grep -E '^(hourly rate|planned|24 hours|a whole month|stopped VMs)' | sed 's/^/   /'
 [ $APPROVED = 1 ] || echo "== dry run: the commands that --approve would run follow"
-if [ $APPROVED = 1 ]; then ensure_state_dir; save_state BUCKET "$BUCKET"; fi
+if [ $APPROVED = 1 ]; then
+    save_state BUCKET "$BUCKET"
+    # A new run reuses the machine names, but gets new host keys.
+    rm -f "$STATE/known_hosts"
+fi
 
 # 1. The run's SSH key.
 if [ ! -f "$STATE/id_ed25519" ]; then
@@ -98,14 +102,17 @@ done < <(droplets)
 
 # 5. Addresses (instances create returns once each VM runs).
 if [ $APPROVED = 1 ]; then
-    n=0
+    addresses=$(run_gcloud compute instances list --filter="labels.$LABEL=$NAME" \
+        --format='csv[no-heading](name,networkInterfaces[0].accessConfigs[0].natIP,networkInterfaces[0].networkIP,status)')
+    n=0; declare -A seen=()
     while IFS=, read -r name pub priv status; do
         [[ " ${MADE[*]} " == *" $name "* ]] || continue
+        [ -z "${seen[$name]:-}" ] || { echo "create: duplicate machine $name" >&2; exit 1; }
+        seen[$name]=1
         [ "$status" = RUNNING ] && [ -n "$pub" ] && [ -n "$priv" ] || { echo "create: $name is '$status' without both addresses; destroy.sh --approve and try again" >&2; exit 1; }
         save_state "IP_${name//-/_}" "$pub"; save_state "PRIV_${name//-/_}" "$priv"; n=$((n + 1))
         printf '   %-22s public %-16s private %s\n' "$name" "$pub" "$priv"
-    done < <(run_gcloud compute instances list --filter="labels.$LABEL=$NAME" \
-        --format='csv[no-heading](name,networkInterfaces[0].accessConfigs[0].natIP,networkInterfaces[0].networkIP,status)')
+    done <<<"$addresses"
     [ "$n" = "${#MADE[@]}" ] || { echo "create: found $n of ${#MADE[@]} machines' addresses; destroy.sh --approve and try again" >&2; exit 1; }
     echo "== created. Next: deploy/gcp/configure.sh --approve   (state: $STATE_FILE)"
 else

@@ -5,11 +5,12 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Barrier, Mutex,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
+use crate::report::f;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use veil_core::{
@@ -64,12 +65,31 @@ pub enum Rate {
     PerSecond(f64),
 }
 
+pub fn seconds(value: f64, flag: &str, allow_zero: bool) -> Result<Duration> {
+    let d = Duration::try_from_secs_f64(value).with_context(|| format!("invalid {flag}"))?;
+    if (!allow_zero && d.is_zero()) || Instant::now().checked_add(d).is_none() {
+        bail!("{flag} is outside the supported duration range");
+    }
+    Ok(d)
+}
+
+fn check_rate(r: f64) -> Result<()> {
+    if !r.is_finite() || r <= 0.0 || seconds(1.0 / r, "request interval", false).is_err() {
+        bail!("rate {r} must have a positive, representable request interval");
+    }
+    Ok(())
+}
+
 impl std::str::FromStr for Rate {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Rate, String> {
         match s {
             "max" => Ok(Rate::Max),
-            _ => s.parse::<f64>().ok().filter(|r| *r > 0.0).map(Rate::PerSecond).ok_or_else(|| format!("rate {s}: a number or `max`")),
+            _ => {
+                let r = s.parse::<f64>().map_err(|_| format!("rate {s}: a number or `max`"))?;
+                check_rate(r).map_err(|e| e.to_string())?;
+                Ok(Rate::PerSecond(r))
+            }
         }
     }
 }
@@ -147,12 +167,7 @@ impl Api {
     fn new(base: &str, ca: Option<&str>) -> Result<Api> {
         let mut tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::Rustls);
         if let Some(pem) = ca {
-            let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(pem.as_bytes())
-                .filter_map(|i| match i {
-                    Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-                    _ => None,
-                })
-                .collect();
+            let certs = crate::server::certificates(pem);
             tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
         }
         let agent = ureq::Agent::config_builder()
@@ -239,6 +254,26 @@ fn ok(r: &Reply, what: &str) -> Result<()> {
     Ok(())
 }
 
+fn signed_snapshot(parent: ObjectId, tree: ObjectId, message: String, author: &str, signer: &Identity) -> Object {
+    let mut s = Snapshot {
+        parents: vec![parent],
+        change_id: ChangeId::random(),
+        tree,
+        description: Text::Plain(message),
+        author: author.into(),
+        timestamp: veil_core::now_millis(),
+        predecessors: vec![],
+        conflicts: vec![],
+        embargo: None,
+        agent: None,
+        abandoned: None,
+        attempts: vec![],
+        signature: None,
+    };
+    s.sign(signer);
+    Object::Snapshot(s)
+}
+
 fn root_snapshot_id() -> ObjectId {
     let empty = ObjectId::hash(&Object::Tree(Tree::default()).encode());
     ObjectId::hash(&Object::Snapshot(Snapshot::root(empty)).encode())
@@ -275,6 +310,7 @@ struct Counters {
     first_error: Mutex<Option<String>>,
     /// `Args::log`, open.
     log: Option<Mutex<std::fs::File>>,
+    log_error: std::sync::OnceLock<std::io::Error>,
     /// `agents`: per kind of operation.
     kinds: Mutex<HashMap<&'static str, KindCount>>,
 }
@@ -301,7 +337,9 @@ impl Counters {
         if let Some(f) = &self.log {
             line["project"] = json!(project);
             line["at_ms"] = json!(veil_core::now_millis());
-            let _ = std::io::Write::write_all(&mut *f.lock().unwrap(), format!("{line}\n").as_bytes());
+            if let Err(e) = std::io::Write::write_all(&mut *f.lock().unwrap(), format!("{line}\n").as_bytes()) {
+                let _ = self.log_error.set(e);
+            }
         }
     }
 
@@ -356,6 +394,7 @@ struct Agent<'a> {
     came_back: std::cell::Cell<u64>,
     clone: Held,
     files: u64,
+    pushes: u64,
     c: &'a Counters,
     /// `objects` through a regional cache: its API.
     objects: Option<Api>,
@@ -484,10 +523,7 @@ impl Agent<'_> {
             if Instant::now() > deadline {
                 bail!("no landing within the deadline after {collisions} collisions");
             }
-            let Some((tip, root)) = self.clone.tip else {
-                self.pull_by(Some(deadline))?;
-                continue;
-            };
+            let (tip, root) = self.clone.tip.context("successful pull left no tip")?;
             self.files += 1;
             let mut objects: Vec<(ObjectId, Vec<u8>)> = Vec::new();
             let mut put = |o: Object| {
@@ -525,32 +561,15 @@ impl Agent<'_> {
             let mut child = put(Object::Tree(leaf));
             for (t, part) in chain.into_iter().zip(&self.dir).rev() {
                 let mut t = t;
-                t.remove(part);
                 t.insert(TreeEntry::dir(part, child));
                 child = put(Object::Tree(t));
             }
-            let mut s = Snapshot {
-                parents: vec![tip],
-                change_id: ChangeId::random(),
-                tree: child,
-                description: Text::Plain(format!("land {}", self.files)),
-                author: "agent".into(),
-                timestamp: veil_core::now_millis(),
-                predecessors: vec![],
-                conflicts: vec![],
-                embargo: None,
-                agent: None,
-                abandoned: None,
-                attempts: vec![],
-                signature: None,
-            };
-            s.sign(self.identity);
-            let snap = put(Object::Snapshot(s));
+            let snap = put(signed_snapshot(tip, child, format!("land {}", self.files), "agent", self.identity));
             let mut frames = Vec::new();
             for (id, raw) in &objects {
                 put_frame(&mut frames, id, raw);
             }
-            self.c.requests.fetch_add(2, Ordering::Relaxed);
+            self.c.requests.fetch_add(1, Ordering::Relaxed);
             let up = self.api.post(Some(self.token), &self.path("/objects"), &frames, false)?;
             if up.status == 503 {
                 self.busy();
@@ -576,6 +595,7 @@ impl Agent<'_> {
                 packs: Vec::new(),
                 embargoes: Vec::new(),
             };
+            self.c.requests.fetch_add(1, Ordering::Relaxed);
             let r = self.api.post_json(Some(self.token), &self.path("/push"), &req)?;
             match r.status {
                 200 => {
@@ -588,6 +608,7 @@ impl Agent<'_> {
                         continue;
                     }
                     self.exists = true;
+                    self.pushes += 1;
                     for (id, raw) in objects {
                         if let Ok(Object::Tree(t)) = Object::decode(&raw) {
                             self.clone.trees.insert(id, Arc::new(t));
@@ -601,7 +622,7 @@ impl Agent<'_> {
                             self.pull_by(Some(deadline))?;
                         }
                     }
-                    if self.merge_every > 0 && self.branch != "main" && self.files.is_multiple_of(self.merge_every) {
+                    if self.merge_every > 0 && self.branch != "main" && self.pushes.is_multiple_of(self.merge_every) {
                         let (c, api, token, path) = (self.c, &self.api, self.token, self.path("/land"));
                         let body = json!({"onto": "main", "snapshot": snap.hex()});
                         let r = asked_until_answered(
@@ -631,7 +652,7 @@ impl Agent<'_> {
                     self.busy();
                     backoff(attempt);
                 }
-                _ => ok(&r, "push").map(|_| ())?,
+                _ => ok(&r, "push")?,
             }
         }
     }
@@ -639,10 +660,7 @@ impl Agent<'_> {
 
 impl Agent<'_> {
     fn read(&mut self) -> Result<u64> {
-        self.c.requests.fetch_add(1, Ordering::Relaxed);
-        let r = self.api.get(self.token, &self.path(&veil_core::hub::wire::tips_query(&[])))?;
-        ok(&r, "tips")?;
-        let tips: Tips = serde_json::from_slice(&r.body)?;
+        let tips = self.tips_by(None, &[])?;
         let token = tips.grants.get("main").ok_or_else(|| anyhow!("no grant for main"))?;
         let grant = Grant::verify(token, tips.grant_key.as_deref().unwrap_or_default()).ok_or_else(|| anyhow!("a grant that does not verify"))?;
         let via = self.objects.as_ref().unwrap_or(&self.api);
@@ -661,7 +679,7 @@ impl Agent<'_> {
                     wants: left.iter().map(|(chain, id)| ChainWant { chain: chain.clone(), id: *id }).collect(),
                     skip: Vec::new(),
                 };
-                let r = via.post(None, &path, &serde_json::to_vec(&req)?, true)?;
+                let r = via.post_json(None, &path, &req)?;
                 ok(&r, "objects")?;
                 for (id, raw) in read_frames(&r.body)? {
                     got.insert(id, raw.to_vec());
@@ -918,6 +936,12 @@ fn db_statements(rt: &tokio::runtime::Runtime, url: &str) -> Option<(f64, &'stat
     })
 }
 
+fn db_delta(before: Option<(f64, &'static str)>, after: Option<(f64, &'static str)>) -> Option<(f64, &'static str)> {
+    let (initial, unit) = before?;
+    let (final_count, final_unit) = after?;
+    (unit == final_unit && final_count >= initial).then_some((final_count - initial, unit))
+}
+
 fn next_xid(rt: &tokio::runtime::Runtime, url: &str) -> Option<i64> {
     rt.block_on(async {
         let mut c = <sqlx::PgConnection as sqlx::Connection>::connect(url).await.ok()?;
@@ -956,8 +980,10 @@ fn deriver_writes(rt: &tokio::runtime::Runtime, url: &str) -> Option<f64> {
 fn server_stats(pid: u32, file: &std::path::Path) -> Option<serde_json::Value> {
     let read = || std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     let before = read()?["n"].as_u64()?;
-    // SAFETY: kill has no memory preconditions; the pid is our own child.
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) } != 0 {
+    // A remote cache operator can supply a PID. Never signal a process group.
+    let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
+    // SAFETY: kill has no memory preconditions.
+    if unsafe { libc::kill(pid, libc::SIGUSR1) } != 0 {
         return None;
     }
     let t = Instant::now();
@@ -999,7 +1025,12 @@ impl CommitKinds {
 pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
     let mut out = Vec::new();
     let mode = r["mode"].as_str().unwrap_or("");
-    if mode == "landing" && r["rate"].as_f64().is_none_or(|rate| rate >= 500.0) {
+    // In a stepped run the top-level rate describes only the warm-up.
+    let high_rate = match r["steps"].as_array().filter(|steps| !steps.is_empty()) {
+        Some(steps) => steps.iter().all(|s| s[0].as_f64().is_some_and(|rate| rate >= 500.0)),
+        None => r["rate"].as_f64().is_none_or(|rate| rate >= 500.0),
+    };
+    if mode == "landing" && high_rate {
         let ops = r["ops"].as_f64().unwrap_or(0.0);
         if let Some(c) = r["db_push_commits_per_op"].as_f64().filter(|c| c * ops > GATE_COMMITS_PER_LANDING * ops * 1.02 + 20.0) {
             out.push(format!("landing: {c:.2} database commits per landing, the deriver's aside (gate: {GATE_COMMITS_PER_LANDING})"));
@@ -1052,7 +1083,7 @@ pub fn missed_gates(r: &serde_json::Value, background: f64) -> Vec<String> {
             m => out.push(format!("objects: the cache's peak memory {} MiB (gate: {GATE_CACHE_MIB} MiB)", m.map_or("–".into(), |m| format!("{m:.0}")))),
         }
     }
-    if mode == "pull" && background == 0.0 {
+    if mode == "pull" && background == 0.0 && r["db_counted"] == "statements" {
         if let Some(n) = r["db_per_op"].as_f64().filter(|n| *n > GATE_STATEMENTS_PER_WARM_PULL) {
             out.push(format!("pull: {n:.1} statements per up-to-date pull (gate: {GATE_STATEMENTS_PER_WARM_PULL})"));
         }
@@ -1087,9 +1118,12 @@ pub fn not_graded_gates(r: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// The gates of run `r` that could not be judged: those of a running regional cache (`--cache-url`) whose counters or process this tool could not read (BUG-1591). They are neither met nor missed: whoever runs the cache reads them there.
-pub fn unmeasured_gates(r: &serde_json::Value) -> Vec<String> {
+/// A requested metric can be unavailable without the measured commands having failed.
+fn unmeasured_gates(r: &serde_json::Value, check_statements: bool) -> Vec<String> {
     let mut out = Vec::new();
+    if check_statements && (r["db_counted"] != "statements" || !r["db_per_op"].is_number()) {
+        out.push("pull: statements per up-to-date pull unavailable (need pg_stat_statements before and after the run)".into());
+    }
     if r["mode"] == "objects" && r["via"] == "cache" && r["cache_running"] == true {
         if r["cache_hit_share"].as_f64().is_none() {
             out.push(format!(
@@ -1183,23 +1217,7 @@ fn create_project(api: &Api, admin: &Identity, admin_token: &str, agent: &str, m
     root.insert(file(".veilpolicy", policy, pl));
     root.insert(TreeEntry::dir("w", w));
     let root = put(Object::Tree(root));
-    let mut s = Snapshot {
-        parents: vec![root_snapshot_id()],
-        change_id: ChangeId::random(),
-        tree: root,
-        description: Text::Plain("load test".into()),
-        author: "admin".into(),
-        timestamp: veil_core::now_millis(),
-        predecessors: vec![],
-        conflicts: vec![],
-        embargo: None,
-        agent: None,
-        abandoned: None,
-        attempts: vec![],
-        signature: None,
-    };
-    s.sign(admin);
-    let snap = put(Object::Snapshot(s));
+    let snap = put(signed_snapshot(root_snapshot_id(), root, "load test".into(), "admin", admin));
     let mut frames = Vec::new();
     for (id, raw) in &objects {
         put_frame(&mut frames, id, raw);
@@ -1284,6 +1302,62 @@ impl CacheAt {
     }
 }
 
+fn secondary_agent<'a>(cx: &'a Ctx<'_>, project: &str, dir: Vec<String>, c: &'a Counters) -> Option<Agent<'a>> {
+    let api = match Api::new(cx.base, cx.ca) {
+        Ok(api) => api,
+        Err(e) => {
+            c.error(&e);
+            return None;
+        }
+    };
+    let mut agent = Agent {
+        api,
+        token: cx.agent_token,
+        identity: cx.agent,
+        project: project.to_owned(),
+        dir,
+        branch: "main".into(),
+        exists: false,
+        start: "main".into(),
+        came_back: Default::default(),
+        clone: Held::default(),
+        files: 0,
+        pushes: 0,
+        c,
+        objects: None,
+        mix: false,
+        merge_every: 0,
+    };
+    let _ = agent.pull();
+    Some(agent)
+}
+
+// Each worker owns a sender until setup finishes, even on early return.
+// The coordinator holds the mutex until all senders are gone. A failed
+// spawn drops that lock with false, releasing all workers before scope joins.
+fn wait_for_start(setup: mpsc::Sender<()>, start: &Mutex<bool>) -> bool {
+    drop(setup);
+    *start.lock().unwrap()
+}
+
+fn schedule(from: Instant, until: Instant, rate: Rate, offer: &mut impl FnMut(Instant)) {
+    if let Rate::PerSecond(r) = rate {
+        let gap = Duration::from_secs_f64(1.0 / r);
+        let mut at = from;
+        while at < until {
+            if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            offer(at);
+            if until - at <= gap {
+                break;
+            }
+            at += gap;
+        }
+    }
+    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+}
+
 fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, cache: Option<&CacheAt>) -> Result<serde_json::Value> {
     let setup = Api::new(cx.base, cx.ca)?;
     let seed = if a.mode == Mode::Objects { SEED_FILES } else { 0 };
@@ -1301,7 +1375,9 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
     let flood = if a.mode == Mode::Pull { a.flood } else { 0 };
     let flooded = if flood > 0 { Some(create_project(&setup, cx.admin, cx.admin_token, cx.agent_name, &[], seed, false, false)?) } else { None };
     let fl = Counters::default();
-    let ready = Barrier::new(clients + landers + flood + 1);
+    let start = Mutex::new(false);
+    let stepped = !a.steps.is_empty();
+    let paced = AtomicBool::new(matches!(rate, Rate::PerSecond(_)) || (stepped && a.warmup.is_zero()));
     let queues: Vec<(mpsc::Sender<Instant>, Schedule)> = (0..projects)
         .map(|_| {
             let (tx, rx) = mpsc::channel();
@@ -1309,12 +1385,16 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         })
         .collect();
     let mut result = json!({});
+    let measured_start = std::sync::OnceLock::<Instant>::new();
     let scheduled = AtomicU64::new(0);
     let series_stop = AtomicBool::new(false);
     std::thread::scope(|s| -> Result<()> {
+        let mut started = start.lock().unwrap();
+        let (setting_up, all_ready) = mpsc::channel();
         for i in 0..clients {
             let p = i % projects;
-            let (name, c, stop, ready, rx) = (&names[p], &c, &stop, &ready, queues[p].1.clone());
+            let (name, c, stop, rx) = (&names[p], &c, &stop, queues[p].1.clone());
+            let (setup, start, paced, measured_start) = (setting_up.clone(), &start, &paced, &measured_start);
             std::thread::Builder::new().stack_size(256 << 10).spawn_scoped(s, move || {
                 let mut agent = match Api::new(cx.base, cx.ca) {
                     Ok(api) => Agent {
@@ -1335,6 +1415,7 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                         came_back: Default::default(),
                         clone: Held::default(),
                         files: 0,
+                        pushes: 0,
                         c,
                         mix: a.mix,
                         merge_every: a.merge_every,
@@ -1343,7 +1424,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                                 Ok(api) => Some(api),
                                 Err(e) => {
                                     c.error(&e);
-                                    ready.wait();
                                     return;
                                 }
                             },
@@ -1352,7 +1432,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                     },
                     Err(e) => {
                         c.error(&e);
-                        ready.wait();
                         return;
                     }
                 };
@@ -1370,7 +1449,9 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                 if let Err(e) = first {
                     c.error(&e);
                 }
-                ready.wait();
+                if !wait_for_start(setup, start) {
+                    return;
+                }
                 if a.mode == Mode::Agents {
                     let plan = Plan { think_s: a.think / a.time_scale, land_every: a.merge_every, subagents: a.subagents };
                     agent.merge_every = 0;
@@ -1378,19 +1459,24 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                     return;
                 }
                 while !stop.load(Ordering::Relaxed) {
-                    let scheduled = match (a.mode, rate) {
-                        (Mode::Land | Mode::Branches | Mode::Api | Mode::Landing, Rate::PerSecond(_)) => {
-                            let rx = rx.lock().unwrap();
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            match rx.recv_timeout(Duration::from_millis(100)) {
-                                Ok(t) => t,
-                                Err(_) => continue,
-                            }
+                    let scheduled = if paced.load(Ordering::Relaxed) {
+                        let rx = rx.lock().unwrap();
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        _ => Instant::now(),
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(t) => t,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        Instant::now()
                     };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if measured_start.get().is_some_and(|start| scheduled < *start) {
+                        continue;
+                    }
                     let r = match a.mode {
                         Mode::Pull => agent.pull().map(|moved| u64::from(!moved)),
                         Mode::Land | Mode::Branches => agent.land(scheduled + Duration::from_secs(60)),
@@ -1400,7 +1486,7 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                         Mode::Agents => unreachable!("an agent of `agents` lives in `Agent::live`"),
                     };
                     let done = Instant::now();
-                    if !c.measuring.load(Ordering::Relaxed) {
+                    if !c.measuring.load(Ordering::Relaxed) || measured_start.get().is_none_or(|start| scheduled < *start) {
                         continue;
                     }
                     match r {
@@ -1421,34 +1507,13 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             })?;
         }
         for (p, name) in names.iter().enumerate().take(landers) {
-            let (bg, stop, ready) = (&bg, &stop, &ready);
+            let (bg, stop, setup, start) = (&bg, &stop, setting_up.clone(), &start);
             std::thread::Builder::new().stack_size(256 << 10).spawn_scoped(s, move || {
-                let mut agent = match Api::new(cx.base, cx.ca) {
-                    Ok(api) => Agent {
-                        api,
-                        token: cx.agent_token,
-                        identity: cx.agent,
-                        project: name.clone(),
-                        dir: vec!["w".into(), "bg".into(), format!("p{p}")],
-                        branch: "main".into(),
-                        exists: false,
-                        start: "main".into(),
-                        came_back: Default::default(),
-                        clone: Held::default(),
-                        files: 0,
-                        c: bg,
-                        objects: None,
-                        mix: false,
-                        merge_every: 0,
-                    },
-                    Err(e) => {
-                        bg.error(&e);
-                        ready.wait();
-                        return;
-                    }
-                };
-                let _ = agent.pull();
-                ready.wait();
+                let dir = vec!["w".into(), "bg".into(), format!("p{p}")];
+                let Some(mut agent) = secondary_agent(cx, name, dir, bg) else { return };
+                if !wait_for_start(setup, start) {
+                    return;
+                }
                 let gap = Duration::from_secs_f64(1.0 / a.background);
                 let mut next = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
@@ -1459,41 +1524,21 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                         Err(e) => bg.error(&e),
                     }
                     next += gap;
-                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
+                    if !sleep_until(next, stop) {
+                        break;
                     }
                 }
             })?;
         }
         for i in 0..flood {
-            let (fl, stop, ready, name) = (&fl, &stop, &ready, flooded.as_ref().expect("a flooded project"));
+            let (fl, stop, setup, start) = (&fl, &stop, setting_up.clone(), &start);
+            let name = flooded.as_ref().expect("a flooded project");
             std::thread::Builder::new().stack_size(256 << 10).spawn_scoped(s, move || {
-                let mut agent = match Api::new(cx.base, cx.ca) {
-                    Ok(api) => Agent {
-                        api,
-                        token: cx.agent_token,
-                        identity: cx.agent,
-                        project: name.clone(),
-                        dir: vec!["w".into(), "flood".into(), format!("f{i}")],
-                        branch: "main".into(),
-                        exists: false,
-                        start: "main".into(),
-                        came_back: Default::default(),
-                        clone: Held::default(),
-                        files: 0,
-                        c: fl,
-                        objects: None,
-                        mix: false,
-                        merge_every: 0,
-                    },
-                    Err(e) => {
-                        fl.error(&e);
-                        ready.wait();
-                        return;
-                    }
-                };
-                let _ = agent.pull();
-                ready.wait();
+                let dir = vec!["w".into(), "flood".into(), format!("f{i}")];
+                let Some(mut agent) = secondary_agent(cx, name, dir, fl) else { return };
+                if !wait_for_start(setup, start) {
+                    return;
+                }
                 while !stop.load(Ordering::Relaxed) {
                     match agent.pull() {
                         Ok(_) => {
@@ -1507,34 +1552,21 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                 }
             })?;
         }
-        ready.wait();
-        let schedule = |until: Instant, (mut k, mut at): (u64, Instant), rate_at: &dyn Fn(Instant) -> f64| -> (u64, Instant) {
-            if let (Mode::Land | Mode::Branches | Mode::Api | Mode::Landing, Rate::PerSecond(_)) = (a.mode, rate) {
-                loop {
-                    if at >= until {
-                        return (k, at);
-                    }
-                    if let Some(wait) = at.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
-                    }
-                    let _ = queues[(k as usize) % projects].0.send(at);
-                    scheduled.fetch_add(1, Ordering::Relaxed);
-                    k += 1;
-                    at += Duration::from_secs_f64(1.0 / rate_at(at));
-                }
-            } else {
-                std::thread::sleep(until.saturating_duration_since(Instant::now()));
-                (k, at)
-            }
+        drop(setting_up);
+        let _ = all_ready.recv();
+        *started = true;
+        drop(started);
+        let mut project = 0usize;
+        let mut offer = |at| {
+            let _ = queues[project].0.send(at);
+            scheduled.fetch_add(1, Ordering::Relaxed);
+            project = (project + 1) % projects;
         };
-        let flat = match rate {
-            Rate::PerSecond(r) => r,
-            Rate::Max => f64::INFINITY,
-        };
-        let stepped = a.mode == Mode::Landing && !a.steps.is_empty();
-        let duration = if stepped { Duration::from_secs_f64(a.steps.iter().map(|s| s.1).sum()) } else { a.duration };
         let start = Instant::now();
-        let next = schedule(start + a.warmup, (0, start), &|_| flat);
+        schedule(start, start + a.warmup, rate, &mut offer);
+        if stepped {
+            paced.store(true, Ordering::Relaxed);
+        }
         let before_server = cx.server_pid.and_then(cpu_of);
         let before_db = db_cpu(a.db_container.as_deref());
         let before_self = cpu_of(std::process::id());
@@ -1542,35 +1574,21 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         let before_xid = cx.stats.and_then(|(rt, url)| next_xid(rt, url));
         let before_deriver = cx.stats.and_then(|(rt, url)| deriver_writes(rt, url));
         let before_server_stats = cx.server_stats.as_ref().and_then(|(pid, f)| server_stats(*pid, f));
-        let (sent0, received0) = (BYTES_SENT.load(Ordering::Relaxed), BYTES_RECEIVED.load(Ordering::Relaxed));
         let before_dml = cx.stats.and_then(|(rt, url)| db_writes(rt, url));
         let cache_pid = cache.and_then(|k| k.pid);
         let before_cache = cache.and_then(CacheAt::counters);
         let before_cache_cpu = cache_pid.and_then(cpu_of);
-        if let Some(pid) = cache_pid {
-            crate::server::reset_peak(pid);
-        }
+        let cache_window = cache_pid.filter(|pid| crate::server::reset_peak(*pid).is_some());
+        let (sent0, received0) = (BYTES_SENT.load(Ordering::Relaxed), BYTES_RECEIVED.load(Ordering::Relaxed));
         let req0 = c.requests.load(Ordering::Relaxed);
         let (flood_ops0, flood_errors0) = (fl.ops.load(Ordering::Relaxed), fl.errors.load(Ordering::Relaxed));
-        c.measuring.store(true, Ordering::Relaxed);
         let t0 = Instant::now();
+        measured_start.set(t0).unwrap();
+        c.measuring.store(true, Ordering::Relaxed);
         let window_start = unix_ms();
-        let rate_at = |at: Instant| -> f64 {
-            if !stepped {
-                return flat;
-            }
-            let mut t = at.saturating_duration_since(t0).as_secs_f64();
-            for (r, secs) in &a.steps {
-                if t < *secs {
-                    return *r;
-                }
-                t -= secs;
-            }
-            a.steps.last().map_or(flat, |s| s.0)
-        };
         let series = (a.mode == Mode::Landing).then(|| {
             let (c, scheduled, series_stop) = (&c, &scheduled, &series_stop);
-            s.spawn(move || {
+            std::thread::Builder::new().spawn_scoped(s, move || {
                 let mut rows = Vec::new();
                 let mut last = SeriesPoint::take(cx, c, scheduled, t0);
                 let mut due = t0 + SERIES_EVERY;
@@ -1591,24 +1609,39 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
                     due += SERIES_EVERY;
                 }
             })
-        });
-        schedule(t0 + duration, next, &rate_at);
+        }).transpose().inspect_err(|_| {
+            c.measuring.store(false, Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+        })?;
+        if stepped {
+            let mut from = t0;
+            for &(r, seconds) in &a.steps {
+                let until = from + Duration::from_secs_f64(seconds);
+                schedule(from, until, Rate::PerSecond(r), &mut offer);
+                from = until;
+            }
+        } else {
+            schedule(t0, t0 + a.duration, rate, &mut offer);
+        }
+        c.measuring.store(false, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+        series_stop.store(true, Ordering::Relaxed);
         let elapsed = t0.elapsed().as_secs_f64();
         let window_end = unix_ms();
-        c.measuring.store(false, Ordering::Relaxed);
-        series_stop.store(true, Ordering::Relaxed);
+        let requests = c.requests.load(Ordering::Relaxed) - req0;
+        let (sent, received) = (BYTES_SENT.load(Ordering::Relaxed) - sent0, BYTES_RECEIVED.load(Ordering::Relaxed) - received0);
         let series = series.map(|h| h.join().unwrap_or_default());
         let server_cpu = cx.server_pid.and_then(cpu_of).zip(before_server).map(|(b, a)| b - a);
         let db = db_cpu(a.db_container.as_deref()) - before_db;
         let me = cpu_of(std::process::id()).zip(before_self).map(|(b, a)| b - a);
-        let stmts = cx.stats.and_then(|(rt, url)| db_statements(rt, url)).zip(before_stmts).map(|((b, what), (a, _))| (b - a, what));
+        let db_count = db_delta(before_stmts, cx.stats.and_then(|(rt, url)| db_statements(rt, url)));
+        let stmts = db_count.filter(|(_, unit)| *unit == "statements");
         let writes = cx
             .stats
             .and_then(|(rt, url)| Some((rt, url, next_xid(rt, url)?)))
             .zip(before_xid)
             .and_then(|((rt, url, to), from)| db_commits(rt, url, from, to));
         let deriver = cx.stats.and_then(|(rt, url)| deriver_writes(rt, url)).zip(before_deriver).map(|(b, a)| b - a);
-        let (sent, received) = (BYTES_SENT.load(Ordering::Relaxed) - sent0, BYTES_RECEIVED.load(Ordering::Relaxed) - received0);
         let server_stats = cx.server_stats.as_ref().and_then(|(pid, f)| server_stats(*pid, f)).zip(before_server_stats);
         let stat = |k: &str| server_stats.as_ref().and_then(|(b, a)| Some(b[k].as_f64()? - a[k].as_f64()?));
         let object_layout = server_stats
@@ -1620,12 +1653,10 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         let dml = dml_both.map(|((_, bw), (_, aw))| bw - aw);
         let commit_stmts = dml_both.map(|((bc, _), (ac, _))| bc - ac);
         let commit_kinds = server_stats.as_ref().and_then(|(b, a)| CommitKinds::between(a, b));
-        let requests = c.requests.load(Ordering::Relaxed) - req0;
         let cache_stats = cache.and_then(CacheAt::counters).zip(before_cache);
         let cstat = |k: &str| cache_stats.as_ref().and_then(|(b, a)| Some(b[k].as_f64()? - a[k].as_f64()?));
         let cache_cpu = cache_pid.and_then(cpu_of).zip(before_cache_cpu).map(|(b, a)| b - a);
-        let cache_peak = cache_pid.and_then(crate::server::peak_kib);
-        stop.store(true, Ordering::Relaxed);
+        let cache_peak = cache_window.and_then(crate::server::peak_kib);
         let ops = c.ops.load(Ordering::Relaxed) as f64;
         let mut lat = std::mem::take(&mut *c.latencies.lock().unwrap());
         lat.sort_by(|x, y| x.partial_cmp(y).unwrap());
@@ -1648,7 +1679,7 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             "p50_ms": percentile(&lat, 0.5),
             "p99_ms": percentile(&lat, 0.99),
             "collisions_per_op": per_op(c.collisions.load(Ordering::Relaxed) as f64),
-            "up_to_date_share": per_op(c.noop.load(Ordering::Relaxed) as f64),
+            "up_to_date_share": (a.mode == Mode::Pull).then(|| per_op(c.noop.load(Ordering::Relaxed) as f64)),
             "busy": c.busy.load(Ordering::Relaxed),
             "agents_finishing": c.finished_agents.lock().unwrap().len(),
             "errors": c.errors.load(Ordering::Relaxed),
@@ -1658,9 +1689,6 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             "server_cores": server_cpu.map(|x| x / elapsed),
             "db_cpu_ms_per_op": per_op(db * 1000.0),
             "db_cores": db / elapsed,
-            "db_per_op": stmts.map(|(n, _)| per_op(n)),
-            "db_counted": stmts.map(|(_, w)| w),
-            "db_per_request": stmts.map(|(n, _)| if requests > 0 { n / requests as f64 } else { f64::NAN }),
             "db_commits_per_op": writes.map(per_op),
             "db_deriver_writes_per_op": deriver.map(per_op),
             "db_push_commits_per_op": push_commits,
@@ -1680,6 +1708,10 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
             "background_landings": bg.ops.load(Ordering::Relaxed),
             "background_errors": bg.errors.load(Ordering::Relaxed),
         });
+        result["db_per_op"] = json!(stmts.map(|(n, _)| per_op(n)));
+        result["db_counted"] = json!(db_count.map(|(_, w)| w));
+        result["db_transactions_per_op"] = json!(db_count.filter(|(_, unit)| *unit == "transactions").map(|(n, _)| per_op(n)));
+        result["db_per_request"] = json!(stmts.map(|(n, _)| if requests > 0 { n / requests as f64 } else { f64::NAN }));
         result["object_layout"] = json!(object_layout);
         result["storage_deletes_per_op"] = json!(stat("storage_deletes").map(per_op));
         result["storage_lists_per_op"] = json!(stat("storage_lists").map(per_op));
@@ -1706,17 +1738,15 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         result["landing_batches"] = json!(stat("landing_batches"));
         result["landings_per_batch"] = json!(ratio(stat("landing_landed"), stat("landing_batches"), 1.0));
         result["landing_build_ms_per_op"] = json!(ratio(stat("landing_build_us"), stat("landing_landed"), 1000.0));
-        for k in ["landing_projected", "landing_attached", "landing_prefilled", "landing_dropped", "landing_memo_races", "landing_rechecked"] {
+        for k in [
+            "landing_projected", "landing_attached", "landing_prefilled", "landing_dropped",
+            "landing_memo_races", "landing_rechecked", "landing_merging", "landing_conflicts",
+        ] {
             result[k] = json!(stat(k));
         }
-        result["landing_prepare_ms_per_batch"] = json!(ratio(stat("landing_prepare_us"), stat("landing_batches"), 1000.0));
-        result["landing_store_ms_per_batch"] = json!(ratio(stat("landing_store_us"), stat("landing_batches"), 1000.0));
-        result["landing_commit_ms_per_batch"] = json!(ratio(stat("landing_commit_us"), stat("landing_batches"), 1000.0));
-        for k in ["read", "write_rule", "merge", "conflict", "apply", "recheck", "project"] {
+        for k in ["prepare", "store", "commit", "read", "write_rule", "merge", "conflict", "apply", "recheck", "project"] {
             result[format!("landing_{k}_ms_per_batch")] = json!(ratio(stat(&format!("landing_{k}_us")), stat("landing_batches"), 1000.0));
         }
-        result["landing_merging"] = json!(stat("landing_merging"));
-        result["landing_conflicts"] = json!(stat("landing_conflicts"));
         if a.mode == Mode::Agents {
             agents_result(&mut result, a, clients, elapsed, &c, commit_kinds.as_ref());
         }
@@ -1736,6 +1766,9 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
         }
         Ok(())
     })?;
+    if let Some(e) = c.log_error.into_inner() {
+        return Err(e).context("writing the landing audit log");
+    }
     if let Some((rt, url)) = cx.stats {
         let t = Instant::now();
         let behind = loop {
@@ -1753,10 +1786,9 @@ fn run_one(cx: &Ctx<'_>, a: &Args, projects: usize, clients: usize, rate: Rate, 
 }
 
 fn agents_result(result: &mut serde_json::Value, a: &Args, clients: usize, elapsed: f64, c: &Counters, commit_kinds: Option<&CommitKinds>) {
-    let kinds = std::mem::take(&mut *c.kinds.lock().unwrap());
-    let ops_of = |k: &str| kinds.get(k).map_or(0.0, |k| k.ops as f64);
+    let mut kinds = std::mem::take(&mut *c.kinds.lock().unwrap());
     let mut by_kind = serde_json::Map::new();
-    for (name, mut k) in kinds.iter().map(|(n, k)| (*n, KindCount { latencies: k.latencies.clone(), ..*k })) {
+    for (&name, k) in &mut kinds {
         k.latencies.sort_by(|x, y| x.partial_cmp(y).unwrap());
         by_kind.insert(
             name.into(),
@@ -1772,6 +1804,7 @@ fn agents_result(result: &mut serde_json::Value, a: &Args, clients: usize, elaps
             }),
         );
     }
+    let ops_of = |k: &str| kinds.get(k).map_or(0.0, |k| k.ops as f64);
     let agent_hours = clients as f64 * elapsed * a.time_scale / 3600.0;
     let per = |x: f64, n: f64| if n > 0.0 { x / n } else { f64::NAN };
     let kind = |names: &[&str]| commit_kinds.map(|k| k.by_kind.iter().filter(|(n, _)| names.contains(&n.as_str())).map(|(_, v)| v).sum::<f64>());
@@ -1917,6 +1950,7 @@ impl<'a> Agent<'a> {
                                 came_back: Default::default(),
                                 clone: self.clone.clone(),
                                 files: 0,
+                                pushes: 0,
                                 c: self.c,
                                 objects: None,
                                 mix: false,
@@ -2036,7 +2070,6 @@ fn series_row(cx: &Ctx<'_>, c: &Counters, a: &SeriesPoint, b: &SeriesPoint) -> s
 
 fn series_text(r: &serde_json::Value, markdown: bool) -> String {
     let Some(rows) = r["series"].as_array().filter(|s| !s.is_empty()) else { return String::new() };
-    let f = |x: &serde_json::Value, d: usize| x.as_f64().filter(|v| v.is_finite()).map(|v| format!("{v:.d$}")).unwrap_or_else(|| "–".into());
     let cols: [(&str, &str, usize); 19] = [
         ("t (s)", "t_s", 0),
         ("offered/s", "offered_per_s", 0),
@@ -2082,11 +2115,15 @@ const AGENT_KINDS: [(&str, &str); 4] = [
     ("pull", "pull or workspace start"),
 ];
 
+fn statements(r: &serde_json::Value, key: &str) -> String {
+    // Older files also placed the transaction fallback in the statement columns.
+    if r["db_counted"] == "transactions" { "–".into() } else { f(&r[key], if key == "db_per_op" { 1 } else { 2 }) }
+}
+
 fn agents_text(r: &serde_json::Value) -> String {
     if r["mode"] != "agents" {
         return String::new();
     }
-    let f = |x: &serde_json::Value, d: usize| x.as_f64().filter(|v| v.is_finite()).map(|v| format!("{v:.d$}")).unwrap_or_else(|| "–".into());
     let mut out = format!(
         "Agents at a coding agent's pace: {} agents, think time {} s of agent time on average (exponential), time scale {} \
          (so {} s real; the server carries the load of about {} agents at the real pace, each \
@@ -2108,7 +2145,7 @@ fn agents_text(r: &serde_json::Value) -> String {
         f(&r["landings_per_agent_hour"], 2),
         f(&r["db_commits_per_push"], 2),
         f(&r["db_commits_per_land"], 2),
-        f(&r["db_per_op"], 1),
+        statements(r, "db_per_op"),
     );
     for (k, name) in AGENT_KINDS {
         let x = &r["kinds"][k];
@@ -2144,6 +2181,23 @@ fn derive_behind(rt: &tokio::runtime::Runtime, url: &str, projects: &[String]) -
 }
 
 pub fn run_all(a: &Args) -> Result<serde_json::Value> {
+    if a.flood > 0 && a.mode != Mode::Pull {
+        bail!("--flood requires --mode pull");
+    }
+    if !a.steps.is_empty() && a.mode != Mode::Landing {
+        bail!("--steps requires --mode landing");
+    }
+    if a.background != 0.0 {
+        check_rate(a.background).context("--background")?;
+    }
+    // think_time clamps the uniform draw below 1 by at least EPSILON.
+    seconds(-(a.think / a.time_scale) * f64::EPSILON.ln(), "maximum think time", true)?;
+    let mut total = Duration::ZERO;
+    for &(rate, duration) in &a.steps {
+        check_rate(rate).context("--steps")?;
+        total = total.checked_add(seconds(duration, "--steps", false)?).context("step durations overflow")?;
+    }
+    Instant::now().checked_add(total).context("step schedule exceeds clock range")?;
     std::fs::create_dir_all(&a.dir)?;
     let mut _server = None;
     let (base, ca, mut server_pid) = match (&a.url, &a.server.server) {
@@ -2220,7 +2274,8 @@ pub fn run_all(a: &Args) -> Result<serde_json::Value> {
                     eprintln!("      GATE MISSED: {m}");
                 }
                 r["gates_missed"] = json!(missed);
-                let unmeasured = unmeasured_gates(&r);
+                let check_statements = cx.stats.is_some() && a.mode == Mode::Pull && a.background == 0.0 && a.flood == 0;
+                let unmeasured = unmeasured_gates(&r, check_statements);
                 for m in &unmeasured {
                     eprintln!("      GATE NOT MEASURED: {m}");
                 }
@@ -2282,12 +2337,18 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
     if let Some(l) = top_layout {
         out.push_str(&format!("Object layout: `{l}`.\n\n"));
     }
+    let target_rate = |r: &serde_json::Value| {
+        if r["steps"].as_array().is_some_and(|s| !s.is_empty()) {
+            "stepped".to_string()
+        } else {
+            r["rate"].as_str().map(str::to_string).unwrap_or_else(|| f(&r["rate"], 2))
+        }
+    };
     let layout_of = |r: &serde_json::Value| r["object_layout"].as_str().or(top_layout).unwrap_or("–").to_string();
     out.push_str(
         "| Mode | Layout | Projects | Clients | Agents finishing | Target rate (/s) | Done (/s) | p50 (ms) | p99 (ms) | Collisions per landing | Requests per op | Server CPU (ms/op) | Server cores | DB CPU (ms/op) | DB cores | DB statements per op | DB commits per op | DB writes per op | Load tool cores | Errors |\n\
          |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
-    let f = |x: &serde_json::Value, d: usize| x.as_f64().filter(|v| v.is_finite()).map(|v| format!("{v:.d$}")).unwrap_or_else(|| "–".into());
     for r in v["runs"].as_array().ok_or_else(|| anyhow!("no runs"))? {
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
@@ -2296,7 +2357,7 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
             r["projects"],
             r["clients"],
             r["agents_finishing"],
-            r["rate"].as_str().map(str::to_string).unwrap_or_else(|| f(&r["rate"], 2)),
+            target_rate(r),
             f(&r["ops_per_s"], 1),
             f(&r["p50_ms"], 1),
             f(&r["p99_ms"], 1),
@@ -2309,12 +2370,21 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
             f(&r["server_cores"], 1),
             f(&r["db_cpu_ms_per_op"], 2),
             f(&r["db_cores"], 1),
-            f(&r["db_per_op"], 1),
+            statements(r, "db_per_op"),
             f(&r["db_commits_per_op"], 2),
             f(&r["db_writes_per_op"], 1),
             f(&r["load_tool_cores"], 1),
             r["errors"],
         ));
+    }
+    for (index, r) in v["runs"].as_array().into_iter().flatten().enumerate() {
+        if r["db_counted"] == "transactions" {
+            let count = r.get("db_transactions_per_op").unwrap_or(&r["db_per_op"]);
+            out.push_str(&format!("\nRun {} measured {} database transactions per operation. Statement counts were unavailable.\n", index + 1, f(count, 1)));
+        }
+        if r["ops"].as_f64() == Some(0.0) {
+            out.push_str(&format!("\nRun {} was inconclusive because no operations completed.\n", index + 1));
+        }
     }
     let flooded: Vec<&serde_json::Value> = v["runs"].as_array().into_iter().flatten().filter(|r| r["flood"].as_u64().unwrap_or(0) > 0).collect();
     if !flooded.is_empty() {
@@ -2347,11 +2417,11 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
             layout_of(r),
             r["projects"],
             r["clients"],
-            r["rate"].as_str().map(str::to_string).unwrap_or_else(|| f(&r["rate"], 2)),
+            target_rate(r),
             f(&r["db_commits_per_op"], 2),
             f(&r["db_push_commits_per_op"], 2),
-            f(&r["db_per_op"], 1),
-            f(&r["db_per_request"], 2),
+            statements(r, "db_per_op"),
+            statements(r, "db_per_request"),
             f(&r["storage_writes_per_op"], 1),
             f(&r["storage_push_writes_per_op"], 1),
             f(&r["storage_reads_per_op"], 1),
@@ -2379,7 +2449,7 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
                 "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 r["clients"],
                 layout_of(r),
-                r["rate"].as_str().map(str::to_string).unwrap_or_else(|| f(&r["rate"], 2)),
+                target_rate(r),
                 f(&r["ops_per_s"], 1),
                 f(&r["landing_batches"], 0),
                 f(&r["landings_per_batch"], 1),
@@ -2435,4 +2505,76 @@ pub fn markdown(v: &serde_json::Value) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_pull_gate_requires_comparable_statement_samples() {
+        let initial = Some((10.0, "statements"));
+        assert_eq!(db_delta(initial, Some((16.0, "statements"))), Some((6.0, "statements")));
+        assert_eq!(db_delta(initial, Some((20.0, "transactions"))), None);
+        assert_eq!(db_delta(initial, None), None);
+        assert_eq!(db_delta(initial, Some((9.0, "statements"))), None);
+        let mut run = json!({"mode":"pull", "db_per_op":6.0, "db_counted":"transactions"});
+        assert!(missed_gates(&run, 0.0).is_empty());
+        assert_eq!(unmeasured_gates(&run, true).len(), 1);
+        assert!(unmeasured_gates(&run, false).is_empty());
+        assert_eq!(statements(&run, "db_per_op"), "–");
+        run["db_counted"] = json!("statements");
+        assert_eq!(missed_gates(&run, 0.0).len(), 1);
+        assert!(unmeasured_gates(&run, true).is_empty());
+        run["db_per_op"] = json!(null);
+        assert_eq!(unmeasured_gates(&run, true).len(), 1);
+    }
+
+    #[test]
+    fn landing_cost_uses_measured_rates() {
+        let mut run = json!({"mode":"landing", "rate":"max", "steps":[[10,20]], "db_push_commits_per_op":3.0, "ops":100});
+        assert!(missed_gates(&run, 0.0).is_empty());
+        run["rate"] = json!(10);
+        run["steps"] = json!([[1500,120], [500,60]]);
+        assert_eq!(missed_gates(&run, 0.0).len(), 1);
+    }
+
+    #[test]
+    fn pacing_covers_the_last_interval() {
+        for invalid in ["NaN", "inf", "-1", "0", "1e12", "1e-50"] {
+            assert!(invalid.parse::<Rate>().is_err(), "{invalid}");
+        }
+        let rate = "0.01".parse::<Rate>().unwrap();
+        let start = Instant::now();
+        let end = start + Duration::from_millis(2);
+        let mut times = Vec::new();
+        schedule(start, end, rate, &mut |at| times.push(at));
+        assert!(Instant::now() >= end);
+        assert_eq!(times, vec![start]);
+        assert!(seconds(0.0, "--warmup", true).unwrap().is_zero());
+        assert!(seconds(0.0, "--duration", false).is_err());
+        assert!(seconds(f64::NAN, "--duration", false).is_err());
+    }
+
+    #[test]
+    fn worker_leaves_if_setup_aborts_before_release() {
+        let gate = Mutex::new(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let lock = gate.lock().unwrap();
+            let worker = s.spawn(|| wait_for_start(tx, &gate));
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            drop(lock);
+            assert_eq!(result, Err(mpsc::RecvTimeoutError::Disconnected));
+            assert!(!worker.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_landing_log_write_failure_is_recorded() {
+        let read_only = std::fs::File::open("/dev/null").unwrap();
+        let counters = Counters { log: Some(Mutex::new(read_only)), ..Default::default() };
+        counters.log("project", json!({"failed": "fixture"}));
+        assert!(counters.log_error.get().is_some());
+    }
 }

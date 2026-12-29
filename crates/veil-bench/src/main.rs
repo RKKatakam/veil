@@ -15,11 +15,6 @@
 //!
 //! `scripts/bench-server.sh [1g|openscion|load]` starts the server's
 //! containers and runs these against it.
-//!
-//! Every measured command is a separate process of the release `vl`
-//! binary; histories are built in-process through `veil_core`. Everything
-//! the run creates lives under `--dir` and is deleted at the end unless
-//! `--keep`.
 
 mod agents;
 mod content;
@@ -95,10 +90,10 @@ enum Cmd {
         #[arg(long)]
         dir: PathBuf,
         /// Repository sizes, in 4 KiB files.
-        #[arg(long, value_delimiter = ',', default_value = "1000,10000")]
+        #[arg(long, value_delimiter = ',', default_value = "1000,10000", value_parser = positive_count)]
         files: Vec<usize>,
         /// Repetitions per case (the median is reported).
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 5, value_parser = positive_count)]
         runs: usize,
         /// Results JSON (a Markdown table is written beside it).
         #[arg(long)]
@@ -117,10 +112,10 @@ enum Cmd {
         #[arg(long)]
         dir: PathBuf,
         /// Project sizes, in 4 KiB files.
-        #[arg(long, value_delimiter = ',', default_value = "1000,10000")]
+        #[arg(long, value_delimiter = ',', default_value = "1000,10000", value_parser = positive_count)]
         files: Vec<usize>,
         /// Repetitions per case (the median is reported).
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 5, value_parser = positive_count)]
         runs: usize,
         /// Results JSON (a Markdown table is written beside it).
         #[arg(long)]
@@ -130,10 +125,10 @@ enum Cmd {
     /// in memory (no process start, no disk, no fsync).
     OpenscionMemory {
         /// Repository sizes, in 4 KiB files.
-        #[arg(long, value_delimiter = ',', default_value = "1000,10000")]
+        #[arg(long, value_delimiter = ',', default_value = "1000,10000", value_parser = positive_count)]
         files: Vec<usize>,
         /// Repetitions per case (the median is reported).
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = 5, value_parser = positive_count)]
         runs: usize,
         /// Results JSON (a Markdown table is written beside it).
         #[arg(long)]
@@ -172,10 +167,10 @@ enum Cmd {
         #[arg(long)]
         server_pid: Option<u32>,
         /// Projects, one curve point each.
-        #[arg(long, value_delimiter = ',', default_value = "1")]
+        #[arg(long, value_delimiter = ',', default_value = "1", value_parser = positive_count)]
         projects: Vec<usize>,
         /// Concurrent agents (spread over the projects), one curve point each.
-        #[arg(long, value_delimiter = ',', default_value = "10,100")]
+        #[arg(long, value_delimiter = ',', default_value = "10,100", value_parser = positive_count)]
         clients: Vec<usize>,
         /// `land`: target landings per second in all (a number), or `max`.
         #[arg(long, value_delimiter = ',', default_value = "max")]
@@ -211,7 +206,7 @@ enum Cmd {
         /// The running cache's process id and directory, when it runs on
         /// this machine: its CPU, peak memory and hit share are measured
         /// (else reported as not measured).
-        #[arg(long, requires = "cache_url")]
+        #[arg(long, requires = "cache_url", value_parser = clap::value_parser!(u32).range(1..=i32::MAX as i64))]
         cache_pid: Option<u32>,
         #[arg(long, requires = "cache_url")]
         cache_dir: Option<PathBuf>,
@@ -263,7 +258,7 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
         /// Repetitions per case (the median is reported).
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, value_parser = positive_count)]
         runs: usize,
         /// Agent counts for the N-agents profile (empty: skip it).
         #[arg(long, value_delimiter = ',', default_value = "4,16,64")]
@@ -320,6 +315,10 @@ enum Cmd {
     },
 }
 
+fn positive_count(arg: &str) -> Result<usize, String> {
+    arg.parse().ok().filter(|&n| n > 0).ok_or_else(|| "expected a positive count".to_string())
+}
+
 fn log_line(s: &str) {
     eprintln!("[{}] {s}", chrono_now());
 }
@@ -333,7 +332,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
     Ok(if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) })
 }
 
-fn generate(g: &GenArgs, dir: &Path, env: &proc::VlEnv) -> Result<serde_json::Value> {
+fn generate(g: &GenArgs, dir: &Path, env: &proc::VlEnv) -> Result<()> {
     let profile = gen::Profile::named(&g.profile, g.cloaked, g.plain)?;
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo)?;
@@ -351,12 +350,19 @@ fn generate(g: &GenArgs, dir: &Path, env: &proc::VlEnv) -> Result<serde_json::Va
         profile.snapshots,
         g.seed
     ));
-    let generated = gen::generate(&profile, g.seed, &repo, &env.home, g.pack_every, &mut |s| log_line(s))?;
-    Ok(generated.manifest)
+    gen::generate(&profile, g.seed, &repo, &env.home, g.pack_every, &mut log_line)
 }
 
-fn setup_dirs(g: &GenArgs) -> Result<(PathBuf, proc::VlEnv)> {
+fn setup_dirs(g: &GenArgs) -> Result<(PathBuf, proc::VlEnv, u64)> {
     let base = absolute(&g.dir)?;
+    std::fs::create_dir_all(&base)?;
+    let min_free = (g.min_free_gb * 1e9) as u64;
+    let need = match g.profile.as_str() {
+        "5g" => 16_000_000_000u64,
+        "1g" => 6_000_000_000,
+        _ => 1_000_000_000,
+    };
+    run::enough_disk(&format!("generating {}", g.profile), proc::free_bytes(&base)?, need, min_free)?;
     let dir = base.join(format!("{}{}-seed{}", if g.cloaked { "cloaked-" } else if g.plain { "plain-" } else { "" }, g.profile, g.seed));
     if dir.exists() {
         return Err(anyhow!("{} exists: remove it first (or pick another seed)", dir.display()));
@@ -372,25 +378,28 @@ fn setup_dirs(g: &GenArgs) -> Result<(PathBuf, proc::VlEnv)> {
         tmp,
         logs,
     };
-    Ok((dir, env))
+    Ok((dir, env, min_free))
+}
+
+fn write_results(out: &Path, v: &serde_json::Value) -> Result<()> {
+    std::fs::write(out, serde_json::to_vec_pretty(v)?)?;
+    let md = report::any_markdown(v)?;
+    std::fs::write(out.with_extension("md"), &md)?;
+    print!("{md}");
+    Ok(())
+}
+
+// A bare executable name is looked up in PATH, even after changing directory.
+fn executable(p: PathBuf) -> Result<PathBuf> {
+    if p.parent() == Some(Path::new("")) { Ok(p) } else { absolute(&p) }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Openscion { vl, server, dir, files, runs, out } => {
-            let v = openscion::run_all(&openscion::Args {
-                vl,
-                server,
-                dir,
-                sizes: files,
-                runs,
-            })?;
-            std::fs::write(&out, serde_json::to_vec_pretty(&v)?)?;
-            let md = openscion::markdown(&v)?;
-            std::fs::write(out.with_extension("md"), &md)?;
-            print!("{md}");
-            Ok(())
+            let v = openscion::run_all(&openscion::Args { vl: executable(vl)?, server, dir: absolute(&dir)?, sizes: files, runs })?;
+            write_results(&out, &v)
         }
         Cmd::Load {
             mode,
@@ -433,7 +442,7 @@ fn main() -> Result<()> {
                 "agents" => load::Mode::Agents,
                 m => return Err(anyhow!("--mode {m}: pull, land, branches, api, landing, objects or agents")),
             };
-            if !(time_scale > 0.0 && think >= 0.0 && think.is_finite()) {
+            if !(time_scale.is_finite() && time_scale > 0.0 && think >= 0.0 && think.is_finite()) {
                 return Err(anyhow!("--think must be at least 0 and --time-scale above 0"));
             }
             let vias = via
@@ -466,8 +475,8 @@ fn main() -> Result<()> {
                 projects,
                 clients,
                 rates,
-                duration: Duration::from_secs_f64(duration),
-                warmup: Duration::from_secs_f64(warmup),
+                duration: load::seconds(duration, "--duration", false)?,
+                warmup: load::seconds(warmup, "--warmup", true)?,
                 background,
                 flood,
                 db_container,
@@ -486,10 +495,10 @@ fn main() -> Result<()> {
                 time_scale,
                 subagents,
             })?;
-            std::fs::write(&out, serde_json::to_vec_pretty(&v)?)?;
-            let md = load::markdown(&v)?;
-            std::fs::write(out.with_extension("md"), &md)?;
-            print!("{md}");
+            write_results(&out, &v)?;
+            if v["runs"].as_array().into_iter().flatten().any(|r| r["ops"].as_f64() == Some(0.0)) {
+                return Err(anyhow!("inconclusive load test: a measured run completed no operations"));
+            }
             let missed: Vec<&str> = v["runs"].as_array().into_iter().flatten().flat_map(|r| r["gates_missed"].as_array().into_iter().flatten()).filter_map(|m| m.as_str()).collect();
             if !missed.is_empty() {
                 return Err(anyhow!("cost gates missed (docs/design/server/storage-and-cost.md §9):\n  {}", missed.join("\n  ")));
@@ -497,36 +506,19 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Daemon { vl, server, dir, files, runs, out } => {
-            let v = daemon::run_all(&daemon::Args { vl, server, dir, sizes: files, runs })?;
-            std::fs::write(&out, serde_json::to_vec_pretty(&v)?)?;
-            let md = daemon::markdown(&v)?;
-            std::fs::write(out.with_extension("md"), &md)?;
-            print!("{md}");
-            Ok(())
+            let v = daemon::run_all(&openscion::Args { vl: executable(vl)?, server, dir: absolute(&dir)?, sizes: files, runs })?;
+            write_results(&out, &v)
         }
         Cmd::OpenscionMemory { files, runs, out } => {
             let v = openscion::run_in_memory(&files, runs)?;
-            std::fs::write(&out, serde_json::to_vec_pretty(&v)?)?;
-            let md = openscion::markdown_in_memory(&v)?;
-            std::fs::write(out.with_extension("md"), &md)?;
-            print!("{md}");
-            Ok(())
+            write_results(&out, &v)
         }
-        Cmd::Report { results, against } => {
+        Cmd::Report { results, against: None } => {
             let r: serde_json::Value = serde_json::from_slice(&std::fs::read(&results)?)?;
-            if let Some(before_path) = against {
-                let b: serde_json::Value = serde_json::from_slice(&std::fs::read(&before_path)?)?;
-                let (md, reg) = report::compare(&b, &r)?;
-                print!("{md}");
-                if !reg.is_empty() {
-                    return Err(anyhow!("regressions:\n  {}", reg.join("\n  ")));
-                }
-            } else {
-                print!("{}", report::any_markdown(&r)?);
-            }
+            print!("{}", report::any_markdown(&r)?);
             Ok(())
         }
-        Cmd::Compare { before, after } => {
+        Cmd::Report { results: after, against: Some(before) } | Cmd::Compare { before, after } => {
             let b: serde_json::Value = serde_json::from_slice(&std::fs::read(&before)?)?;
             let a: serde_json::Value = serde_json::from_slice(&std::fs::read(&after)?)?;
             let (md, reg) = report::compare(&b, &a)?;
@@ -541,17 +533,16 @@ fn main() -> Result<()> {
                 vl: absolute(&g.vl)?,
                 home: exact_dir.join("home"),
                 tmp: exact_dir.join("tmp"),
-                        logs: exact_dir.join("logs"),
+                logs: exact_dir.join("logs"),
             };
             generate(&g, &exact_dir, &env)?;
             Ok(())
         }
         Cmd::Gen(g) => {
             proc::install_signal_handlers();
-            let (dir, env) = setup_dirs(&g)?;
-            let m = generate(&g, &dir, &env)?;
+            let (dir, env, _) = setup_dirs(&g)?;
+            generate(&g, &dir, &env)?;
             log_line(&format!("generated in {} (manifest: {}/manifest.json)", dir.display(), dir.display()));
-            let _ = m;
             Ok(())
         }
         Cmd::Run {
@@ -577,29 +568,14 @@ fn main() -> Result<()> {
                 g.plain = true;
             }
             let out = absolute(&out)?;
-            let min_free = (g.min_free_gb * 1e9) as u64;
             let base = absolute(&g.dir)?;
-            std::fs::create_dir_all(&base)?;
-            let free = proc::free_bytes(&base)?;
-            let need = match g.profile.as_str() {
-                "5g" => 16_000_000_000u64,
-                "1g" => 6_000_000_000,
-                _ => 1_000_000_000,
-            };
-            if free < min_free + need {
-                return Err(anyhow!(
-                    "not starting: {:.1} GB free, profile {} needs about {:.1} GB above the {:.1} GB floor",
-                    free as f64 / 1e9,
-                    g.profile,
-                    need as f64 / 1e9,
-                    min_free as f64 / 1e9
-                ));
-            }
-            let (dir, env) = setup_dirs(&g)?;
+            let (dir, env, min_free) = setup_dirs(&g)?;
             let me = absolute(&std::env::current_exe()?)?;
             let started = Instant::now();
             let machine = run::machine_facts(&env.vl, src.as_deref());
             let mut server_layout: Option<String> = None;
+            let mut phase_error = None;
+            let mut agent_results = Vec::new();
             let result = (|| -> Result<run::Bench> {
                 let st = std::process::Command::new(&me)
                     .arg("gen-into")
@@ -661,17 +637,17 @@ fn main() -> Result<()> {
                         run::gc_incremental(&mut b)?;
                     }
                     if phase("agents") && !ns.is_empty() {
-                        let a = agents::run(&mut b, &ns, agent_iters, agent_trace_iters)?;
-                        b.manifest["__agents"] = json!(a);
+                        agent_results = agents::run(&mut b, &ns, agent_iters, agent_trace_iters)?;
                     }
                     Ok(())
                 })();
                 if let Err(e) = r {
                     b.note(format!("run stopped early: {e:#}"));
+                    phase_error = Some(e);
                 }
                 Ok(b)
             })();
-            let mut b = match result {
+            let b = match result {
                 Ok(b) => b,
                 Err(e) => {
                     if !keep {
@@ -680,7 +656,6 @@ fn main() -> Result<()> {
                     return Err(e);
                 }
             };
-            let agents = b.manifest.as_object_mut().and_then(|m| m.remove("__agents")).unwrap_or(json!([]));
             let results = json!({
                 "schema": "veil.bench/1",
                 "machine": machine,
@@ -688,7 +663,7 @@ fn main() -> Result<()> {
                 "object_layout": server_layout,
                 "manifest": b.manifest,
                 "cases": b.cases,
-                "agents": agents,
+                "agents": agent_results,
                 "notes": b.notes,
                 "total_secs": started.elapsed().as_secs_f64(),
                 "rss_floor_mib": proc::own_hwm_kib() as f64 / 1024.0,
@@ -699,17 +674,17 @@ fn main() -> Result<()> {
             std::fs::write(&out, serde_json::to_vec_pretty(&results)?).with_context(|| out.display().to_string())?;
             let md = out.with_extension("md");
             std::fs::write(&md, report::markdown(&results))?;
-            log_line(&format!("results: {} and {} ({})", out.display(), md.display(), run::elapsed(started)));
+            log_line(&format!("results: {} and {} ({:.0} s)", out.display(), md.display(), started.elapsed().as_secs_f64()));
             if keep {
                 log_line(&format!("kept {}", dir.display()));
             } else {
                 proc::remove_tree(&dir, &base)?;
                 log_line(&format!("removed {}", dir.display()));
             }
-            let (over, known) = report::server_over_gate(&results);
-            if !known.is_empty() {
-                log_line(&format!("server memory gate (under {} MiB) missed by known bugs: {}", report::SERVER_GATE_MIB, known.join("; ")));
+            if let Some(e) = phase_error {
+                return Err(e);
             }
+            let over = report::server_over_gate(&results);
             if !over.is_empty() {
                 return Err(anyhow!("server memory gate (under {} MiB) missed: {}", report::SERVER_GATE_MIB, over.join("; ")));
             }
@@ -727,18 +702,35 @@ mod tests {
         let parsed = Cli::try_parse_from([
             "veil-bench", "load", "--mode", "objects", "--via", "cache",
             "--url", "https://hub.example:8443", "--ca", "ca.pem",
-            "--cache-url", "https://cache.example:8444", "--cache-ca", "ca.pem",
+            "--cache-url", "https://cache.example:8444", "--cache-ca", "ca.pem", "--cache-pid", "7", "--cache-dir", "d",
             "--dir", "d", "--out", "o.json",
         ]);
-        let Ok(Cli { cmd: Cmd::Load { cache_url, cache_ca, .. } }) = parsed else { panic!("{:?}", parsed.err().map(|e| e.to_string())) };
+        let Ok(Cli { cmd: Cmd::Load { cache_url, cache_ca, cache_pid, cache_dir, .. } }) = parsed else { panic!("{:?}", parsed.err().map(|e| e.to_string())) };
         assert_eq!(cache_url.as_deref(), Some("https://cache.example:8444"));
         assert_eq!(cache_ca.as_deref(), Some(std::path::Path::new("ca.pem")));
+        assert_eq!(cache_pid, Some(7));
+        assert_eq!(cache_dir.as_deref(), Some(Path::new("d")));
         for flag in [["--cache-ca", "ca.pem"], ["--cache-pid", "7"], ["--cache-dir", "d"]] {
             let alone = Cli::try_parse_from(
                 ["veil-bench", "load", "--mode", "objects", "--via", "cache", "--url", "https://hub.example:8443", "--dir", "d", "--out", "o.json"].into_iter().chain(flag),
             );
-            assert!(alone.is_err(), "{} without --cache-url is refused", flag[0]);
+            assert_eq!(alone.err().unwrap().kind(), clap::error::ErrorKind::MissingRequiredArgument, "{}", flag[0]);
         }
+    }
+
+    #[test]
+    fn count_and_pid_arguments_reject_non_working_values() {
+        for command in ["openscion", "daemon", "run"] {
+            let parsed = Cli::try_parse_from(["veil-bench", command, "--vl", "vl", "--dir", "d", "--out", "r", "--runs", "0"]);
+            assert_eq!(parsed.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+        }
+        let load = ["veil-bench", "load", "--mode", "objects", "--cache-url", "https://cache", "--out", "r", "--dir", "d"];
+        for flag in [["--cache-pid", "0"], ["--cache-pid", "2147483648"], ["--projects", "0"], ["--clients", "0"]] {
+            let parsed = Cli::try_parse_from(load.into_iter().chain(flag));
+            assert_eq!(parsed.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation, "{flag:?}");
+        }
+        assert_eq!(executable("vl".into()).unwrap(), Path::new("vl"));
+        assert!(executable("./vl".into()).unwrap().is_absolute());
     }
 
     #[test]
@@ -777,7 +769,7 @@ mod tests {
         let scale = ["veil-bench", "run", "--profile", "1g", "--runs", "3", "--vl", "/usr/local/bin/vl"]
             .into_iter()
             .chain(own)
-            .chain(["--dir", "/work/scale", "--out", "/work/results/scale-1g.json", "--skip-phase", "import,local,remote-path,packed,sftp,agents"])
+            .chain(["--dir", "/work/scale", "--out", "/work/results/scale-1g.json", "--skip-phase", "import,local,packed,agents"])
             .chain(layout);
         let parsed = Cli::try_parse_from(scale);
         let Ok(Cli { cmd: Cmd::Run { server, .. } }) = parsed else { panic!("{:?}", parsed.err().map(|e| e.to_string())) };

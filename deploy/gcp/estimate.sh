@@ -46,6 +46,9 @@ if [ $LIVE = 1 ]; then
         unset token
         # Live prices replace the built-in ones; one not found is unknown.
         for t in $TYPES; do OD[$t]=""; SP[$t]=""; done
+        [ -z "$next" ] || { echo "estimate: incomplete pricing catalog" >&2; exit 1; }
+        lssd_od=; lssd_sp=; pd=; pdssd=; ip_od=; ip_sp=
+        prices=$(printf '%s' "$pages" | python3 "$GCP_HERE/prices.py" "$REGION" $TYPES)
         while read -r what a b c; do
             case $what in
                 type) OD[$a]=$b; SP[$a]=$c ;;
@@ -54,7 +57,7 @@ if [ $LIVE = 1 ]; then
                 pdssd_gb_month) pdssd=$a ;;
                 ip_hour) ip_od=$a; ip_sp=$b ;;
             esac
-        done < <(printf '%s' "$pages" | python3 "$GCP_HERE/prices.py" "$REGION" $TYPES)
+        done <<<"$prices"
     else
         run_gcloud auth print-access-token
         echo "would fetch $SKUS_URL?currencyCode=USD (with the token on curl's stdin) and price $(echo $TYPES) in $REGION" >&2
@@ -63,13 +66,20 @@ fi
 
 unknown=0
 data_gb_price() { # USD per GiB a month of the database machines' data disks
-    if [ "$DB_DISK_TYPE" = pd-ssd ]; then echo "$pdssd"; else echo "$pd"; fi
+    if [ "$DB_DISK_GB" = 0 ]; then echo 0; elif [ "$DB_DISK_TYPE" = pd-ssd ]; then echo "$pdssd"; else echo "$pd"; fi
 }
 price() { # type, role, model -> USD/hour or empty
     if is_spot "$2" "$3"; then echo "${SP[$1]:-}"; else echo "${OD[$1]:-}"; fi
 }
+rates_known() {
+    [ -n "$pd" ] && [ -n "$(data_gb_price)" ] || return 1
+    if [ "$1" = all ]; then [ -n "$lssd_sp" ] && [ -n "$ip_sp" ]
+    else [ -n "$lssd_od" ] && [ -n "$ip_od" ] && { [ "$1" = none ] || [ -n "$ip_sp" ]; }; fi
+}
+rates_known "$SPOT" || { echo "estimate: cannot bound the total cost with unknown disk or IP prices" >&2; exit 1; }
 model_hourly() { # model -> USD/hour of the whole topology, or "unknown"
     local m=$1 role name size p t=0
+    rates_known "$m" || { echo unknown; return; }
     while read -r role name size; do
         p=$(price "$size" "$role" "$m"); [ -n "$p" ] || { echo unknown; return; }
         t=$(echo "$t + $p + $(boot_gb "$role") * $pd / $MONTH_HOURS + $(data_gb "$role") * $(data_gb_price) / $MONTH_HOURS" | bc -l)
@@ -79,11 +89,6 @@ model_hourly() { # model -> USD/hour of the whole topology, or "unknown"
             t=$(echo "$t + $LOCAL_SSD_GB * $p / $MONTH_HOURS" | bc -l)
         fi
     done < <(droplets)
-    echo "$t"
-}
-disks_monthly() { # every boot disk, a month: what stopped VMs still bill
-    local role name size t=0
-    while read -r role name size; do t=$(echo "$t + $(boot_gb "$role") * $pd + $(data_gb "$role") * $(data_gb_price)" | bc -l); done < <(droplets)
     echo "$t"
 }
 
@@ -107,7 +112,7 @@ if is_spot minio; then p=$lssd_sp; m=spot; else p=$lssd_od; m=on-demand; fi
 line "local SSD (MinIO's data)" "${LOCAL_SSD_GB} GiB NVMe" "$m" "$(echo "$LOCAL_SSD_GB * $p / $MONTH_HOURS" | bc -l)"
 line "boot disks (pd-balanced)" "${disk_gb} GiB" "-" "$(echo "$disk_gb * $pd / $MONTH_HOURS" | bc -l)"
 [ "$data_total" -gt 0 ] && line "database data ($DB_DISK_TYPE)" "${data_total} GiB" "-" "$(echo "$data_total * $(data_gb_price) / $MONTH_HOURS" | bc -l)"
-line "external IPv4 addresses" "$ips_od std + $ips_sp spot" "-" "$(echo "$ips_od * $ip_od + $ips_sp * $ip_sp" | bc -l)"
+line "external IPv4 addresses" "$ips_od std + $ips_sp spot" "-" "$(echo "$ips_od * ${ip_od:-0} + $ips_sp * ${ip_sp:-0}" | bc -l)"
 printf '%-26s %-16s %-9s %10s %12s\n' "traffic" "in one zone" "-" 0 0
 echo
 if [ $unknown = 1 ]; then echo "estimate: cannot bound the total cost with unknown prices" >&2; exit 1; fi
@@ -116,7 +121,7 @@ printf 'hourly rate:                 $%.3f  (VEIL_GCP_SPOT=%s)\n' "$total" "$SPO
 printf 'planned %s hours:            $%.2f\n' "$HOURS" "$planned"
 printf '24 hours left running:       $%.2f\n' "$(echo "$total * 24" | bc -l)"
 printf 'a whole month forgotten:     $%.2f  <- why destroy.sh and its check matter\n' "$(echo "$total * $MONTH_HOURS" | bc -l)"
-printf 'stopped VMs, a month:        $%.2f  (reclaimed Spot VMs stop: their disks still bill until destroy.sh)\n' "$(disks_monthly)"
+printf 'stopped VMs, a month:        $%.2f  (reclaimed Spot VMs stop: their disks still bill until destroy.sh)\n' "$(echo "$disk_gb * $pd + $data_total * $(data_gb_price)" | bc -l)"
 echo
 echo "every model (this topology; Spot prices change up to once a day):"
 printf '   %-44s %9s %9s %11s %13s\n' "model" "USD/hour" "${HOURS} h" "a day left" "a month left"

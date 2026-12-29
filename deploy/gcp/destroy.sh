@@ -4,7 +4,7 @@
 #   destroy.sh            dry run: what would be deleted
 #   destroy.sh --approve  delete, in order: every VM of the run, running or
 #                         stopped (a reclaimed Spot VM is stopped, not gone),
-#                         with all its disks; any disk left; the firewall
+#                         then every owned disk; the firewall
 #                         rules; the subnet; the network; any address
 #   destroy.sh --check    only the "nothing left" check (--approve to really query)
 # Found by the label veil-run=NAME or by the exact names the kit gives,
@@ -13,35 +13,36 @@
 # run named veil-big. MinIO's objects go with its local SSD.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
-CHECK_ONLY=0
-for a in "$@"; do
-    case "$a" in
-        --check) CHECK_ONLY=1 ;;
-        *) echo "destroy: unknown argument '$a' (usage: destroy.sh [--check] [--approve|--dry-run])" >&2; exit 2 ;;
-    esac
-done
-FW_FILTER="network~'/networks/$NAME-net\$' OR name~'^$NAME-(operator|internal)\$'"
+destroy_args "$@"
+# Only instances and disks have a generated name fallback. An existing
+# ownership label always wins, even on a name we could have generated.
+VM='hub[23]?|lb|db|yb[1-6]|driver[1-9]|minio|cache'
+OWN="labels.$LABEL=$NAME"
+unlabelled="NOT labels.$LABEL:*"
+VM_FILTER="$OWN OR ($unlabelled AND name~'^$NAME-($VM)\$')"
+DISK_FILTER="$OWN OR ($unlabelled AND name~'^$NAME-($VM|(db|yb[1-6])-data)\$')"
+FW_FILTER="network~'/networks/$NAME-net\$' AND name~'^$NAME-(operator|internal)\$'"
 list() { # what -> lines (`name zone|region` where it has one)
     case $1 in
-        instances) run_gcloud compute instances list --filter="$OWN_FILTER" --format='value(name,zone.basename(),status)' ;;
-        disks) run_gcloud compute disks list --filter="$OWN_FILTER" --format='value(name,zone.basename())' ;;
+        instances) run_gcloud compute instances list --filter="$VM_FILTER" --format='value(name,zone.basename(),status)' ;;
+        disks) run_gcloud compute disks list --filter="$DISK_FILTER" --format='value(name,zone.basename())' ;;
         firewall) run_gcloud compute firewall-rules list --filter="$FW_FILTER" --format='value(name)' ;;
         subnets) run_gcloud compute networks subnets list --filter="name=$NAME-subnet" --format='value(name,region.basename())' ;;
         networks) run_gcloud compute networks list --filter="name=$NAME-net" --format='value(name)' ;;
-        addresses) run_gcloud compute addresses list --filter="$OWN_FILTER" --format='value(name,region.basename())' ;;
-        snapshots) run_gcloud compute snapshots list --filter="$OWN_FILTER" --format='value(name)' ;;
-        images) run_gcloud compute images list --no-standard-images --filter="$OWN_FILTER" --format='value(name)' ;;
+        addresses) run_gcloud compute addresses list --filter="$OWN" --format='value(name,region.basename())' ;;
+        snapshots) run_gcloud compute snapshots list --filter="$OWN" --format='value(name)' ;;
+        images) run_gcloud compute images list --no-standard-images --filter="$OWN" --format='value(name)' ;;
     esac
 }
 
 if [ $CHECK_ONLY = 0 ]; then
     echo "== destroying everything of '$NAME' in project ${PROJECT:-PROJECT}"
     if [ $APPROVED = 1 ]; then
-        # VMs, zone by zone; their boot disks and local SSD go with them.
+        # Keep persistent disks until their ownership is checked separately.
         out=$(list instances)
         for z in $(awk 'NF >= 2 {print $2}' <<<"$out" | sort -u); do
             mapfile -t names < <(awk -v z="$z" '$2 == z {print $1}' <<<"$out")
-            run_gcloud compute instances delete "${names[@]}" --zone="$z" --delete-disks=all --quiet || true
+            run_gcloud compute instances delete "${names[@]}" --zone="$z" --keep-disks=all --quiet || true
         done
         out=$(list disks)
         for z in $(awk 'NF >= 2 {print $2}' <<<"$out" | sort -u); do
@@ -59,7 +60,7 @@ if [ $CHECK_ONLY = 0 ]; then
         done < <(list addresses)
     else
         for w in instances disks firewall subnets networks addresses; do list "$w"; done
-        echo "would delete every VM listed, running or stopped, zone by zone, with --delete-disks=all; then every disk, firewall rule, subnet, network and address listed" >&2
+        echo "would delete every VM listed, running or stopped, zone by zone, with --keep-disks=all; then every disk, firewall rule, subnet, network and address listed" >&2
     fi
 fi
 
