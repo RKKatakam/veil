@@ -1,4 +1,4 @@
-//! Request-path caches (`docs/HUB.md` §13.14; `docs/design/server/storage-and-cost.md` §4, §5): sessions, permissions, snapshot resolution and branch tips, in each server's memory.
+//! In-memory request caches for sessions, permissions, snapshot resolution and branch tips.
 
 use std::{
     collections::HashMap,
@@ -17,7 +17,7 @@ use crate::{
     perm::{Project, Viewer},
 };
 
-/// How long a server serves a project's branch rows without reading them again, when no notice of a push arrived (`phase-2-thin-clients.md` §5.1).
+/// How long a server serves a project's branch rows without reading them again, when no notice of a push arrived.
 pub const TIPS_TTL: Duration = Duration::from_millis(100);
 /// The shortest time between two of a server's notice transactions ([`send_notices`]): far below [`TIPS_TTL`], and at any load at most this many commits a second for all the notices of a server.
 pub const NOTICE_EVERY: Duration = Duration::from_millis(5);
@@ -130,15 +130,13 @@ pub enum TipsLookup {
 
 /// One read of a project's branch rows, in flight.
 pub struct TipsRead {
-    generation: (u64, u64),
+    generation: u64,
     done: Arc<ReadInFlight>,
 }
 
 #[derive(Default)]
 struct Tips {
     slots: HashMap<i64, TipsSlot>,
-    /// Bumped when every slot is dropped (a lost notice connection, a full map).
-    generation: u64,
     /// Monotonic counter for per-slot generations so a recreated slot after eviction can never ABA-collide with an earlier read.
     next_generation: u64,
     /// What the kept rows weigh in all ([`TIPS_BUDGET`]).
@@ -546,7 +544,7 @@ impl Caches {
         ))
     }
 
-    /// Drop cached committed-snapshot and projection-memo entries (used by tests that mutate `projections` directly).
+    /// Drop cached committed-snapshot and projection-memo entries.
     pub fn clear_snapshots(&self) {
         self.snapshots.clear();
     }
@@ -555,7 +553,6 @@ impl Caches {
     pub fn tips(&self, project: i64) -> TipsLookup {
         let mut t = self.tips_shard(project).lock().unwrap();
         t.sweep(0);
-        let global = t.generation;
         if !t.slots.contains_key(&project) {
             let gen = t.next_gen();
             t.slots.insert(
@@ -585,7 +582,7 @@ impl Caches {
         let done = Arc::new(ReadInFlight { started: Instant::now(), woken: tokio::sync::Notify::new(), rows: std::sync::OnceLock::new() });
         slot.reading = Some(done.clone());
         TipsLookup::Read(TipsRead {
-            generation: (global, slot.generation),
+            generation: slot.generation,
             done,
         })
     }
@@ -601,10 +598,10 @@ impl Caches {
         let rows = Arc::new(rows);
         let mut t = self.tips_shard(project).lock().unwrap();
         t.trim_slots();
-        let fits = t.generation == read.generation.0 && read_at.elapsed() < TIPS_TTL;
+        let fits = read_at.elapsed() < TIPS_TTL;
         let weight = rows_bytes(&rows);
         let fresh = t.slots.get(&project).is_some_and(|s| {
-            s.generation == read.generation.1
+            s.generation == read.generation
                 && s.reading.as_ref().is_some_and(|d| Arc::ptr_eq(d, &read.done))
         });
         if fits && fresh && weight <= MAX_SINGLE_PROJECT_TIPS_BYTES {
@@ -617,26 +614,18 @@ impl Caches {
             }
         }
         let _ = read.done.rows.set(rows.clone());
-        if let Some(slot) = t.slots.get_mut(&project) {
-            Self::finish(slot, &read.done);
-        } else {
-            read.done.woken.notify_waiters();
-        }
+        Self::finish(t.slots.get_mut(&project), &read.done);
         rows
     }
 
     /// The read failed: wake whoever waits for it (one of them reads again).
     pub fn tips_failed(&self, project: i64, read: TipsRead) {
         let mut t = self.tips_shard(project).lock().unwrap();
-        if let Some(slot) = t.slots.get_mut(&project) {
-            Self::finish(slot, &read.done);
-        } else {
-            read.done.woken.notify_waiters();
-        }
+        Self::finish(t.slots.get_mut(&project), &read.done);
     }
 
-    fn finish(slot: &mut TipsSlot, done: &Arc<ReadInFlight>) {
-        if slot.reading.as_ref().is_some_and(|d| Arc::ptr_eq(d, done)) {
+    fn finish(slot: Option<&mut TipsSlot>, done: &Arc<ReadInFlight>) {
+        if let Some(slot) = slot.filter(|s| s.reading.as_ref().is_some_and(|d| Arc::ptr_eq(d, done))) {
             slot.reading = None;
         }
         done.woken.notify_waiters();
@@ -651,18 +640,15 @@ impl Caches {
         t.slots.clear();
         t.order.clear();
         t.bytes = 0;
-        t.generation += 1;
     }
 
     /// A push moved a branch of `project` (a notice, or this server's own).
     pub fn tips_changed(&self, project: i64) {
         let mut t = self.tips_shard(project).lock().unwrap();
         t.free(project, None);
-        if t.slots.contains_key(&project) {
-            let gen = t.next_gen();
-            if let Some(slot) = t.slots.get_mut(&project) {
-                slot.generation = gen;
-            }
+        let generation = t.next_gen();
+        if let Some(slot) = t.slots.get_mut(&project) {
+            slot.generation = generation;
         }
         drop(t);
         let _ = self.tip_updates.send(project);
@@ -752,13 +738,7 @@ pub async fn listen(hub: Arc<crate::Hub>, mut stop: tokio::sync::watch::Receiver
             _ = stop.changed() => return,
         };
         match n {
-            Ok(Some(n)) => {
-                hub.embargo.wake();
-                match n.payload().parse::<i64>() {
-                    Ok(p) => hub.caches.tips_changed(p),
-                    Err(_) => hub.caches.drop_all_tips(),
-                }
-            }
+            Ok(Some(n)) => receive_notice(&hub, n.payload()),
             Ok(None) => hub.caches.drop_all_tips(),
             Err(_) => {
                 hub.caches.drop_all_tips();
@@ -809,13 +789,25 @@ async fn send(db: &sqlx::PgPool, projects: &[i64]) -> std::result::Result<(), sq
     Ok(())
 }
 
+fn receive_notice(hub: &crate::Hub, payload: &str) {
+    hub.embargo.wake();
+    match payload.parse::<i64>() {
+        Ok(p) => hub.caches.tips_changed(p),
+        Err(_) => hub.caches.drop_all_tips(),
+    }
+}
+
 async fn start_listener(hub: &crate::Hub) -> Option<sqlx::postgres::PgListener> {
     let mut l = sqlx::postgres::PgListener::connect_with(&hub.db).await.ok()?;
     l.listen(TIPS_CHANNEL).await.ok()?;
     sqlx::query("SELECT pg_notify($1, '0')").bind(TIPS_CHANNEL).execute(&hub.db).await.ok()?;
-    match tokio::time::timeout(Duration::from_secs(5), l.try_recv()).await {
-        Ok(Ok(Some(n))) if n.payload() == "0" => Some(l),
-        _ => None,
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = tokio::time::timeout_at(deadline, l.try_recv()).await.ok()?.ok()??;
+        if n.payload() == "0" {
+            return Some(l);
+        }
+        receive_notice(hub, n.payload());
     }
 }
 
@@ -903,7 +895,11 @@ mod tests {
         assert_eq!(rows(&c, 7).unwrap()[0].target, "new");
         let r = read(&c, 8);
         c.drop_all_tips();
+        let replacement = read(&c, 8);
         c.put_tips(8, r, Instant::now(), vec![]);
+        assert!(c.tips_reading(8, &replacement.done));
+        assert!(matches!(c.tips(8), TipsLookup::Wait(_)));
+        c.tips_failed(8, replacement);
         assert!(rows(&c, 7).is_none() && rows(&c, 8).is_none());
     }
 
@@ -916,6 +912,15 @@ mod tests {
         c.put_tips(1, r, Instant::now() - TIPS_TTL, vec![]);
         assert!(!c.tips_reading(1, &done), "the read finished");
         assert!(rows(&c, 1).is_none(), "rows as old as TIPS_TTL are read again");
+        let r = read(&c, 1);
+        c.put_tips(1, r, Instant::now(), vec![branch_row("main", "fresh")]);
+        assert_eq!(rows(&c, 1).unwrap()[0].target, "fresh");
+        {
+            let mut t = c.tips_shard(1).lock().unwrap();
+            let expired = Instant::now() - TIPS_TTL;
+            t.slots.get_mut(&1).unwrap().rows.as_mut().unwrap().0 = expired;
+            t.order.back_mut().unwrap().0 = expired;
+        }
         let r = read(&c, 1);
         c.tips_failed(1, r);
         assert!(matches!(c.tips(1), TipsLookup::Read(_)), "after a failed read, the next asker reads");

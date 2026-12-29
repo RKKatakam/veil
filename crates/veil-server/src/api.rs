@@ -1,4 +1,4 @@
-//! The HTTPS routes (`docs/HUB.md` §4; [`veil_core::hub::wire`]).
+//! The HTTPS routes ([`veil_core::hub::wire`]).
 
 use std::sync::Arc;
 
@@ -55,7 +55,7 @@ pub fn router(hub: HubState) -> Router {
         .route("/v1/projects/{p}/history", post(history))
         .route("/v1/projects/{p}/fetch", post(fetch))
         .route("/v1/projects/{p}/subtree", get(crate::subtree::subtree))
-        .route("/v1/projects/{p}/objects", post(objects).layer(DefaultBodyLimit::max(crate::db::body_limit("/objects"))))
+        .route("/v1/projects/{p}/objects", post(objects).layer(DefaultBodyLimit::max(crate::db::UPLOAD_LIMIT)))
         .route("/v1/projects/{p}/push", post(push))
         .route("/v1/projects/{p}/changes", post(changes))
         .route("/v1/projects/{p}/land", post(land))
@@ -229,11 +229,12 @@ async fn device_list(hub: &HubState, name: &str, project: Option<i64>) -> Result
     .await?;
     let mut pending: Vec<String> = sqlx::query_scalar(
         "SELECT public_identity FROM devices WHERE person_id = $1 AND removed_at IS NULL AND pending \
-         AND public_identity <> '' AND (NOT $3 OR NOT browser) ORDER BY id DESC LIMIT $2",
+         AND created_at > $4 AND public_identity <> '' AND (NOT $3 OR NOT browser) ORDER BY id DESC LIMIT $2",
     )
     .bind(person)
     .bind(crate::auth::LISTED_PENDING)
     .bind(hide_browser)
+    .bind(veil_core::now_millis() - auth::PENDING_TTL_MS)
     .fetch_all(&hub.db)
     .await?;
     pending.reverse();
@@ -336,11 +337,13 @@ async fn queue_key_request(c: &mut PgConnection, person: i64, project: i64) -> R
     Ok(())
 }
 
-async fn queue_key_requests_everywhere(db: &sqlx::PgPool, person: i64) -> Result<()> {
+pub(crate) async fn queue_key_requests_for_person(db: &sqlx::PgPool, person: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO key_requests (project_id, person_id, created_at) \
-         SELECT DISTINCT p, $1, $2 FROM (SELECT project_id AS p FROM project_admins WHERE person_id = $1 UNION \
-         SELECT g.project_id FROM groups g JOIN group_members m ON m.group_id = g.id WHERE m.person_id = $1) t \
+         SELECT p, $1, $2 FROM (SELECT project_id AS p FROM project_admins WHERE person_id = $1 UNION \
+         SELECT g.project_id FROM groups g JOIN group_members m ON m.group_id = g.id WHERE m.person_id = $1 UNION \
+         SELECT id FROM projects WHERE EXISTS (SELECT 1 FROM jsonb_each(policy_bindings::jsonb) b \
+             WHERE b.value = jsonb_build_object('person', $1::bigint))) t \
          ON CONFLICT (project_id, person_id) DO UPDATE SET created_at = EXCLUDED.created_at",
     )
     .bind(person)
@@ -350,20 +353,21 @@ async fn queue_key_requests_everywhere(db: &sqlx::PgPool, person: i64) -> Result
     Ok(())
 }
 
-pub(crate) async fn queue_key_requests_for_person(db: &sqlx::PgPool, person: i64) -> Result<()> {
-    queue_key_requests_everywhere(db, person).await
-}
-
 const KEY_REQUEST_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 const MAX_INVITE_MS: i64 = 30 * 24 * 3600 * 1000;
+
+async fn open_participant(hub: &HubState, p: &str, caller: &Caller) -> Result<(Project, Viewer)> {
+    let (project, viewer) = perm::open(hub, p, caller).await?;
+    if !project.participant(&viewer) {
+        return Err(Error::forbidden("you are not in this project"));
+    }
+    Ok((project, viewer))
+}
 
 async fn pending_keys(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Vec<Devices>>> {
     caller.not_web()?;
     caller.person_only()?;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
+    let (project, _) = open_participant(&hub, &p, &caller).await?;
     sqlx::query("DELETE FROM key_requests WHERE project_id = $1 AND created_at < $2")
         .bind(project.id)
         .bind(veil_core::now_millis() - KEY_REQUEST_TTL_MS)
@@ -416,7 +420,9 @@ async fn remove_device(State(hub): State<HubState>, caller: Caller, Json(req): J
                     Some(project) => {
                         let takes_part: Option<i64> = sqlx::query_scalar(
                             "SELECT person_id FROM project_admins WHERE project_id = $1 AND person_id = $2 UNION \
-                             SELECT m.person_id FROM groups g JOIN group_members m ON m.group_id = g.id WHERE g.project_id = $1 AND m.person_id = $2",
+                             SELECT m.person_id FROM groups g JOIN group_members m ON m.group_id = g.id WHERE g.project_id = $1 AND m.person_id = $2 UNION \
+                             SELECT $2::bigint FROM projects WHERE id = $1 AND EXISTS (SELECT 1 FROM jsonb_each(policy_bindings::jsonb) b \
+                                 WHERE b.value = jsonb_build_object('person', $2::bigint))",
                         )
                         .bind(project)
                         .bind(person)
@@ -455,7 +461,7 @@ async fn remove_device(State(hub): State<HubState>, caller: Caller, Json(req): J
     .await?;
     let own = person == caller.person_only()?.id;
     if own {
-        queue_key_requests_everywhere(&hub.db, person).await?;
+        queue_key_requests_for_person(&hub.db, person).await?;
     }
     let what = if own { "remove device" } else { "remove device from project" };
     crate::audit(&hub.db, admin_of, Some(caller.person_only()?.id), what, &format!("{name} ({person}): {}", &req.device[..req.device.len().min(69)])).await;
@@ -602,10 +608,12 @@ async fn vouch(State(hub): State<HubState>, caller: Caller, Json(req): Json<Vouc
         let v = v.clone();
         Box::pin(async move {
             let device: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM devices WHERE person_id = $1 AND public_identity = $2 AND removed_at IS NULL",
+                "UPDATE devices SET pending = FALSE WHERE person_id = $1 AND public_identity = $2 AND removed_at IS NULL \
+                 AND (NOT pending OR created_at > $3) RETURNING id",
             )
             .bind(person)
             .bind(&v.device)
+            .bind(veil_core::now_millis() - auth::PENDING_TTL_MS)
             .fetch_optional(&mut *c)
             .await?;
             let Some(device) = device else {
@@ -621,19 +629,17 @@ async fn vouch(State(hub): State<HubState>, caller: Caller, Json(req): Json<Vouc
             .bind(veil_core::now_millis())
             .execute(&mut *c)
             .await?;
-            sqlx::query("UPDATE devices SET pending = FALSE WHERE id = $1").bind(device).execute(&mut *c).await?;
             Ok(device)
         })
     })
     .await?;
-    queue_key_requests_everywhere(&hub.db, person).await?;
+    queue_key_requests_for_person(&hub.db, person).await?;
     crate::audit(&hub.db, None, Some(me.id), "vouch for device", &format!("device {n}")).await;
     device_list(&hub, &me.name, None).await
 }
 
 #[derive(Deserialize, Default)]
 struct CreateProjectQuery {
-    #[serde(default)]
     tenant: Option<String>,
 }
 
@@ -686,7 +692,6 @@ async fn create_project(
 struct TipsQuery {
     /// [`veil_core::hub::wire::TIPS_BRANCHES`]: the branches the caller
     /// needs, separated by commas.
-    #[serde(default)]
     branches: Option<String>,
 }
 
@@ -783,11 +788,8 @@ async fn objects(
 ) -> Result<Json<veil_core::hub::wire::Uploaded>> {
     caller.not_web()?;
     let me = caller.not_runner()?.id;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
-    let frames = sync::decode_upload_frames(body, crate::db::body_limit("/objects") as u64).await?;
+    let (project, _) = open_participant(&hub, &p, &caller).await?;
+    let frames = sync::decode_upload_frames(body, crate::db::UPLOAD_LIMIT as u64).await?;
     let uploaded = sync::stage_upload_frames(&hub, project.id, me, frames).await?;
     Ok(Json(uploaded))
 }
@@ -817,7 +819,6 @@ async fn land(
 
 #[derive(Deserialize)]
 struct WaitQuery {
-    #[serde(default)]
     wait: Option<bool>,
 }
 
@@ -915,8 +916,7 @@ async fn group_id(c: &mut PgConnection, project: i64, name: &str) -> Result<i64>
     id.ok_or_else(|| Error::not_found(format!("no group '{name}'")))
 }
 
-async fn group_info(c: &mut PgConnection, project: i64, name: &str) -> Result<GroupInfo> {
-    let g = group_id(c, project, name).await?;
+async fn group_info(c: &mut PgConnection, g: i64, name: &str) -> Result<GroupInfo> {
     Ok(GroupInfo {
         name: name.to_string(),
         members: names_of(c, "group_members", g).await?,
@@ -925,15 +925,14 @@ async fn group_info(c: &mut PgConnection, project: i64, name: &str) -> Result<Gr
 }
 
 pub async fn list_groups(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Vec<GroupInfo>>> {
-    let me = caller.signed_in()?.id;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
+    let my_name = &caller.signed_in()?.name;
+    let (project, viewer) = perm::open_groups(&hub, &p, &caller).await?;
     let mut c = hub.db.acquire().await?;
     let groups: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM groups WHERE project_id = $1 ORDER BY name")
         .bind(project.id)
         .fetch_all(&mut *c)
         .await?;
     if groups.is_empty() {
-        let _ = me;
         return Ok(Json(Vec::new()));
     }
     let ids: Vec<i64> = groups.iter().map(|(id, _)| *id).collect();
@@ -959,17 +958,15 @@ pub async fn list_groups(State(hub): State<HubState>, caller: Caller, Path(p): P
     for (gid, name) in manager_rows {
         managers_by.entry(gid).or_default().push(name);
     }
-    let my_name = caller.person.as_ref().map(|p| p.name.as_str());
     let mut out = Vec::with_capacity(groups.len());
     for (gid, name) in groups {
         let members = members_by.remove(&gid).unwrap_or_default();
         let managers = managers_by.remove(&gid).unwrap_or_default();
-        let mine = my_name.is_some_and(|mn| members.iter().chain(&managers).any(|m| m == mn));
+        let mine = members.iter().chain(&managers).any(|m| m == my_name);
         if viewer.admin || mine {
             out.push(GroupInfo { name, members, managers });
         }
     }
-    let _ = me;
     Ok(Json(out))
 }
 
@@ -993,21 +990,21 @@ pub async fn create_group(State(hub): State<HubState>, caller: Caller, Path((p, 
     let info = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
         let g = g2.clone();
         Box::pin(async move {
+            crate::prs::close_review_gate(&mut *c, pid).await?;
+            let text: String =
+                sqlx::query_scalar("SELECT policy_bindings FROM projects WHERE id = $1 FOR NO KEY UPDATE").bind(pid).fetch_one(&mut *c).await?;
             let n: i64 = sqlx::query_scalar("SELECT count(*) FROM groups WHERE project_id = $1").bind(pid).fetch_one(&mut *c).await?;
             if n >= perm::MAX_GROUPS {
                 return Err(Error::bad_request(format!("a project has at most {} groups", perm::MAX_GROUPS)));
             }
-            let r = sqlx::query("INSERT INTO groups (project_id, name) VALUES ($1, $2)").bind(pid).bind(&g).execute(&mut *c).await;
+            let r = sqlx::query_scalar::<_, i64>("INSERT INTO groups (project_id, name) VALUES ($1, $2) RETURNING id")
+                .bind(pid).bind(&g).fetch_one(&mut *c).await;
             if let Err(sqlx::Error::Database(d)) = &r {
                 if d.code().as_deref() == Some("23505") {
                     return Err(Error::conflict(format!("group '{g}' exists")));
                 }
             }
-            r?;
-            let gid = group_id(c, pid, &g).await?;
-            crate::prs::close_review_gate(&mut *c, pid).await?;
-            let text: String =
-                sqlx::query_scalar("SELECT policy_bindings FROM projects WHERE id = $1 FOR NO KEY UPDATE").bind(pid).fetch_one(&mut *c).await?;
+            let gid = r?;
             let mut bindings: std::collections::BTreeMap<String, Binding> = serde_json::from_str(&text).unwrap_or_default();
             if let Some(b) = bindings.get_mut(&g) {
                 *b = Binding::Group(gid);
@@ -1017,7 +1014,7 @@ pub async fn create_group(State(hub): State<HubState>, caller: Caller, Path((p, 
                     .execute(&mut *c)
                     .await?;
             }
-            group_info(c, pid, &g).await
+            group_info(c, gid, &g).await
         })
     })
     .await?;
@@ -1043,7 +1040,7 @@ pub async fn delete_group(State(hub): State<HubState>, caller: Caller, Path((p, 
             .fetch_optional(&mut *c)
             .await?
             .ok_or_else(|| Error::not_found(format!("no group '{g}'")))?;
-            let info = group_info(c, pid, &g).await?;
+            let info = group_info(c, id, &g).await?;
             for t in [
                 "DELETE FROM group_members WHERE group_id = $1",
                 "DELETE FROM group_managers WHERE group_id = $1",
@@ -1060,11 +1057,11 @@ pub async fn delete_group(State(hub): State<HubState>, caller: Caller, Path((p, 
     Ok(Json(info))
 }
 
-async fn people_ids(c: &mut PgConnection, names: &[String]) -> Result<Vec<(String, i64)>> {
+async fn people_ids(c: &mut PgConnection, names: &[String]) -> Result<Vec<i64>> {
     let mut out = Vec::new();
     for n in names {
         let id: Option<i64> = sqlx::query_scalar("SELECT id FROM people WHERE name = $1").bind(n).fetch_optional(&mut *c).await?;
-        out.push((n.clone(), id.ok_or_else(|| Error::not_found(format!("no person named '{n}'")))?));
+        out.push(id.ok_or_else(|| Error::not_found(format!("no person named '{n}'")))?);
     }
     Ok(out)
 }
@@ -1078,7 +1075,7 @@ enum Op {
 
 async fn change_group(hub: HubState, caller: Caller, p: String, g: String, op: Op, req: GroupChange) -> Result<Json<GroupInfo>> {
     let me = caller.person_only()?.id;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
+    let (project, viewer) = perm::open_groups(&hub, &p, &caller).await?;
     let pid = project.id;
     let admin = viewer.admin;
     if op == Op::AddManager && !admin {
@@ -1131,10 +1128,10 @@ async fn change_group(hub: HubState, caller: Caller, p: String, g: String, op: O
                 people = kept;
             }
             let ids = people_ids(c, &people).await?;
-            if op == Op::AddMember && !admin && ids.iter().any(|(_, id)| *id == me) {
-                return Err(Error::forbidden("managers add other people; ask an admin to add you"));
+            if !admin && ids.contains(&me) {
+                return Err(Error::forbidden("managers may only change other people's membership; ask an admin to change yours"));
             }
-            for (_, id) in &ids {
+            for id in &ids {
                 let q = match op {
                     Op::AddMember => "INSERT INTO group_members (group_id, person_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                     Op::RemoveMember => "DELETE FROM group_members WHERE group_id = $1 AND person_id = $2",
@@ -1145,7 +1142,7 @@ async fn change_group(hub: HubState, caller: Caller, p: String, g: String, op: O
                     queue_key_request(c, *id, pid).await?;
                 }
             }
-            group_info(c, pid, &g).await
+            group_info(c, gid, &g).await
         })
     })
     .await?;
@@ -1172,10 +1169,7 @@ pub async fn add_managers(State(hub): State<HubState>, caller: Caller, Path((p, 
 
 async fn list_admins(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<AdminsInfo>> {
     caller.signed_in()?;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
+    let (project, _) = open_participant(&hub, &p, &caller).await?;
     let mut c = hub.db.acquire().await?;
     Ok(Json(AdminsInfo {
         admins: names_of(&mut c, "admins", project.id).await?,
@@ -1207,7 +1201,7 @@ async fn change_admins(hub: HubState, caller: Caller, p: String, add: bool, req:
             }
             let ids = people_ids(c, &people).await?;
             if add {
-                for (_, id) in &ids {
+                for id in &ids {
                     sqlx::query("INSERT INTO project_admins (project_id, person_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                         .bind(pid)
                         .bind(id)
@@ -1216,11 +1210,11 @@ async fn change_admins(hub: HubState, caller: Caller, p: String, add: bool, req:
                     queue_key_request(c, *id, pid).await?;
                 }
             } else {
-                let removing: std::collections::HashSet<i64> = ids.iter().map(|(_, id)| *id).collect();
+                let removing: std::collections::HashSet<i64> = ids.iter().copied().collect();
                 if current.iter().all(|id| removing.contains(id)) {
                     return Err(Error::bad_request("a project must have at least one admin"));
                 }
-                for (_, id) in &ids {
+                for id in &ids {
                     sqlx::query("DELETE FROM project_admins WHERE project_id = $1 AND person_id = $2")
                         .bind(pid)
                         .bind(id)
@@ -1250,8 +1244,8 @@ async fn readable_ring_scopes(
     hub: &HubState,
     project: &Project,
     viewer: &Viewer,
-    narrowed: Option<std::collections::HashSet<String>>,
 ) -> Result<Option<std::collections::HashSet<String>>> {
+    let narrowed = viewer.narrowed_scopes(project);
     if viewer.admin {
         return Ok(narrowed);
     }
@@ -1293,16 +1287,12 @@ async fn readable_ring_scopes(
 async fn get_rings(State(hub): State<HubState>, caller: Caller, Path(p): Path<String>) -> Result<Json<Vec<serde_json::Value>>> {
     caller.not_web()?;
     caller.signed_in()?;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
+    let (project, viewer) = open_participant(&hub, &p, &caller).await?;
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT scope, body FROM rings WHERE project_id = $1 ORDER BY scope")
         .bind(project.id)
         .fetch_all(&hub.db)
         .await?;
-    let narrowed = viewer.narrowed_scopes(&project);
-    let scopes = readable_ring_scopes(&hub, &project, &viewer, narrowed).await?;
+    let scopes = readable_ring_scopes(&hub, &project, &viewer).await?;
     Ok(Json(
         rows.iter()
             .filter(|(scope, _)| scopes.as_ref().is_none_or(|s| s.contains(scope)))
@@ -1314,12 +1304,8 @@ async fn get_rings(State(hub): State<HubState>, caller: Caller, Path(p): Path<St
 async fn get_ring(State(hub): State<HubState>, caller: Caller, Path((p, scope)): Path<(String, String)>) -> Result<Json<serde_json::Value>> {
     caller.not_web()?;
     caller.signed_in()?;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
-    let narrowed = viewer.narrowed_scopes(&project);
-    let scopes = readable_ring_scopes(&hub, &project, &viewer, narrowed).await?;
+    let (project, viewer) = open_participant(&hub, &p, &caller).await?;
+    let scopes = readable_ring_scopes(&hub, &project, &viewer).await?;
     let body: Option<String> = match scopes {
         Some(s) if !s.contains(&scope) => None,
         _ => sqlx::query_scalar("SELECT body FROM rings WHERE project_id = $1 AND scope = $2")
@@ -1339,10 +1325,7 @@ async fn post_ring(
 ) -> Result<Json<serde_json::Value>> {
     caller.not_web()?;
     caller.person_only()?;
-    let (project, viewer) = perm::open(&hub, &p, &caller).await?;
-    if !project.participant(&viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
+    let (project, viewer) = open_participant(&hub, &p, &caller).await?;
     validate_scope_name(&scope).map_err(|e| Error::bad_request(e.to_string()))?;
     if ring.scope != scope {
         return Err(Error::bad_request("the ring is for another scope"));

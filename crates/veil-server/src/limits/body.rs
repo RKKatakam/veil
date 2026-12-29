@@ -1,4 +1,6 @@
-//! Request bodies read under a memory budget (BUG-1187, BUG-1333; `docs/HUB.md` §13.25). Every byte of a body the server holds is counted, in KiB, against one of three pools of the budget:
+//! Request bodies share three pools (BUG-1187, BUG-1333). One large,
+//! declared signed upload can exceed its entire pool, up to its route
+//! limit. See [`Pools::body_capacity`] for the resulting payload bound.
 
 use std::{
     collections::HashMap,
@@ -140,6 +142,14 @@ impl Pools {
         self.held_in(RESERVE)
     }
 
+    /// Maximum admitted request payload bytes given the largest signed route
+    /// limit. A serialized oversized upload may occupy more than the signed
+    /// pool. This excludes transport buffers and allocator overhead.
+    pub fn body_capacity(&self, max_signed: u64) -> u64 {
+        let bytes = |i: usize| u64::from(self.pools[i].kib) << 10;
+        (bytes(RESERVE) + bytes(ANONYMOUS)).saturating_add(bytes(SIGNED).max(max_signed))
+    }
+
     /// The most bytes of one anonymous body: a quarter of its pool.
     pub fn anonymous_limit(&self) -> u64 {
         u64::from(self.pools[ANONYMOUS].kib / 4) << 10
@@ -169,22 +179,9 @@ impl Pools {
         if more > 0 {
             return false;
         }
-        let mut taken: Vec<(usize, OwnedSemaphorePermit)> = Vec::with_capacity(plan.len());
         for (i, n) in plan {
-            match self.pools[i].sem.clone().try_acquire_many_owned(n) {
-                Ok(p) => taken.push((i, p)),
-                Err(_) => {
-                    let had_signed = taken.iter().any(|(idx, _)| *idx == SIGNED);
-                    drop(taken);
-                    drop(h);
-                    if had_signed {
-                        self.signed_freed.notify_waiters();
-                    }
-                    return false;
-                }
-            }
-        }
-        for (i, p) in taken {
+            // Every withdrawal is under held and each pool is planned once.
+            let p = self.pools[i].sem.clone().try_acquire_many_owned(n).expect("capacity checked under held");
             *h.entry((share.key, i)).or_default() += p.num_permits() as u32;
             match &mut share.permits[i] {
                 Some(existing) => existing.merge(p),
@@ -351,7 +348,7 @@ pub async fn drain(body: &mut Body, most: u64) {
     }
 }
 
-async fn next_chunk(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+pub(crate) async fn next_chunk(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
     use hyper::body::Body as _;
     loop {
         match std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await? {
@@ -474,6 +471,8 @@ mod tests {
         drop(a1);
         let (big, all) = pools.read(D, true, &mut body(&[30 << 20, 30 << 20], true), Some(60 << 20), 2 << 30).await.unwrap();
         assert_eq!(big.len(), 60 << 20);
+        assert_eq!(pools.body_capacity(60 << 20), 84 << 20);
+        assert_eq!(pools.body_capacity(10 << 20), 64 << 20);
         assert_eq!(pools.held_kib().0, 40 << 10, "the whole pool, no more");
         drop(all);
         assert_eq!(pools.held_kib(), (0, 0));

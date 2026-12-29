@@ -169,12 +169,7 @@ impl Drop for Ticket {
         }
         drop(s);
         if rx.try_recv().is_ok() {
-            match &self.map {
-                Some((map, key)) => map.leave(key, &self.gate),
-                None => {
-                    self.gate.leave();
-                }
-            }
+            drop(Place { gate: self.gate.clone(), map: self.map.take() });
         }
     }
 }
@@ -193,7 +188,7 @@ impl Drop for Place {
 /// What a project gate is keyed by.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
-    /// A project, by the name the route names: whether a project of that name exists (or this server knows it) changes nothing here, so how long a request waits says nothing about hidden projects. Made-up names get gates of their own; the server's gate bounds them all.
+    /// A project the caller is known to see through a grant or cached visibility.
     Project(String),
     /// Requests naming a project the caller is not yet cached as seeing (cold cache, unauthorized, or nonexistent): bounded together so a flood of random project names cannot bypass the project bulkhead without creating an existence oracle.
     Uncached,
@@ -233,10 +228,6 @@ impl Map {
             Enter::Full => false,
         };
         if !got {
-            let mut m = self.shard(&key).lock().unwrap();
-            if m.get(&key).is_some_and(|g| Arc::ptr_eq(g, &gate)) && gate.load() == (0, 0) {
-                m.remove(&key);
-            }
             return None;
         }
         Some(Place { gate, map: Some((self.clone(), key)) })

@@ -1,4 +1,4 @@
-//! The permission model on the server (`docs/VISIBILITY.md`; `docs/HUB.md` §5): one place builds a viewer's [`View`] from the server's records (admins, groups, members) and the **accepted** policy, and every read and write goes through it. Labels inside snapshots are never consulted.
+//! The permission model on the server (`docs/VISIBILITY.md`): one place builds a viewer's [`View`] from the server's records (admins, groups, members) and the **accepted** policy, and every read and write goes through it. Labels inside snapshots are never consulted.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -38,9 +38,9 @@ pub struct Viewer {
     pub person: Option<i64>,
     pub admin: bool,
     pub groups: HashSet<i64>,
-    /// An agent session's narrowing (`docs/HUB.md` §13.27): it writes, and the file routes let it read, only at or below these paths. Its history is its person's: [`View::key`] ignores it.
+    /// An agent session's narrowing: it writes, and the file routes let it read, only at or below these paths. Its history is its person's: [`View::key`] ignores it.
     pub only: Option<std::sync::Arc<Vec<String>>>,
-    /// An agent session (`docs/HUB.md` §13.27): it never changes a file that decides access or review, never forces or deletes a branch, and moves one only within its narrowing.
+    /// An agent session: it never changes a file that decides access or review, never forces or deletes a branch, and moves one only within its narrowing.
     pub agent: bool,
 }
 
@@ -61,7 +61,7 @@ impl Viewer {
         Some(veil_core::policy::Policy::parse(&project.policy_text).scopes_within(only))
     }
 
-    /// Refuse a file route's `path` outside the narrowing, as a path that is not there.
+    /// Refuse a file route's path outside the narrowing with a 403 agent_session error.
     pub fn narrowed_to(&self, path: &str) -> Result<()> {
         if self.within_narrowing(path) {
             return Ok(());
@@ -107,6 +107,17 @@ pub fn valid_project_name(name: &str) -> bool {
 
 type ProjectRow = (i64, String, String, String, String);
 
+fn project_from_row((id, name, default_branch, policy_text, bindings): ProjectRow) -> Project {
+    Project {
+        id,
+        name,
+        default_branch,
+        policy: AccessPolicy::parse(&policy_text),
+        policy_text,
+        bindings: serde_json::from_str(&bindings).unwrap_or_default(),
+    }
+}
+
 pub async fn load_project(c: &mut PgConnection, name: &str) -> Result<Option<Project>> {
     if !valid_project_name(name) {
         return Ok(None);
@@ -116,14 +127,7 @@ pub async fn load_project(c: &mut PgConnection, name: &str) -> Result<Option<Pro
             .bind(name)
             .fetch_optional(&mut *c)
             .await?;
-    Ok(row.map(|(id, name, default_branch, policy_text, bindings)| Project {
-        id,
-        name,
-        default_branch,
-        policy: AccessPolicy::parse(&policy_text),
-        policy_text,
-        bindings: serde_json::from_str(&bindings).unwrap_or_default(),
-    }))
+    Ok(row.map(project_from_row))
 }
 
 /// `person`'s view of `project` from the database, and whether an admin barred their device from it (BUG-843), in one statement.
@@ -151,22 +155,64 @@ pub async fn load_viewer(c: &mut PgConnection, project: i64, person: &Person) ->
     ))
 }
 
+/// Resolve the fallback administrator and current permission epochs for an
+/// automatic landing. The caller still decides who may release or revert.
+pub(crate) async fn landing_admin(hub: &Hub, project: &Project) -> Result<(Person, Viewer, crate::caches::Epochs)> {
+    let (admin_id, admin_name, admin_key): (i64, String, String) = sqlx::query_as(
+        "SELECT p.id, p.name, COALESCE(( \
+             SELECT d.signing_key FROM devices d \
+             WHERE d.person_id = p.id \
+               AND d.removed_at IS NULL \
+               AND NOT (d.pending AND NOT d.browser) \
+               AND NOT EXISTS (SELECT 1 FROM device_bars b WHERE b.project_id = $1 AND b.device_id = d.id) \
+             ORDER BY d.signing_key LIMIT 1 \
+         ), '') \
+         FROM project_admins a JOIN people p ON p.id = a.person_id WHERE a.project_id = $1 ORDER BY p.id LIMIT 1",
+    )
+    .bind(project.id)
+    .fetch_one(&hub.db)
+    .await?;
+    let admin_person = Person {
+        id: admin_id,
+        name: admin_name,
+        device_key: admin_key,
+        agent: None,
+    };
+    let admin_req_epochs = crate::caches::read_epochs(&hub.db, admin_person.id, Some(project.id)).await?;
+    let (_, admin_viewer, admin_epochs) = open_at(
+        hub,
+        &project.name,
+        &Caller {
+            person: Some(admin_person.clone()),
+            epochs: admin_req_epochs,
+        },
+    )
+    .await?;
+    Ok((admin_person, admin_viewer, admin_epochs))
+}
+
 /// A project and the caller's view of it. A project the caller can see nothing of is reported as not found, whether or not it exists.
 pub async fn open(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer)> {
-    open_full(hub, name, caller).await.map(|(p, v, _, _)| (p, v))
+    open_full(hub, name, caller, false).await.map(|(p, v, _, _)| (p, v))
 }
 
 /// [`open`], also returning the cached `projects.policy_version` so query handlers avoid a redundant uncached `SELECT policy_version` round trip.
 pub async fn open_with_version(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer, i64)> {
-    open_full(hub, name, caller).await.map(|(p, v, ver, _)| (p, v, ver))
+    open_full(hub, name, caller, false).await.map(|(p, v, ver, _)| (p, v, ver))
 }
 
 /// [`open`], with the access epochs the view was built under: read before its rows were. Anything issued from this view (a read grant) must carry these, never a later read of the epochs, so it can never be newer than the access it was decided on.
 pub async fn open_at(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer, crate::caches::Epochs)> {
-    open_full(hub, name, caller).await.map(|(p, v, _, e)| (p, v, e))
+    open_full(hub, name, caller, false).await.map(|(p, v, _, e)| (p, v, e))
 }
 
-async fn open_full(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer, i64, crate::caches::Epochs)> {
+/// A manager may see the groups they manage without gaining project read access.
+/// Mutations also check the specific manager row under lock.
+pub(crate) async fn open_groups(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, Viewer)> {
+    open_full(hub, name, caller, true).await.map(|(p, v, _, _)| (p, v))
+}
+
+async fn open_full(hub: &Hub, name: &str, caller: &Caller, groups: bool) -> Result<(Project, Viewer, i64, crate::caches::Epochs)> {
     let not_found = || Error::not_found(format!("no project '{name}' that you can see"));
     if !valid_project_name(name) {
         return Err(not_found());
@@ -199,14 +245,7 @@ async fn open_full(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, V
                 row.ok_or_else(not_found)?;
             hub.caches.put_tenant_quota(tenant_id, max_rate, max_storage);
             let e = crate::caches::ProjectEntry {
-                project: Project {
-                    id,
-                    name,
-                    default_branch,
-                    policy: AccessPolicy::parse(&policy_text),
-                    policy_text,
-                    bindings: serde_json::from_str(&bindings).unwrap_or_default(),
-                },
+                project: project_from_row((id, name, default_branch, policy_text, bindings)),
                 policy_version,
                 tenant_id,
                 epoch,
@@ -215,7 +254,6 @@ async fn open_full(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, V
         }
     };
     let project = entry.project.clone();
-    let mut person_epoch = caller.epochs.person;
     let viewer = match &caller.person {
         None => Viewer::default(),
         Some(p) => {
@@ -247,7 +285,6 @@ async fn open_full(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, V
                     "an admin removed this device from this project: use another of your devices (`vl identity confirm` a new one)",
                 ));
             }
-            person_epoch = v.person_epoch;
             let mut viewer = v.viewer.clone();
             if let Some(a) = &p.agent {
                 if a.project != project.id {
@@ -260,10 +297,20 @@ async fn open_full(hub: &Hub, name: &str, caller: &Caller) -> Result<(Project, V
         }
     };
     if !project.view(&viewer).sees_anything() && !project.participant(&viewer) {
-        return Err(not_found());
+        let manages = groups && !viewer.agent && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM groups g JOIN group_managers m ON m.group_id = g.id \
+             WHERE g.project_id = $1 AND m.person_id = $2)",
+        )
+        .bind(project.id)
+        .bind(viewer.person)
+        .fetch_one(&hub.db)
+        .await?;
+        if !manages {
+            return Err(not_found());
+        }
     }
     let epochs = crate::caches::Epochs {
-        person: person_epoch,
+        person: caller.epochs.person,
         project: Some((project.id, entry.epoch)),
         embargoes: caller.epochs.embargoes.filter(|(p, _)| *p == project.id),
         any_embargo: caller.epochs.any_embargo.filter(|(p, _)| *p == project.id),

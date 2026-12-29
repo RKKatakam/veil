@@ -208,6 +208,14 @@ pub(crate) fn not_reached() -> Error {
     Error::not_found("no such object that your grant reaches")
 }
 
+fn web_refusal() -> Error {
+    Error::new(
+        StatusCode::FORBIDDEN,
+        crate::auth::WEB_SESSION,
+        "raw object routes are not available to the web client; open with vl",
+    )
+}
+
 async fn check(hub: &Hub, project: &str, token: &str, ts: i64, signature: Option<&str>, ids: &[ObjectId]) -> Result<(Grant, i64)> {
     let g = Grant::verify(token, hub.grants.key_hex()).ok_or_else(grant_invalid)?;
     let now = veil_core::now_millis();
@@ -367,11 +375,7 @@ pub async fn get_object(
     asker: Option<axum::Extension<crate::limits::answers::For>>,
 ) -> Result<Response> {
     if crate::web::current_may_be_web() || crate::auth::has_browser_or_web_headers(&headers) {
-        return Err(Error::new(
-            StatusCode::FORBIDDEN,
-            crate::auth::WEB_SESSION,
-            "raw object routes are not available to the web client; open with vl",
-        ));
+        return Err(web_refusal());
     }
     let token = header(&headers, "veil-grant").ok_or_else(grant_invalid)?;
     let id = ObjectId::from_hex(&id).map_err(|_| Error::bad_request("an object id is 64 hex digits"))?;
@@ -415,23 +419,16 @@ pub async fn get_object(
 /// `POST /v1/objects/{p}:batch`: the objects of the request its grant reaches, as object frames; the others are left out, alike whether they exist or not.
 pub async fn batch(State(hub): State<HubState>, Path(target): Path<String>, body: Bytes) -> Result<Response> {
     if crate::web::current_may_be_web() {
-        return Err(Error::new(
-            StatusCode::FORBIDDEN,
-            crate::auth::WEB_SESSION,
-            "raw object routes are not available to the web client; open with vl",
-        ));
+        return Err(web_refusal());
     }
     let Some(p) = target.strip_suffix(":batch") else {
         return Err(Error::not_found("no such route"));
     };
     let req: BatchRequest = serde_json::from_slice(&body).map_err(|e| Error::bad_request(format!("invalid batch request: {e}")))?;
-    if req.wants.len() > MAX_WANTS {
+    if req.wants.len() > MAX_WANTS || req.skip.len() > MAX_WANTS {
         return Err(Error::bad_request(format!("at most {MAX_WANTS} objects per request")));
     }
     let ids: Vec<ObjectId> = req.wants.iter().map(|w| w.id).collect();
-    if req.skip.len() > MAX_WANTS {
-        return Err(Error::bad_request(format!("at most {MAX_WANTS} objects per request")));
-    }
     let (grant, project) = check(&hub, p, &req.grant, req.ts, req.signature.as_deref(), &ids).await?;
     let skip: std::collections::HashSet<ObjectId> = req.skip.into_iter().collect();
     let wants = req.wants.into_iter().filter(|w| !skip.contains(&w.id)).map(|w| (w.chain, w.id)).collect();
@@ -452,7 +449,9 @@ pub struct EpochsQuery {
     projects: String,
 }
 
-/// `GET /v1/epochs?projects=a,b` (signed in, BUG-1081): the caller's own person epoch, and the current epoch of each named project the caller can see; a project they cannot see, or that does not exist, is left out alike. What the Veil daemon polls (S6); regional caches (S9) will authenticate as the server's own. Every key asked for is answered with its current epoch: nothing is paged, so no change is passed over (BUG-1082).
+/// `GET /v1/epochs?projects=a,b` (BUG-1081, BUG-1082) returns the signed-in caller's person epoch
+/// and every named project epoch they may see, without paging. Missing and inaccessible projects
+/// are both omitted. The daemon checks grants via object batches and regional caches use their own feed.
 pub async fn epochs(State(hub): State<HubState>, caller: Caller, Query(q): Query<EpochsQuery>) -> Result<Json<Epochs>> {
     caller.signed_in()?;
     let names: Vec<&str> = q.projects.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
@@ -461,7 +460,11 @@ pub async fn epochs(State(hub): State<HubState>, caller: Caller, Query(q): Query
     }
     let mut out = Epochs { person: caller.epochs.person, ..Default::default() };
     for name in names {
-        let Ok((project, _, e)) = crate::perm::open_at(&hub, name, &caller).await else { continue };
+        let (project, _, e) = match crate::perm::open_at(&hub, name, &caller).await {
+            Ok(opened) => opened,
+            Err(Error::Api { code: "not_found" | "forbidden", .. }) => continue,
+            Err(e) => return Err(e),
+        };
         out.projects.insert(project.name, e.project.map_or(0, |(_, e)| e));
     }
     Ok(Json(out))

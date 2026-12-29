@@ -32,9 +32,7 @@ impl<K: Eq + Hash + Clone> Inner<K> {
             tries -= 1;
             let cur = self.running_by.get(&k).copied().unwrap_or(0);
             if cur >= self.max_per_key {
-                if self.waiters.get(&k).is_some_and(|q| !q.is_empty()) {
-                    self.order.push_back(k);
-                }
+                self.order.push_back(k);
                 continue;
             }
             let mut handed = false;
@@ -58,8 +56,6 @@ impl<K: Eq + Hash + Clone> Inner<K> {
                     self.order.push_back(k);
                 }
                 tries = self.order.len();
-            } else if still_waiting {
-                self.order.push_back(k);
             }
         }
     }
@@ -243,20 +239,49 @@ mod tests {
         assert_eq!(pool.running(), 0);
     }
 
+    async fn queued(pool: &Arc<FairPool<i64>>, key: i64) -> std::pin::Pin<Box<impl std::future::Future<Output = FairPermit<i64>> + '_>> {
+        use std::future::{poll_fn, Future};
+        let mut waiter = Box::pin(pool.acquire(key));
+        poll_fn(|cx| {
+            assert!(waiter.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        waiter
+    }
+
+    #[tokio::test]
+    async fn eligible_keys_alternate_on_one_slot() {
+        let pool = FairPool::new(1, 1);
+        let held = pool.acquire(0).await;
+        let mut a = VecDeque::new();
+        let mut b = VecDeque::new();
+        for _ in 0..3 {
+            a.push_back(queued(&pool, 1).await);
+        }
+        for _ in 0..3 {
+            b.push_back(queued(&pool, 2).await);
+        }
+        drop(held);
+        for _ in 0..3 {
+            for q in [&mut a, &mut b] {
+                let waiter = q.pop_front().unwrap();
+                drop(tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap());
+            }
+        }
+        assert_eq!(pool.running(), 0);
+    }
+
     #[tokio::test]
     async fn cancelled_waiter_never_leaks_permits() {
-        let pool = FairPool::<i64>::new(1, 1);
+        let pool = FairPool::new(1, 1);
         let held = pool.acquire(1).await;
-        let p2 = pool.clone();
-        let waiter = tokio::spawn(async move {
-            let _ = p2.acquire(2).await;
-        });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        waiter.abort();
-        let _ = waiter.await;
+        drop(queued(&pool, 2).await);
+        assert!(pool.inner.lock().unwrap().order.is_empty());
+        let waiter = queued(&pool, 2).await;
         drop(held);
+        assert_eq!(pool.running(), 1, "a permit has been sent");
+        drop(waiter);
         assert_eq!(pool.running(), 0);
-        let p3 = pool.try_acquire(3);
-        assert!(p3.is_some(), "slot must remain available after cancelled waiter");
+        assert!(pool.try_acquire(3).is_some());
     }
 }

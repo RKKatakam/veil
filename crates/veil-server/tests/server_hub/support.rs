@@ -69,49 +69,24 @@ impl TestHub {
     }
 
     pub fn start_own() -> TestHub {
-        TestHub::start_on(&own_database("veil_epochs_"), Duration::from_secs(3600))
+        TestHub::start_on(own_database("veil_epochs_"), Duration::from_secs(3600), TestHub::limits())
     }
 
     pub fn start_with_ttl(ttl: Duration) -> TestHub {
-        TestHub::start_on(&std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)"), ttl)
+        TestHub::start_on(Self::shared_url(), ttl, TestHub::limits())
     }
 
-    pub fn start_on(database_url: &str, ttl: Duration) -> TestHub {
-        TestHub::start_with_s3(database_url, ttl, std::env::var("VEIL_TEST_S3_ENDPOINT").ok())
-    }
-
-    pub fn start_with_s3(database_url: &str, ttl: Duration, endpoint: Option<String>) -> TestHub {
-        TestHub::start_with_s3_and_layout(database_url, ttl, endpoint, env_object_layout())
-    }
-
-    pub fn start_with_s3_and_layout(
-        database_url: &str,
-        ttl: Duration,
-        endpoint: Option<String>,
-        layout: veil_server::ObjectLayout,
-    ) -> TestHub {
-        TestHub::start_with(database_url, ttl, endpoint, TestHub::limits(), "127.0.0.1:0".parse().unwrap(), layout)
+    fn shared_url() -> String {
+        std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)")
     }
 
     pub fn start_with_limits(limits: veil_server::limits::Settings) -> TestHub {
-        TestHub::start_with_limits_on("127.0.0.1:0".parse().unwrap(), limits)
+        TestHub::start_on(Self::shared_url(), Duration::from_secs(3600), limits)
     }
 
-    pub fn start_with_limits_on(listen: std::net::SocketAddr, limits: veil_server::limits::Settings) -> TestHub {
-        let url = std::env::var("VEIL_TEST_DATABASE_URL").expect("VEIL_TEST_DATABASE_URL (run scripts/verify-server.sh)");
-        TestHub::start_with(&url, Duration::from_secs(3600), std::env::var("VEIL_TEST_S3_ENDPOINT").ok(), limits, listen, env_object_layout())
-    }
-
-    fn start_with(
-        database_url: &str,
-        ttl: Duration,
-        endpoint: Option<String>,
-        limits: veil_server::limits::Settings,
-        listen: std::net::SocketAddr,
-        object_layout: veil_server::ObjectLayout,
-    ) -> TestHub {
+    fn start_on(database_url: String, ttl: Duration, limits: veil_server::limits::Settings) -> TestHub {
         let dir = tempfile::Builder::new().prefix("veil-hub-test").tempdir().unwrap();
-        let storage = match endpoint {
+        let storage = match std::env::var("VEIL_TEST_S3_ENDPOINT").ok() {
             Some(endpoint) => Storage::S3 {
                 endpoint,
                 bucket: std::env::var("VEIL_TEST_S3_BUCKET").unwrap_or_else(|_| "veil-test".into()),
@@ -121,17 +96,11 @@ impl TestHub {
             },
             None => Storage::Dir(dir.path().join("objects")),
         };
-        let shared = std::env::var("VEIL_TEST_DATABASE_URL").ok();
-        let database_url = if matches!(storage, Storage::Dir(_)) && std::env::var("VEIL_TEST_S3_ENDPOINT").is_ok() && shared.as_deref() == Some(database_url) {
-            own_database("veil_own_store_")
-        } else {
-            database_url.to_string()
-        };
         let config = Config {
-            listen,
+            listen: "127.0.0.1:0".parse().unwrap(),
             database_url,
             storage,
-            object_layout,
+            object_layout: env_object_layout(),
             tls: TlsSource::SelfSigned,
             data_dir: dir.path().join("data"),
             session_ttl: ttl,
@@ -162,9 +131,7 @@ impl TestHub {
     }
 
     pub fn restart(mut self, between: impl FnOnce(&str)) -> TestHub {
-        if let Some(r) = self.running.take() {
-            self.rt.block_on(r.stop());
-        }
+        self.stop_serving();
         between(&self.config.database_url);
         let config = Config {
             listen: format!("127.0.0.1:{}", self.port).parse().unwrap(),
@@ -175,21 +142,13 @@ impl TestHub {
     }
 
     fn run(config: Config, dir: tempfile::TempDir) -> TestHub {
-        TestHub::run_with_store(config, dir, None)
-    }
-
-    fn run_with_store(
-        config: Config,
-        dir: tempfile::TempDir,
-        store: Option<Arc<dyn veil_server::store::BlobStore>>,
-    ) -> TestHub {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(8)
             .thread_stack_size(veil_server::THREAD_STACK)
             .build()
             .unwrap();
-        let running = rt.block_on(veil_server::start_with_store(config.clone(), store)).expect("server starts");
+        let running = rt.block_on(veil_server::start(config.clone())).expect("server starts");
         let port = running.addr.port();
         let ca = config.data_dir.join("self-signed-cert.pem");
         let watch_id = watchdog::enter(format!("hub 127.0.0.1:{port}"));
@@ -298,23 +257,7 @@ mod watchdog {
                 .spawn(|| loop {
                     let limit = threshold();
                     std::thread::sleep(limit.min(Duration::from_secs(5)).max(Duration::from_millis(200)));
-                    let mut lines = Vec::new();
-                    if let Some(t) = ACTIVE.get() {
-                        let mut map = t.lock().unwrap();
-                        for e in map.values_mut() {
-                            let elapsed = e.started.elapsed();
-                            if elapsed >= e.next_report {
-                                lines.push(format!(
-                                    "[server_hub watchdog] pid={} test={} elapsed={}s: {}\n",
-                                    std::process::id(),
-                                    e.thread,
-                                    elapsed.as_secs(),
-                                    e.what
-                                ));
-                                e.next_report = elapsed + limit.min(Duration::from_secs(60));
-                            }
-                        }
-                    }
+                    let lines = due_reports(&mut table().lock().unwrap(), Instant::now(), limit);
                     for line in lines {
                         write_stderr(line.as_bytes());
                     }
@@ -362,39 +305,49 @@ mod watchdog {
         }
     }
 
-    pub fn snapshot_overdue(after: Duration) -> Vec<String> {
-        let Some(t) = ACTIVE.get() else { return Vec::new() };
-        t.lock()
-            .unwrap()
-            .values()
-            .filter(|e| e.started.elapsed() >= after)
-            .map(|e| format!("[server_hub watchdog] pid={} test={} elapsed={}s: {}", std::process::id(), e.thread, e.started.elapsed().as_secs(), e.what))
-            .collect()
+    fn due_reports(entries: &mut BTreeMap<u64, Entry>, now: Instant, limit: Duration) -> Vec<String> {
+        let mut lines = Vec::new();
+        for e in entries.values_mut() {
+            let elapsed = now.duration_since(e.started);
+            if elapsed >= e.next_report {
+                lines.push(format!(
+                    "[server_hub watchdog] pid={} test={} elapsed={}s: {}\n",
+                    std::process::id(), e.thread, elapsed.as_secs(), e.what
+                ));
+                e.next_report = elapsed + limit.min(Duration::from_secs(60));
+            }
+        }
+        lines
     }
-}
 
-#[test]
-fn bug_2720_watchdog_reports_overdue_operations_and_clears_finished_ones() {
-    let g = watchdog::Guard::new("admin vl [\"access\", \"infra/\", \"ops\"]".into());
-    std::thread::sleep(Duration::from_millis(60));
-    let overdue = watchdog::snapshot_overdue(Duration::from_millis(40));
-    assert!(
-        overdue.iter().any(|l| l.contains("bug_2720_watchdog_reports_overdue_operations") && l.contains("admin vl [\"access\", \"infra/\", \"ops\"]")),
-        "expected overdue entry in {overdue:?}"
-    );
-    drop(g);
-    let after = watchdog::snapshot_overdue(Duration::ZERO);
-    assert!(
-        !after.iter().any(|l| l.contains("admin vl [\"access\", \"infra/\", \"ops\"]")),
-        "finished guard stayed in {after:?}"
-    );
+    #[test]
+    fn bug_2720_watchdog_reports_overdue_operations_and_clears_finished_ones() {
+        let what = r#"admin vl ["access", "infra/", "ops"]"#;
+        let guard = Guard::new(what.into());
+        let id = guard.0;
+        // Isolate this entry without advancing other tests' reporting deadlines.
+        let mut entries = table().lock().unwrap();
+        let mut own = BTreeMap::from([(id, entries.remove(&id).unwrap())]);
+        let start = own[&id].started;
+        let limit = own[&id].next_report;
+        let due = start + limit;
+        let early = due_reports(&mut own, start, limit);
+        let report = due_reports(&mut own, due, limit);
+        let repeated = due_reports(&mut own, due, limit);
+        entries.append(&mut own);
+        drop(entries);
+        drop(guard);
+        assert!(early.is_empty() && repeated.is_empty());
+        assert_eq!(report.len(), 1);
+        assert!(report[0].contains("bug_2720_watchdog_reports_overdue_operations") && report[0].contains(what), "{report:?}");
+        assert!(!table().lock().unwrap().contains_key(&id));
+    }
 }
 
 pub struct Person {
     pub name: String,
     pub home: tempfile::TempDir,
     ca: PathBuf,
-    stale: std::sync::atomic::AtomicBool,
 }
 
 pub fn vl_bin() -> PathBuf {
@@ -407,7 +360,6 @@ impl Person {
             name: name.to_string(),
             home: tempfile::Builder::new().prefix("veil-person").tempdir().unwrap(),
             ca: hub.ca.clone(),
-            stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -419,9 +371,6 @@ impl Person {
             .env("VEIL_USER", &self.name)
             .env("VEIL_HUB_CA", &self.ca)
             .env("NO_COLOR", "1");
-        if self.stale.load(std::sync::atomic::Ordering::SeqCst) {
-            c.env("VEIL_TEST_NO_VIEW_MOVE", "1");
-        }
         c
     }
 
@@ -449,7 +398,7 @@ impl Person {
     pub fn fails(&self, dir: &Path, args: &[&str]) -> String {
         let o = self.run(dir, args);
         let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-        assert!(!o.status.success(), "{} vl {args:?} should have failed:\n{all}", self.name);
+        assert_eq!(o.status.code(), Some(1), "{} vl {args:?} should have returned a CLI error:\n{all}", self.name);
         all
     }
 
@@ -492,6 +441,17 @@ impl Person {
         self.clone_trusting(&hub.url(project), &d, fp);
     }
 
+    pub fn push_project(&self, hub: &TestHub, name: &str, path: &str, contents: &str, message: &str) -> PathBuf {
+        let dir = self.dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        self.ok(&dir, &["init"]);
+        write_files(&dir, &[(path, contents)]);
+        self.ok(&dir, &["remote", "add", "origin", &hub.url(name)]);
+        self.commit_main(&dir, message);
+        self.ok(&dir, &["push"]);
+        dir
+    }
+
     pub fn commit_main(&self, dir: &Path, msg: &str) {
         self.ok(dir, &["commit", "-m", msg]);
         self.ok(dir, &["tag", "set", "main", "-r", "@-", "--force"]);
@@ -522,6 +482,15 @@ impl Reply {
     pub fn json(&self) -> serde_json::Value {
         serde_json::from_slice(&self.body).unwrap_or(serde_json::Value::Null)
     }
+    pub fn snapshot_frames(&self) -> Vec<(ObjectId, Snapshot)> {
+        let frames = self.frames();
+        assert!(!frames.is_empty(), "empty history");
+        frames.into_iter().map(|(id, raw)| {
+            let O::Snapshot(s) = O::decode(&raw).expect("history object") else { panic!("expected a snapshot for {id}") };
+            (id, s)
+        }).collect()
+    }
+
     pub fn frames(&self) -> Vec<(ObjectId, Vec<u8>)> {
         assert_eq!(self.status, 200, "{}", String::from_utf8_lossy(&self.body));
         encoding::read_frames(&self.body, 1 << 32).unwrap().into_iter().map(|(i, r)| (i, r.into_owned())).collect()
@@ -531,16 +500,8 @@ impl Reply {
 
 impl Api {
     fn new(hub: &TestHub) -> Api {
-        Api::at(&hub.authority(), &hub.cert_pem)
-    }
-
-    pub fn at(authority: &str, cert_pem: &str) -> Api {
-        let certs: Vec<ureq::tls::Certificate<'static>> = ureq::tls::parse_pem(cert_pem.as_bytes())
-            .filter_map(|i| match i {
-                Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-                _ => None,
-            })
-            .collect();
+        let authority = hub.authority();
+        let certs = certificates(&hub.cert_pem);
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
@@ -554,7 +515,7 @@ impl Api {
         Api {
             agent,
             base: format!("https://{authority}"),
-            authority: authority.to_string(),
+            authority,
         }
     }
 
@@ -675,45 +636,54 @@ impl Api {
 
 pub fn everything_in(clone: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
-    if clone.join(".veil").exists() {
+    if clone.join(".veil").try_exists().unwrap() {
         let repo = veil_core::Repo::open(Arc::new(veil_core::DiskBackend::new(clone)), None, "test").unwrap();
         for id in repo.store().list_objects().unwrap() {
-            if let Ok(raw) = repo.store().get_raw(&id) {
-                out.push((format!("object {}", id.short()), raw));
-            }
+            let raw = repo.store().get_raw(&id).unwrap_or_else(|e| panic!("object {id}: {e}"));
+            out.push((format!("object {}", id.short()), raw));
         }
         if let Some(cache) = repo.store().cache() {
             for id in cache.list_objects().unwrap() {
-                if let Ok(raw) = cache.get_raw(&id) {
-                    out.push((format!("cached object {}", id.short()), raw));
-                }
+                let raw = cache.get_raw(&id).unwrap_or_else(|e| panic!("cached object {id}: {e}"));
+                out.push((format!("cached object {}", id.short()), raw));
             }
         }
     }
     let mut stack = vec![clone.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let entries = match std::fs::read_dir(&d) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => panic!("{}: {e}", d.display()),
-        };
-        for e in entries.flatten() {
+        let entries = std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+        for e in entries {
+            let e = e.unwrap();
             let p = e.path();
-            if e.file_type().unwrap().is_dir() {
+            let kind = e.file_type().unwrap();
+            if kind.is_dir() {
                 stack.push(p);
             } else {
-                out.push((p.display().to_string(), std::fs::read(&p).unwrap_or_default()));
                 out.push((format!("name {}", p.display()), p.to_string_lossy().as_bytes().to_vec()));
+                if kind.is_file() {
+                    let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                    out.push((p.display().to_string(), bytes));
+                } else if kind.is_symlink() {
+                    out.push((p.display().to_string(), std::fs::read_link(&p).unwrap().to_string_lossy().into_owned().into_bytes()));
+                }
             }
         }
     }
     out
 }
 
-pub fn stored_bytes(path: &Path) -> Vec<u8> {
-    let b = std::fs::read(path).unwrap_or_default();
+pub fn project_id(hub: &TestHub, name: &str) -> i64 {
+    let h = hub.hub();
+    hub.rt.block_on(sqlx::query_scalar("SELECT id FROM projects WHERE name = $1").bind(name).fetch_one(&h.db)).unwrap()
+}
+
+pub fn project_keys(hub: &TestHub, project: i64) -> Vec<String> {
+    hub.rt.block_on(hub.hub().objects.list_keys(&format!("p/{project}/"))).unwrap()
+}
+
+pub fn stored_bytes(path: &Path, b: &[u8]) -> Vec<u8> {
     if b.starts_with(veil_server::pack::MAGIC) {
-        let index = veil_server::pack::parse_index(&b, Some(b.len() as u64)).expect("a pack the server wrote");
+        let index = veil_server::pack::parse_index(b, Some(b.len() as u64)).expect("a pack the server wrote");
         let mut out = Vec::new();
         for (id, s) in index.iter() {
             let enc = veil_server::pack::entry(id, *s, &b[s.offset as usize..=s.last() as usize]).expect("an entry starts with its id and its length");
@@ -724,8 +694,8 @@ pub fn stored_bytes(path: &Path) -> Vec<u8> {
     let name = |p: Option<&Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let hex = format!("{}{}", name(path.parent()), name(Some(path)));
     match ObjectId::from_hex(&hex) {
-        Ok(id) if encoding::is_compressed(&b) => encoding::decode(&id, &b, u64::MAX).map(|r| r.into_owned()).unwrap_or(b),
-        _ => b,
+        Ok(id) if encoding::is_compressed(b) => encoding::decode(&id, b, u64::MAX).expect("a stored object matches its id").into_owned(),
+        _ => b.to_vec(),
     }
 }
 
@@ -769,6 +739,17 @@ pub const PUBLIC_MARK: &str = "MARKER-PUBLIC-CONTENT-90ab12cd";
 
 pub fn restricted_markers() -> Vec<&'static str> {
     vec![ROOT_FILE, ROOT_MARK, BILL_DIR, BILL_MARK, NESTED_DIR, NESTED_MARK, PERSON_DIR, PERSON_MARK, ENV_MARK, DESC_MARK]
+}
+
+impl Project {
+    pub fn hidden_from(&self, who: &Person) -> Vec<&'static str> {
+        match &who.name {
+            n if *n == self.fin.name => vec![ROOT_MARK, NESTED_MARK, PERSON_MARK],
+            n if *n == self.sec.name => vec![ROOT_MARK, BILL_MARK, PERSON_MARK, ENV_MARK],
+            n if *n == self.carol.name => vec![ROOT_MARK, BILL_MARK, NESTED_MARK, ENV_MARK],
+            _ => restricted_markers(),
+        }
+    }
 }
 
 pub fn setup_project(hub: &TestHub) -> Project {
@@ -831,15 +812,14 @@ pub fn real_paths(dir: &Path) -> Vec<(String, ObjectId)> {
     let repo = veil_core::Repo::open(Arc::new(veil_core::DiskBackend::new(dir)), None, "test").unwrap();
     let tip = repo.view().tags["main"].target;
     let mut out = vec![(String::new(), repo.snapshot(&tip).unwrap().tree)];
-    let mut stack = vec![(String::new(), repo.snapshot(&tip).unwrap().tree)];
+    let mut stack = out.clone();
     while let Some((p, id)) = stack.pop() {
-        if let Ok(t) = repo.store().tree(&id) {
-            for e in &t.entries {
-                let c = if p.is_empty() { e.name.clone() } else { format!("{p}/{}", e.name) };
-                out.push((c.clone(), e.id));
-                if e.kind == veil_core::EntryKind::Dir {
-                    stack.push((c, e.id));
-                }
+        let t = repo.store().tree(&id).unwrap_or_else(|e| panic!("admin tree {p:?}: {e}"));
+        for e in &t.entries {
+            let c = if p.is_empty() { e.name.clone() } else { format!("{p}/{}", e.name) };
+            out.push((c.clone(), e.id));
+            if e.kind == veil_core::EntryKind::Dir {
+                stack.push((c, e.id));
             }
         }
     }
@@ -855,9 +835,7 @@ pub fn real_snapshots(dir: &Path) -> Vec<ObjectId> {
             continue;
         }
         out.push(id);
-        if let Ok(s) = repo.snapshot(&id) {
-            stack.extend(s.parents.iter().copied());
-        }
+        stack.extend(repo.snapshot(&id).unwrap().parents.iter().copied());
     }
     out
 }
@@ -876,14 +854,11 @@ use veil_core::object::{EntryKind as K, Object as O, Snapshot, Text, Tree, TreeE
 
 impl<'a> Craft<'a> {
     pub fn new(api: &'a Api, person: &Person, project: &str, branch: &str) -> Craft<'a> {
-        Craft::with(api, person.token(), person.identity(), project, branch)
-    }
-
-    pub fn with(api: &'a Api, token: String, identity: Identity, project: &str, branch: &str) -> Craft<'a> {
+        let token = person.token();
+        let identity = person.identity();
         let tip = api.tips(Some(&token), project).unwrap().branches[branch];
         let h = api.history(&token, project, &[tip]);
-        let (_, raw) = h.frames().into_iter().find(|(id, _)| *id == tip).unwrap();
-        let O::Snapshot(s) = O::decode(&raw).unwrap() else { panic!() };
+        let (_, s) = h.snapshot_frames().into_iter().find(|(id, _)| *id == tip).unwrap();
         Craft {
             api,
             token,
@@ -963,35 +938,17 @@ impl<'a> Craft<'a> {
         self.set(path, O::Blob(content.as_bytes().to_vec()), Visibility::Public);
     }
 
-    pub fn push(mut self, branch: &str, msg: &str) -> Reply {
-        let mut s = Snapshot {
-            parents: vec![self.tip],
-            change_id: veil_core::ChangeId::random(),
-            tree: self.root,
-            description: Text::Plain(msg.to_string()),
-            author: "crafter".into(),
-            timestamp: veil_core::now_millis(),
-            predecessors: vec![],
-            conflicts: vec![],
-            embargo: None,
-            agent: None,
-            abandoned: None,
-            attempts: vec![],
-            signature: None,
-        };
-        s.sign(&self.identity);
-        let id = self.put(O::Snapshot(s));
-        self.send(serde_json::json!({"updates": [{"branch": branch, "expected": self.tip.hex(), "new": id.hex()}]}))
+    pub fn push(self, branch: &str, msg: &str) -> Reply {
+        let tip = self.tip;
+        self.push_to(branch, Some(tip), msg).1
     }
-}
 
-impl Craft<'_> {
-    pub fn push_edited(mut self, branch: &str, expected: Option<ObjectId>, edit: impl FnOnce(&mut Snapshot)) -> (ObjectId, Reply) {
+    pub fn push_to(mut self, branch: &str, expected: Option<ObjectId>, msg: &str) -> (ObjectId, Reply) {
         let mut s = Snapshot {
             parents: vec![self.tip],
             change_id: veil_core::ChangeId::random(),
             tree: self.root,
-            description: Text::Plain(format!("to {branch}")),
+            description: Text::Plain(msg.to_owned()),
             author: "crafter".into(),
             timestamp: veil_core::now_millis(),
             predecessors: vec![],
@@ -1002,29 +959,21 @@ impl Craft<'_> {
             attempts: vec![],
             signature: None,
         };
-        edit(&mut s);
         s.sign(&self.identity);
         let id = self.put(O::Snapshot(s));
         let r = self.send(serde_json::json!({"updates": [{"branch": branch, "expected": expected.map(|e| e.hex()), "new": id.hex()}]}));
         (id, r)
     }
 
-    fn send(&self, body: serde_json::Value) -> Reply {
-        let r = self.try_send(body);
-        assert!(!r.1, "{}", String::from_utf8_lossy(&r.0.body));
-        r.0
-    }
-
-    fn try_send(&self, mut body: serde_json::Value) -> (Reply, bool) {
+    fn send(&self, mut body: serde_json::Value) -> Reply {
         let up = self.api.upload(&self.token, &self.project, &self.objects);
-        if up.status != 200 {
-            return (up, true);
-        }
+        assert_eq!(up.status, 200, "{}", String::from_utf8_lossy(&up.body));
         let receipts = up.json()["receipts"].as_array().unwrap().clone();
+        assert_eq!(receipts.len(), self.objects.len());
         let map: serde_json::Map<String, serde_json::Value> =
             self.objects.iter().zip(receipts).map(|((id, _), r)| (id.hex(), r)).collect();
         body["receipts"] = serde_json::Value::Object(map);
-        (self.api.post_json(Some(&self.token), &format!("/v1/projects/{}/push", self.project), &body), false)
+        self.api.post_json(Some(&self.token), &format!("/v1/projects/{}/push", self.project), &body)
     }
 
     pub fn refer_dir(&mut self, path: &str, id: ObjectId) {
@@ -1042,12 +991,6 @@ pub struct WebAnswer {
 }
 
 pub struct WebTransport {
-    base: String,
-    http1: ureq::Agent,
-    http2: Option<Http2>,
-}
-
-struct Http2 {
     rt: tokio::runtime::Runtime,
     authority: String,
     tls: tokio_rustls::TlsConnector,
@@ -1067,11 +1010,19 @@ where
     }
 }
 
+fn certificates(cert_pem: &str) -> Vec<ureq::tls::Certificate<'static>> {
+    ureq::tls::parse_pem(cert_pem.as_bytes())
+        .filter_map(|i| match i {
+            Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
 impl WebTransport {
     pub fn new(authority: &str, cert_pem: &str) -> Self {
-        let mut t = Self::http1(authority, cert_pem);
         let mut roots = rustls::RootCertStore::empty();
-        for c in Self::certificates(cert_pem) {
+        for c in certificates(cert_pem) {
             roots.add(rustls::pki_types::CertificateDer::from(c.der().to_vec())).expect("the test server's certificate");
         }
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -1080,57 +1031,22 @@ impl WebTransport {
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        t.http2 = Some(Http2 {
+        Self {
             rt: tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap(),
             authority: authority.to_string(),
             tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
             conn: std::sync::Mutex::new(None),
-        });
-        t
-    }
-
-    pub fn http1(authority: &str, cert_pem: &str) -> Self {
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .root_certs(ureq::tls::RootCerts::Specific(Arc::new(Self::certificates(cert_pem))))
-            .build();
-        let http1 = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
-            .build()
-            .new_agent();
-        Self { base: format!("https://{authority}"), http1, http2: None }
-    }
-
-    fn certificates(cert_pem: &str) -> Vec<ureq::tls::Certificate<'static>> {
-        ureq::tls::parse_pem(cert_pem.as_bytes())
-            .filter_map(|i| match i {
-                Ok(ureq::tls::PemItem::Certificate(c)) => Some(c),
-                _ => None,
-            })
-            .collect()
+        }
     }
 
     pub fn send(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> WebAnswer {
-        let url = format!("{}{path}", self.base);
+        let url = format!("https://{}{path}", self.authority);
         let mut req = ureq::http::Request::builder().method(method).uri(&url);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
-        let (status, head, body) = match &self.http2 {
-            Some(h2) => h2.send(req.body(axum::body::Body::from(body.unwrap_or_default().to_vec())).expect("a request")),
-            None => {
-                let r = match body {
-                    Some(b) => self.http1.run(req.body(b.to_vec()).expect("a request")),
-                    None => self.http1.run(req.body(()).expect("a request")),
-                }
-                .expect("HTTP response");
-                let (parts, mut body) = r.into_parts();
-                (parts.status, parts.headers, body.with_config().limit(16 << 20).read_to_vec().unwrap())
-            }
-        };
+        let req = req.body(axum::body::Body::from(body.unwrap_or_default().to_vec())).expect("a request");
+        let (status, head, body) = self.request(req);
         let mut headers: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for (k, v) in &head {
             if let Ok(s) = v.to_str() {
@@ -1139,9 +1055,7 @@ impl WebTransport {
         }
         WebAnswer { status: status.as_u16(), headers, body }
     }
-}
 
-impl Http2 {
     fn own_address(to: std::net::SocketAddr) -> Option<tokio::net::TcpSocket> {
         let std::net::IpAddr::V4(v4) = to.ip() else { return None };
         if !v4.is_loopback() {
@@ -1153,7 +1067,7 @@ impl Http2 {
         Some(socket)
     }
 
-    fn send(&self, req: ureq::http::Request<axum::body::Body>) -> (ureq::http::StatusCode, ureq::http::HeaderMap, Vec<u8>) {
+    fn request(&self, req: ureq::http::Request<axum::body::Body>) -> (ureq::http::StatusCode, ureq::http::HeaderMap, Vec<u8>) {
         self.rt.block_on(async {
             let kept = self.conn.lock().unwrap().take();
             let mut sender = match kept {

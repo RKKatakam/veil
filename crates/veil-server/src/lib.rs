@@ -1,4 +1,4 @@
-//! The Veil server (the Hub): projects, people, groups and folder access, and sync for `vl` (`docs/HUB.md`; milestone S1).
+//! The Veil server (the Hub): projects, people, groups and folder access, and sync for `vl`.
 
 #![recursion_limit = "256"]
 
@@ -171,6 +171,13 @@ fn receipt_key(data_dir: &std::path::Path) -> Result<[u8; 32]> {
     Ok(blake3::derive_key(veil_core::crypto::domains::HUB_UPLOAD_RECEIPT, &secret))
 }
 
+fn session_lifetime(ttl: Duration) -> Result<i64> {
+    let ms = i64::try_from(ttl.as_millis()).context("session lifetime exceeds timestamp range")?;
+    anyhow::ensure!(ms > 0, "session lifetime must be at least one millisecond");
+    anyhow::ensure!(veil_core::now_millis().checked_add(ms).is_some(), "session lifetime exceeds timestamp range");
+    Ok(ms)
+}
+
 /// Connect, migrate and start serving.
 pub async fn start(config: Config) -> Result<Running> {
     start_with_store(config, None).await
@@ -178,6 +185,10 @@ pub async fn start(config: Config) -> Result<Running> {
 
 /// [`start`], optionally overriding the blob store (for fault-injection tests).
 pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn store::BlobStore>>) -> Result<Running> {
+    // The PostgreSQL notification listener holds a checkout while probing
+    // through another connection. Standalone migration pools can still use one.
+    anyhow::ensure!(config.db_connections >= 2, "--db-connections must be at least 2 for the Hub");
+    let session_ttl_ms = session_lifetime(config.session_ttl)?;
     std::fs::create_dir_all(&config.data_dir)?;
     let identity = server_identity(&config.data_dir)?;
     let receipt_key = receipt_key(&config.data_dir)?;
@@ -218,7 +229,7 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
         receipt_key,
         grants,
         cache_token,
-        session_ttl_ms: config.session_ttl.as_millis() as i64,
+        session_ttl_ms,
         certificate,
         caches: caches::Caches::default(),
         derive: derive::Workers::new(derive_db),
@@ -240,7 +251,7 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
     let pace = cache::deadline::Pace { stall: ANSWER_STALL, grace: ANSWER_STALL, min_rate: limits::body::MIN_RATE };
     let connections = ConnectionLimits { pace, max_connections: config.limits.max_connections, buffer: HTTP_BUFFER };
     let sweep_stop = rx.clone();
-    let task = tokio::spawn(serve(listener, tls, app, rx, Some(connections), Some(hub.limits.connections.clone())));
+    let task = tokio::spawn(serve(listener, tls, app, rx, connections, Some(hub.limits.connections.clone())));
     if config.catch_up_at_start {
         tokio::spawn({
             let hub = hub.clone();
@@ -266,7 +277,7 @@ pub async fn start_with_store(config: Config, store_override: Option<Arc<dyn sto
 
 const IDLE_LIMIT: Duration = Duration::from_secs(20);
 
-/// What a regional cache bounds per connection (BUG-1181, BUG-1183), so that its memory is `--memory` plus `max_connections` times what one connection holds (`docs/HUB.md` §13.18), and every connection slot is given back in bounded time.
+/// What a regional cache bounds per connection (BUG-1181, BUG-1183), so that its memory is `--memory` plus `max_connections` times what one connection holds, and every connection slot is given back in bounded time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConnectionLimits {
     /// A connection whose writes stall, or fall below the minimum rate, is closed.
@@ -285,17 +296,6 @@ const H2_STREAMS: u32 = 16;
 const H2_CONNECTION_WINDOW: u32 = 256 << 10;
 const H2_STREAM_WINDOW: u32 = 64 << 10;
 const H2_SEND_BUFFER: usize = 32 << 10;
-
-/// Serve `app` over TLS until `stop`, with `limits` (the regional cache's, HTTP/1.1 only) or none.
-pub(crate) async fn serve_tls(
-    listener: tokio::net::TcpListener,
-    tls: Arc<rustls::ServerConfig>,
-    app: axum::Router,
-    stop: tokio::sync::watch::Receiver<bool>,
-    limits: Option<ConnectionLimits>,
-) {
-    serve(listener, tls, app, stop, limits, None).await
-}
 
 struct Activity(std::sync::Mutex<(usize, tokio::time::Instant)>);
 
@@ -388,13 +388,13 @@ async fn close_if_unread(req: axum::extract::Request, next: axum::middleware::Ne
     resp
 }
 
-/// Serve `app` over TLS until `stop`. With `limits`: at most `max_connections` open, bounded buffers, answers that must keep the minimum rate, and a connection with no request in flight for [`IDLE_LIMIT`] closed, HTTP/1.1 or HTTP/2 (BUG-1337: a graceful close, then at once after as long again). With `server` (the Veil server's listener, S24): HTTP/2 too (bounded per connection by [`H2_STREAMS`] and its windows), and an address opens at most its share of the connections (`limits::Connections`; past it a connection is closed at once). Without (a regional cache): HTTP/1.1 only, and each request carries its client's address to the cache's routes (`limits::CLIENT_ADDRESS`).
+/// Serve `app` over TLS until `stop`. At most `max_connections` open, bounded buffers, answers that must keep the minimum rate, and a connection with no request in flight for [`IDLE_LIMIT`] closed, HTTP/1.1 or HTTP/2 (BUG-1337: a graceful close, then at once after as long again). With `server` (the Veil server's listener, S24): HTTP/2 too (bounded per connection by [`H2_STREAMS`] and its windows), and an address opens at most its share of the connections (`limits::Connections`; past it a connection is closed at once). Without (a regional cache): HTTP/1.1 only, and each request carries its client's address to the cache's routes (`limits::CLIENT_ADDRESS`).
 pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     tls: Arc<rustls::ServerConfig>,
     app: axum::Router,
     mut stop: tokio::sync::watch::Receiver<bool>,
-    limits: Option<ConnectionLimits>,
+    limits: ConnectionLimits,
     server: Option<Arc<limits::Connections>>,
 ) {
     let tls = match server {
@@ -407,16 +407,18 @@ pub(crate) async fn serve(
     };
     let app = app.layer(axum::middleware::from_fn(close_if_unread));
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let open = limits.map(|l| Arc::new(tokio::sync::Semaphore::new(l.max_connections.max(1))));
+    let open = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let slot = match &open {
-            Some(open) => tokio::select! {
-                s = open.clone().acquire_owned() => s.ok(),
-                _ = stop.changed() => return,
-            },
-            None => None,
+        while connections.try_join_next().is_some() {}
+        let slot = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            s = open.clone().acquire_owned() => s.expect("listener semaphore stays open"),
         };
         let (tcp, peer) = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
             r = listener.accept() => match r {
                 Ok(c) => c,
                 Err(_) => {
@@ -424,7 +426,6 @@ pub(crate) async fn serve(
                     continue;
                 }
             },
-            _ = stop.changed() => return,
         };
         let _ = tcp.set_nodelay(true);
         let address = match &server {
@@ -437,12 +438,17 @@ pub(crate) async fn serve(
         let acceptor = acceptor.clone();
         let app = app.clone();
         let h2 = server.is_some();
-        tokio::spawn(async move {
+        let mut shutdown = stop.clone();
+        connections.spawn(async move {
             let _slot = (slot, address);
-            let Ok(Ok(mut stream)) = tokio::time::timeout(IDLE_LIMIT, acceptor.accept(tcp)).await else { return };
-            if limits.is_some() {
-                stream.get_mut().1.set_buffer_limit(Some(TLS_SEND_BUFFER));
-            }
+            let mut stream = tokio::select! {
+                _ = shutdown.changed() => return,
+                result = tokio::time::timeout(IDLE_LIMIT, acceptor.accept(tcp)) => match result {
+                    Ok(Ok(stream)) => stream,
+                    _ => return,
+                },
+            };
+            stream.get_mut().1.set_buffer_limit(Some(TLS_SEND_BUFFER));
             let ip = peer.ip();
             let app = tower::ServiceExt::map_request(app, move |mut r: axum::http::Request<hyper::body::Incoming>| {
                 r.extensions_mut().insert(limits::Peer(ip));
@@ -465,33 +471,33 @@ pub(crate) async fn serve(
             let service = hyper_util::service::TowerToHyperService::new(app);
             let mut b = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
             b.http1().timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(IDLE_LIMIT);
-            if let Some(l) = limits {
-                b.http1().max_buf_size(l.buffer);
-                if h2 {
-                    b.http2()
-                        .timer(hyper_util::rt::TokioTimer::new())
-                        .max_concurrent_streams(H2_STREAMS)
-                        .initial_connection_window_size(H2_CONNECTION_WINDOW)
-                        .initial_stream_window_size(H2_STREAM_WINDOW)
-                        .max_send_buf_size(H2_SEND_BUFFER)
-                        .max_header_list_size(HTTP_BUFFER as u32)
-                        .keep_alive_interval(Some(IDLE_LIMIT))
-                        .keep_alive_timeout(IDLE_LIMIT);
-                } else {
-                    b = b.http1_only();
-                }
+            b.http1().max_buf_size(limits.buffer);
+            if h2 {
+                b.http2()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .max_concurrent_streams(H2_STREAMS)
+                    .initial_connection_window_size(H2_CONNECTION_WINDOW)
+                    .initial_stream_window_size(H2_STREAM_WINDOW)
+                    .max_send_buf_size(H2_SEND_BUFFER)
+                    .max_header_list_size(HTTP_BUFFER as u32)
+                    .keep_alive_interval(Some(IDLE_LIMIT))
+                    .keep_alive_timeout(IDLE_LIMIT);
+            } else {
+                b = b.http1_only();
             }
-            let stream = cache::deadline::WriteDeadline::new(stream, limits.map(|l| l.pace));
+            let stream = cache::deadline::WriteDeadline::new(stream, Some(limits.pace));
             let conn = b.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
             tokio::pin!(conn);
-            if limits.is_none() {
-                let _ = conn.await;
-                return;
-            }
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let mut closing: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                        return;
+                    }
                     _ = conn.as_mut() => return,
                     _ = tick.tick() => match closing {
                         None if activity.idle_for() >= IDLE_LIMIT => {
@@ -504,6 +510,13 @@ pub(crate) async fn serve(
                 }
             }
         });
+    }
+    drop(listener);
+    // Drain in-flight answers before stopping services. A stalled upload or
+    // a long-lived event stream must not hold the server open indefinitely.
+    let drain = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(5), drain).await.is_err() {
+        connections.shutdown().await;
     }
 }
 
@@ -584,4 +597,74 @@ pub fn stats_json(hub: &Hub, n: u64) -> serde_json::Value {
         "landing_walks": hub.landing.stats.walks.load(Relaxed),
         "landing_graph_reads": hub.landing.stats.graph_reads.load(Relaxed),
     })
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn session_lifetimes_fit_an_absolute_timestamp() {
+        assert_eq!(session_lifetime(Duration::from_millis(1)).unwrap(), 1);
+        for invalid in [Duration::ZERO, Duration::from_nanos(1), Duration::from_millis(i64::MAX as u64), Duration::MAX] {
+            assert!(session_lifetime(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_rejects_undersized_request_pools_before_initializing_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        for db_connections in [0, 1] {
+            let config = Config {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                database_url: "postgres://localhost/veil".into(),
+                storage: Storage::Dir(dir.path().join("objects")),
+                object_layout: ObjectLayout::Objects,
+                tls: tls::TlsSource::SelfSigned,
+                data_dir: dir.path().join("data"),
+                session_ttl: Duration::from_secs(3600),
+                db_connections,
+                catch_up_at_start: false,
+                limits: Default::default(),
+            };
+            let error = start(config).await.err().expect("undersized pool should fail");
+            assert!(error.to_string().contains("--db-connections"));
+            assert!(!dir.path().join("data").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_listener_closes_an_accepted_keep_alive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _, leaf) = tls::server_config(&tls::TlsSource::SelfSigned, dir.path()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(leaf).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let pace = cache::deadline::Pace { stall: ANSWER_STALL, grace: ANSWER_STALL, min_rate: limits::body::MIN_RATE };
+        let limits = ConnectionLimits { pace, max_connections: 1, buffer: HTTP_BUFFER };
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "alive" }));
+        let task = tokio::spawn(serve(listener, config, app, rx, limits, None));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect("localhost".try_into().unwrap(), tcp).await.unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"alive") {
+            response.push(tls.read_u8().await.unwrap());
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(1), tls.read(&mut byte)).await.unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)), "a keep-alive connection survived shutdown");
+    }
 }

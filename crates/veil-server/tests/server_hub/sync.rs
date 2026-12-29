@@ -120,11 +120,13 @@ fn bug_1913_a_pull_waits_out_a_warming_server() {
     let out = std::thread::scope(|s| {
         s.spawn(|| {
             std::thread::sleep(Duration::from_secs(8));
-            released.store(true, Ordering::SeqCst);
             rt.block_on(sqlx::query("DELETE FROM view_fills WHERE project_id = $1 AND holder = 'other-server'").bind(pid).execute(&db)).unwrap();
             drop(busy);
+            released.store(true, Ordering::SeqCst);
         });
-        p.admin.run(&p.dir, &["pull"])
+        let out = p.admin.run(&p.dir, &["pull"]);
+        assert!(released.load(Ordering::SeqCst), "the pull ended while the graph fill was held");
+        out
     });
     assert!(
         out.status.success(),
@@ -132,7 +134,8 @@ fn bug_1913_a_pull_waits_out_a_warming_server() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(released.load(Ordering::SeqCst), "the pull ended while the graph's fill was held: it never asked for the page that was `warming`");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("waiting for the server: this history is being prepared"), "{stderr}");
     p.admin.ok(&p.dir, &["new", "main"]);
     assert_eq!(std::fs::read_to_string(p.dir.join("src/later-1913.rs")).unwrap(), "pub fn later() {}\n");
 }
@@ -143,9 +146,8 @@ fn bug_832_a_one_directory_clone_keeps_the_folders_secrets() {
     let p = setup_project(&hub);
     for (n, (who, only)) in [(&p.fin, true), (&p.fin, false), (&p.admin, true)].into_iter().enumerate() {
         let d = who.dir(&format!("c{n}"));
-        let mut args = vec!["clone", "URL", d.to_str().unwrap()];
         let url = hub.url(&p.name);
-        args[1] = &url;
+        let mut args = vec!["clone", &url, d.to_str().unwrap()];
         if only {
             args.extend(["--only", BILL_DIR]);
         }

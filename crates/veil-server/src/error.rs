@@ -16,6 +16,23 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+const BUSY_DB: &str = "the database is busy (a transaction kept losing races or waiting); try again";
+const DEFAULT_WAIT_MS: u64 = 1_000;
+
+// Keep the public Error::Api fields intact. Landing admission matches its
+// ordinary one-second refusal directly, before it becomes an HTTP response.
+#[derive(Debug)]
+struct RateLimit {
+    message: String,
+    wait_ms: u64,
+}
+
+impl std::fmt::Display for RateLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 impl Error {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Error {
         Error::Api {
@@ -39,17 +56,26 @@ impl Error {
     }
     /// A transaction could not finish within its deadline (contention).
     pub fn busy() -> Error {
-        Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "busy",
-            "the database is busy (a transaction kept losing races or waiting); try again",
-        )
+        Error::new(StatusCode::SERVICE_UNAVAILABLE, "busy", BUSY_DB)
+    }
+    pub(crate) fn commit(e: sqlx::Error) -> Error {
+        if e.as_database_error().is_some_and(|d| is_rpc_timeout(d.message())) {
+            return Self::unknown_commit(e);
+        }
+        Error::Db(e)
+    }
+    pub(crate) fn unknown_commit(reason: impl std::fmt::Display) -> Error {
+        // Do not attach a retryable cause. The database may have committed.
+        Error::Other(anyhow::anyhow!("the commit timed out; its outcome is unknown: {reason}"))
     }
     pub fn conflict(m: impl Into<String>) -> Error {
         Error::new(StatusCode::CONFLICT, "conflict", m)
     }
-    pub fn rate_limited(m: impl Into<String>, _retry_after_ms: u64) -> Error {
-        Error::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", m)
+    pub fn rate_limited(m: impl Into<String>, retry_after_ms: u64) -> Error {
+        if retry_after_ms == DEFAULT_WAIT_MS {
+            return Error::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", m);
+        }
+        Error::Other(anyhow::Error::msg(RateLimit { message: m.into(), wait_ms: retry_after_ms }))
     }
 
     /// A transaction that lost a serialisation race (PostgreSQL and YugabyteDB report 40001; deadlocks 40P01): run it again. A database error that reached here through `anyhow` (the object store's statements, `pack::Packs` and `store::Objects`) is judged as one (BUG-2340: their lost races answered "internal error").
@@ -84,7 +110,6 @@ impl Error {
 
     /// Classify and log `self` once, returning a cheap-to-clone [`Answer`] shared across waiters (blame jobs, viewer-graph fills: BUG-2680).
     pub fn answer(self) -> Answer {
-        const BUSY_DB: &str = "the database is busy (a transaction kept losing races or waiting); try again";
         match self {
             Error::Api { status, code, message } => Answer { status, code, message, retry: Retry::None },
             Error::Db(sqlx::Error::PoolTimedOut) => {
@@ -98,6 +123,15 @@ impl Error {
                 let code = e.as_database_error().and_then(|d| d.code().map(|c| c.into_owned())).unwrap_or_default();
                 eprintln!("veil-server: database error [{code}]: {e}");
                 Answer { status: StatusCode::INTERNAL_SERVER_ERROR, code: "internal", message: "internal error".into(), retry: Retry::None }
+            }
+            Error::Other(e) if e.is::<RateLimit>() => {
+                let limit = e.downcast::<RateLimit>().expect("checked rate limit");
+                Answer {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "rate_limited",
+                    message: limit.message,
+                    retry: Retry::After(limit.wait_ms),
+                }
             }
             Error::Other(e) if crate::pack::indexes_full(&e) => {
                 eprintln!("veil-server: {e:#}");
@@ -146,12 +180,14 @@ impl Error {
     }
 }
 
-/// How [`Answer`] participates in server-side retries.
+/// How [`Answer`] participates in server and client retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retry {
     None,
     /// A retryable database error (`Error::is_retryable`).
     Db,
+    /// A client-side rate-limit delay in milliseconds.
+    After(u64),
 }
 
 /// The client-safe HTTP answer of an [`Error`] after logging internal detail once (BUG-2680): cheap to clone across waiters on a shared job or fill.
@@ -172,6 +208,7 @@ impl Answer {
                 message: self.message,
             },
             Retry::Db => Error::Other(anyhow::Error::new(RetryableDb)),
+            Retry::After(ms) => Error::rate_limited(self.message, ms),
         }
     }
 }
@@ -182,22 +219,15 @@ impl IntoResponse for Answer {
         let mut resp = if status == StatusCode::SERVICE_UNAVAILABLE && code == "busy" {
             crate::limits::refuse(status, code, &message, Some(crate::limits::shed_wait()), false)
         } else if status == StatusCode::TOO_MANY_REQUESTS {
-            let mut r = (
-                status,
-                Json(serde_json::json!({
-                    "code": code,
-                    "message": message,
-                    "retry_after_ms": 1_000u64,
-                })),
-            )
-                .into_response();
-            r.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
-            r
+            let wait = match retry {
+                Retry::After(ms) => ms,
+                _ => DEFAULT_WAIT_MS,
+            };
+            crate::limits::refuse(status, code, &message, Some(std::time::Duration::from_millis(wait)), false)
         } else {
             (status, Json(ErrorBody { code: code.into(), message })).into_response()
         };
-        if retry != Retry::None {
+        if retry == Retry::Db {
             resp.extensions_mut().insert(crate::db::Retryable);
         }
         resp
@@ -356,7 +386,10 @@ mod tests {
         assert!(Error::Other(anyhow::Error::from(sqlx_err(RPC))).is_retryable());
         assert!(Error::Other(anyhow::Error::from(sqlx_err(RPC)).context("1 of 2 packs")).is_retryable());
         assert!(!Error::Other(anyhow::Error::from(sqlx_err("internal error: tablet not found"))).is_retryable());
-        assert!(!Error::Other(anyhow::anyhow!("the commit timed out; its outcome is unknown: {}", sqlx_err(RPC))).is_retryable());
+        assert!(Error::Db(sqlx_err(RPC)).is_retryable());
+        let commit = Error::commit(sqlx_err(RPC));
+        assert!(!commit.is_retryable());
+        assert_eq!(commit.answer().status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!Error::busy().is_retryable());
     }
 
@@ -400,6 +433,8 @@ mod tests {
         assert!(db_err.is_retryable());
         assert!(db_ans.into_response().extensions().get::<crate::db::Retryable>().is_some());
 
+        let ordinary = Error::new(StatusCode::PRECONDITION_FAILED, "version", "a newer version exists").answer();
+        assert_eq!(ordinary.clone().into_error().answer(), ordinary);
         let deadline = Error::new(StatusCode::SERVICE_UNAVAILABLE, "deadline", "too slow");
         match Error::from(deadline.into_veil()) {
             Error::Api { status, code, message } => {
@@ -408,6 +443,22 @@ mod tests {
                 assert_eq!(message, "too slow");
             }
             other => panic!("expected Error::Api deadline, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_preserves_milliseconds_and_rounds_the_header_up() {
+        for (ms, seconds) in [(1000, "1"), (1500, "2"), (120_000, "120")] {
+            let answer = Error::rate_limited("wait", ms).answer();
+            assert_eq!(answer.clone().into_error().answer(), answer);
+            let response = answer.into_response();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], seconds);
+            assert!(response.extensions().get::<crate::db::Retryable>().is_none());
+            let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["retry_after_ms"], ms);
+            assert_eq!(json["message"], "wait");
         }
     }
 
@@ -421,7 +472,6 @@ mod tests {
             assert_eq!(stored.status, StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(stored.code, "internal");
             assert_eq!(stored.message, "internal error");
-            assert!(!stored.message.contains(&id.short()));
         }
 
         let client_missing = Error::client_object(veil_core::VeilError::Missing(id)).answer();

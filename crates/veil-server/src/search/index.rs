@@ -36,9 +36,9 @@ pub const WALK: &str = "walk";
 pub const FLUSH_BYTES: u64 = 32 << 20;
 pub const FLUSH_POSTINGS: usize = 4 << 20;
 pub const FLUSH_DOCS: usize = 100_000;
-/// Most encoded bytes a merge writes (and so its inputs hold).
+/// Maximum encoded input and output bytes per merge.
 pub const MERGE_CAP: u64 = 64 << 20;
-/// Most segments a shard keeps before its smallest neighbours merge.
+/// Target segment count. The merge size limit takes priority if no neighbours fit.
 pub const MAX_SEGMENTS: usize = 64;
 const NAMES_HELD: usize = 500_000;
 const UPDATERS: usize = 2;
@@ -162,7 +162,6 @@ pub(crate) struct PreparedWrite {
     pub expect: Option<i64>,
     pub snapshot: String,
     pub lines: String,
-    pub shard_branch: String,
     pub rows: Vec<(String, String, i64, i64, i64, i64)>,
     pub removed: Vec<String>,
     /// The branches' walks this write takes to their tips: `(branch, tip)`.
@@ -177,7 +176,6 @@ impl PreparedWrite {
         expect: Option<i64>,
         snapshot: &str,
         lines: &str,
-        shard_branch: &str,
         shards: &BTreeMap<String, Shard>,
         removed: Vec<String>,
         walks: Vec<(String, String)>,
@@ -192,7 +190,6 @@ impl PreparedWrite {
             expect,
             snapshot: snapshot.to_string(),
             lines: lines.to_string(),
-            shard_branch: shard_branch.to_string(),
             rows,
             removed,
             walks,
@@ -244,7 +241,7 @@ pub(crate) async fn apply_write(
         )
         .bind(project)
         .bind(w.kind)
-        .bind(&w.shard_branch)
+        .bind(&w.branch)
         .bind(k)
         .bind(segs)
         .bind(docs)
@@ -258,7 +255,7 @@ pub(crate) async fn apply_write(
         sqlx::query("DELETE FROM search_shards WHERE project_id = $1 AND kind = $2 AND branch = $3 AND line_key = ANY($4)")
             .bind(project)
             .bind(w.kind)
-            .bind(&w.shard_branch)
+            .bind(&w.branch)
             .bind(&w.removed)
             .execute(&mut **tx)
             .await?;
@@ -439,9 +436,12 @@ fn merge_loaded(
     inputs: Vec<Arc<Segment>>,
     newer: &dyn Fn(&str) -> bool,
     stats: &mut Stats,
-) -> Result<()> {
+) -> Result<bool> {
     let (raw, dropped) = segment::merge(&inputs, newer, a == 0);
     drop(inputs);
+    if raw.len() as u64 > MERGE_CAP {
+        return Ok(false);
+    }
     stats.merges += 1;
     let replacement = if Segment::is_empty_encoded(&raw) {
         Vec::new()
@@ -450,62 +450,75 @@ fn merge_loaded(
     };
     shard.segments.splice(a..b, replacement);
     shard.dead = (shard.dead - dropped as i64).max(0);
-    Ok(())
+    Ok(true)
 }
 
-fn merge_range(src: &Source, shard: &mut Shard, a: usize, b: usize, newer: &dyn Fn(&str) -> bool, stats: &mut Stats) -> Result<()> {
-    let inputs = load_all(src, &shard.segments[a..b])?;
-    merge_loaded(src, shard, a, b, inputs, newer, stats)
+fn next_pair(segments: &[SegRef]) -> Option<usize> {
+    let n = segments.len();
+    if n < 2 {
+        return None;
+    }
+    let (x, y) = (segments[n - 2].bytes, segments[n - 1].bytes);
+    if x <= y.saturating_mul(2) && x.saturating_add(y) <= MERGE_CAP {
+        return Some(n - 2);
+    }
+    if n <= MAX_SEGMENTS {
+        return None;
+    }
+    segments
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| (pair[0].bytes.saturating_add(pair[1].bytes), i))
+        .filter(|&(bytes, _)| bytes <= MERGE_CAP)
+        .min()
+        .map(|(_, i)| i)
 }
 
 fn compact(src: &Source, shard: &mut Shard, code: bool, stats: &mut Stats) -> Result<()> {
     if code && shard.dead >= 64 && shard.dead * 2 > shard.docs {
         rewrite(src, shard, stats)?;
     }
-    let newer_of = |src: &Source, segs: &[SegRef]| -> Result<Vec<Arc<Segment>>> { load_all(src, segs) };
-    loop {
-        let n = shard.segments.len();
-        if n < 2 {
+    while let Some(i) = next_pair(&shard.segments) {
+        // Leave any documents shadowed outside this pair in place. The newer segments
+        // still mask them on reads, and a rewrite can reclaim them.
+        let inputs = load_all(src, &shard.segments[i..i + 2])?;
+        if !merge_loaded(src, shard, i, i + 2, inputs, &|_| false, stats)? {
             break;
         }
-        let (x, y) = (shard.segments[n - 2].bytes, shard.segments[n - 1].bytes);
-        if x > 2 * y || x + y > MERGE_CAP {
-            break;
-        }
-        merge_range(src, shard, n - 2, n, &|_| false, stats)?;
-    }
-    while shard.segments.len() > MAX_SEGMENTS {
-        let i = (0..shard.segments.len() - 1)
-            .min_by_key(|&i| shard.segments[i].bytes + shard.segments[i + 1].bytes)
-            .expect("more than one segment");
-        let newer = newer_of(src, &shard.segments[i + 2..])?;
-        merge_range(src, shard, i, i + 2, &|p| newer.iter().any(|s| s.shadows(p)), stats)?;
     }
     Ok(())
 }
 
 fn rewrite(src: &Source, shard: &mut Shard, stats: &mut Stats) -> Result<()> {
-    let mut groups: Vec<(usize, usize)> = Vec::new();
+    // Shadow keys only enable additional reclamation. Keep a bounded set of
+    // the newest ones, since reads always check all later segments anyway.
+    let mut shadow: HashSet<String> = HashSet::new();
+    let mut remaining = MERGE_CAP;
     let mut end = shard.segments.len();
     while end > 0 {
         let mut start = end - 1;
         let mut size = shard.segments[start].bytes;
-        while start > 0 && size + shard.segments[start - 1].bytes <= MERGE_CAP {
+        if size > MERGE_CAP {
+            end = start;
+            continue;
+        }
+        while start > 0 && size.saturating_add(shard.segments[start - 1].bytes) <= MERGE_CAP {
             start -= 1;
             size += shard.segments[start].bytes;
         }
-        groups.push((start, end));
-        end = start;
-    }
-    let mut shadow: HashSet<String> = HashSet::new();
-    for (a, b) in groups {
-        let inputs = load_all(src, &shard.segments[a..b])?;
-        let paths: Vec<String> = inputs
-            .iter()
-            .flat_map(|s| s.docs.iter().map(|d| d.path.clone()).chain(s.dead.iter().cloned()))
-            .collect();
-        merge_loaded(src, shard, a, b, inputs, &|p| shadow.contains(p), stats)?;
+        let group = &shard.segments[start..end];
+        let inputs = load_all(src, group)?;
+        let mut paths = Vec::new();
+        if start > 0 {
+            for (seg, r) in inputs.iter().zip(group).rev() {
+                let Some(left) = remaining.checked_sub(r.bytes) else { break };
+                remaining = left;
+                paths.extend(seg.docs.iter().map(|d| d.path.clone()).chain(seg.dead.iter().cloned()));
+            }
+        }
+        merge_loaded(src, shard, start, end, inputs, &|p| shadow.contains(p), stats)?;
         shadow.extend(paths);
+        end = start;
     }
     Ok(())
 }
@@ -765,7 +778,6 @@ fn textlike(e: &TreeEntry) -> (i64, i64) {
 type DefaultCodeState = (ObjectId, String, BTreeMap<String, Shard>);
 
 fn all_at_once(cx: &Cx, lines: &Lines, wanted: &[(String, ObjectId)], default: &str, stats: &mut Stats) -> Result<bool> {
-    let pool = &cx.hub().derive.db;
     let g = Graph::new(cx);
     let mut writes = Vec::new();
     let mut default_code: Option<DefaultCodeState> = None;
@@ -774,12 +786,17 @@ fn all_at_once(cx: &Cx, lines: &Lines, wanted: &[(String, ObjectId)], default: &
     }
     drop(default_code);
     writes.extend(prepare_names_of(cx, &g, lines, wanted, default, stats)?);
+    commit_writes(cx, &writes)
+}
+
+fn commit_writes(cx: &Cx, writes: &[PreparedWrite]) -> Result<bool> {
     if writes.is_empty() {
         return Ok(true);
     }
+    let pool = &cx.hub().derive.db;
     cx.db(|| async {
         let mut tx = pool.begin().await?;
-        for w in &writes {
+        for w in writes {
             if !apply_write(&mut tx, cx.project(), w).await? {
                 tx.rollback().await?;
                 return Ok(false);
@@ -792,24 +809,13 @@ fn all_at_once(cx: &Cx, lines: &Lines, wanted: &[(String, ObjectId)], default: &
 }
 
 fn code(cx: &Cx, lines: &Lines, branch: &str, tip: ObjectId, default: &str, stats: &mut Stats) -> Result<()> {
-    let pool = &cx.hub().derive.db;
     let g = Graph::new(cx);
     for _ in 0..8 {
         let mut default_code = None;
         let Some(w) = prepare_code(cx, &g, lines, branch, tip, default, &mut default_code, stats)? else {
             return Ok(());
         };
-        let ok = cx.db(|| async {
-            let mut tx = pool.begin().await?;
-            if !apply_write(&mut tx, cx.project(), &w).await? {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-            tx.commit().await?;
-            cx.hub().commits.count(crate::db::Commit::Search);
-            Ok(true)
-        })?;
-        if ok {
+        if commit_writes(cx, std::slice::from_ref(&w))? {
             return Ok(());
         }
     }
@@ -899,9 +905,6 @@ fn prepare_code(
         }
     }
     if !fresh.is_empty() {
-        for k in &fresh {
-            shards.remove(k);
-        }
         for c in changes::diff(src, empty_tree_id(), tip_tree)?.0 {
             let Some(e) = &c.new else { continue };
             let k = lines.key_of(&c.path, e);
@@ -949,7 +952,6 @@ fn prepare_code(
         head.as_ref().map(|h| h.version),
         &tip.hex(),
         &ident,
-        branch,
         &write,
         removed,
         Vec::new(),
@@ -1020,23 +1022,12 @@ fn introduced(cx: &Cx, g: &Graph, s: &ObjectId) -> Result<Vec<(String, TreeEntry
 }
 
 fn names(cx: &Cx, lines: &Lines, branch: &str, tip: ObjectId, default: &str, stats: &mut Stats) -> Result<()> {
-    let pool = &cx.hub().derive.db;
     let g = Graph::new(cx);
     for _ in 0..8 {
         let Some(w) = prepare_names(cx, &g, lines, branch, tip, default, stats)? else {
             return Ok(());
         };
-        let ok = cx.db(|| async {
-            let mut tx = pool.begin().await?;
-            if !apply_write(&mut tx, cx.project(), &w).await? {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-            tx.commit().await?;
-            cx.hub().commits.count(crate::db::Commit::Search);
-            Ok(true)
-        })?;
-        if ok {
+        if commit_writes(cx, std::slice::from_ref(&w))? {
             return Ok(());
         }
     }
@@ -1070,23 +1061,23 @@ fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId
     let mut shards = old.clone();
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut removed: Vec<String> = Vec::new();
+    let flush = |gathered: &mut BTreeMap<String, BTreeMap<String, u8>>, shards: &mut BTreeMap<String, Shard>, touched: &mut BTreeSet<String>, stats: &mut Stats| -> Result<()> {
+        for (k, m) in std::mem::take(gathered) {
+            let segs = name_segments(src, &m, stats)?;
+            let s = shards.entry(k.clone()).or_default();
+            s.docs += m.len() as i64;
+            s.segments.extend(segs);
+            compact(src, s, false, stats)?;
+            touched.insert(k);
+        }
+        Ok(())
+    };
     if head.as_ref().is_some_and(|h| h.lines != ident) {
         removed = old.keys().filter(|k| !all.contains(*k)).cloned().collect();
         shards.retain(|k, _| all.contains(k));
         let fresh: BTreeSet<String> = all.iter().filter(|k| !shards.contains_key(*k)).cloned().collect();
         let mut moved: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
         let mut held = 0usize;
-        let write = |moved: &mut BTreeMap<String, BTreeMap<String, u8>>, shards: &mut BTreeMap<String, Shard>, touched: &mut BTreeSet<String>, stats: &mut Stats| -> Result<()> {
-            for (k, m) in std::mem::take(moved) {
-                let segs = name_segments(src, &m, stats)?;
-                let s = shards.entry(k.clone()).or_default();
-                s.docs += m.len() as i64;
-                s.segments.extend(segs);
-                compact(src, s, false, stats)?;
-                touched.insert(k);
-            }
-            Ok(())
-        };
         for s in old.values() {
             for r in &s.segments {
                 let seg = segment::load_uncached(src, &oid(&r.id)?)?;
@@ -1097,12 +1088,12 @@ fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId
                     }
                 }
                 if held >= NAMES_HELD {
-                    write(&mut moved, &mut shards, &mut touched, stats)?;
+                    flush(&mut moved, &mut shards, &mut touched, stats)?;
                     held = 0;
                 }
             }
         }
-        write(&mut moved, &mut shards, &mut touched, stats)?;
+        flush(&mut moved, &mut shards, &mut touched, stats)?;
     }
     let default_walk = match head.is_some() && todo.iter().any(|(b, ..)| *b != default) {
         true => read_head(cx, pool, WALK, default)?,
@@ -1140,17 +1131,6 @@ fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId
     stats.walked += new.len();
     let mut gathered: BTreeMap<String, BTreeMap<String, u8>> = BTreeMap::new();
     let mut held = 0usize;
-    let flush = |gathered: &mut BTreeMap<String, BTreeMap<String, u8>>, shards: &mut BTreeMap<String, Shard>, touched: &mut BTreeSet<String>, stats: &mut Stats| -> Result<()> {
-        for (k, m) in std::mem::take(gathered) {
-            let segs = name_segments(src, &m, stats)?;
-            let s = shards.entry(k.clone()).or_default();
-            s.docs += m.len() as i64;
-            s.segments.extend(segs);
-            compact(src, s, false, stats)?;
-            touched.insert(k);
-        }
-        Ok(())
-    };
     for s in &new {
         if *s == root_snapshot_id() || g.get(s)?.flags & FLAG_EMBARGO_LINE != 0 {
             continue;
@@ -1175,7 +1155,6 @@ fn prepare_names_of(cx: &Cx, g: &Graph, lines: &Lines, tips: &[(String, ObjectId
         head.as_ref().map(|h| h.version),
         "",
         &ident,
-        "",
         &write,
         removed,
         walks,
@@ -1228,7 +1207,7 @@ pub(crate) fn prepare_for_landing(
     Ok(Some(out))
 }
 
-/// A tree entry standing for document `d` (its kind and whether it is sealed: all a line key needs).
+/// A surrogate for the entry kind used to assign a line key. Its visibility is the default.
 pub fn entry_of(d: &Doc) -> TreeEntry {
     TreeEntry {
         name: String::new(),
@@ -1242,5 +1221,20 @@ pub fn entry_of(d: &Doc) -> TreeEntry {
         size: d.size,
         executable: false,
         visibility: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_count_never_forces_an_oversize_merge() {
+        let mut segments = vec![SegRef { id: String::new(), bytes: 40 << 20 }; MAX_SEGMENTS + 1];
+        assert_eq!(next_pair(&segments), None);
+        segments[0].bytes = 24 << 20;
+        assert_eq!(next_pair(&segments), Some(0));
+        segments.pop();
+        assert_eq!(next_pair(&segments), None);
     }
 }

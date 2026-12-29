@@ -1,4 +1,5 @@
-//! Changed paths, copies and renames, and file history (phase-3 design §3.1): for each snapshot, every path it changed against its first parent, with the old and new entries, where an added file came from, and, per parent, the snapshot that last changed the path before it. These are the inputs blame and `history --follow` need (S14).
+//! Each snapshot records its changed paths against its first parent, the old and new entries,
+//! possible sources of added files and the last change along each parent's history.
 
 use std::collections::HashMap;
 
@@ -19,7 +20,7 @@ use crate::{
 pub const NONE: &str = "none";
 /// `graph.changed` above [`MAX_PATHS`].
 pub const MANY: &str = "many";
-/// `graph.changed` for a snapshot on an embargo line: nothing is indexed until release (design §6, row 8).
+/// `graph.changed` for a snapshot on an embargo line. Indexing waits for release.
 pub const WITHHELD: &str = "withheld";
 
 /// Most paths one changed-paths object lists.
@@ -74,10 +75,28 @@ pub struct From {
     pub score: u32,
 }
 
+// The optional marker keeps the v1 JSON readable by older servers. Scores
+// written before it counted a phantom line after a final LF. Readers must
+// recompute those sources, even when the old list had no matches.
+#[derive(Serialize, Deserialize)]
+struct StoredChanged<P, D: AsRef<[String]>> {
+    paths: P,
+    similar: bool,
+    #[serde(default, skip_serializing_if = "empty_dirs")]
+    dirs: D,
+    #[serde(default)]
+    line_scores: bool,
+}
+
+fn empty_dirs<D: AsRef<[String]>>(dirs: &D) -> bool {
+    dirs.as_ref().is_empty()
+}
+
 impl Changed {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
-        out.extend(serde_json::to_vec(self).expect("changed paths serialise"));
+        let stored = StoredChanged { paths: &self.paths, similar: self.similar, dirs: &self.dirs, line_scores: true };
+        out.extend(serde_json::to_vec(&stored).expect("changed paths serialise"));
         out
     }
 
@@ -85,11 +104,12 @@ impl Changed {
         let body = raw
             .strip_prefix(MAGIC)
             .ok_or_else(|| Error::Other(anyhow::anyhow!("not a changed-paths object")))?;
-        serde_json::from_slice(body).map_err(|e| Error::Other(e.into()))
+        let stored: StoredChanged<Vec<PathChange>, Vec<String>> = serde_json::from_slice(body).map_err(|e| Error::Other(e.into()))?;
+        Ok(Changed { paths: stored.paths, similar: stored.similar && stored.line_scores, dirs: stored.dirs })
     }
 }
 
-fn join(dir: &str, name: &str) -> String {
+pub(crate) fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
     } else {
@@ -128,6 +148,31 @@ pub fn diff(src: &dyn TreeSource, old: ObjectId, new: ObjectId) -> Result<(Vec<C
     Ok((out, dirs))
 }
 
+/// Merge two name-sorted entry lists, skipping identical entries.
+pub(crate) fn differing_entries<'a>(
+    old: &'a [TreeEntry],
+    new: &'a [TreeEntry],
+) -> impl Iterator<Item = (&'a str, Option<&'a TreeEntry>, Option<&'a TreeEntry>)> {
+    use std::cmp::Ordering;
+    let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
+    std::iter::from_fn(move || loop {
+        let order = match (old.peek(), new.peek()) {
+            (Some(a), Some(b)) => a.name.cmp(&b.name),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return None,
+        };
+        let (a, b) = match order {
+            Ordering::Less => (old.next(), None),
+            Ordering::Greater => (None, new.next()),
+            Ordering::Equal => (old.next(), new.next()),
+        };
+        if a != b {
+            return Some((a.or(b)?.name.as_str(), a, b));
+        }
+    })
+}
+
 fn walk(
     src: &dyn TreeSource,
     dir: &str,
@@ -142,37 +187,7 @@ fn walk(
     }
     let oe = old.map(|t| t.entries.as_slice()).unwrap_or_default();
     let ne = new.map(|t| t.entries.as_slice()).unwrap_or_default();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < oe.len() || j < ne.len() {
-        let (name, o, n) = match (oe.get(i), ne.get(j)) {
-            (Some(a), Some(b)) => match a.name.cmp(&b.name) {
-                std::cmp::Ordering::Less => {
-                    i += 1;
-                    (a.name.as_str(), Some(a), None)
-                }
-                std::cmp::Ordering::Greater => {
-                    j += 1;
-                    (b.name.as_str(), None, Some(b))
-                }
-                std::cmp::Ordering::Equal => {
-                    i += 1;
-                    j += 1;
-                    (a.name.as_str(), Some(a), Some(b))
-                }
-            },
-            (Some(a), None) => {
-                i += 1;
-                (a.name.as_str(), Some(a), None)
-            }
-            (None, Some(b)) => {
-                j += 1;
-                (b.name.as_str(), None, Some(b))
-            }
-            (None, None) => break,
-        };
-        if o == n {
-            continue;
-        }
+    for (name, o, n) in differing_entries(oe, ne) {
         let path = join(dir, name);
         let (leaves, folders) = (out.len(), dirs.len());
         let ot = match o {
@@ -212,14 +227,19 @@ fn text_lines(src: &Source, e: &TreeEntry) -> Result<(Option<Lines>, u64)> {
     if bytes.len() as u64 > SIMILAR_MAX_BYTES || bytes.contains(&0) {
         return Ok((None, read));
     }
+    Ok((Some(line_counts(&bytes)), read))
+}
+
+fn line_counts(bytes: &[u8]) -> Lines {
     let mut lines: HashMap<[u8; 8], u32> = HashMap::new();
     let mut n = 0u64;
-    for line in bytes.split(|b| *b == b'\n') {
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
         let h: [u8; 8] = blake3::hash(line).as_bytes()[..8].try_into().unwrap();
         *lines.entry(h).or_default() += 1;
         n += 1;
     }
-    Ok((Some((lines, n)), read))
+    (lines, n)
 }
 
 fn table_bytes(t: &Lines) -> u64 {
@@ -327,7 +347,7 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
                     if changes[a].new.as_ref().unwrap().id == changes[d].old.as_ref().unwrap().id {
                         continue;
                     }
-                    if 200 * na.min(nd) < u64::from(SIMILAR_MIN) * (na + nd) {
+                    if *na == 0 || *nd == 0 || 200 * na.min(nd) < u64::from(SIMILAR_MIN) * (na + nd) {
                         continue;
                     }
                     let (small, large) = if la.len() <= ld.len() { (la, ld) } else { (ld, la) };
@@ -372,16 +392,20 @@ pub fn sources_with(src: &Source, changes: &[Change], tick: &dyn Fn() -> Result<
 
 /// The entry at `path` in real tree `tree`.
 pub fn entry_at(src: &dyn TreeSource, tree: &ObjectId, path: &str) -> Result<Option<TreeEntry>> {
+    Ok(entry_at_core(src, tree, path)?)
+}
+
+pub(crate) fn entry_at_core(src: &dyn TreeSource, tree: &ObjectId, path: &str) -> veil_core::Result<Option<TreeEntry>> {
     let mut cur = *tree;
-    let parts: Vec<&str> = path.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
         let Node::Tree(t, _) = src.node(&cur)? else {
             return Ok(None);
         };
         let Some(e) = t.get(part) else {
             return Ok(None);
         };
-        if i + 1 == parts.len() {
+        if parts.peek().is_none() {
             return Ok(Some(e.clone()));
         }
         cur = e.id;
@@ -396,3 +420,46 @@ pub fn path_key(path: &str) -> String {
 }
 
 const PATH_KEY_CONTEXT: &str = "veil 2026 hub derive path-key v1";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn similarity_counts_real_lines_only() {
+        let (red, n) = line_counts(b"red\n");
+        let (blue, m) = line_counts(b"blue\n");
+        assert_eq!((n, m), (1, 1));
+        assert!(red.keys().all(|k| !blue.contains_key(k)));
+        assert_eq!(line_counts(b"red"), (red, 1));
+        assert_eq!(line_counts(b""), (HashMap::new(), 0));
+        let (blank, n) = line_counts(b"\n\n");
+        assert_eq!((n, blank.len()), (2, 1));
+        assert_eq!(blank.values().next(), Some(&2));
+    }
+
+    #[test]
+    fn legacy_source_scores_are_recomputed() {
+        let legacy = b"veil-derived changed-paths 1\n{\"paths\":[],\"similar\":true}";
+        assert!(!Changed::decode(legacy).unwrap().similar);
+        let current = Changed { similar: true, ..Default::default() };
+        let raw = current.encode();
+        assert_eq!(Changed::decode(&raw).unwrap(), current);
+        assert_eq!(serde_json::from_slice::<Changed>(raw.strip_prefix(MAGIC).unwrap()).unwrap(), current);
+    }
+
+    #[test]
+    fn merging_sorted_entries_skips_exact_matches_and_keeps_both_sides() {
+        let entry = |name, n| TreeEntry::dir(name, ObjectId([n; 32]));
+        let old = [entry("a", 0), entry("c", 1), entry("d", 2), entry("e", 3)];
+        let new = [entry("b", 0), entry("c", 1), entry("d", 4), entry("f", 5)];
+        assert_eq!(differing_entries(&old, &new).collect::<Vec<_>>(), [
+            ("a", Some(&old[0]), None),
+            ("b", None, Some(&new[0])),
+            ("d", Some(&old[2]), Some(&new[2])),
+            ("e", Some(&old[3]), None),
+            ("f", None, Some(&new[3])),
+        ]);
+        assert_eq!(differing_entries(&old, &[]).count(), old.len());
+    }
+}

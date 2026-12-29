@@ -171,7 +171,7 @@ impl Staged {
         let Some(named) = &self.named else {
             return Ok(());
         };
-        if ids.is_empty() || named.names.is_empty() {
+        if ids.is_empty() {
             return Ok(());
         }
         let mut todo: Vec<ObjectId> = {
@@ -371,11 +371,7 @@ impl Source {
     }
 
     pub fn raw(&self, id: &ObjectId) -> veil_core::Result<Bytes> {
-        match self.present_raw(id)? {
-            Some(raw) => Ok(raw),
-            None if self.is_client_upload(id)? => Err(VeilError::Missing(*id)),
-            None => Err(Self::stored_missing(id)),
-        }
+        self.present_raw(id)?.ok_or_else(|| Self::stored_missing(id))
     }
 
     pub fn raw_ephemeral(&self, id: &ObjectId) -> veil_core::Result<Bytes> {
@@ -400,17 +396,19 @@ impl Source {
             .ok_or_else(|| Self::stored_missing(id))
     }
 
+    fn decode_error<T>(&self, id: &ObjectId, e: VeilError) -> veil_core::Result<T> {
+        let client = self.is_client_upload(id)?;
+        Err(match e {
+            VeilError::Corrupt(_, m) if client => VeilError::Corrupt(id.hex(), m),
+            other if client => other,
+            other => Self::stored_corrupt(id, other),
+        })
+    }
+
     pub(crate) fn decode_bytes(&self, id: &ObjectId, raw: &[u8]) -> veil_core::Result<Object> {
         match Object::decode(raw) {
             Ok(o) => Ok(o),
-            Err(e) => {
-                let client = self.is_client_upload(id)?;
-                Err(match e {
-                    VeilError::Corrupt(_, m) if client => VeilError::Corrupt(id.hex(), m),
-                    other if client => other,
-                    other => Self::stored_corrupt(id, other),
-                })
-            }
+            Err(e) => self.decode_error(id, e),
         }
     }
 
@@ -428,14 +426,7 @@ impl Source {
         }
         match Object::decode_snapshot_trusted(raw) {
             Ok(s) => Ok(Arc::new(s)),
-            Err(e) => {
-                let client = self.is_client_upload(id)?;
-                Err(match e {
-                    VeilError::Corrupt(_, m) if client => VeilError::Corrupt(id.hex(), m),
-                    other if client => other,
-                    other => Self::stored_corrupt(id, other),
-                })
-            }
+            Err(e) => self.decode_error(id, e),
         }
     }
 
@@ -583,7 +574,7 @@ impl TreeSource for Source {
     }
 }
 
-fn tree_weight(t: &Tree) -> usize {
+pub(crate) fn tree_weight(t: &Tree) -> usize {
     let heap: usize = t
         .entries
         .iter()
@@ -753,6 +744,7 @@ pub(crate) async fn projected_inner(
     let mut done: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut stack = vec![(real, false)];
     let mut snaps: HashMap<ObjectId, Arc<Snapshot>> = HashMap::new();
+    let mut context = None;
     while let Some((x, expanded)) = stack.pop() {
         if done.contains_key(&x) {
             continue;
@@ -825,20 +817,11 @@ pub(crate) async fn projected_inner(
         };
         let ppreds = projected_predecessors(hub, project, viewer, x, &s, deferred.as_deref_mut()).await?;
         let pattempts: Vec<ObjectId> = s.attempts.iter().map(|a| done[a]).collect();
-        let (proj_text, bindings, viewer2) = (project.policy_text.clone(), project.bindings.clone(), viewer.clone());
-        let hub2 = hub.clone();
+        let context = Arc::clone(context.get_or_insert_with(|| Arc::new((project.clone(), viewer.clone()))));
         let first_pp = (pparents.len() == 1).then(|| pparents[0]);
         let (result, new_obj) = blocking_staged(hub, project.id, staged.clone(), move |src| {
-            let policy = AccessPolicy::parse(&proj_text);
-            let p = Project {
-                id: src.project,
-                name: String::new(),
-                default_branch: String::new(),
-                policy_text: String::new(),
-                policy,
-                bindings,
-            };
-            project_one(src, &p.view(&viewer2), x, &s, pparents, ppreds, pattempts, origin, &hub2.identity)
+            let (project, viewer) = &*context;
+            project_one(src, &project.view(viewer), x, &s, pparents, ppreds, pattempts, origin, &src.hub.identity)
         })
         .await?;
         let collapsed = first_pp == Some(result);
@@ -928,13 +911,12 @@ pub(crate) fn project_one(
             return Ok((pparents[0], None));
         }
     }
-    let view_read = |p: &str| view.read(p);
     let mut u = without_signature(s);
     u.tree = ptree;
     u.parents = pparents;
     u.predecessors = ppreds;
     u.attempts = pattempts;
-    u.conflicts.retain(|c| view_read(c));
+    u.conflicts.retain(|c| view.read(c));
     if u == without_signature(s) {
         return Ok((x, None));
     }
@@ -1022,9 +1004,6 @@ async fn resolve_stored_excluding(
     limit: Option<i64>,
     exclude_embargoes: &[String],
 ) -> Result<Vec<ObjectId>> {
-    if *id == root_snapshot_id() || hub.caches.committed(project, id) {
-        return Ok(vec![*id]);
-    }
     let rows: Vec<(String, i32, i64)> = if exclude_embargoes.is_empty() {
         sqlx::query_as(
             "SELECT id, 0, 0::BIGINT FROM snapshots WHERE project_id = $1 AND id = $2 \
@@ -1101,21 +1080,6 @@ pub(crate) async fn resolve_for(
     landing: bool,
 ) -> Result<Option<ObjectId>> {
     resolve_for_mode(hub, project, viewer, id, branches, landing, false, None).await
-}
-
-/// [`resolve_for`] with the branch rows of `branches` and the default branch already read from the database by the caller in this request (`tips`, as `branches` stores them; rows of other branches are ignored): a push reads them once for all its resolutions. `no_embargo`: the same statement found no unreleased embargo line, so no tip it read is withheld from anyone (as of that statement, which read the tip).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_for_in(
-    hub: &Arc<Hub>,
-    project: &Project,
-    viewer: &Viewer,
-    id: &ObjectId,
-    branches: &[&str],
-    landing: bool,
-    tips: &[(String, String)],
-    no_embargo: bool,
-) -> Result<Option<ObjectId>> {
-    resolve_for_mode(hub, project, viewer, id, branches, landing, false, Some((tips, no_embargo))).await
 }
 
 /// As [`resolve_for`], preferring the uncollapsed commit `id` stands for over a hidden commit collapsed above it (once past the default branch's tip), so CI checks and bisect probes attach to the visible commit itself while keeping S22 embargo withholding in the single resolver (BUG-1783).
@@ -1273,52 +1237,10 @@ async fn own_projection_excluding(
         Ok(keep)
     };
 
-    let initial: Vec<(String, Option<String>)> = if withheld_eids.is_empty() {
-        sqlx::query_as(
-            "SELECT p.real_id, g.parents \
-             FROM (SELECT real_id FROM projections \
-                   WHERE project_id = $1 AND view_key = $2 AND projected_id = $3 AND NOT collapsed \
-                   ORDER BY real_id LIMIT 2) p \
-             LEFT JOIN graph g ON g.project_id = $1 AND g.snapshot = p.real_id \
-             ORDER BY p.real_id",
-        )
-        .persistent(false)
-        .bind(project.id)
-        .bind(key)
-        .bind(projected_id.hex())
-        .fetch_all(&hub.db)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT p.real_id, g.parents \
-             FROM (SELECT pr.real_id FROM projections pr \
-                   WHERE pr.project_id = $1 AND pr.view_key = $2 AND pr.projected_id = $3 AND NOT pr.collapsed \
-                     AND NOT EXISTS (SELECT 1 FROM embargo_snapshots es WHERE es.project_id = $1 AND es.snapshot = pr.real_id AND es.embargo_id = ANY($4)) \
-                   ORDER BY pr.real_id LIMIT 2) p \
-             LEFT JOIN graph g ON g.project_id = $1 AND g.snapshot = p.real_id \
-             ORDER BY p.real_id",
-        )
-        .persistent(false)
-        .bind(project.id)
-        .bind(key)
-        .bind(projected_id.hex())
-        .bind(withheld_eids)
-        .fetch_all(&hub.db)
-        .await?
-    };
-    if initial.is_empty() {
-        return Ok(None);
-    }
-    let initial_len = initial.len();
-    let mut after = initial.last().unwrap().0.clone();
-    let mut keep = classify_and_repair(initial, Vec::new()).await?;
-    if keep.len() >= 2 || initial_len < 2 {
-        return Ok(match keep.as_slice() {
-            [o] => Some(*o),
-            _ => None,
-        });
-    }
-    for _ in 0..MAX_REPAIR_BATCHES {
+    let mut after = String::new();
+    let mut keep = Vec::new();
+    for pass in 0..=MAX_REPAIR_BATCHES {
+        let limit = if pass == 0 { 2 } else { REPAIR_BATCH };
         let batch: Vec<(String, Option<String>)> = if withheld_eids.is_empty() {
             sqlx::query_as(
                 "SELECT p.real_id, g.parents \
@@ -1333,7 +1255,7 @@ async fn own_projection_excluding(
             .bind(key)
             .bind(projected_id.hex())
             .bind(&after)
-            .bind(REPAIR_BATCH as i64)
+            .bind(limit as i64)
             .fetch_all(&hub.db)
             .await?
         } else {
@@ -1351,7 +1273,7 @@ async fn own_projection_excluding(
             .bind(key)
             .bind(projected_id.hex())
             .bind(&after)
-            .bind(REPAIR_BATCH as i64)
+            .bind(limit as i64)
             .bind(withheld_eids)
             .fetch_all(&hub.db)
             .await?
@@ -1368,7 +1290,7 @@ async fn own_projection_excluding(
         if keep.len() >= 2 {
             return Ok(None);
         }
-        if batch_len < REPAIR_BATCH {
+        if batch_len < limit {
             return Ok(match keep.as_slice() {
                 [o] => Some(*o),
                 _ => None,
@@ -1411,11 +1333,7 @@ async fn resolve_for_mode(
     names.push(&project.default_branch);
     let tips: Vec<(String, String)> = match read {
         Some((rows, _)) => rows.iter().filter(|(n, _)| names.contains(&n.as_str())).cloned().collect(),
-        None => sqlx::query_as("SELECT name, target FROM branches WHERE project_id = $1 AND name = ANY($2)")
-            .bind(project.id)
-            .bind(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
-            .fetch_all(&hub.db)
-            .await?,
+        None => branch_rows(hub, project.id, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).await?,
     };
     let tips = crate::embargo::filter_branches(hub, project, viewer, &tips).await?;
     let tips_free = read.is_some_and(|(_, free)| free);
@@ -1637,7 +1555,7 @@ pub(crate) async fn cached_branch_rows(hub: &Arc<Hub>, project_id: i64) -> Resul
                 };
                 let at = std::time::Instant::now();
                 type RawBranchRow = (String, String, Option<String>, Option<String>);
-                let r: std::result::Result<Vec<RawBranchRow>, sqlx::Error> = sqlx::query_as(
+                let rows: Vec<RawBranchRow> = sqlx::query_as(
                     "SELECT b.name, b.target, \
                      CASE WHEN t.lineage = b.lineage THEN t.snapshot ELSE NULL END, \
                      b.hidden_for_embargo \
@@ -1647,28 +1565,18 @@ pub(crate) async fn cached_branch_rows(hub: &Arc<Hub>, project_id: i64) -> Resul
                 )
                 .bind(project_id)
                 .fetch_all(&hub.db)
-                .await;
-                match r {
-                    Ok(rows) => {
-                        let rows = rows
-                            .into_iter()
-                            .map(|(name, target, tested, hidden_for_embargo)| BranchRow {
-                                name,
-                                target,
-                                tested,
-                                hidden_for_embargo,
-                            })
-                            .collect();
-                        let read = guard.read.take().expect("guard holds TipsRead");
-                        return Ok(hub.caches.put_tips(project_id, read, at, rows));
-                    }
-                    Err(e) => {
-                        if let Some(read) = guard.read.take() {
-                            hub.caches.tips_failed(project_id, read);
-                        }
-                        return Err(e.into());
-                    }
-                }
+                .await?;
+                let rows = rows
+                    .into_iter()
+                    .map(|(name, target, tested, hidden_for_embargo)| BranchRow {
+                        name,
+                        target,
+                        tested,
+                        hidden_for_embargo,
+                    })
+                    .collect();
+                let read = guard.read.take().expect("guard holds TipsRead");
+                return Ok(hub.caches.put_tips(project_id, read, at, rows));
             }
         }
     }
@@ -1677,6 +1585,16 @@ pub(crate) async fn cached_branch_rows(hub: &Arc<Hub>, project_id: i64) -> Resul
 /// Branch tips as `viewer` sees them: every branch, or (`only`) those of them named (`tips?branches=`, `docs/HUB.md` §13.41), each projected as in the full answer. The branch rows come from this server's memory for at most `caches::TIPS_TTL`, dropped at every push's notice; each viewer's projection is of their current view.
 pub async fn tips(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, only: Option<&std::collections::BTreeSet<String>>) -> Result<Vec<(String, ObjectId)>> {
     let rows = cached_branch_rows(hub, project.id).await?;
+    tips_from_rows(hub, project, viewer, &rows, only).await
+}
+
+async fn tips_from_rows(
+    hub: &Arc<Hub>,
+    project: &Project,
+    viewer: &Viewer,
+    rows: &crate::caches::BranchRows,
+    only: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<(String, ObjectId)>> {
     let pairs: Vec<(String, String)> = rows
         .iter()
         .filter(|r| only.is_none_or(|o| o.contains(&r.name)))
@@ -1700,36 +1618,18 @@ pub async fn tips_and_tested(
     only: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<(Vec<(String, ObjectId)>, std::collections::BTreeMap<String, ObjectId>)> {
     let rows = cached_branch_rows(hub, project.id).await?;
-    let pairs: Vec<(String, String)> = rows
-        .iter()
-        .filter(|r| only.is_none_or(|o| o.contains(&r.name)))
-        .map(|r| (r.name.clone(), r.target.clone()))
-        .collect();
-    let pairs = crate::embargo::filter_branches(hub, project, viewer, &pairs).await?;
-    let mut branches = Vec::with_capacity(pairs.len());
-    for (name, target) in pairs {
-        let real = ObjectId::from_hex(&target).map_err(|e| Error::Other(e.into()))?;
-        branches.push((name, projected(hub, project, viewer, real).await?));
-    }
+    let branches = tips_from_rows(hub, project, viewer, &rows, only).await?;
     let tested = crate::ci::tested_from_rows(hub, project, viewer, epochs, &rows, only).await?;
     Ok((branches, tested))
 }
 
-/// The snapshots reachable from `tips` in `viewer`'s projected history, down to (not including) `stop`, as object frames: as stored, compressed or not, when the caller reads `encoded` frames.
-#[allow(clippy::too_many_arguments)]
-pub async fn history(
+async fn visible_snapshots(
     hub: &Arc<Hub>,
     project: &Project,
     viewer: &Viewer,
     epochs: &crate::caches::Epochs,
     tips: &[ObjectId],
-    stop: &[ObjectId],
-    limit: Option<usize>,
-    encoded: bool,
-    reads: u32,
-) -> Result<Vec<u8>> {
-    let mut starts = Vec::new();
-    let mut reals = Vec::new();
+) -> Result<Vec<(ObjectId, ObjectId)>> {
     let mut resolved = Vec::with_capacity(tips.len());
     let vk = project.view(viewer).key();
     let withheld_eids = if epochs.embargo_free(project.id) {
@@ -1752,6 +1652,25 @@ pub async fn history(
     if let Some(t) = crate::embargo::withheld_since(hub, project, viewer, epochs, &resolved).await? {
         return Err(Error::not_found(format!("no snapshot {} that you can see", t.short())));
     }
+    Ok(resolved)
+}
+
+/// The snapshots reachable from `tips` in `viewer`'s projected history, down to (not including) `stop`, as object frames: as stored, compressed or not, when the caller reads `encoded` frames.
+#[allow(clippy::too_many_arguments)]
+pub async fn history(
+    hub: &Arc<Hub>,
+    project: &Project,
+    viewer: &Viewer,
+    epochs: &crate::caches::Epochs,
+    tips: &[ObjectId],
+    stop: &[ObjectId],
+    limit: Option<usize>,
+    encoded: bool,
+    reads: u32,
+) -> Result<Vec<u8>> {
+    let mut starts = Vec::new();
+    let mut reals = Vec::new();
+    let resolved = visible_snapshots(hub, project, viewer, epochs, tips).await?;
     for (_, real) in resolved {
         starts.push(projected(hub, project, viewer, real).await?);
         reals.push(real);
@@ -1794,7 +1713,18 @@ pub async fn history(
             }
         }
         let starts: Vec<ObjectId> = kept.into_iter().flatten().collect();
-        return blocking(hub, project.id, move |src| history_page(src, starts, &stop, limit.clamp(1, MAX_HISTORY), encoded, reads)).await;
+        return blocking(hub, project.id, move |src| {
+            let mut out = Vec::new();
+            history_page(
+                starts,
+                &stop,
+                limit.min(MAX_HISTORY),
+                |id| Ok(src.snapshot(id)?.timestamp),
+                |id, attempt| history_frame(src, id, attempt, encoded, reads, &mut out),
+            )?;
+            Ok(out)
+        })
+        .await;
     }
     blocking(hub, project.id, move |src| {
         let mut out = Vec::new();
@@ -1807,15 +1737,7 @@ pub async fn history(
             if seen.len() > MAX_HISTORY {
                 return Err(Error::bad_request("history too long for one request"));
             }
-            let raw = src.raw(&id)?;
-            let Object::Snapshot(s) = Object::decode(&raw)? else {
-                return Err(Error::Other(anyhow::anyhow!("projected history holds a non-snapshot")));
-            };
-            readable_by(&s, reads)?;
-            match encoded {
-                true => put_frame(&mut out, &id, &src.encoded(&id)?),
-                false => put_frame(&mut out, &id, &raw),
-            }
+            let s = history_frame(src, &id, false, encoded, reads, &mut out)?;
             stack.extend(s.parents.iter().chain(&s.attempts).copied());
         }
         Ok(out)
@@ -1839,52 +1761,76 @@ fn readable_by(s: &Snapshot, reads: u32) -> Result<()> {
     Ok(())
 }
 
-fn history_page(src: &Source, starts: Vec<ObjectId>, stop: &HashSet<ObjectId>, limit: usize, encoded: bool, reads: u32) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut heap: std::collections::BinaryHeap<(bool, i64, ObjectId)> = std::collections::BinaryHeap::new();
-    for t in starts {
-        heap.push((true, i64::MAX, t));
+fn history_frame(src: &Source, id: &ObjectId, attempt: bool, encoded: bool, reads: u32, out: &mut Vec<u8>) -> Result<Snapshot> {
+    let raw = src.raw(id)?;
+    let Object::Snapshot(s) = Object::decode(&raw)? else {
+        let message = if attempt { "an attempt is not a snapshot" } else { "projected history holds a non-snapshot" };
+        return Err(Error::Other(anyhow::anyhow!(message)));
+    };
+    readable_by(&s, reads)?;
+    if encoded {
+        put_frame(out, id, &src.encoded(id)?);
+    } else {
+        put_frame(out, id, &raw);
     }
+    Ok(s)
+}
+
+/// Every distinct unstopped tip is mandatory, even on a smaller page. Ancestors
+/// fill the remaining slots. Attempts travel with each snapshot that needs them.
+/// All frames, including these mandatory companions, count toward MAX_HISTORY.
+fn history_page(
+    mut starts: Vec<ObjectId>,
+    stop: &HashSet<ObjectId>,
+    limit: usize,
+    mut timestamp: impl FnMut(&ObjectId) -> Result<i64>,
+    mut emit: impl FnMut(&ObjectId, bool) -> Result<Snapshot>,
+) -> Result<()> {
+    starts.retain(|id| !stop.contains(id));
+    starts.sort_unstable();
+    starts.dedup();
+    if starts.len() > MAX_HISTORY {
+        return Err(Error::bad_request("history too long for one request"));
+    }
+    let limit = limit.max(starts.len());
+    let tips_only = starts.len() == limit;
+    let mut queued: HashSet<ObjectId> = starts.iter().copied().collect();
+    let mut heap = std::collections::BinaryHeap::new();
+    let mut seen = HashSet::new();
     let mut taken = 0;
-    while let Some((tip, _, id)) = heap.pop() {
-        if stop.contains(&id) || !seen.insert(id) {
+    while taken < limit {
+        let Some(id) = starts.pop().or_else(|| heap.pop().map(|(_, id)| id)) else { break };
+        if !seen.insert(id) {
             continue;
         }
-        if !tip && taken >= limit {
-            break;
+        if seen.len() > MAX_HISTORY {
+            return Err(Error::bad_request("history too long for one request"));
         }
-        let raw = src.raw(&id)?;
-        let Object::Snapshot(s) = Object::decode(&raw)? else {
-            return Err(Error::Other(anyhow::anyhow!("projected history holds a non-snapshot")));
-        };
-        readable_by(&s, reads)?;
-        match encoded {
-            true => put_frame(&mut out, &id, &src.encoded(&id)?),
-            false => put_frame(&mut out, &id, &raw),
-        }
+        let s = emit(&id, false)?;
         taken += 1;
         for a in &s.attempts {
             if stop.contains(a) || !seen.insert(*a) {
                 continue;
             }
-            let raw = src.raw(a)?;
-            let Object::Snapshot(at) = Object::decode(&raw)? else {
-                return Err(Error::Other(anyhow::anyhow!("an attempt is not a snapshot")));
-            };
-            readable_by(&at, reads)?;
-            match encoded {
-                true => put_frame(&mut out, a, &src.encoded(a)?),
-                false => put_frame(&mut out, a, &raw),
+            if seen.len() > MAX_HISTORY {
+                return Err(Error::bad_request("history too long for one request"));
             }
+            emit(a, true)?;
         }
-        for p in &s.parents {
-            if !seen.contains(p) {
-                heap.push((false, s.timestamp, *p));
+        if !tips_only && taken < limit {
+            for p in &s.parents {
+                if !stop.contains(p) && !seen.contains(p) && queued.insert(*p) {
+                    // A single remaining parent needs no comparison or extra read.
+                    if starts.is_empty() && heap.is_empty() && s.parents.len() == 1 {
+                        starts.push(*p);
+                    } else {
+                        heap.push((timestamp(p)?, *p));
+                    }
+                }
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Objects `wants` under snapshot `snapshot`, each checked against what `viewer` may read at its path, as a stream of object frames (`encoded`: each object as stored, compressed or not, for a caller that reads encoded frames; the projected trees made for this viewer as they are). Anything not found at its path in the viewer's projection is refused as not found, without saying whether it exists.
@@ -1897,32 +1843,12 @@ pub async fn fetch(
     wants: Vec<Want>,
     encoded: bool,
 ) -> Result<FrameStream> {
-    let mut reals: HashMap<ObjectId, ObjectId> = HashMap::new();
-    let vk = project.view(viewer).key();
-    let withheld_eids = if epochs.embargo_free(project.id) {
-        Vec::new()
-    } else {
-        crate::embargo::withheld_embargo_ids(hub, project, viewer).await?
-    };
-    for snap in std::iter::once(snapshot).chain(wants.iter().filter_map(|w| w.snapshot)) {
-        if reals.contains_key(&snap) {
-            continue;
-        }
-        if crate::embargo::is_withheld_in(hub, project, viewer, epochs, &snap).await? {
-            return Err(Error::not_found(format!("no snapshot {} that you can see", snap.short())));
-        }
-        let Some(real) = resolve_first_excluding(hub, project.id, &vk, &snap, &withheld_eids).await? else {
-            return Err(Error::not_found(format!("no snapshot {} that you can see", snap.short())));
-        };
-        if crate::embargo::is_withheld_in(hub, project, viewer, epochs, &real).await? {
-            return Err(Error::not_found(format!("no snapshot {} that you can see", snap.short())));
-        }
-        reals.insert(snap, real);
-    }
-    let resolved: Vec<(ObjectId, ObjectId)> = reals.iter().map(|(named, real)| (*named, *real)).collect();
-    if let Some(snap) = crate::embargo::withheld_since(hub, project, viewer, epochs, &resolved).await? {
-        return Err(Error::not_found(format!("no snapshot {} that you can see", snap.short())));
-    }
+    let mut seen = HashSet::new();
+    let named: Vec<_> = std::iter::once(snapshot)
+        .chain(wants.iter().filter_map(|w| w.snapshot))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let reals = visible_snapshots(hub, project, viewer, epochs, &named).await?.into_iter().collect();
     let (p, viewer) = (project.clone(), viewer.clone());
     let wants = Arc::new(wants);
     let w2 = wants.clone();
@@ -1946,25 +1872,18 @@ pub async fn fetch(
         let builtin_or_made = |id: &ObjectId| created.get(id).cloned().or_else(|| builtin(id));
         let mut cost_of: HashMap<ObjectId, u64> = HashMap::new();
         let mut lookups = tokio::task::JoinSet::new();
-        for (i, w) in wants.iter().enumerate() {
-            if cost_of.contains_key(&w.id) || builtin_or_made(&w.id).is_some() {
-                continue;
-            }
-            cost_of.insert(w.id, 0);
-            if lookups.len() >= FETCH_WINDOW {
-                match lookups.join_next().await {
-                    Some(Ok((id, Ok(c)))) => {
-                        cost_of.insert(id, c);
-                    }
-                    Some(Ok((_, Err(e)))) => return drop(tx.send(Err(stop(Error::Other(e)))).await),
-                    Some(Err(e)) => return drop(tx.send(Err(stop(Error::Other(e.into())))).await),
-                    None => {}
+        let mut pending = wants.iter().enumerate();
+        loop {
+            while lookups.len() < FETCH_WINDOW {
+                let Some((i, w)) = pending.next() else { break };
+                if cost_of.contains_key(&w.id) || builtin_or_made(&w.id).is_some() {
+                    continue;
                 }
+                cost_of.insert(w.id, 0);
+                let (hub, id, recorded) = (hub.clone(), w.id, sizes[i]);
+                lookups.spawn(async move { (id, hub.objects.read_cost(pid, &id, recorded).await) });
             }
-            let (hub, id, recorded) = (hub.clone(), w.id, sizes[i]);
-            lookups.spawn(async move { (id, hub.objects.read_cost(pid, &id, recorded).await) });
-        }
-        while let Some(r) = lookups.join_next().await {
+            let Some(r) = lookups.join_next().await else { break };
             match r {
                 Ok((id, Ok(c))) => {
                     cost_of.insert(id, c);
@@ -2425,18 +2344,6 @@ pub(crate) fn agent_tip(src: &Source, view: &View, default: bool, cur: Option<Ob
 }
 
 /// [`agent_tip`] for a push or an API commit: off the async runtime.
-pub(crate) async fn agent_tip_of(
-    hub: &Arc<Hub>,
-    project: &Project,
-    viewer: &Viewer,
-    branch: &str,
-    cur: Option<ObjectId>,
-    to: ObjectId,
-    pending: HashMap<ObjectId, Bytes>,
-) -> Result<Option<AgentTip>> {
-    agent_tip_of_in(hub, project, viewer, branch, cur, to, pending, None).await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_tip_of_in(
     hub: &Arc<Hub>,
@@ -2513,21 +2420,7 @@ pub(crate) fn policy_text(src: &Source, tree: &ObjectId) -> Result<String> {
 
 /// The entry at `path` in real tree `tree`.
 pub(crate) fn entry_at(src: &Source, tree: &ObjectId, path: &str) -> Result<Option<veil_core::TreeEntry>> {
-    let mut cur = *tree;
-    let parts: Vec<&str> = path.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
-        let Node::Tree(t, _) = src.node(&cur).map_err(Error::client_object)? else {
-            return Ok(None);
-        };
-        let Some(e) = t.get(part) else {
-            return Ok(None);
-        };
-        if i + 1 == parts.len() {
-            return Ok(Some(e.clone()));
-        }
-        cur = e.id;
-    }
-    Ok(None)
+    crate::derive::changes::entry_at_core(src, tree, path).map_err(Error::client_object)
 }
 
 /// Every object entry `e` names: its object and, for a conflict, its terms' objects (what `fetch` serves at its path).
@@ -2667,16 +2560,11 @@ struct Sides<'a> {
     src: &'a Source,
     rows: &'a mut PushRows,
     parents: &'a [ObjectId],
-    trees: Vec<ObjectId>,
+    trees: &'a [ObjectId],
     bases: HashMap<(usize, usize), Vec<ObjectId>>,
 }
 
-impl<'a> Sides<'a> {
-    fn new(src: &'a Source, rows: &'a mut PushRows, parents: &'a [ObjectId]) -> Result<Sides<'a>> {
-        let trees = parents.iter().map(|p| Ok(src.snapshot(p)?.tree)).collect::<Result<_>>()?;
-        Ok(Sides { src, rows, parents, trees, bases: HashMap::new() })
-    }
-
+impl Sides<'_> {
     fn made(&mut self, i: usize, j: usize, path: &str, new: &Option<veil_core::TreeEntry>) -> Result<bool> {
         if entry_at(self.src, &self.trees[i], path)? != *new {
             return Ok(false);
@@ -2706,12 +2594,13 @@ fn check_changes(
     changes: &[Change],
     real_tree: &ObjectId,
     parents: &[ObjectId],
+    trees: &[ObjectId],
     accepted: &Policy,
     admin: bool,
-) -> Result<()> {
+) -> Result<String> {
     let text = policy_text(src, real_tree)?;
     let policy = Policy::parse(&text);
-    let mut sides = Sides::new(src, rows, parents)?;
+    let mut sides = Sides { src, rows, parents, trees, bases: HashMap::new() };
     for j in 1..parents.len() {
         let (differ, _) = crate::derive::changes::diff(src, sides.trees[j], *real_tree)?;
         for c in differ {
@@ -2754,7 +2643,7 @@ fn check_changes(
             )));
         }
         let contents: Vec<(ObjectId, Visibility, u64)> = match e.kind {
-            k if k.holds_blob() => vec![(e.id, e.visibility.clone(), e.size)],
+            EntryKind::File | EntryKind::Symlink => vec![(e.id, e.visibility.clone(), e.size)],
             EntryKind::Conflict => match src.decode(&e.id).map_err(Error::client_object)? {
                 Object::Conflict(cf) => cf.adds.iter().chain(&cf.removes).flatten().map(|t| (t.id, t.visibility.clone(), t.size)).collect(),
                 _ => return Err(Error::bad_request(format!("'{}': a conflict entry names something else", c.path))),
@@ -2765,7 +2654,6 @@ fn check_changes(
                 }
                 continue;
             }
-            _ => continue,
         };
         let vp = VPath::new(&c.path).map_err(|_| Error::bad_request(format!("invalid path '{}'", c.path)))?;
         let class = policy.classify(&vp, false);
@@ -2792,7 +2680,7 @@ fn check_changes(
                 Tier::Cloaked(_) if !sealed || !matches!(visibility, Visibility::Cloaked { .. }) => {
                     return Err(Error::forbidden(format!("'{}' is a secret and must arrive encrypted", c.path)))
                 }
-                Tier::Public if sealed && !sealed_secret_here(src, c, changes, parents, &visibility)? => {
+                Tier::Public if sealed && !sealed_secret_here(src, c, changes, trees, &visibility)? => {
                     return Err(Error::forbidden(format!("'{}' is not a secret file: only secret files are encrypted", c.path)))
                 }
                 _ => {}
@@ -2813,18 +2701,18 @@ fn check_changes(
             }
         }
     }
-    Ok(())
+    Ok(text)
 }
 
-fn sealed_secret_here(src: &Source, c: &Change, changes: &[Change], parents: &[ObjectId], visibility: &Visibility) -> Result<bool> {
+fn sealed_secret_here(src: &Source, c: &Change, changes: &[Change], trees: &[ObjectId], visibility: &Visibility) -> Result<bool> {
     let Visibility::Cloaked { scope } = visibility else { return Ok(false) };
     veil_core::policy::sealed_secret(
         &c.path,
         scope,
         false,
         |path| {
-            for p in parents {
-                let Some(e) = entry_at(src, &src.snapshot(p)?.tree, path)? else { continue };
+            for tree in trees {
+                let Some(e) = entry_at(src, tree, path)? else { continue };
                 let sealed = match e.kind {
                     EntryKind::Conflict => match src.decode(&e.id)? {
                         Object::Conflict(cf) => cf.adds.iter().chain(&cf.removes).flatten().any(|t| !t.visibility.is_public()),
@@ -2862,10 +2750,13 @@ pub(crate) fn complete(
     if rp.len() > MAX_PARENTS {
         return Err(Error::bad_request(format!("a snapshot may have at most {MAX_PARENTS} parents")));
     }
+    let mut ptrees = Vec::with_capacity(rp.len());
     for p in rp {
-        if src.snapshot(p)?.abandoned.is_some() {
+        let parent = src.snapshot(p)?;
+        if parent.abandoned.is_some() {
             return Err(Error::bad_request("a parent is an abandoned attempt: nothing is built on one"));
         }
+        ptrees.push(parent.tree);
     }
     for a in ra {
         let at = src.snapshot(a)?;
@@ -2875,7 +2766,6 @@ pub(crate) fn complete(
     }
     let admin = viewer.admin;
     let view = p.view(viewer);
-    let ptrees: Vec<ObjectId> = rp.iter().map(|p| Ok(src.snapshot(p)?.tree)).collect::<Result<_>>()?;
     narrowing_gate(src, &view, n.tree, &ptrees)?;
     let mut g = Graft::new(src, &view).proving(uploaded, ptrees.clone());
     let real_tree = g.root(n.tree, Some(ptrees[0])).map_err(Error::client_object)?;
@@ -2924,8 +2814,8 @@ pub(crate) fn complete(
             }
         }
     }
-    check_changes(src, rows, &view, &g.changes, &real_tree, rp, &Policy::parse(&p.policy_text), admin)?;
-    let mine = AccessPolicy::parse(&policy_text(src, &real_tree)?);
+    let text = check_changes(src, rows, &view, &g.changes, &real_tree, rp, &ptrees, &Policy::parse(&p.policy_text), admin)?;
+    let mine = AccessPolicy::parse(&text);
     let mut unchanged = false;
     for t in &ptrees {
         if AccessPolicy::parse(&policy_text(src, t)?).same_rules(&mine) {
@@ -2939,9 +2829,12 @@ pub(crate) fn complete(
     let rules = rules_at(&real_tree)?;
     let mut same_rules = false;
     for t in &ptrees {
-        if rules_at(t)?.is_some_and(|e| rules.as_ref().is_some_and(|r| r.same_content(&e))) || (rules.is_none() && rules_at(t)?.is_none()) {
-            same_rules = true;
-        }
+        let before = rules_at(t)?;
+        same_rules |= match (&rules, &before) {
+            (Some(r), Some(e)) => r.same_content(e),
+            (None, None) => true,
+            _ => false,
+        };
     }
     if !same_rules {
         if !admin {
@@ -2993,7 +2886,9 @@ pub(crate) struct Completed {
     pub made: Vec<ObjectId>,
 }
 
-/// Handle a push (`docs/HUB.md` §4.5): complete and check every new snapshot, then move every branch in one transaction of compare-and-swaps, which also lists the packs holding what the push stored and writes the snapshot, origin, projection memo and audit rows:
+/// Complete and check new snapshots, retaining their objects before the push transaction.
+/// That transaction moves branches by compare-and-swap, retires staged containers and
+/// writes the snapshot, origin, projection memo and audit rows.
 pub async fn push(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, who: &crate::landing::Submitter, req: PushRequest) -> Result<PushResult> {
     Ok(push_with(hub, project, viewer, who, req, false, true).await?.0)
 }
@@ -3055,9 +2950,8 @@ async fn push_to_its_end(
         drop(staged);
         (st, receipt_names)
     };
-    let progress = Mutex::new(Progress::default());
-    let r = push_staged(hub, project, viewer, who, req, land_all, wait, st, &progress).await;
-    let p = progress.into_inner().unwrap();
+    let mut transaction = false;
+    let r = push_staged(hub, project, viewer, who, req, land_all, wait, st, &mut transaction).await;
     match &r {
         Ok((_, _, Some(kept))) => {
             let unkept: Vec<Arc<str>> = owned_names.into_iter().filter(|n| !kept.contains(n)).collect();
@@ -3065,25 +2959,16 @@ async fn push_to_its_end(
                 eprintln!("veil-server: discarding what a push did not list: {e:#}");
             }
         }
-        Ok((_, _, None)) => {
-            hub.objects.release_recent(project.id, person, &owned_names);
-        }
-        Err(Error::Api { status, .. }) if !p.transaction && is_check_refusal(*status) => {
+        Err(Error::Api { status, .. }) if !transaction && is_check_refusal(*status) => {
             if let Err(e) = hub.objects.discard_refused(project.id, &owned_names).await {
                 eprintln!("veil-server: discarding what a refused push uploaded: {e:#}");
             }
         }
-        Err(_) => {
+        Ok((_, _, None)) | Err(_) => {
             hub.objects.release_recent(project.id, person, &owned_names);
         }
     }
     r.map(|(res, landings, _)| (res, landings))
-}
-
-/// Whether a push's transaction began.
-#[derive(Default)]
-pub(crate) struct Progress {
-    pub(crate) transaction: bool,
 }
 
 type Checked = (Completed, HashSet<ObjectId>, PushRows);
@@ -3101,12 +2986,9 @@ async fn push_staged(
     land_all: bool,
     wait: bool,
     st: Arc<Staged>,
-    progress: &Mutex<Progress>,
+    transaction: &mut bool,
 ) -> Result<(PushResult, Vec<veil_core::hub::land::LandResult>, Option<HashSet<Arc<str>>>)> {
     let person = who.person.id;
-    if !project.participant(viewer) {
-        return Err(Error::forbidden("you are not in this project"));
-    }
     if req.force && !viewer.admin {
         return Err(Error::forbidden("only admins may force a branch move"));
     }
@@ -3131,23 +3013,21 @@ async fn push_staged(
         let default_tip = current.get(&project.default_branch).copied();
         blocking(hub, project.id, move |src| crate::landing::protected(src, default_tip)).await?
     };
-    let moved_names: Vec<String> = req.updates.iter().map(|u| u.branch.clone()).collect();
-    let moved_refs: Vec<&str> = moved_names.iter().map(|s| s.as_str()).collect();
+    let moved_refs: Vec<&str> = req.updates.iter().map(|u| u.branch.as_str()).collect();
     let lands_only = !req.force && req.updates.iter().all(|u| land_all || protected.contains(&u.branch));
-    let mut known: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut real_of = HashMap::from([(root, root)]);
     let mut new: Vec<ObjectId> = Vec::new();
     let mut parents_of: HashMap<ObjectId, Arc<Snapshot>> = HashMap::new();
     let mut stack: Vec<ObjectId> = req.updates.iter().filter_map(|u| u.new).collect();
     while let Some(id) = stack.pop() {
-        if known.contains_key(&id) || parents_of.contains_key(&id) {
+        if real_of.contains_key(&id) || parents_of.contains_key(&id) {
             continue;
         }
-        if id == root {
-            known.insert(id, vec![root]);
-            continue;
-        }
-        if let Some(r) = resolve_for_in(hub, project, viewer, &id, &moved_refs, lands_only, &current_rows, tips_embargo_free).await? {
-            known.insert(id, vec![r]);
+        // The same statement read every requested branch and the default branch
+        // and checked whether any unreleased embargo could hide one of those tips.
+        let tips = Some((current_rows.as_slice(), tips_embargo_free));
+        if let Some(r) = resolve_for_mode(hub, project, viewer, &id, &moved_refs, lands_only, false, tips).await? {
+            real_of.insert(id, r);
             continue;
         }
         if !st.contains_uploaded_async(&id).await? {
@@ -3204,12 +3084,6 @@ async fn push_staged(
         let embargoes = rows.iter().any(|r| r.2);
         (rows.into_iter().filter_map(|(k, p, _)| Some((k?, p?))).collect(), embargoes)
     };
-    let mut real_of: HashMap<ObjectId, ObjectId> = HashMap::new();
-    real_of.insert(root, root);
-    for (id, reals) in &known {
-        let r = reals[0];
-        real_of.insert(*id, r);
-    }
     let (embargo_upserts, embargo_releases, embargo_diverted, embargo_ancestry) =
         crate::embargo::prepare_push(hub, project, viewer, &who.person.device_key, &mut req, &parents_of, &order, &real_of, Some(st.clone()), !land_all, embargoes)
             .await?;
@@ -3233,6 +3107,7 @@ async fn push_staged(
     let mut guessing = true;
     for window in order.chunks(GUESS_WINDOW) {
         let mut guesses: HashMap<ObjectId, Guess> = HashMap::new();
+        let mut prechecked = HashMap::new();
         if guessing && window.len() > 1 {
             let frozen_rows = rows.freeze();
             let mut set = tokio::task::JoinSet::new();
@@ -3241,7 +3116,10 @@ async fn push_staged(
                 while set.len() < CHECKS_AT_ONCE {
                     let Some(id) = it.next() else { break };
                     let n = parents_of[id].clone();
-                    if precheck(id, &n, &signers).is_err() {
+                    let check = precheck(id, &n, &signers);
+                    let failed = check.is_err();
+                    prechecked.insert(*id, check);
+                    if failed {
                         continue;
                     }
                     let rp: Vec<ObjectId> = n.parents.iter().map(|p| real_of.get(p).copied().unwrap_or(*p)).collect();
@@ -3271,7 +3149,7 @@ async fn push_staged(
         let mut wrong = 0;
         for id in window {
             let n = parents_of[id].clone();
-            let author = precheck(id, &n, &signers)?;
+            let author = prechecked.remove(id).unwrap_or_else(|| precheck(id, &n, &signers))?;
             let real_parents: Vec<ObjectId> = n.parents.iter().map(|p| real_of[p]).collect();
             let real_attempts: Vec<ObjectId> = n
                 .attempts
@@ -3369,11 +3247,11 @@ async fn push_staged(
                 tip: None,
                 ticket: None,
             };
-            if cur.is_none() {
+            let Some(cur) = cur else {
                 results.push(refuse(&format!("there is no branch '{}' to land on", u.branch)));
                 continue;
-            }
-            if Some(new_real) == cur {
+            };
+            if new_real == cur {
                 results.push(BranchResult { tip: Some(projected(hub, project, viewer, new_real).await?), ok: true, message: None, ..refuse("") });
                 continue;
             }
@@ -3389,17 +3267,7 @@ async fn push_staged(
                 }
             };
             if let Some(msg) = crate::landing::agent_stack(hub, project, viewer, &u.branch, &judged, new_real, !land_all, Some(st.clone())).await? {
-                let cur_seen = match cur {
-                    Some(c) => Some(projected(hub, project, viewer, c).await?),
-                    None => None,
-                };
-                results.push(BranchResult {
-                    branch: u.branch.clone(),
-                    ok: false,
-                    message: Some(msg.into()),
-                    tip: cur_seen,
-                    ticket: None,
-                });
+                results.push(BranchResult { tip: Some(projected(hub, project, viewer, cur).await?), ..refuse(msg) });
                 continue;
             }
             if judged.stack.is_empty() {
@@ -3452,14 +3320,15 @@ async fn push_staged(
             Some(c) => Some(projected(hub, project, viewer, c).await?),
             None => None,
         };
+        let refuse = |message| BranchResult {
+            branch: u.branch.clone(),
+            ok: false,
+            message: Some(message),
+            tip: cur_seen,
+            ticket: None,
+        };
         if !is_embargo_branch && cur_seen != u.expected && !req.force {
-            results.push(BranchResult {
-                branch: u.branch.clone(),
-                ok: false,
-                message: Some("the branch has moved since you last pulled; pull, then push again".into()),
-                tip: cur_seen,
-                ticket: None,
-            });
+            results.push(refuse("the branch has moved since you last pulled; pull, then push again".into()));
             continue;
         }
         if new_real.is_none() {
@@ -3499,13 +3368,7 @@ async fn push_staged(
             } else if let Some(c) = cur {
                 match crate::branches::agent_may_delete(hub, project, viewer, c, Some(st.clone())).await? {
                     Some(AgentTip::Narrowed) => {
-                        results.push(BranchResult {
-                            branch: u.branch.clone(),
-                            ok: false,
-                            message: Some(NARROWED_MOVE.into()),
-                            tip: cur_seen,
-                            ticket: None,
-                        });
+                        results.push(refuse(NARROWED_MOVE.into()));
                         continue;
                     }
                     Some(AgentTip::Access) => return Err(agent_refusal(AGENT_ACCESS_MOVE)),
@@ -3516,13 +3379,7 @@ async fn push_staged(
         if let Some(n) = new_real {
             match agent_tip_of_in(hub, project, viewer, &u.branch, cur, n, HashMap::new(), Some(st.clone())).await? {
                 Some(AgentTip::Narrowed) => {
-                    results.push(BranchResult {
-                        branch: u.branch.clone(),
-                        ok: false,
-                        message: Some(NARROWED_MOVE.into()),
-                        tip: cur_seen,
-                        ticket: None,
-                    });
+                    results.push(refuse(NARROWED_MOVE.into()));
                     continue;
                 }
                 Some(AgentTip::Access) => return Err(agent_refusal(AGENT_ACCESS_MOVE)),
@@ -3533,13 +3390,7 @@ async fn push_staged(
         if !is_embargo_branch {
             if let (Some(c), Some(n)) = (cur, new_real) {
                 if !req.force && !is_ancestor_in(hub, project.id, Some(st.clone()), c, n).await? {
-                    results.push(BranchResult {
-                        branch: u.branch.clone(),
-                        ok: false,
-                        message: Some("not a fast-forward; pull and merge, then push again".into()),
-                        tip: cur_seen,
-                        ticket: None,
-                    });
+                    results.push(refuse("not a fast-forward; pull and merge, then push again".into()));
                     continue;
                 }
             }
@@ -3634,13 +3485,7 @@ async fn push_staged(
             if let (Some(anc), Some(n)) = (&embargo_ancestry, new_real) {
                 let per = anc.check_each(hub, project.id, &[n], &real_parents_of, Some(st.clone())).await?;
                 if let Some(eid) = per.get(&n).and_then(|s| s.iter().next()) {
-                    results.push(BranchResult {
-                        branch: u.branch.clone(),
-                        ok: false,
-                        message: Some(format!("cannot move '{}' to work built on unreleased embargo {eid}", u.branch)),
-                        tip: cur_seen,
-                        ticket: None,
-                    });
+                    results.push(refuse(format!("cannot move '{}' to work built on unreleased embargo {eid}", u.branch)));
                     continue;
                 }
             }
@@ -3649,6 +3494,7 @@ async fn push_staged(
     }
     let planned_creates: HashSet<&str> = plans.iter().filter(|(_, cur, new, ..)| cur.is_none() && new.is_some()).map(|(b, ..)| b.as_str()).collect();
     let planned_deletes: HashSet<&str> = plans.iter().filter(|(_, cur, new, ..)| cur.is_some() && new.is_none()).map(|(b, ..)| b.as_str()).collect();
+    let net_creates = planned_creates.len().saturating_sub(planned_deletes.len());
     if !planned_creates.is_empty() && count_branches(hub, project.id, &mut branch_count).await?.saturating_sub(planned_deletes.len()) + planned_creates.len() > MAX_BRANCHES {
         return Err(Error::bad_request(format!("a project has at most {MAX_BRANCHES} branches")));
     }
@@ -3735,11 +3581,8 @@ async fn push_staged(
     let mut deferred = Deferred {
         fresh: completed.iter().map(|c| (c.real, c.origin)).collect(),
         fresh_embargo,
-        rows: Vec::new(),
-        index: HashMap::new(),
-        collapsed: HashSet::new(),
         staged: Some(st.clone()),
-        made: Vec::new(),
+        ..Deferred::default()
     };
     for (_, _, new, _, _) in &plans {
         if let Some(n) = new {
@@ -3756,8 +3599,10 @@ async fn push_staged(
     if commits {
         keep_uploads(hub, project.id, &st, &touched, &made).await?;
     }
+    let mut seen = HashSet::new();
     let new_reals: Vec<(String, i64)> = completed
         .iter()
+        .filter(|c| seen.insert(c.real))
         .map(|c| (c.real.hex(), real_parents_of.get(&c.real).map_or(0, |(_, a)| *a)))
         .collect();
     let pushed_snapshots: Vec<ObjectId> = completed.iter().map(|c| c.real).collect();
@@ -3857,7 +3702,6 @@ async fn push_staged(
     let force = req.force;
     let (queued2, who2) = (queued.clone(), who.clone());
     let embargo_upserts2 = embargo_upserts.clone();
-    let embargo_snaps2 = embargo_snaps.clone();
     let waiters: Vec<crate::landing::Waiter> = queued.iter().map(|q| hub.landing.register(hub, &q.ticket)).collect();
     let mut tx_packs: Vec<String> = st.names().into_iter().map(|n| n.to_string()).collect();
     tx_packs.sort();
@@ -3865,7 +3709,7 @@ async fn push_staged(
     let default_branch = project.default_branch.clone();
     let admin_delete = viewer.admin && !viewer.agent;
     let merged_lineage = default_anc.as_ref().map_or(-1, |(_, lineage, _)| *lineage);
-    progress.lock().unwrap().transaction = commits;
+    *transaction = commits;
     let (moved, memo_stored, discarded_containers) = if !commits {
         (Vec::new(), Vec::new(), Vec::new())
     } else {
@@ -3879,9 +3723,24 @@ async fn push_staged(
         let memos = memos.clone();
         let (queued, who) = (queued2.clone(), who2.clone());
         let embargo_upserts = embargo_upserts2.clone();
-        let embargo_snaps = embargo_snaps2.clone();
+        let embargo_snaps = embargo_snaps.clone();
         let tx_packs = tx_packs.clone();
         Box::pin(async move {
+            if net_creates > 0 {
+                // Serialize increases for this project. At READ COMMITTED the separate
+                // count sees any creation committed while we waited for the lock.
+                sqlx::query_scalar::<_, i64>("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
+                    .bind(pid)
+                    .fetch_one(&mut *c)
+                    .await?;
+                let count: i64 = sqlx::query_scalar("SELECT count(*) FROM branches WHERE project_id = $1")
+                    .bind(pid)
+                    .fetch_one(&mut *c)
+                    .await?;
+                if count as usize + net_creates > MAX_BRANCHES {
+                    return Err(Error::bad_request(format!("a project has at most {MAX_BRANCHES} branches")));
+                }
+            }
             crate::embargo::lock_and_upsert_lines_in_tx(&mut *c, pid, &embargo_upserts).await?;
             for q in &queued {
                 crate::landing::insert(&mut *c, pid, &who, q).await?;
@@ -3990,19 +3849,7 @@ async fn push_staged(
                 }
             }
             crate::embargo::record_branches_and_snaps_in_tx(&mut *c, pid, &embargo_upserts, &embargo_snaps).await?;
-            let mut authors: Vec<(String, i64)> = Vec::with_capacity(new_reals.len());
-            let mut author_at: HashMap<&str, usize> = HashMap::with_capacity(new_reals.len());
-            for (r, author) in &new_reals {
-                match author_at.get(r.as_str()) {
-                    Some(&i) if authors[i].1 == 0 => authors[i].1 = *author,
-                    Some(_) => {}
-                    None => {
-                        author_at.insert(r.as_str(), authors.len());
-                        authors.push((r.clone(), *author));
-                    }
-                }
-            }
-            let (snap_ids, snap_authors): (Vec<String>, Vec<i64>) = authors.into_iter().unzip();
+            let (snap_ids, snap_authors): (Vec<String>, Vec<i64>) = new_reals.into_iter().unzip();
             let (origin_reals, origin_ids): (Vec<String>, Vec<String>) = origins.iter().cloned().unzip();
             let memo_keys: Vec<String> = memos.iter().map(|m| m.0.clone()).collect();
             let memo_reals: Vec<String> = memos.iter().map(|m| m.1.clone()).collect();
@@ -4157,6 +4004,23 @@ async fn push_staged(
     } else {
         project
     };
+    if plans.iter().any(|(branch, _, tip, ..)| tip.is_some() && veil_core::embargo::embargo_id_of_branch(branch).is_none()) {
+        // Checks can pass before their snapshot becomes the tip of this branch.
+        // The push is already committed, so a failed refresh must not fail it.
+        let refresh = async {
+            let passed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM checks WHERE project_id = $1 AND state = 'pass')")
+                .bind(project.id)
+                .fetch_one(&hub.db)
+                .await?;
+            if passed {
+                crate::ci::advance_tested(hub, project).await?;
+            }
+            Ok::<(), Error>(())
+        };
+        if let Err(e) = refresh.await {
+            eprintln!("veil-server: refreshing tested branches after a push to {}: {e:?}", project.id);
+        }
+    }
     let mut warnings = match accepted {
         true => crate::perm::accepted_listing(project),
         false => Vec::new(),
@@ -4255,10 +4119,9 @@ async fn complete_one(
     mut rows: PushRows,
 ) -> Result<Checked> {
     let st = staged.clone();
-    let st_check = staged.clone();
-    let hub2 = hub.clone();
     let (c, rows) = blocking_staged(&hub, project.id, Some(staged), move |src| {
-        let c = complete(src, &project, &viewer, &*st_check, &n, &rp, &ra, &hub2.identity, &mut rows)?;
+        let uploads = src.staged.as_deref().expect("push checks use staged uploads");
+        let c = complete(src, &project, &viewer, uploads, &n, &rp, &ra, &src.hub.identity, &mut rows)?;
         Ok((c, rows))
     })
     .await?;
@@ -4282,62 +4145,37 @@ async fn keep_uploads(
         Some(named) => {
             debug_assert!(st.packs.is_empty(), "a push uses either `packs` or `receipts`, never both");
             let mut by_pack: HashMap<Arc<str>, Vec<(ObjectId, Slot)>> = HashMap::new();
-            let mut remaining: HashSet<ObjectId> = HashSet::new();
             {
                 let resolved = named.resolved.lock().unwrap();
                 for &id in touched {
-                    match resolved.get(&id) {
-                        Some(Some((pack, slot))) => {
-                            by_pack.entry(pack.clone()).or_default().push((id, *slot));
-                        }
-                        _ => {
-                            remaining.insert(id);
-                        }
-                    }
+                    let Some(Some((pack, slot))) = resolved.get(&id) else {
+                        return Err(Error::conflict(DISCARDED_UPLOAD));
+                    };
+                    by_pack.entry(pack.clone()).or_default().push((id, *slot));
                 }
             }
-            let mut out = Vec::with_capacity(named.names.len());
+            let mut out = Vec::with_capacity(by_pack.len());
             for name in &named.names {
-                let mut slots = by_pack.remove(name).unwrap_or_default();
-                if remaining.is_empty() && slots.is_empty() {
-                    continue;
-                }
-                let query: Vec<ObjectId> = remaining.iter().copied().collect();
-                let Some(mut ss) = hub
-                    .objects
-                    .staged_slots_optional(project, name, &query)
-                    .await
-                    .map_err(Error::Other)?
-                else {
+                let Some(slots) = by_pack.remove(name) else { continue };
+                let Some(mut ss) = hub.objects.staged_slots_optional(project, name, &[]).await.map_err(Error::Other)? else {
                     return Err(Error::conflict(DISCARDED_UPLOAD));
                 };
-                for &(id, _) in &ss.slots {
-                    remaining.remove(&id);
-                }
-                if !slots.is_empty() {
-                    slots.extend(ss.slots);
-                    ss.slots = slots;
-                }
-                if !ss.slots.is_empty() {
-                    out.push((name.clone(), ss));
-                }
+                ss.slots = slots;
+                out.push((name.clone(), ss));
             }
-            if !remaining.is_empty() {
+            if !by_pack.is_empty() {
                 return Err(Error::conflict(DISCARDED_UPLOAD));
             }
             named_containers = out;
             &named_containers
         }
     };
-    let encode_threads = if made_objects.len() >= 32 { 4 } else { 1 };
-    let opts = crate::store::KeepOpts { encode_threads, already_held: false };
+    let opts = crate::store::KeepOpts { encode_threads: 4, already_held: false };
     hub.objects
         .keep(project, containers, touched, made_objects, opts)
         .await
         .map_err(|e| match e {
-            crate::store::KeepError::Discarded => {
-                Error::conflict("an upload this push names was discarded; push again")
-            }
+            crate::store::KeepError::Discarded => Error::conflict(DISCARDED_UPLOAD),
             crate::store::KeepError::Store(e) => Error::Other(e),
         })
 }
@@ -4472,8 +4310,11 @@ async fn staging_packs(
         }
         names.push(Arc::from(p.as_str()));
     }
-    hub.objects.claim_recent(project, person, &names);
-    let check = hub.objects.usable_for_packs(project, person, &names).await.map_err(Error::Other)?;
+    let claimed = hub.objects.packs().take_recent(project, person, &names);
+    let check = hub.objects.usable_for_packs(project, person, &names).await.map_err(|e| {
+        hub.objects.release_recent(project, person, &claimed);
+        Error::Other(e)
+    })?;
     let mut owned: Vec<Arc<str>> = check.usable.into_iter().collect();
     owned.sort();
     if !check.invalid.is_empty() {
@@ -4527,7 +4368,10 @@ async fn staging_packs(
             .objects
             .usable_for_receipts(project, person, std::slice::from_ref(&n))
             .await
-            .map_err(Error::Other)?;
+            .map_err(|e| {
+                hub.objects.release_recent(project, person, &owned);
+                Error::Other(e)
+            })?;
         if rp.vanished.contains(&n) || rp.usable.contains(&n) {
             hub.objects.release_recent(project, person, &owned);
             return Err(Error::conflict(DISCARDED_UPLOAD));
@@ -4537,15 +4381,13 @@ async fn staging_packs(
         }
         return Err(Error::bad_request(BAD_PACK_UPLOAD));
     }
-    let named = (!owned.is_empty()).then(|| {
-        Arc::new(PackLookup {
-            hub: hub.clone(),
-            project,
-            rt: Handle::current(),
-            names: owned.clone(),
-            resolved: Mutex::new(HashMap::new()),
-        })
-    });
+    let named = Some(Arc::new(PackLookup {
+        hub: hub.clone(),
+        project,
+        rt: Handle::current(),
+        names: owned.clone(),
+        resolved: Mutex::new(HashMap::new()),
+    }));
     Ok((
         Staged {
             at: Arc::new(HashMap::new()),
@@ -4643,7 +4485,11 @@ pub(crate) async fn settle_uploads<T>(
     }
 }
 
-/// Check uploaded objects (`docs/HUB.md` §4.5) and stage them (S28). Each frame, plain or compressed (`docs/HUB.md` §13.15), is decoded (bounded: at most the object size limit each, at most `limit` bytes for the whole request, a compressed one only if it expands at most [`encoding::MAX_RATIO`] times its size, and at most [`DECODING_IN_FLIGHT`] bytes across the server at once: BUG-1009), re-hashed against its id, and must decode canonically (safe names, sorted trees) at a repository format the server serves. It is kept as the server's own encoding of it, never as the client sent it, so no client chooses the stored bytes of an object others share (BUG-1008). The request's objects are written as **one staged pack** (one storage write), which nobody reads but a push or API commit of the same person that names it or shows its receipts; a push that lands lists it, a refused one deletes it (BUG-930). Returns `Uploaded` with one receipt per object in order (made whether or not the project held it already, so the answer is the same either way) and the unique staged pack names written (BUG-1150).
+/// Check uploaded objects (`docs/HUB.md` §4.5) and stage them (S28). Each frame, plain or compressed (`docs/HUB.md` §13.15), is decoded (bounded: at most the object size limit each, at most `limit` bytes for the whole request, a compressed one only if it expands at most [`encoding::MAX_RATIO`] times its size, and at most [`DECODING_IN_FLIGHT`] bytes across the server at once: BUG-1009), re-hashed against its id, and must decode canonically (safe names, sorted trees) at a repository format the server serves. It is kept as the server's own encoding of it, never as the client sent it, so no client chooses the stored bytes of an object others share (BUG-1008).
+/// Staging splits large requests into chunks and can reuse a recent pack of the same person.
+/// A push keeps the individual objects it needs and retires its staging containers. A refused
+/// push can discard its uploads. The answer includes unique pack names and one receipt per
+/// input frame in order, even for objects already held by the project (BUG-930, BUG-1150).
 pub async fn upload(hub: &Arc<Hub>, project: i64, person: i64, body: Bytes, limit: u64) -> Result<veil_core::hub::wire::Uploaded> {
     let frames = decode_upload_frames(body, limit).await?;
     stage_upload_frames(hub, project, person, frames).await
@@ -4700,13 +4546,11 @@ pub(crate) async fn stage_upload_frames(
     person: i64,
     mut frames: Vec<(ObjectId, Bytes)>,
 ) -> Result<veil_core::hub::wire::Uploaded> {
-    if frames.is_empty() {
-        return Ok(veil_core::hub::wire::Uploaded::default());
-    }
     let mut receipts = Vec::with_capacity(frames.len());
     let mut packs = Vec::new();
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
     let mut newly_staged: Vec<Arc<str>> = Vec::new();
+    let mut reused_packs = Vec::new();
     while !frames.is_empty() {
         let rest = if frames.len() > crate::pack::MAX_OBJECTS {
             frames.split_off(crate::pack::MAX_OBJECTS)
@@ -4714,57 +4558,33 @@ pub(crate) async fn stage_upload_frames(
             Vec::new()
         };
         let ids: Vec<ObjectId> = frames.iter().map(|(id, _)| *id).collect();
-        let pack = match hub.objects.reuse_staged(project, person, &ids).await {
-            Ok(Some(reused)) => reused,
+        let stage = async {
+            if let Some(reused) = hub.objects.reuse_staged(project, person, &ids).await.map_err(Error::Other)? {
+                reused_packs.push(reused.clone());
+                return Ok(reused);
+            }
+            // Match pack::build and reserve storage for each distinct object once.
+            let mut unique = HashSet::with_capacity(frames.len());
+            frames.retain(|(id, _)| unique.insert(*id));
+            let chunk_bytes: i64 = frames.iter().map(|(_, b)| b.len() as i64).sum();
+            let reservation = crate::tenants::reserve_storage(hub, project, chunk_bytes, frames.len() as i64).await?;
+            let hub_owned = hub.clone();
+            let pack = tokio::spawn(async move {
+                crate::store::own(hub_owned.objects.stage_reserved(project, person, frames, reservation)).await.map_err(Error::Other)
+            })
+            .await
+            .map_err(|e| Error::Other(e.into()))??;
+            newly_staged.push(pack.clone());
+            Ok(pack)
+        };
+        let pack = match stage.await {
+            Ok(pack) => pack,
             Err(e) => {
+                hub.objects.release_recent(project, person, &reused_packs);
                 if !newly_staged.is_empty() {
                     let _ = hub.objects.discard_refused(project, &newly_staged).await;
                 }
-                return Err(Error::Other(e));
-            }
-            Ok(None) => {
-                // Deduplicate in place (keeping the first occurrence of each id, matching `pack::build`)
-                // so storage quota reservation and accounting match the exact unique objects stored.
-                let mut unique = HashSet::with_capacity(frames.len());
-                frames.retain(|(id, _)| unique.insert(*id));
-                let chunk_bytes: i64 = frames.iter().map(|(_, b)| b.len() as i64).sum();
-                let chunk_objects: i64 = frames.len() as i64;
-                let reservation = match crate::tenants::reserve_storage(hub, project, chunk_bytes, chunk_objects).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if !newly_staged.is_empty() {
-                            let _ = hub.objects.discard_refused(project, &newly_staged).await;
-                        }
-                        return Err(e);
-                    }
-                };
-                let hub_owned = hub.clone();
-                let staged = tokio::spawn(async move {
-                    match crate::store::own(hub_owned.objects.stage_new(project, person, frames)).await {
-                        Ok(pack) => {
-                            reservation.commit(chunk_bytes, chunk_objects).await;
-                            Ok(pack)
-                        }
-                        Err(e) => {
-                            reservation.release().await;
-                            Err(Error::Other(e))
-                        }
-                    }
-                })
-                .await
-                .map_err(|e| Error::Other(e.into()))?;
-                match staged {
-                    Ok(pack) => {
-                        newly_staged.push(pack.clone());
-                        pack
-                    }
-                    Err(e) => {
-                        if !newly_staged.is_empty() {
-                            let _ = hub.objects.discard_refused(project, &newly_staged).await;
-                        }
-                        return Err(e);
-                    }
-                }
+                return Err(e);
             }
         };
         if seen_packs.insert(pack.clone()) {
@@ -4805,3 +4625,76 @@ use crate::store::DECODED as DECODING;
 
 /// Most object writes one request has in flight ([`put_all`]), unless the store says otherwise (`BlobStore::writes_at_once`: a local directory).
 pub const PUTS_AT_ONCE: usize = 64;
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn page_uses_each_parents_own_timestamp() {
+        let tip = ObjectId([3; 32]);
+        let newer = ObjectId([1; 32]);
+        let older = ObjectId([2; 32]);
+        let mut emitted = Vec::new();
+        history_page(
+            vec![tip],
+            &HashSet::new(),
+            2,
+            |id| Ok(if *id == newer { 20 } else { 10 }),
+            |id, _| {
+                emitted.push(*id);
+                let mut s = Snapshot::root(root_snapshot_id());
+                if *id == tip {
+                    s.parents = vec![older, newer];
+                }
+                Ok(s)
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted, [tip, newer]);
+    }
+
+    #[test]
+    fn small_pages_include_all_distinct_unstopped_tips_and_their_attempts() {
+        let tip = ObjectId([3; 32]);
+        let parent = ObjectId([2; 32]);
+        let attempt = ObjectId([1; 32]);
+        let mut emitted = Vec::new();
+        let mut emit = |id: &ObjectId, is_attempt| {
+            emitted.push((*id, is_attempt));
+            let mut s = Snapshot::root(root_snapshot_id());
+            if *id == tip {
+                s.parents = vec![parent];
+                s.attempts = vec![attempt];
+            }
+            Ok(s)
+        };
+        let stopped = ObjectId([4; 32]);
+        history_page(vec![tip, tip, parent, stopped], &HashSet::from([stopped]), 1, |_| unreachable!(), &mut emit).unwrap();
+        assert_eq!(emitted, [(tip, false), (attempt, true), (parent, false)]);
+    }
+
+    #[test]
+    fn attempts_cannot_overflow_the_total_history_limit() {
+        let id = |n: usize| {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            ObjectId(bytes)
+        };
+        let width = 1 + veil_core::object::MAX_ATTEMPTS;
+        let tips = (0..=MAX_HISTORY / width).map(|i| id(i * width)).collect();
+        let mut frames = 0;
+        let mut next = 0;
+        let result = history_page(tips, &HashSet::new(), 1, |_| unreachable!(), |_, attempt| {
+            frames += 1;
+            let mut s = Snapshot::root(root_snapshot_id());
+            if !attempt {
+                s.attempts = (next + 1..next + width).map(id).collect();
+                next += width;
+            }
+            Ok(s)
+        });
+        assert!(result.is_err());
+        assert_eq!(frames, MAX_HISTORY);
+    }
+}

@@ -1,4 +1,4 @@
-//! Metadata in PostgreSQL (development and CI) or YugabyteDB (production), with portable SQL only (`docs/HUB.md` §2.1).
+//! Metadata in PostgreSQL (development and CI) or YugabyteDB (production), with portable SQL only.
 
 use std::{
     future::Future,
@@ -17,7 +17,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool};
+use sqlx::{postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}, ConnectOptions, Connection, PgConnection, PgPool};
 
 use crate::error::{Error, Result};
 
@@ -79,28 +79,42 @@ pub fn connect_lazy(url: &str, max: u32) -> anyhow::Result<PgPool> {
 
 const TLS_PARAMS: &[&str] = &["sslmode", "ssl-mode", "sslrootcert", "ssl-root-cert", "ssl-ca", "sslcert", "ssl-cert", "sslkey", "ssl-key"];
 
-fn tls_params_known(url: &str) -> anyhow::Result<()> {
-    let query = url.split_once('?').map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
-    let keys: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').map_or(p, |(k, _)| k)).collect();
+fn connect_options(url: &str, env_mode: Option<&std::ffi::OsStr>) -> anyhow::Result<PgConnectOptions> {
     const HOW: &str = "for TLS to the database say sslmode=require, or sslmode=verify-ca or sslmode=verify-full with sslrootcert=<file>";
-    for k in &keys {
-        let lower = k.to_ascii_lowercase();
-        if (lower.contains("ssl") || lower.contains("tls")) && !TLS_PARAMS.contains(k) {
-            anyhow::bail!("the database URL's parameter '{k}' is not one this server knows, and no TLS would come of it: {HOW}");
+    let url = reqwest::Url::parse(url)?;
+    let mut mode_in_url = false;
+    let mut tls_param = None;
+    // Use the same decoded query pairs as PgConnectOptions, including both aliases.
+    for (key, _) in url.query_pairs() {
+        if matches!(key.as_ref(), "sslmode" | "ssl-mode") {
+            mode_in_url = true;
+        } else if TLS_PARAMS.contains(&key.as_ref()) {
+            tls_param.get_or_insert(key);
+        } else {
+            let lower = key.to_ascii_lowercase();
+            if lower.contains("ssl") || lower.contains("tls") {
+                anyhow::bail!("the database URL's parameter '{key}' is not one this server knows, and no TLS would come of it: {HOW}");
+            }
         }
     }
-    let mode = keys.iter().any(|k| matches!(*k, "sslmode" | "ssl-mode")) || std::env::var_os("PGSSLMODE").is_some();
-    if let (false, Some(k)) = (mode, keys.iter().find(|k| TLS_PARAMS.contains(k))) {
-        anyhow::bail!("the database URL gives '{k}' and no sslmode, so no TLS would come of it: {HOW}");
+    let opts = PgConnectOptions::from_url(&url)?;
+    if mode_in_url {
+        return Ok(opts);
     }
-    Ok(())
+    let mode = if let Some(value) = env_mode {
+        let value = value.to_str().ok_or_else(|| anyhow::anyhow!("invalid PGSSLMODE: {HOW}"))?;
+        value.parse::<PgSslMode>().map_err(|_| anyhow::anyhow!("invalid PGSSLMODE: {HOW}"))?
+    } else if let Some(k) = tls_param {
+        anyhow::bail!("the database URL gives '{k}' and no sslmode, so no TLS would come of it: {HOW}");
+    } else {
+        PgSslMode::Disable
+    };
+    Ok(opts.ssl_mode(mode))
 }
 
-fn options(url: &str, max: u32) -> anyhow::Result<(PgPoolOptions, sqlx::postgres::PgConnectOptions)> {
-    tls_params_known(url)?;
-    let opts: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let said = url.split_once('?').is_some_and(|(_, query)| query.split('&').any(|pair| pair.starts_with("sslmode=") || pair.starts_with("ssl-mode=")));
-    let opts = if said || std::env::var_os("PGSSLMODE").is_some() { opts } else { opts.ssl_mode(sqlx::postgres::PgSslMode::Disable) };
+fn options(url: &str, max: u32) -> anyhow::Result<(PgPoolOptions, PgConnectOptions)> {
+    anyhow::ensure!(max > 0, "the database pool must have at least one connection (--db-connections)");
+    let opts = connect_options(url, std::env::var_os("PGSSLMODE").as_deref())?;
     let opts = opts.options([
         ("statement_timeout", format!("{}", STATEMENT_TIMEOUT.as_millis())),
         ("lock_timeout", format!("{}", LOCK_TIMEOUT.as_millis())),
@@ -138,45 +152,44 @@ pub fn isolation_refusal(effective: &str) -> Option<String> {
 const MIGRATION_LOCK: i64 = 0x7665_696c_6d69_6772; // "veilmigr"
 const MIGRATION_DEADLINE: Duration = Duration::from_secs(600);
 
-async fn schema_current_through_in(pool: &PgPool, max_version: Option<i64>) -> Result<bool> {
+async fn schema_current(pool: &PgPool) -> Result<bool> {
     let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('schema_migrations')::text").fetch_one(pool).await?;
     if table.is_none() {
         return Ok(false);
     }
     let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations").fetch_all(pool).await?;
-    Ok(MIGRATIONS.iter().filter(|(v, _, _)| max_version.is_none_or(|max| *v <= max)).all(|(v, _, _)| applied.contains(v)))
+    Ok(MIGRATIONS.iter().all(|(v, _, _)| applied.contains(v)))
 }
 
 /// Apply every migration not applied yet (BUG-838).
 pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
-    migrate_with_options(pool, None, false, None).await
+    migrate_with_options(pool, None, false).await
 }
 
 /// Apply every migration, permitting offline maintenance migrations that rebuild existing tables (such as migration 0046 on an existing hash-sharded YugabyteDB database). Every `veil-server` instance must be stopped before running `veil-server migrate --offline` (BUG-2920, BUG-2931).
 pub async fn migrate_offline(pool: &PgPool) -> anyhow::Result<()> {
-    migrate_with_options(pool, None, true, None).await
+    migrate_with_options(pool, None, true).await
 }
 
 /// What [`migrate_with`] runs after each online index build returns, before the index is read, given the index's name.
 #[doc(hidden)]
 pub type AfterBuild = dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
-/// [`migrate`], with `after_build` run after each online index build. For tests only (`startup::bug_2571_…`): a build that returns with its index left incomplete, as YugabyteDB's did (BUG-2571), made at will.
+/// [`migrate`], with `after_build` run after each online index build. For tests only (`regressions_s1::bug_2571_…`): a build that returns with its index left incomplete, as YugabyteDB's did (BUG-2571), made at will.
 #[doc(hidden)]
 pub async fn migrate_with(pool: &PgPool, after_build: Option<&AfterBuild>) -> anyhow::Result<()> {
-    migrate_with_options(pool, after_build, false, None).await
+    migrate_with_options(pool, after_build, false).await
 }
 
 async fn migrate_with_options(
     pool: &PgPool,
     after_build: Option<&AfterBuild>,
     offline: bool,
-    max_version: Option<i64>,
 ) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + MIGRATION_DEADLINE;
     let mut check_attempt: u32 = 0;
     loop {
-        match schema_current_through_in(pool, max_version).await {
+        match schema_current(pool).await {
             Ok(true) => return Ok(()),
             Ok(false) => break,
             Err(e) if e.is_retryable() && tokio::time::Instant::now() < deadline => {
@@ -216,7 +229,7 @@ async fn migrate_with_options(
             }
         }
     }
-    let r = migrate_locked(&mut c, deadline, after_build, offline, max_version).await;
+    let r = migrate_locked(&mut c, deadline, after_build, offline).await;
     let reset = sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout").execute(&mut *c).await;
     let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)").bind(MIGRATION_LOCK).fetch_one(&mut *c).await;
     if reset.is_err() || !matches!(unlocked, Ok(true)) {
@@ -230,14 +243,13 @@ async fn migrate_locked(
     deadline: tokio::time::Instant,
     after_build: Option<&AfterBuild>,
     offline: bool,
-    max_version: Option<i64>,
 ) -> anyhow::Result<()> {
     let mut attempt: u32 = 0;
     let mut builds: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut created_from_scratch: Option<bool> = None;
     loop {
         attempt += 1;
-        match migrate_once(&mut *c, deadline, after_build, &mut builds, offline, max_version, &mut created_from_scratch).await {
+        match migrate_once(&mut *c, deadline, after_build, &mut builds, offline, &mut created_from_scratch).await {
             Ok(()) => return Ok(()),
             Err(e) if e.is_retryable() && tokio::time::Instant::now() < deadline => {
                 eprintln!("veil-server: migrating, retrying: {e:?}");
@@ -250,13 +262,20 @@ async fn migrate_locked(
     }
 }
 
+async fn on_yugabyte(c: &mut PgConnection, cached: &mut Option<bool>) -> Result<bool> {
+    if let Some(yb) = *cached {
+        return Ok(yb);
+    }
+    let version: String = sqlx::query_scalar("SELECT version()").fetch_one(c).await?;
+    Ok(*cached.insert(is_yugabyte(&version)))
+}
+
 async fn migrate_once(
     c: &mut PgConnection,
     deadline: tokio::time::Instant,
     after_build: Option<&AfterBuild>,
     builds: &mut std::collections::HashMap<String, u32>,
     offline: bool,
-    max_version: Option<i64>,
     created_from_scratch: &mut Option<bool>,
 ) -> Result<()> {
     let table: Option<String> = sqlx::query_scalar("SELECT to_regclass('schema_migrations')::text").fetch_one(&mut *c).await?;
@@ -269,9 +288,6 @@ async fn migrate_once(
     let from_scratch = *created_from_scratch.get_or_insert_with(|| table.is_none() || applied.is_empty());
     let mut yugabyte = None;
     for &(version, name, sql) in MIGRATIONS {
-        if max_version.is_some_and(|max| version > max) {
-            continue;
-        }
         if applied.contains(&version) {
             continue;
         }
@@ -279,14 +295,7 @@ async fn migrate_once(
         let parts = migration_parts(sql).map_err(|e| Error::Other(anyhow::anyhow!("migration {version} ({name}): {e}")))?;
         let record = "INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)";
         if parts.yugabyte_only {
-            let yb = match yugabyte {
-                Some(yb) => yb,
-                None => {
-                    let version: String = sqlx::query_scalar("SELECT version()").fetch_one(&mut *c).await?;
-                    *yugabyte.insert(is_yugabyte(&version))
-                }
-            };
-            if yb {
+            if on_yugabyte(c, &mut yugabyte).await? {
                 let colocated: bool = sqlx::query_scalar("SELECT yb_is_database_colocated()").fetch_one(&mut *c).await?;
                 if !colocated {
                     if version == 46 {
@@ -308,33 +317,21 @@ async fn migrate_once(
             continue;
         }
         let steps = migration_steps(parts.transactional);
-        if parts.online.is_empty() {
-            let last = steps.len().saturating_sub(1);
-            for (i, step) in steps.iter().enumerate() {
-                let mut tx = sqlx::Connection::begin(&mut *c).await?;
-                sqlx::raw_sql(step).execute(&mut *tx).await?;
-                if i == last {
-                    sqlx::query(record).bind(version).bind(name).bind(veil_core::now_millis()).execute(&mut *tx).await?;
-                }
-                tx.commit().await?;
+        for (i, step) in steps.iter().enumerate() {
+            let mut tx = c.begin().await?;
+            sqlx::raw_sql(step).execute(&mut *tx).await?;
+            if parts.online.is_empty() && i + 1 == steps.len() {
+                sqlx::query(record).bind(version).bind(name).bind(veil_core::now_millis()).execute(&mut *tx).await?;
             }
+            tx.commit().await?;
+        }
+        if parts.online.is_empty() {
             if steps.is_empty() {
                 sqlx::query(record).bind(version).bind(name).bind(veil_core::now_millis()).execute(&mut *c).await?;
             }
             continue;
         }
-        for step in &steps {
-            let mut tx = sqlx::Connection::begin(&mut *c).await?;
-            sqlx::raw_sql(step).execute(&mut *tx).await?;
-            tx.commit().await?;
-        }
-        let yb = match yugabyte {
-            Some(yb) => yb,
-            None => {
-                let version: String = sqlx::query_scalar("SELECT version()").fetch_one(&mut *c).await?;
-                *yugabyte.insert(is_yugabyte(&version))
-            }
-        };
+        let yb = on_yugabyte(c, &mut yugabyte).await?;
         if yb {
             let off: Option<String> =
                 sqlx::query_scalar("SELECT current_setting('yb_disable_wait_for_backends_catalog_version', true)").fetch_one(&mut *c).await?;
@@ -373,11 +370,16 @@ pub fn migration_steps(sql: &str) -> Vec<String> {
     steps
 }
 
-async fn yugabyte_only_steps(c: &mut PgConnection, sql: &str, deadline: tokio::time::Instant) -> Result<()> {
-    let steps = migration_steps(sql);
+async fn migration_timeouts(c: &mut PgConnection, deadline: tokio::time::Instant) -> Result<()> {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now()).max(STATEMENT_TIMEOUT);
     let ms = left.as_millis();
     sqlx::raw_sql(&format!("SET statement_timeout = {ms}; SET lock_timeout = {ms}")).execute(&mut *c).await?;
+    Ok(())
+}
+
+async fn yugabyte_only_steps(c: &mut PgConnection, sql: &str, deadline: tokio::time::Instant) -> Result<()> {
+    let steps = migration_steps(sql);
+    migration_timeouts(c, deadline).await?;
     let mut res = Ok(());
     for s in &steps {
         if let Err(e) = sqlx::raw_sql(s).execute(&mut *c).await {
@@ -424,9 +426,7 @@ const Q4_EXPECTED_INDEXES: &[(&str, &str, bool)] = &[
 
 async fn verify_rebuilt_indexes(c: &mut PgConnection, deadline: tokio::time::Instant) -> Result<()> {
     let tables: Vec<&str> = Q4_REBUILT_PKS.iter().map(|(t, _, _)| *t).collect();
-    let left = deadline.saturating_duration_since(tokio::time::Instant::now()).max(STATEMENT_TIMEOUT);
-    let ms = left.as_millis();
-    sqlx::raw_sql(&format!("SET statement_timeout = {ms}; SET lock_timeout = {ms}")).execute(&mut *c).await?;
+    migration_timeouts(c, deadline).await?;
     let res = async {
         let pks: Vec<(String, String, bool, String)> = sqlx::query_as(
             "SELECT t.relname::text, c.relname::text, (i.indislive AND i.indisready AND i.indisvalid), \
@@ -658,9 +658,7 @@ async fn online_index_steps(
         if !yugabyte || pending.is_empty() {
             return Ok(());
         }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now()).max(STATEMENT_TIMEOUT);
-        let ms = left.as_millis();
-        sqlx::raw_sql(&format!("SET statement_timeout = {ms}; SET lock_timeout = {ms}")).execute(&mut *c).await?;
+        migration_timeouts(c, deadline).await?;
         let r = checked_on_yugabyte(&mut *c, &pending).await;
         let reset = sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout").execute(&mut *c).await;
         let whole = r?;
@@ -679,9 +677,8 @@ async fn online_index_steps(
         if let Some((name, tried)) = exhausted {
             return Err(not_built_whole(name, tried));
         }
-        let Some(IndexStep::Create { name, .. }) = pending.first() else {
-            reset?;
-            return Ok(());
+        let IndexStep::Create { name, .. } = pending[0] else {
+            unreachable!("only CREATE steps remain pending");
         };
         let tried = builds.get(name.as_str()).copied().unwrap_or(0);
         if tokio::time::Instant::now() >= deadline {
@@ -775,9 +772,7 @@ async fn online_index_step(
     builds: &mut std::collections::HashMap<String, u32>,
 ) -> Result<()> {
     loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now()).max(STATEMENT_TIMEOUT);
-        let ms = left.as_millis();
-        sqlx::raw_sql(&format!("SET statement_timeout = {ms}; SET lock_timeout = {ms}")).execute(&mut *c).await?;
+        migration_timeouts(c, deadline).await?;
         let r = online_index_step_now(&mut *c, yugabyte, step, after_build, builds).await;
         let reset = sqlx::raw_sql("RESET statement_timeout; RESET lock_timeout").execute(&mut *c).await;
         let built = r?;
@@ -808,21 +803,18 @@ async fn online_index_step_now(
         IndexStep::Drop { name } => return drop_index(&mut *c, yugabyte, name).await.map(|()| true),
         IndexStep::Create { name, sql } => (name, sql),
     };
-    match index_built(&mut *c, name).await? {
+    let built = index_built(&mut *c, name).await?;
+    match built {
         Some(Some(true)) => return Ok(true),
-        Some(Some(false)) => {
+        Some(None) => return Err(Error::Other(anyhow::anyhow!("{name} is not an index, so the index of that name was not built"))),
+        Some(Some(false)) | None => {
             let tried = builds.get(name.as_str()).copied().unwrap_or(0);
             if tried >= BUILD_ATTEMPTS {
                 return Err(not_built_whole(name, tried));
             }
-            eprintln!("veil-server: index {name} was left incomplete by a build that did not finish: dropping it to build it again");
-            drop_index(&mut *c, yugabyte, name).await?;
-        }
-        Some(None) => return Err(Error::Other(anyhow::anyhow!("{name} is not an index, so the index of that name was not built"))),
-        None => {
-            let tried = builds.get(name.as_str()).copied().unwrap_or(0);
-            if tried >= BUILD_ATTEMPTS {
-                return Err(not_built_whole(name, tried));
+            if built.is_some() {
+                eprintln!("veil-server: index {name} was left incomplete by a build that did not finish: dropping it to build it again");
+                drop_index(&mut *c, yugabyte, name).await?;
             }
         }
     }
@@ -908,7 +900,7 @@ const BUILD_ATTEMPTS: u32 = 5;
 
 pub type TxFuture<'t, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 't>>;
 
-/// What a database commit was made for, counted where it is made ([`Commits::count`]; BUG-2350): the server's counters (`SIGUSR1`) give the load tool's cost gates (`storage-and-cost.md` §9) the commits by kind, so a push is charged its own and not the background work beside it. The staged-pack rows are counted apart (`Objects::pack_rows`).
+/// What a database commit was made for, counted where it is made ([`Commits::count`]; BUG-2350): the server's counters (`SIGUSR1`) give the load tool's cost gates the commits by kind, so a push is charged its own and not the background work beside it. The staged-pack rows are counted apart (`Objects::pack_rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commit {
     /// A push's one transaction (`sync::push_with`), one that queues no landing.
@@ -1025,6 +1017,27 @@ where
     transaction_inner(pool, isolation, false, f).await
 }
 
+/// SQLx has no rollback guard until BEGIN is acknowledged. If the future is
+/// cancelled in the meantime the session may already be in a transaction.
+struct Checkout {
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    reusable: bool,
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if !self.reusable {
+            self.connection.close_on_drop();
+        }
+    }
+}
+
+pub(crate) fn retry_delay(attempt: u32, max_exponent: u32) -> Duration {
+    let cap = 5u64 << attempt.min(max_exponent);
+    let jitter = u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>()));
+    Duration::from_millis(cap / 2 + jitter % cap)
+}
+
 async fn transaction_inner<T, F>(pool: &PgPool, isolation: Isolation, track_committed: bool, mut f: F) -> Result<T>
 where
     F: for<'t> FnMut(&'t mut PgConnection) -> TxFuture<'t, T>,
@@ -1038,36 +1051,45 @@ where
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
+        let mut committing = false;
+        let mut completed = None;
         let once = async {
-            let mut tx = pool.begin_with(begin).await?;
+            let mut checkout = Checkout { connection: pool.acquire().await?, reusable: false };
+            let mut tx = checkout.connection.begin_with(begin).await?;
             match f(&mut tx).await {
                 Ok(v) => {
-                    let r = tx.commit().await.map(|_| v).map_err(Error::from);
-                    if track_committed {
+                    committing = true;
+                    let result = tx.commit().await.map_err(Error::commit);
+                    let retryable = result.as_ref().is_err_and(Error::is_retryable);
+                    checkout.reusable = result.is_ok() || retryable;
+                    if track_committed && !retryable {
                         crate::limits::mark_committed();
                     }
-                    match r {
-                        Err(Error::Db(e)) if e.as_database_error().is_some_and(|d| crate::error::is_rpc_timeout(d.message())) => {
-                            Err(Error::Other(anyhow::anyhow!("the commit timed out; its outcome is unknown: {e}")))
-                        }
-                        r => r,
-                    }
+                    result.map(|()| v)
                 }
                 Err(e) => {
-                    let _ = tx.rollback().await;
+                    checkout.reusable = tx.rollback().await.is_ok();
                     Err(e)
                 }
             }
         };
-        let r = match tokio::time::timeout_at(deadline, crate::prs::review_gate::scoped(pool, once)).await {
-            Ok(r) => r,
-            Err(_) => return Err(Error::busy()),
+        // Keep the result even if the deadline cuts short review-writer cleanup.
+        let _ = tokio::time::timeout_at(deadline, crate::prs::review_gate::scoped(pool, async {
+            completed = Some(once.await);
+        })).await;
+        let r = match completed {
+            Some(r) => r,
+            None if committing => {
+                if track_committed {
+                    crate::limits::mark_committed();
+                }
+                return Err(Error::unknown_commit("transaction deadline expired"));
+            }
+            None => return Err(Error::busy()),
         };
         match r {
             Err(e) if e.is_retryable() => {
-                let cap = 5u64 << attempt.min(6);
-                let jitter = u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>()));
-                let wake = tokio::time::Instant::now() + Duration::from_millis(cap / 2 + jitter % cap);
+                let wake = tokio::time::Instant::now() + retry_delay(attempt, 6);
                 if wake >= deadline {
                     return Err(Error::busy());
                 }
@@ -1082,10 +1104,12 @@ where
 #[derive(Clone, Copy, Debug)]
 pub struct Retryable;
 
+pub(crate) const UPLOAD_LIMIT: usize = 2 << 30;
+
 /// Most bytes of a request body: what the routes accept (`api::router`'s `DefaultBodyLimit`s).
 pub fn body_limit(path: &str) -> usize {
-    if path.ends_with("/objects") {
-        2 << 30
+    if path.strip_prefix("/v1/projects/").and_then(|p| p.strip_suffix("/objects")).is_some_and(|p| !p.is_empty() && !p.contains('/')) {
+        UPLOAD_LIMIT
     } else if !path.is_empty() && !path.starts_with("/v1/") {
         256 << 10
     } else {
@@ -1107,15 +1131,129 @@ pub async fn retry_requests(req: Request, next: Next) -> Response {
         let req = Request::from_parts(parts.clone(), Body::from(body.clone()));
         let committed = Arc::new(AtomicBool::new(false));
         let response = crate::limits::with_committed(committed.clone(), next.clone().run(req)).await;
-        if response.extensions().get::<Retryable>().is_none() || committed.load(Ordering::Acquire) {
+        if committed.load(Ordering::Acquire) {
+            // vl also retries busy, warming and rate-limit answers without the
+            // server-only Retryable extension. Do not replay a committed POST.
+            if !parts.method.is_safe() && matches!(response.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS) {
+                return Error::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "committed",
+                    "a write committed but the request could not finish; check its result before submitting it again",
+                ).into_response();
+            }
             return response;
         }
-        let cap = 5u64 << attempt.min(6);
-        let jitter = u64::from(u16::from_le_bytes(veil_core::crypto::random_bytes::<2>()));
-        let wake = tokio::time::Instant::now() + Duration::from_millis(cap / 2 + jitter % cap);
+        if response.extensions().get::<Retryable>().is_none() {
+            return response;
+        }
+        let wake = tokio::time::Instant::now() + retry_delay(attempt, 6);
         if wake >= deadline {
             return Error::busy().into_response();
         }
         tokio::time::sleep_until(wake).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_zero_sized_pool_is_a_configuration_error_before_connecting() {
+        for result in [connect("postgres://localhost/veil", 0).await, connect_lazy("postgres://localhost/veil", 0)] {
+            assert!(result.unwrap_err().to_string().contains("--db-connections"));
+        }
+    }
+
+    #[test]
+    fn database_tls_uses_decoded_keys_and_validates_the_effective_mode() {
+        let bad = Some(std::ffi::OsStr::new("requrie"));
+        for url in ["postgres://db/?%73slmode=require", "postgres://db/?ssl%2Dmode=%72equire"] {
+            for env in [None, bad] {
+                assert!(matches!(connect_options(url, env).unwrap().get_ssl_mode(), PgSslMode::Require));
+            }
+        }
+        assert!(connect_options("postgres://db/?%73slmdoe=require", None).is_err());
+        assert!(connect_options("postgres://db/?%73slcert=file", None).is_err());
+        assert!(connect_options("postgres://db/", bad).unwrap_err().to_string().contains("PGSSLMODE"));
+        let full = Some(std::ffi::OsStr::new("verify-full"));
+        assert!(matches!(connect_options("postgres://db/", full).unwrap().get_ssl_mode(), PgSslMode::VerifyFull));
+        assert!(matches!(connect_options("postgres://db/#?sslmode=require", None).unwrap().get_ssl_mode(), PgSslMode::Disable));
+    }
+
+    #[test]
+    fn only_the_project_upload_route_gets_the_upload_allowance() {
+        assert_eq!(body_limit("/v1/projects/p/objects"), UPLOAD_LIMIT);
+        for path in ["/v1/projects/objects", "/v1/projects/p/groups/objects", "/v1/objects/objects"] {
+            assert_eq!(body_limit(path), 64 << 20);
+        }
+        assert_eq!(body_limit("/p/objects"), 256 << 10);
+    }
+
+    #[tokio::test]
+    async fn a_committed_post_does_not_advertise_replay_after_a_failed_read() {
+        use tower::ServiceExt;
+
+        for committed in [false, true] {
+            let app = axum::Router::new()
+                .route("/", axum::routing::post(move || async move {
+                    if committed {
+                        crate::limits::mark_committed();
+                    }
+                    Error::Db(sqlx::Error::PoolTimedOut)
+                }))
+                .layer(axum::middleware::from_fn(retry_requests));
+            let response = app.oneshot(Request::post("/").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.headers().contains_key(axum::http::header::RETRY_AFTER), !committed);
+            assert!(response.extensions().get::<Retryable>().is_none());
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["retry_after_ms"].is_number(), !committed);
+            assert_eq!(body["code"], if committed { "committed" } else { "busy" });
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_during_begin_discards_the_checkout_and_during_commit_never_invites_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A minimal local PostgreSQL peer withholds one acknowledgement. Advance
+        // time only when SQLx has actually sent the corresponding statement.
+        async fn packet(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let len = socket.read_u32().await.unwrap();
+            let mut buf = vec![0; (len - 4) as usize];
+            socket.read_exact(&mut buf).await.unwrap();
+            buf
+        }
+        for commit in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pool = connect_lazy(&format!("postgres://{}/veil?sslmode=disable", listener.local_addr().unwrap()), 1).unwrap();
+            let peer = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                packet(&mut socket).await;
+                socket.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+                assert!(packet(&mut socket).await.starts_with(b"BEGIN"));
+                if commit {
+                    socket.write_all(b"C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T").await.unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+                    assert!(packet(&mut socket).await.starts_with(b"COMMIT"));
+                }
+                tokio::time::pause();
+                tokio::time::advance(TRANSACTION_DEADLINE + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                // A reusable session would receive Sync instead of Terminate.
+                let mut tag = socket.read_u8().await.unwrap();
+                if commit && tag == b'Q' {
+                    assert!(packet(&mut socket).await.starts_with(b"ROLLBACK"));
+                    tag = socket.read_u8().await.unwrap();
+                }
+                assert_eq!(tag, b'X');
+            };
+            let txn = serializable(&pool, |_| Box::pin(async { Ok(()) }));
+            let ((), result) = tokio::time::timeout(TRANSACTION_DEADLINE + Duration::from_secs(5), async { tokio::join!(peer, txn) }).await.unwrap();
+            let answer = result.unwrap_err().answer();
+            assert_eq!(answer.code, if commit { "internal" } else { "busy" });
+        }
     }
 }

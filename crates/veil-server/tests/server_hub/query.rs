@@ -18,9 +18,9 @@ use crate::{
     support::*,
 };
 
-pub(crate) fn seeds(default: &[u64]) -> Vec<u64> {
-    match std::env::var("VEIL_QUERY_SEED").ok().and_then(|s| s.parse::<u64>().ok()) {
-        Some(s) => (s..s + default.len() as u64).collect(),
+pub(crate) fn seeds(variable: &str, default: &[u64]) -> Vec<u64> {
+    match std::env::var(variable).ok().and_then(|s| s.parse::<u64>().ok()) {
+        Some(s) => (0..default.len()).map(|i| s.wrapping_add(i as u64)).collect(),
         None => default.to_vec(),
     }
 }
@@ -102,10 +102,10 @@ pub(crate) fn run(th: &TestHub, h: &Hist, a: &Ask, q: &Q) -> Vec<String> {
                     out.push(norm(r));
                     match next {
                         Some(n) => p.after = Some(n),
-                        None => break,
+                        None => return out,
                     }
                 }
-                out
+                panic!("pagination did not finish for {q:?}, last cursor {:?}", p.after)
             }
             Q::Show(p) => vec![norm(settled(|| query::show(&hub, a, p.clone(), Limits::default())).await)],
             Q::Tree(p) => vec![norm(settled(|| query::tree(&hub, a, p.clone(), Limits::default())).await)],
@@ -127,10 +127,10 @@ pub(crate) fn run(th: &TestHub, h: &Hist, a: &Ask, q: &Q) -> Vec<String> {
                     match next {
                         Some(n) => p.after = Some(n as usize),
                         None if partial => {}
-                        None => break,
+                        None => return out,
                     }
                 }
-                out
+                panic!("pagination did not finish for {q:?}, last cursor {:?}", p.after)
             }
             Q::History(p, limits) => {
                 let limits = Limits { deadline: Duration::from_secs(120), ..*limits };
@@ -142,10 +142,10 @@ pub(crate) fn run(th: &TestHub, h: &Hist, a: &Ask, q: &Q) -> Vec<String> {
                     out.push(norm(r));
                     match next {
                         Some(n) => p.after = Some(n),
-                        None => break,
+                        None => return out,
                     }
                 }
-                out
+                panic!("pagination did not finish for {q:?}, last cursor {:?}", p.after)
             }
         }
     })
@@ -204,10 +204,32 @@ pub(crate) fn queries(rng: &mut Rng, revs: &[String], paths: &[String]) -> Vec<Q
     out
 }
 
+// Always exercise each operation on an existing public file. Random probes
+// intentionally include missing paths and revisions and may return errors.
+fn compare_readable(th: &TestHub, left: (&Hist, &Ask), right: (&Hist, &Ask), rev: String, path: &str) {
+    let root = root_snapshot_id().hex();
+    let at = Some(rev.clone());
+    let file = Some(path.to_string());
+    for q in [
+        Q::Log(LogParams { rev: at.clone(), ..Default::default() }, Limits::default()),
+        Q::Show(ShowParams { rev: at.clone(), ..Default::default() }),
+        Q::Tree(TreeParams { rev: at.clone(), path: Some("pub".into()), ..Default::default() }),
+        Q::File(FileParams { rev: at.clone(), path: path.into() }),
+        Q::Diff(DiffParams { from: root.clone(), to: at.clone(), ..Default::default() }),
+        Q::Ancestry(vec![(root, rev)]),
+        Q::Blame(BlameParams { rev: at.clone(), path: path.into(), ..Default::default() }, Limits::default()),
+        Q::History(HistoryParams { rev: at, path: file, ..Default::default() }, Limits::default()),
+    ] {
+        let pages = run(th, left.0, left.1, &q);
+        assert_eq!(pages, run(th, right.0, right.1, &q), "{q:?}");
+        assert!(!pages.is_empty() && pages.iter().all(|page| !page.starts_with("error ")), "{q:?}: {pages:?}");
+    }
+}
+
 #[test]
 fn query_projection_equivalence() {
     let th = TestHub::start();
-    for seed in seeds(&[101, 102, 103]) {
+    for seed in seeds("VEIL_QUERY_SEED", &[101, 102, 103]) {
         let carol = 710_000 + seed as i64;
         let (policy_text, bindings) = policy(carol);
         let mut h = Hist::new(&th, &policy_text, &bindings);
@@ -235,6 +257,8 @@ fn query_projection_equivalence() {
             forget_blames(&th, &h);
             warm_up(&th, &h, &viewer);
             warm_up(&th, &copy, &admin());
+            // random_history creates this file in its fourth snapshot.
+            compare_readable(&th, (&h, &mine_ask), (&copy, &copy_ask), p[&h.order[3]].hex(), "pub/moved-in.txt");
             for branch in ["main", "side"] {
                 let pages = |hh: &Hist, a: &Ask| -> (Vec<String>, Vec<Option<String>>) {
                     let (mut ids, mut cursors, mut after) = (Vec::new(), Vec::new(), None);
@@ -244,6 +268,7 @@ fn query_projection_equivalence() {
                         ids.extend(v["entries"].as_array().unwrap().iter().map(|e| e["snapshot_id"].as_str().unwrap().to_string()));
                         after = v["next"].as_str().map(str::to_string);
                         cursors.push(after.clone());
+                        assert!(cursors.len() <= hh.order.len() + 1, "log did not finish at {after:?}");
                         if after.is_none() {
                             return (ids, cursors);
                         }
@@ -279,7 +304,7 @@ fn query_projection_equivalence() {
 #[test]
 fn query_graph_matches_direct_walks() {
     let th = TestHub::start();
-    for seed in seeds(&[201, 202]) {
+    for seed in seeds("VEIL_QUERY_SEED", &[201, 202]) {
         let (policy_text, bindings) = policy(1);
         let mut h = Hist::new(&th, &policy_text, &bindings);
         let mut rng = Rng::new(seed);
@@ -457,6 +482,7 @@ fn query_work_ignores_hidden_content() {
         warm_up(&th, &b, &viewer);
         let tip = th.rt.block_on(query::resolve(&a.hub, &aa, "main", Instant::now() + Duration::from_secs(60))).unwrap();
         assert_eq!(tip, th.rt.block_on(query::resolve(&b.hub, &ab, "main", Instant::now() + Duration::from_secs(60))).unwrap());
+        compare_readable(&th, (&a, &aa), (&b, &ab), "main".into(), "pub/f1.txt");
         let revs = vec!["main".to_string(), tip.hex()];
         let paths: Vec<String> = ["pub/f1.txt", "pub", "fin", "fin/extra-3-0.txt", ""].map(String::from).to_vec();
         for q in queries(&mut rng, &revs, &paths) {

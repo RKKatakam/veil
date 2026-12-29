@@ -53,8 +53,7 @@ pub fn satisfies_with_embargoes(
     embargo: &str,
     visible_embargoes: &std::collections::HashSet<String>,
 ) -> bool {
-    (embargo.is_empty() || visible_embargoes.contains(embargo))
-        && (view.admin || lines.iter().all(|l| !l.is_empty() && view.read(l)))
+    (embargo.is_empty() || visible_embargoes.contains(embargo)) && satisfies(view, lines, "")
 }
 
 /// Make sure the class row (with `embargo`, `""` for none) exists.

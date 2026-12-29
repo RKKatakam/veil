@@ -34,27 +34,49 @@ pub(crate) fn kept(name: &str, default_branch: &str, protected: &std::collection
     name == default_branch
         || protected.contains(name)
         || name.starts_with(veil_core::embargo::EMBARGO_BRANCH_PREFIX)
-        || veil_core::embargo::embargo_id_of_branch(name).is_some()
 }
 
 /// Is `tip` contained in the branch `anc` answers for (at `target_tip`)? It is the tip or below it; or the landing service landed it there (`landed_from`, kept for good: a landing lands a snapshot's whole stack, as other snapshots), and what it landed as is the tip or below it. Bounded as a landing's own question ([`Ancestry::has`]): `warming` while the derived graph cannot tell.
 pub(crate) async fn contained(hub: &Hub, project: i64, anc: &mut Ancestry, target_tip: ObjectId, tip: ObjectId) -> Result<bool> {
-    if tip == target_tip || anc.has(tip).await? {
+    if anc.has(tip).await? {
         return Ok(true);
     }
-    let landed: Vec<String> = sqlx::query_scalar("SELECT landed FROM landed_from WHERE project_id = $1 AND source = $2 LIMIT $3")
+    let source = tip.hex();
+    // A source may have been rebased onto any number of different branches.
+    // Check the exact destination first, then page through every other landing.
+    let exact: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM landed_from WHERE project_id = $1 AND source = $2 AND landed = $3)",
+    )
+    .bind(project)
+    .bind(&source)
+    .bind(target_tip.hex())
+    .fetch_one(&hub.db)
+    .await?;
+    if exact {
+        return Ok(true);
+    }
+    let mut after = String::new();
+    loop {
+        let mut landed: Vec<String> = sqlx::query_scalar(
+            "SELECT landed FROM landed_from WHERE project_id = $1 AND source = $2 AND landed > $3 ORDER BY landed LIMIT $4",
+        )
         .bind(project)
-        .bind(tip.hex())
+        .bind(&source)
+        .bind(&after)
         .bind(LANDED_ROWS)
         .fetch_all(&hub.db)
         .await?;
-    for hex in landed {
-        let l = ObjectId::from_hex(&hex).map_err(|e| Error::Other(e.into()))?;
-        if l == target_tip || anc.has(l).await? {
-            return Ok(true);
+        for hex in &landed {
+            let id = ObjectId::from_hex(hex).map_err(|e| Error::Other(e.into()))?;
+            if anc.has(id).await? {
+                return Ok(true);
+            }
         }
+        if landed.len() < LANDED_ROWS as usize {
+            return Ok(false);
+        }
+        after = landed.pop().expect("a full page");
     }
-    Ok(false)
 }
 
 /// S11's rule ([`agent_tip`]) for an agent session that deletes a branch at `tip`: only a branch it may move, so one whose tip it could have set from each of that tip's parents. A narrowed session's first question is asked of every parent before any other (BUG-1481).
@@ -88,7 +110,6 @@ pub(crate) async fn agent_may_delete(
 pub(crate) async fn source_of_pr(hub: &Hub, project: i64, head: &str, target: &str, head_id: ObjectId) -> Result<Option<String>> {
     if head == target
         || head.starts_with(veil_core::embargo::EMBARGO_BRANCH_PREFIX)
-        || veil_core::embargo::embargo_id_of_branch(head).is_some()
         || veil_core::commands::validate_tag_name(head).is_err()
     {
         return Ok(None);
@@ -131,7 +152,7 @@ async fn merged_into(hub: &Arc<Hub>, project: i64, onto: &str, tip: ObjectId) ->
     Ok(contained(hub, project, &mut anc, onto_tip, tip).await?.then_some(lineage))
 }
 
-/// Delete `branch`, if it is still at `tip`, while `onto` (where its work is) is still in `lineage`: one transaction, `onto`'s row locked (`FOR SHARE`) before the deletion, so that two deletions each of a branch "merged" into the other (or a forced move of `onto`) cannot both pass on what the other has not committed yet (BUG-2447, BUG-2450). A deadlock between them is retried by [`transaction`], and the second then finds its `onto` gone. Recorded in `audit_log` with `details`; `true` if deleted. Public for the tests of that race only (`server_hub::branch_count`).
+/// Delete `branch`, if it is still at `tip`, while `onto` (where its work is) is still in `lineage`: one transaction, `onto`'s row locked (`FOR SHARE`) before the deletion, so that two deletions each of a branch "merged" into the other (or a forced move of `onto`) cannot both pass on what the other has not committed yet (BUG-2447, BUG-2450). A deadlock between them is retried by [`transaction`], and the second then finds its `onto` gone. Recorded in `audit_log` with `details`; `true` if deleted. Public for the tests of that race only (`server_hub::regressions_s1`).
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_held(hub: &Arc<Hub>, pid: i64, branch: &str, tip: ObjectId, onto: &str, lineage: i64, actor: i64, details: String) -> Result<bool> {
@@ -174,7 +195,7 @@ pub async fn delete_held(hub: &Arc<Hub>, pid: i64, branch: &str, tip: ObjectId, 
     Ok(deleted)
 }
 
-/// What a landing's `delete_branch` that was not deleted is told, whatever the reason (`docs/HUB.md` §13.41): deleted or not is the one bit it learns, the bit a push's deletion gives about the default branch.
+/// What a landing's `delete_branch` that was not deleted is told, whatever the reason: deleted or not is the one bit it learns, the bit a push's deletion gives about the default branch.
 pub(crate) fn not_deleted(branch: &str, onto: &str) -> String {
     format!(
         "'{branch}' was not deleted: only a branch whose work is all on '{onto}' is, and never the default branch, a protected branch or an embargo's line"

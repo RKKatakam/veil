@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::{rules::Review, rules::Risk, PrRow};
+use super::{
+    rules::{Need, Review, Risk},
+    PrRow,
+};
 use crate::{
     error::Result,
     perm::{Project, Viewer},
@@ -182,11 +185,7 @@ pub async fn put_verdict(
                     .fetch_optional(&mut *c)
                     .await?
                     .unwrap_or_default();
-                let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM pr_paths WHERE project_id = $1 AND pr = $2")
-                    .bind(project)
-                    .bind(&pr)
-                    .fetch_all(&mut *c)
-                    .await?;
+                let paths = paths_of_conn(c, project, &pr).await?;
                 if pr_embargo.is_empty() {
                     sqlx::query(
                         "INSERT INTO pr_holds (project_id, person, path, pr, at) SELECT $1, $2, p, $4, $5 FROM UNNEST($3::text[]) AS p \
@@ -292,7 +291,7 @@ impl Gate {
 /// Refusal reason when a `change_id` has been automatically reverted twice by the server (BUG-1884).
 pub const REVERTED_TWICE_REASON: &str = "reverted twice: needs a person's approval";
 
-/// The review gate of `pr`, whose current revision has `patch` and risk `risk` (rated under `rules`, the rules in force: BUG-1424), as `viewer` is shown it. Every route asks through [`super::gate`].
+/// The review gate of `pr`, whose current revision has `patch` and risk `risk` (rated under `rules`, the rules in force: BUG-1424), as `viewer` is shown it. PR answers and embargo releases use this wrapper. Landing also calls [`gate_conn`] within its transaction.
 #[allow(clippy::too_many_arguments)]
 pub async fn gate(
     hub: &Hub,
@@ -330,7 +329,6 @@ pub async fn gate_conn(
     let paths = paths_of_conn(&mut *c, project.id, &pr.id).await?;
     let mut reviews = Vec::new();
     let mut approvals = 0u32;
-    let mut access: HashMap<i64, bool> = HashMap::new();
     let latest = verdicts_conn(&mut *c, project.id, &pr.id, patch, with_bodies).await?;
     let held: Vec<String> = holds_for_pr_conn(&mut *c, project.id, &pr.embargo, &paths)
         .await?
@@ -341,20 +339,9 @@ pub async fn gate_conn(
     for v in latest {
         let reviewer = v.person != pr.author;
         let counted = reviewer && v.current && v.verdict == "approve" && !(need.people_only && v.agent) && {
-            match access.get(&v.person) {
-                Some(w) => *w,
-                None => {
-                    let rv = viewer_of_conn(&mut *c, project.id, v.person).await?;
-                    let in_embargo = if pr.embargo.is_empty() {
-                        true
-                    } else {
-                        crate::embargo::can_see_conn(&mut *c, project, &rv, &pr.embargo).await?
-                    };
-                    let w = in_embargo && writes_all(project, &rv, &paths);
-                    access.insert(v.person, w);
-                    w
-                }
-            }
+            let rv = viewer_of_conn(c, project.id, v.person).await?;
+            let in_embargo = pr.embargo.is_empty() || crate::embargo::can_see_conn(c, project, &rv, &pr.embargo).await?;
+            in_embargo && writes_all(project, &rv, &paths)
         };
         if counted {
             approvals += 1;
@@ -363,15 +350,43 @@ pub async fn gate_conn(
     }
     let total = reviews.len();
     reviews.truncate(REVIEWS_SHOWN);
-    let mut reasons: Vec<String> = if project.view(viewer).admin {
-        rules.warnings.clone()
-    } else if rules.warnings.is_empty() {
+    let reasons = review_reasons(
+        risk, need, approvals, Some(&pr.state), &held, reverted_twice, &rules.warnings, project.view(viewer).admin,
+    );
+    let ready = pr.state == "open" && approvals >= need.approvals && held.is_empty();
+    Ok(Gate {
+        risk,
+        approvals,
+        needed: need.approvals,
+        people_only: need.people_only,
+        ready,
+        reasons,
+        reviews,
+        total,
+    })
+}
+
+/// Refusal and warning text shared with direct landings that have no matching PR.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn review_reasons(
+    risk: Risk,
+    need: Need,
+    approvals: u32,
+    state: Option<&str>,
+    held: &[String],
+    reverted_twice: bool,
+    warnings: &[String],
+    admin: bool,
+) -> Vec<String> {
+    let mut reasons: Vec<String> = if admin {
+        warnings.to_vec()
+    } else if warnings.is_empty() {
         Vec::new()
     } else {
         vec![format!("the project's review rules ({}) need an admin's attention", super::rules::RULES_FILE)]
     };
-    if pr.state != "open" {
-        reasons.push(format!("the PR is {}", pr.state));
+    if let Some(state) = state.filter(|s| *s != "open") {
+        reasons.push(format!("the PR is {state}"));
     }
     if approvals < need.approvals {
         if reverted_twice && approvals == 0 {
@@ -386,49 +401,80 @@ pub async fn gate_conn(
             ));
         }
     }
-    for h in &held {
+    for h in held {
         reasons.push(format!("{h} asked for changes"));
     }
-    let ready = pr.state == "open" && approvals >= need.approvals && held.is_empty();
-    Ok(Gate {
-        risk,
-        approvals,
-        needed: need.approvals,
-        people_only: need.people_only,
-        ready,
-        reasons,
-        reviews,
-        total,
-    })
+    reasons
 }
 
-/// An admin dismisses `person`'s requests for changes on the PR (BUG-1259, BUG-1326): the only way one stops holding but the reviewer's own approval of a PR. Their holds at this PR's paths go, for every PR there; their review rows stay, shown as `dismissed`. Answers how many holds went (one statement: of two admins at once, one dismisses, the other finds none).
+/// An admin dismisses `person`'s requests for changes at this PR's paths (BUG-1259, BUG-1326).
+/// The gate serializes the live path and embargo reads, hold deletions and verdict
+/// update with new requests for changes and embargo release. Return the number of holds removed.
 pub async fn dismiss(hub: &Hub, project: i64, pr: &PrRow, person: i64) -> Result<u64> {
-    let paths = paths_of(hub, project, &pr.id).await?;
-    let mut gone = sqlx::query("DELETE FROM pr_holds WHERE project_id = $1 AND person = $2 AND path = ANY($3)")
-        .bind(project)
-        .bind(person)
-        .bind(&paths)
-        .execute(&hub.db)
-        .await?
-        .rows_affected();
-    if !pr.embargo.is_empty() {
-        gone += sqlx::query("DELETE FROM pr_embargo_holds WHERE project_id = $1 AND embargo = $2 AND person = $3 AND path = ANY($4)")
-            .bind(project)
-            .bind(&pr.embargo)
-            .bind(person)
-            .bind(&paths)
-            .execute(&hub.db)
-            .await?
-            .rows_affected();
+    let pr = pr.id.clone();
+    crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+        let pr = pr.clone();
+        Box::pin(async move {
+            super::close_review_gate(c, project).await?;
+            let embargo: Option<String> = sqlx::query_scalar("SELECT embargo FROM prs WHERE project_id = $1 AND id = $2")
+                .bind(project)
+                .bind(&pr)
+                .fetch_optional(&mut *c)
+                .await?;
+            let Some(embargo) = embargo else { return Ok(0) };
+            let paths = paths_of_conn(c, project, &pr).await?;
+            let mut gone = sqlx::query("DELETE FROM pr_holds WHERE project_id = $1 AND person = $2 AND path = ANY($3)")
+                .bind(project)
+                .bind(person)
+                .bind(&paths)
+                .execute(&mut *c)
+                .await?
+                .rows_affected();
+            if !embargo.is_empty() {
+                gone += sqlx::query("DELETE FROM pr_embargo_holds WHERE project_id = $1 AND embargo = $2 AND person = $3 AND path = ANY($4)")
+                    .bind(project)
+                    .bind(&embargo)
+                    .bind(person)
+                    .bind(&paths)
+                    .execute(&mut *c)
+                    .await?
+                    .rows_affected();
+            }
+            if gone > 0 {
+                sqlx::query("UPDATE pr_reviews SET verdict = 'dismissed' WHERE project_id = $1 AND pr = $2 AND person = $3 AND verdict = 'request-changes'")
+                    .bind(project)
+                    .bind(&pr)
+                    .bind(person)
+                    .execute(&mut *c)
+                    .await?;
+            }
+            Ok(gone)
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_refusals_keep_warning_visibility_and_reason_order() {
+        let held = ["Ada".into()];
+        let warnings = ["private rule detail".into()];
+        let need = Need { approvals: 1, people_only: true };
+        let reasons = review_reasons(Risk::High, need, 0, None, &held, true, &warnings, false);
+        assert_eq!(reasons, [
+            "the project's review rules (.veilrules) need an admin's attention",
+            REVERTED_TWICE_REASON,
+            "Ada asked for changes",
+        ]);
+        let reasons = review_reasons(Risk::Normal, need, 0, Some("closed"), &held, false, &warnings, true);
+        assert_eq!(reasons, [
+            "private rule detail",
+            "the PR is closed",
+            "normal risk needs 1 approval from people (not agents); it has 0",
+            "Ada asked for changes",
+        ]);
     }
-    if gone > 0 {
-        sqlx::query("UPDATE pr_reviews SET verdict = 'dismissed' WHERE project_id = $1 AND pr = $2 AND person = $3 AND verdict = 'request-changes'")
-            .bind(project)
-            .bind(&pr.id)
-            .bind(person)
-            .execute(&hub.db)
-            .await?;
-    }
-    Ok(gone)
 }

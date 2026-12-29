@@ -285,8 +285,11 @@ mod tests {
         assert!(Pattern::parse("(abcd)?", false).unwrap().grams.is_empty());
         assert_eq!(Pattern::parse("x(abcd)+y", false).unwrap().grams, g("abcd"));
         assert_eq!(Pattern::parse("^abc$", false).unwrap().grams, g("abc"));
-        let p = Pattern::parse("(?i)sk", false).unwrap();
-        assert!(p.grams.is_empty());
+        for (pat, text) in [("(?i)abk", "abK"), ("(?i)abs", "abſ")] {
+            let p = Pattern::parse(pat, false).unwrap();
+            assert!(p.regex.is_match(text.as_bytes()));
+            assert!(p.grams.is_empty(), "{pat}");
+        }
         for (pat, text) in [("Hello\\s+World", "say HELLO   world"), ("(?i)k[0-9]x", "K7X"), ("abc.def", "ABC-DEF")] {
             let p = Pattern::parse(pat, true).unwrap();
             assert!(p.regex.is_match(text.as_bytes()));
@@ -299,7 +302,6 @@ mod tests {
     fn a_costly_pattern_searches_shorter_lines() {
         let cheap = Pattern::parse("handler", false).unwrap();
         let costly = Pattern::parse(r"(?-u)[\x00-\xff]*[a-f][\x00-\xff]{1000}[A-Z]", false).unwrap();
-        println!("costs: {} {}", cheap.cost, costly.cost);
         assert!(cheap.max_line >= 1 << 20, "{}", cheap.max_line);
         assert!(costly.max_line < 1 << 17, "{}", costly.max_line);
     }

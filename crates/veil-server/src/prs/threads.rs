@@ -40,6 +40,12 @@ pub struct At {
     pub end: u32,
 }
 
+/// Older writes could leave a thread at its previous revision's coordinates.
+pub(super) fn current_at(now: Option<&str>, revision: i32) -> Option<At> {
+    let at: At = serde_json::from_str(now?).ok()?;
+    (at.revision == revision as u32).then_some(at)
+}
+
 fn context_of(lines: &[&str]) -> String {
     let mut h = blake3::Hasher::new_derive_key("veil 2026 hub pr anchor v1");
     for l in lines {
@@ -49,11 +55,9 @@ fn context_of(lines: &[&str]) -> String {
     hex::encode(&h.finalize().as_bytes()[..16])
 }
 
-fn side_text(cx: &Cx, c: &StackChange, side: &str, path: &str) -> Result<Option<(veil_core::ObjectId, String)>> {
+fn side_entry(cx: &Cx, c: &StackChange, side: &str, path: &str) -> Result<Option<veil_core::object::TreeEntry>> {
     let snap = if side == "old" { c.parent_id() } else { c.snapshot_id() };
-    let tree = cx.src.snapshot(&snap)?.tree;
-    let Some(e) = entry_at(&cx.src, tree, path)? else { return Ok(None) };
-    Ok(text_of(cx, &e)?.map(|t| (e.id, t)))
+    entry_at(&cx.src, cx.src.snapshot(&snap)?.tree, path)
 }
 
 /// Check an anchor a viewer of the PR asked for, on revision `revision` whose stack is `stack`.
@@ -72,7 +76,7 @@ pub fn anchor(cx: &Cx, revision: u32, stack: &[StackChange], a: &AnchorRequest) 
             found.ok_or_else(|| bad("no change of this PR changes that path"))?
         }
     };
-    if !change_files(cx, c)?.iter().any(|f| f.path == a.path) {
+    if a.change.is_some() && !change_files(cx, c)?.iter().any(|f| f.path == a.path) {
         return Err(bad("that change does not change that path: anchor to a file the change changed"));
     }
     let side = a.side.clone().unwrap_or_else(|| "new".into());
@@ -83,7 +87,9 @@ pub fn anchor(cx: &Cx, revision: u32, stack: &[StackChange], a: &AnchorRequest) 
     if a.start == 0 || end < a.start || end - a.start >= MAX_ANCHOR_LINES {
         return Err(bad("lines are 1-based, start ≤ end, at most 1,000 of them"));
     }
-    let (_, text) = side_text(cx, c, &side, &a.path)?.ok_or_else(|| bad("that side of the file is not text the server can show (absent, binary, a secret or over 1 MiB)"))?;
+    let no_text = || bad("that side of the file is not text the server can show (absent, binary, a secret or over 1 MiB)");
+    let entry = side_entry(cx, c, &side, &a.path)?.ok_or_else(no_text)?;
+    let text = text_of(cx, &entry)?.ok_or_else(no_text)?;
     let lines = veil_core::hunks::lines(&text);
     if end as usize > lines.len() {
         return Err(bad(&format!("that side of the file has {} lines", lines.len())));
@@ -163,11 +169,7 @@ pub fn carry_all(
 }
 
 fn versions(cx: &Cx, oc: &StackChange, nc: &StackChange, side: &str, path: &str, budget: &mut u64) -> Result<Option<Versions>> {
-    let side_entry = |c: &StackChange| -> Result<Option<veil_core::object::TreeEntry>> {
-        let snap = if side == "old" { c.parent_id() } else { c.snapshot_id() };
-        entry_at(&cx.src, cx.src.snapshot(&snap)?.tree, path)
-    };
-    let (Some(o), Some(n)) = (side_entry(oc)?, side_entry(nc)?) else { return Ok(None) };
+    let (Some(o), Some(n)) = (side_entry(cx, oc, side, path)?, side_entry(cx, nc, side, path)?) else { return Ok(None) };
     if o.id == n.id {
         return Ok(Some(Versions { same: true, blocks: Vec::new(), text: String::new(), starts: Vec::new() }));
     }
@@ -220,6 +222,15 @@ mod tests {
 
     fn mapped(old: &str, new: &str, l: usize) -> Option<usize> {
         map_line(&veil_core::hunks::blocks(old, new), l)
+    }
+
+    #[test]
+    fn stale_thread_coordinates_are_outdated() {
+        let at = At { revision: 1, start: 3, end: 4 };
+        let json = serde_json::to_string(&at).unwrap();
+        assert_eq!(current_at(Some(&json), 1), Some(at));
+        assert_eq!(current_at(Some(&json), 2), None);
+        assert_eq!(current_at(None, 2), None);
     }
 
     #[test]

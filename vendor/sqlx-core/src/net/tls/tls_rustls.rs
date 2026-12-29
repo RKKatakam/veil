@@ -137,12 +137,10 @@ where
                 .with_no_client_auth()
         }
     } else {
-        #[cfg(any(feature = "_tls-rustls-aws-lc-rs", feature = "_tls-rustls-ring-webpki"))]
-        let mut cert_store = certs_from_webpki();
-        #[cfg(feature = "_tls-rustls-ring-native-roots")]
-        let mut cert_store = certs_from_native_store();
-
-        if let Some(ca) = tls_config.root_cert_path {
+        // A configured sslrootcert specifies the trust roots for this database.
+        // This matters especially for verify-ca, which omits the hostname check.
+        let cert_store = if let Some(ca) = tls_config.root_cert_path {
+            let mut cert_store = RootCertStore::empty();
             let data = ca.data().await?;
 
             for result in CertificateDer::pem_slice_iter(&data) {
@@ -152,7 +150,17 @@ where
 
                 cert_store.add(cert).map_err(|err| Error::Tls(err.into()))?;
             }
-        }
+            if cert_store.is_empty() {
+                return Err(Error::Tls("no certificates in the configured CA file".into()));
+            }
+            cert_store
+        } else {
+            #[cfg(feature = "_tls-rustls-ring-native-roots")]
+            let roots = certs_from_native_store();
+            #[cfg(not(feature = "_tls-rustls-ring-native-roots"))]
+            let roots = certs_from_webpki();
+            roots
+        };
 
         if tls_config.accept_invalid_hostnames {
             let verifier = WebPkiServerVerifier::builder(Arc::new(cert_store))
@@ -183,7 +191,11 @@ where
         }
     };
 
-    let host = ServerName::try_from(tls_config.hostname.to_owned()).map_err(Error::tls)?;
+    // URL hosts retain IPv6 brackets. rustls expects the IP itself.
+    let host = match tls_config.hostname.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(ip) => ServerName::from(ip.parse::<std::net::Ipv6Addr>().map_err(Error::tls)?),
+        None => ServerName::try_from(tls_config.hostname.to_owned()).map_err(Error::tls)?,
+    };
 
     let mut socket = RustlsSocket {
         inner: StdSocket::new(socket),

@@ -39,13 +39,7 @@ fn renamed_or_replayed_rings_never_cross_projects() {
     p.admin.ok(&bdir, &["pull"]);
     assert_eq!(repo(&bdir).keys().load_ring(&bill_scope()).unwrap().unwrap(), b_bill, "B's clone took the replayed change");
     let c_name = unique("cee");
-    let cdir = p.admin.dir("c");
-    std::fs::create_dir_all(&cdir).unwrap();
-    p.admin.ok(&cdir, &["init"]);
-    write_files(&cdir, &[("c.txt", "c")]);
-    p.admin.ok(&cdir, &["remote", "add", "origin", &hub.url(&c_name)]);
-    p.admin.commit_main(&cdir, "c");
-    p.admin.ok(&cdir, &["push"]);
+    p.admin.push_project(&hub, &c_name, "c.txt", "c", "c");
     let r = hub.api().post_json(
         Some(&p.admin.token()),
         &format!("/v1/projects/{c_name}/rings/{}", bill_scope()),
@@ -70,7 +64,8 @@ fn a_first_clone_trusts_only_the_confirmed_team_ring() {
     assert!(out.contains(&b_fp) && out.contains("vl identity confirm"), "{out}");
     assert!(!s.join(BILL_DIR).join(".env").exists(), "a clone opened a secret before trusting the project");
     assert!(repo(&s).keys().load_ring("team").unwrap().is_none(), "an unconfirmed clone stored a key ring");
-    p.sec.fails(&s, &["identity", "confirm", &p.fp]);
+    let err = p.sec.fails(&s, &["identity", "confirm", &p.fp]);
+    assert!(err.contains("not the fingerprint of this project's keys"), "{err}");
     p.sec.ok(&s, &["identity", "confirm", &b_fp]);
     assert!(std::fs::read_to_string(s.join(BILL_DIR).join(".env")).unwrap().contains("MARKER-B-ENV-61d0e2aa"));
     let a_team = team_of(&hub, &p, &p.name);
@@ -84,11 +79,12 @@ fn a_first_clone_trusts_only_the_confirmed_team_ring() {
     laptop.ok(laptop.home.path(), &["login", &format!("veil://{}", hub.authority()), "--ca", hub.ca.to_str().unwrap()]);
     let l = laptop.dir("b");
     laptop.ok(laptop.home.path(), &["clone", &hub.url(&b), l.to_str().unwrap()]);
-    laptop.fails(&l, &["identity", "confirm", &b_fp]);
+    let err = laptop.fails(&l, &["identity", "confirm", &b_fp]);
+    assert!(err.contains("not the fingerprint of this project's keys"), "{err}");
     assert!(repo(&l).keys().load_ring("team").unwrap().is_none());
     write_files(&l, &[(&format!("{BILL_DIR}/.env") as &str, "B=MARKER-B-LAPTOP-0c93\n")]);
     laptop.commit_main(&l, "laptop secret");
-    assert!(!a_finance_opens(&hub, &p, &l, &format!("{BILL_DIR}/.env")));
+    assert_finance_isolated(&hub, &p, &l, "B=MARKER-B-LAPTOP-0c93\n");
 }
 
 #[test]
@@ -107,7 +103,8 @@ fn an_admins_new_laptop_confirms_each_project() {
     write_files(&l, &[("root/.env", "R=MARKER-LAPTOP-ROOT-9a1e\n")]);
     let out = laptop.ok(&l, &["commit", "-m", "x"]);
     assert!(out.contains("local-only") || out.contains("no key"), "an unconfirmed clone sealed a secret:\n{out}");
-    laptop.fails(&l, &["identity", "confirm", &p.admin.project_fingerprint(&bdir)]);
+    let err = laptop.fails(&l, &["identity", "confirm", &p.admin.project_fingerprint(&bdir)]);
+    assert!(err.contains("not the fingerprint of this project's keys"), "{err}");
     laptop.ok(&l, &["identity", "confirm", &p.fp]);
     assert!(std::fs::read_to_string(l.join(BILL_DIR).join(".env")).unwrap().contains(ENV_MARK));
     assert_eq!(laptop.project_fingerprint(&l), p.fp);
@@ -158,13 +155,7 @@ fn an_admin_bars_a_device_from_their_project_only() {
     let hub = TestHub::start();
     let p = setup_project(&hub);
     let theirs = unique("theirs");
-    let tdir = p.sec.dir("t");
-    std::fs::create_dir_all(&tdir).unwrap();
-    p.sec.ok(&tdir, &["init"]);
-    write_files(&tdir, &[("t.txt", "t")]);
-    p.sec.ok(&tdir, &["remote", "add", "origin", &hub.url(&theirs)]);
-    p.sec.commit_main(&tdir, "t");
-    p.sec.ok(&tdir, &["push"]);
+    let tdir = p.sec.push_project(&hub, &theirs, "t.txt", "t", "t");
     p.sec.ok(&tdir, &["group", "create", "g"]);
     p.sec.ok(&tdir, &["group", "add", "g", &p.fin.name, "--confirm", &p.fin.fingerprint()]);
     let ft = p.fin.dir("t");
@@ -184,5 +175,6 @@ fn an_admin_bars_a_device_from_their_project_only() {
     laptop.ok(laptop.home.path(), &["login", &format!("veil://{}", hub.authority()), "--ca", hub.ca.to_str().unwrap()]);
     let out = p.fin.ok(&ft, &["identity", "remove", &laptop.fingerprint()]);
     assert!(out.contains("can no longer sign in"), "{out}");
-    laptop.fails(laptop.home.path(), &["login", &format!("veil://{}", hub.authority()), "--ca", hub.ca.to_str().unwrap()]);
+    let err = laptop.fails(laptop.home.path(), &["login", &format!("veil://{}", hub.authority()), "--ca", hub.ca.to_str().unwrap()]);
+    assert!(err.contains("this device is not registered"), "{err}");
 }

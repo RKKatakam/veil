@@ -104,6 +104,12 @@ impl Ask {
         Ok(path)
     }
 
+    pub(crate) fn dir_path(&self, raw: Option<&str>) -> Result<String> {
+        let path = trees::clean_dir(raw.unwrap_or(""))?;
+        self.viewer.narrowed_to(&path)?;
+        Ok(path)
+    }
+
     /// [`Ask::file_path`] for the log, where no path is the whole history (its person's projection, which a narrowed session reads): a path it names is narrowed as every file route's is.
     pub fn log_path(&self, raw: Option<&str>) -> Result<String> {
         match raw.unwrap_or("") {
@@ -121,7 +127,7 @@ fn no_path() -> Error {
     Error::not_found("no such path at this revision that you can see")
 }
 
-fn parse_id(s: &str) -> Option<ObjectId> {
+pub(crate) fn parse_id(s: &str) -> Option<ObjectId> {
     (s.len() == 64).then(|| ObjectId::from_hex(s).ok()).flatten()
 }
 
@@ -154,15 +160,11 @@ pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instan
                 return Ok((id, r.real));
             }
             let real: Option<String> = if ask.viewer.admin {
-                if id == root() {
-                    Some(id.hex())
-                } else {
-                    sqlx::query_scalar("SELECT id FROM snapshots WHERE project_id = $1 AND id = $2")
-                        .bind(project)
-                        .bind(id.hex())
-                        .fetch_optional(&hub.db)
-                        .await?
-                }
+                sqlx::query_scalar("SELECT id FROM snapshots WHERE project_id = $1 AND id = $2")
+                    .bind(project)
+                    .bind(id.hex())
+                    .fetch_optional(&hub.db)
+                    .await?
             } else {
                 let active_embargoes = crate::embargo::active_embargo_ids(hub, project).await?;
                 if active_embargoes.is_empty() {
@@ -208,7 +210,7 @@ pub async fn resolve_real(hub: &Arc<Hub>, ask: &Ask, rev: &str, deadline: Instan
             r
         }
         None => {
-            if rev.is_empty() || rev.len() > 255 {
+            if rev.is_empty() {
                 return Err(no_revision());
             }
             let target: Option<String> = match rev.strip_suffix("@tested") {
@@ -285,11 +287,27 @@ async fn on_graph(
     .await
 }
 
-fn snapshot_json(id: &ObjectId, s: &Snapshot, empty: bool) -> Value {
-    snapshot_json_with_parents(id, s, empty, &[])
+fn walk_snapshot_json(t: &Trees, id: &ObjectId, s: &Snapshot) -> Result<Value> {
+    let mut first_same = true;
+    let mut changes = Vec::with_capacity(s.parents.len());
+    for (i, p) in s.parents.iter().enumerate() {
+        let parent = t.g.snapshot(p)?;
+        if i == 0 {
+            first_same = parent.tree == s.tree;
+        }
+        changes.push(parent.change_id.short());
+    }
+    let entry = snapshot_json_with_parents(t, id, s, first_same, &changes)?;
+    t.forget();
+    Ok(entry)
 }
 
-fn snapshot_json_with_parents(id: &ObjectId, s: &Snapshot, empty: bool, parent_changes: &[Option<String>]) -> Value {
+fn snapshot_json_with_parents(t: &Trees, id: &ObjectId, s: &Snapshot, first_same: bool, parent_changes: &[String]) -> Result<Value> {
+    let empty = match s.parents.as_slice() {
+        [] => Some(true),
+        [_] => Some(first_same),
+        parents => t.matches_merge(parents, s.tree)?,
+    };
     let is_root = *id == root();
     let parents: Vec<Value> = s
         .parents
@@ -297,13 +315,13 @@ fn snapshot_json_with_parents(id: &ObjectId, s: &Snapshot, empty: bool, parent_c
         .enumerate()
         .map(|(i, p)| {
             let mut obj = json!({ "snapshot_id": p.hex(), "snapshot_short": p.short() });
-            if let Some(Some(c)) = parent_changes.get(i) {
+            if let Some(c) = parent_changes.get(i) {
                 obj["change_short"] = json!(c);
             }
             obj
         })
         .collect();
-    json!({
+    let mut entry = json!({
         "snapshot_id": id.hex(),
         "snapshot_short": id.short(),
         "change_id": s.change_id.to_string(),
@@ -314,10 +332,14 @@ fn snapshot_json_with_parents(id: &ObjectId, s: &Snapshot, empty: bool, parent_c
         "signature": s.signature.as_ref().map(|g| json!({ "signer": g.signer, "key": g.key })),
         "description": s.description.as_str(),
         "conflicts": s.conflicts,
-        "empty": empty,
+        "empty": empty.unwrap_or(false),
         "parents": parents,
         "agent": s.agent,
-    })
+    });
+    if empty.is_none() {
+        entry["empty_unknown"] = json!(true);
+    }
+    Ok(entry)
 }
 
 fn attempts_json(g: &G, t: &Trees, real: &Snapshot, s: &Snapshot, under: &str) -> Result<Vec<Value>> {
@@ -476,10 +498,36 @@ pub struct LogParams {
     pub after: Option<String>,
 }
 
+fn page_size(n: usize) -> Result<usize> {
+    if n == 0 {
+        return Err(Error::bad_request("page size must be positive"));
+    }
+    Ok(n)
+}
+
+/// Check a resumed frontier in cursor order, including the real ids behind its projected rows.
+fn cursor_depths(g: &G, ids: impl ExactSizeIterator<Item = Result<ObjectId>>) -> Result<Vec<i64>> {
+    let mut check = Vec::with_capacity(ids.len() * 2);
+    let mut depths = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = id?;
+        let r = g.row(&id)?.filter(|r| !r.withheld()).ok_or_else(no_revision)?;
+        check.extend([id, r.real]);
+        depths.push(r.depth);
+    }
+    if !check.is_empty() {
+        let withheld = g.cx.src.rt.block_on(crate::embargo::withheld_for_query_set(g.cx.hub(), g.cx.project(), &check))?;
+        if !withheld.is_empty() {
+            return Err(no_revision());
+        }
+    }
+    Ok(depths)
+}
+
 /// A page of the viewer's log.
 pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
-    let n = q.n.unwrap_or(50).min(limits.page);
+    let n = page_size(q.n.unwrap_or(50).min(limits.page))?;
     let path = ask.log_path(q.path.as_deref())?;
     let after = q.after.clone();
     let roots: Vec<ObjectId> = match &after {
@@ -518,37 +566,19 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
             let stored = kept_cursor(g, token, &limits)?;
             roots = stored.split(',').map(|s| parse_id(s).ok_or_else(|| Error::bad_request("invalid cursor"))).collect::<Result<_>>()?;
         }
-        if after.is_some() && !roots.is_empty() {
-            let mut check = Vec::with_capacity(roots.len() * 2);
-            for id in &roots {
-                let r = match g.row(id)? {
-                    Some(r) if !r.withheld() => r,
-                    _ => return Err(no_revision()),
-                };
-                check.push(*id);
-                check.push(r.real);
-            }
-            let withheld = g.cx.src.rt.block_on(crate::embargo::withheld_for_query_set(
-                g.cx.hub(),
-                g.cx.project(),
-                &check,
-            ))?;
-            if !withheld.is_empty() {
-                return Err(no_revision());
-            }
+        if after.is_some() {
+            cursor_depths(g, roots.iter().copied().map(Ok))?;
         }
         let mut walk = LogWalk::new(g, &roots);
         let start = g.work();
         let mut entries = Vec::new();
         let mut bytes = 0usize;
-        let mut took = false;
         let mut walked = 0u64;
         while entries.len() < n && g.work() - start < limits.work {
             if walk.read_one()? {
                 continue;
             }
             let Some((id, row)) = walk.take(limits.frontier) else { break };
-            took = true;
             walked += 1;
             if !path.is_empty() {
                 let (now, before) = t.roots_of(&row)?;
@@ -557,22 +587,7 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
                 }
             }
             let s = g.snapshot(&id)?;
-            let first_parent = match s.parents.first() {
-                Some(p) => Some(g.snapshot(p)?),
-                None => None,
-            };
-            let empty = match &first_parent {
-                Some(ps) => ps.tree == s.tree,
-                None => true,
-            };
-            let mut parent_changes = Vec::with_capacity(s.parents.len());
-            if let Some(ps) = &first_parent {
-                parent_changes.push(Some(ps.change_id.short()));
-            }
-            for p in s.parents.iter().skip(1) {
-                parent_changes.push(g.snapshot(p).ok().map(|ps| ps.change_id.short()));
-            }
-            let e = snapshot_json_with_parents(&id, &s, empty, &parent_changes);
+            let e = walk_snapshot_json(t, &id, &s)?;
             bytes += e.to_string().len();
             entries.push(e);
             if bytes >= limits.page_bytes {
@@ -580,7 +595,7 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
             }
         }
         let heads = walk.frontier();
-        if !took && n > 0 && !heads.is_empty() {
+        if walked == 0 && !heads.is_empty() {
             return Err(Error::bad_request("this history is too wide to page (more open lines than the server keeps in a cursor)"));
         }
         let next = if heads.is_empty() {
@@ -603,6 +618,14 @@ pub async fn log(hub: &Arc<Hub>, ask: &Ask, q: LogParams, limits: Limits) -> Res
         }))
     })
     .await
+}
+
+async fn visible_tips(hub: &Hub, project: i64) -> Result<Vec<ObjectId>> {
+    let rows: Vec<String> = sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL")
+        .bind(project)
+        .fetch_all(&hub.db)
+        .await?;
+    Ok(rows.iter().filter_map(|t| ObjectId::from_hex(t).ok()).collect())
 }
 
 const RESOLVE_MATCHES: usize = 16;
@@ -633,6 +656,9 @@ fn prefix_end(prefix: &str, digits: &str) -> Option<String> {
 /// The snapshots of the viewer's own projected history whose id, or whose change id, starts with `prefix` (S3 cycle 3, BUG-1261 and 1266: a thin clone resolves the names its held history cannot decide). A snapshot id prefix is 4 to 64 hex digits; a change id prefix, as `vl` writes it, 1 to 32 letters k–z (a pulled tag of any length is checked).
 pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[ObjectId], limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
+    if from.len() > veil_core::hub::wire::MAX_RESOLVE_FROM {
+        return Err(Error::bad_request(format!("at most {} snapshots to resolve from", veil_core::hub::wire::MAX_RESOLVE_FROM)));
+    }
     let prefix = prefix.trim().to_ascii_lowercase();
     const HEX: &str = "0123456789abcdef";
     const CHUNK: i64 = 64;
@@ -645,19 +671,9 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
     if !snapshot && change.is_none() {
         return Ok(empty);
     }
-    let rows: Vec<String> = sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL")
-        .bind(ask.project.id)
-        .fetch_all(&hub.db)
-        .await?;
-    let tips: Vec<ObjectId> = rows.iter().filter_map(|t| ObjectId::from_hex(t).ok()).collect();
-    if tips.is_empty() {
-        return Ok(empty);
-    }
+    let tips = visible_tips(hub, ask.project.id).await?;
     let mut ptips = ensure(hub, &ask.project, &ask.viewer, &tips, Some(deadline)).await?;
     let (vk, project) = (ask.key(), ask.project.id);
-    if from.len() > veil_core::hub::wire::MAX_RESOLVE_FROM {
-        return Err(Error::bad_request(format!("at most {} snapshots to resolve from", veil_core::hub::wire::MAX_RESOLVE_FROM)));
-    }
     let mut reals = Vec::new();
     let active_embargoes = if from.is_empty() {
         Vec::new()
@@ -690,6 +706,9 @@ pub async fn resolve_prefix(hub: &Arc<Hub>, ask: &Ask, prefix: &str, from: &[Obj
         })
         .await?;
         ptips.extend(roots);
+    }
+    if ptips.is_empty() {
+        return Ok(empty);
     }
     let counted = |ids: Vec<ObjectId>| {
         let (vk, ptips) = (vk.clone(), ptips.clone());
@@ -810,11 +829,7 @@ pub async fn generations(hub: &Arc<Hub>, ask: &Ask, snapshots: Vec<ObjectId>, li
     if snapshots.len() > veil_core::hub::wire::MAX_GENERATIONS {
         return Err(Error::bad_request(format!("at most {} snapshots", veil_core::hub::wire::MAX_GENERATIONS)));
     }
-    let rows: Vec<String> = sqlx::query_scalar("SELECT target FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL")
-        .bind(ask.project.id)
-        .fetch_all(&hub.db)
-        .await?;
-    let tips: Vec<ObjectId> = rows.iter().filter_map(|t| ObjectId::from_hex(t).ok()).collect();
+    let tips = visible_tips(hub, ask.project.id).await?;
     if !tips.is_empty() {
         ensure(hub, &ask.project, &ask.viewer, &tips, Some(deadline)).await?;
     }
@@ -966,7 +981,7 @@ pub async fn show(hub: &Arc<Hub>, ask: &Ask, q: ShowParams, limits: Limits) -> R
         let row = g.get(&id)?;
         let s = g.snapshot(&id)?;
         let (now, before) = t.roots_of(&row)?;
-        let mut v = snapshot_json(&id, &s, s.parents.is_empty() || now == before);
+        let mut v = snapshot_json_with_parents(t, &id, &s, now == before, &[])?;
         v["schema"] = json!("veil.show/2");
         let real = g.snapshot(&row.real)?;
         if !real.attempts.is_empty() {
@@ -988,7 +1003,7 @@ pub struct TreeParams {
 /// A folder of the viewer's projected tree at a revision.
 pub async fn tree(hub: &Arc<Hub>, ask: &Ask, q: TreeParams, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
-    let path = ask.file_path(q.path.as_deref())?;
+    let path = ask.dir_path(q.path.as_deref())?;
     let id = resolve(hub, ask, q.rev.as_deref().unwrap_or(&ask.project.default_branch), deadline).await?;
     on_graph(hub, ask, deadline, move |g, t| {
         let root = t.root_of(&*g.get(&id)?)?;
@@ -1083,12 +1098,16 @@ pub async fn diff(hub: &Arc<Hub>, ask: &Ask, q: DiffParams, limits: Limits) -> R
     };
     let from = resolve(hub, ask, &q.from, deadline).await?;
     let to = resolve(hub, ask, q.to.as_deref().unwrap_or(&ask.project.default_branch), deadline).await?;
-    let content = !q.stat.unwrap_or(false);
+    render_diff(hub, ask, (from, to), path, merge, !q.stat.unwrap_or(false), limits.diff, deadline).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_diff(hub: &Arc<Hub>, ask: &Ask, (from, to): (ObjectId, ObjectId), path: String, merge: bool, content: bool, limits: DiffLimits, deadline: Instant) -> Result<Value> {
     on_graph(hub, ask, deadline, move |g, t| {
         let bases = if merge { g.merge_bases(from, to)? } else { vec![from] };
         let base = bases[0];
         let (old, new) = (t.root_of(&*g.get(&base)?)?, t.root_of(&*g.get(&to)?)?);
-        let mut v = t.diff(old, new, &path, content, limits.diff)?;
+        let mut v = t.diff(old, new, &path, content, limits)?;
         v["schema"] = json!("veil.diff/2");
         v["from"] = json!(from.hex());
         v["to"] = json!(to.hex());
@@ -1102,18 +1121,7 @@ pub async fn diff(hub: &Arc<Hub>, ask: &Ask, q: DiffParams, limits: Limits) -> R
 /// The diff from `from` directly to `to` (projected ids of a PR revision or change whose paths the caller has already been checked to see).
 pub async fn diff_pr(hub: &Arc<Hub>, ask: &Ask, from: ObjectId, to: ObjectId, stat: Option<bool>, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
-    let content = !stat.unwrap_or(false);
-    on_graph(hub, ask, deadline, move |g, t| {
-        let (old, new) = (t.root_of(&*g.get(&from)?)?, t.root_of(&*g.get(&to)?)?);
-        let mut v = t.diff(old, new, "", content, limits.diff)?;
-        v["schema"] = json!("veil.diff/2");
-        v["from"] = json!(from.hex());
-        v["to"] = json!(to.hex());
-        v["base"] = json!(from.hex());
-        v["merge_bases"] = json!(vec![from.hex()]);
-        Ok(v)
-    })
-    .await
+    render_diff(hub, ask, (from, to), String::new(), false, !stat.unwrap_or(false), limits.diff, deadline).await
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1167,6 +1175,7 @@ fn file_entry(g: &G, t: &Trees, id: &ObjectId, path: &str) -> Result<Option<veil
 
 /// Who introduced each line of a file at a revision: computed on the viewer's projected history from its versions' kept blames ([`files::Blamer`]), a page of lines at a time.
 pub async fn blame(hub: &Arc<Hub>, ask: &Ask, q: BlameParams, limits: Limits) -> Result<Value> {
+    let n = page_size(q.n.unwrap_or(limits.blame.lines).min(limits.blame.lines))?;
     let deadline = Instant::now() + limits.deadline;
     let path = ask.file_path(Some(&q.path))?;
     if path.is_empty() {
@@ -1175,7 +1184,7 @@ pub async fn blame(hub: &Arc<Hub>, ask: &Ask, q: BlameParams, limits: Limits) ->
     let (id, real) = resolve_real(hub, ask, q.rev.as_deref().unwrap_or(&ask.project.default_branch), deadline).await?;
     file_history_of(hub, ask, id, real, deadline).await?;
     let follow = q.follow.unwrap_or(false) && ask.viewer.only.is_none();
-    let (after, n) = (q.after.unwrap_or(0), q.n.unwrap_or(limits.blame.lines).min(limits.blame.lines));
+    let after = q.after.unwrap_or(0);
     let not_text = || Error::bad_request("not a plain-text file of at most 1 MiB: nothing to blame line by line");
     let seeded_win = std::sync::Arc::new(std::sync::Mutex::new(None));
     let answer = |path: String, take_win: bool| {
@@ -1211,7 +1220,7 @@ pub async fn blame(hub: &Arc<Hub>, ask: &Ask, q: BlameParams, limits: Limits) ->
     }
     let v = answer(path, false).await?;
     if v.get("pending").is_some() {
-        return Err(Error::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "warming", "this blame is being prepared; try again in a few seconds"));
+        return Err(files::warming());
     }
     Ok(v)
 }
@@ -1231,7 +1240,7 @@ pub struct HistoryParams {
 /// A page of a file's history: the changes that made each of its versions, newest first; with `follow`, across renames between readable paths.
 pub async fn history(hub: &Arc<Hub>, ask: &Ask, q: HistoryParams, limits: Limits) -> Result<Value> {
     let deadline = Instant::now() + limits.deadline;
-    let n = q.n.unwrap_or(50).min(limits.page);
+    let n = page_size(q.n.unwrap_or(50).min(limits.page))?;
     let follow = q.follow.unwrap_or(false) && ask.viewer.only.is_none();
     let start = match &q.after {
         Some(a) if a.starts_with(STORED_CURSOR) => Err(None),
@@ -1263,42 +1272,19 @@ pub async fn history(hub: &Arc<Hub>, ask: &Ask, q: HistoryParams, limits: Limits
                         files::parse_cursor(&kept_cursor(g, token, &limits)?, limits.frontier)?
                     }
                 };
-                let mut out = Vec::new();
-                let mut check = Vec::with_capacity(nodes.len() * 2);
-                for (id, path) in nodes {
-                    viewer.narrowed_to(&path)?;
-                    let r = match g.row(&id)? {
-                        Some(r) if !r.withheld() => r,
-                        _ => return Err(no_revision()),
-                    };
-                    check.push(id);
-                    check.push(r.real);
-                    out.push(files::Version { id, depth: r.depth, path: Arc::from(path) });
-                }
-                if !check.is_empty() {
-                    let withheld = g.cx.src.rt.block_on(crate::embargo::withheld_for_query_set(
-                        g.cx.hub(),
-                        g.cx.project(),
-                        &check,
-                    ))?;
-                    if !withheld.is_empty() {
-                        return Err(no_revision());
-                    }
-                }
-                let ids: Vec<ObjectId> = out.iter().map(|v| v.id).collect();
+                let depths = cursor_depths(g, nodes.iter().map(|(id, path)| {
+                    viewer.narrowed_to(path)?;
+                    Ok(*id)
+                }))?;
+                let ids: Vec<ObjectId> = nodes.iter().map(|(id, _)| *id).collect();
                 if !g.have_files(&ids)? {
                     return Err(graph::warming());
                 }
-                out
+                nodes.into_iter().zip(depths).map(|((id, path), depth)| files::Version { id, depth, path: Arc::from(path) }).collect()
             }
         };
-        let (mut v, rest) = files::history_page(&f, t, starts, follow, n, limits.page_bytes, limits.work, limits.frontier, |id, s| {
-            let parent_changes: Vec<Option<String>> = s
-                .parents
-                .iter()
-                .map(|p| g.snapshot(p).ok().map(|ps| ps.change_id.short()))
-                .collect();
-            snapshot_json_with_parents(id, s, false, &parent_changes)
+        let (mut v, rest) = files::try_history_page(&f, t, starts, follow, n, limits.page_bytes, limits.work, limits.frontier, |id, s| {
+            walk_snapshot_json(t, id, s)
         })?;
         v["next"] = if rest.is_empty() {
             Value::Null
@@ -1403,6 +1389,33 @@ mod tests {
         for bad in ["/src", "src//a", "./a", "a/../b", "..", "a/./b", "a\0b", "//"] {
             assert!(clean_path(bad).is_err(), "{bad:?}");
         }
-        assert!(clean_path(&"a/".repeat(2000)).is_err());
+    }
+
+    #[test]
+    fn file_depth_excludes_the_leaf_and_length_is_checked_independently() {
+        use super::{files, trees, Error, ObjectId};
+        use veil_core::tree::MAX_TREE_DEPTH;
+
+        let dir = "a/".repeat(MAX_TREE_DEPTH);
+        let file = format!("{dir}x");
+        assert_eq!(trees::clean_dir(&dir).unwrap(), dir.trim_end_matches('/'));
+        assert!(matches!(trees::clean_dir(&file), Err(Error::Api { code: "bad_request", .. })));
+        assert_eq!(clean_path(&file).unwrap(), file);
+        let id = ObjectId([7; 32]);
+        let cursor = |p: &str| format!("{}.{}", id.hex(), hex::encode(p.as_bytes()));
+        assert_eq!(files::parse_cursor(&cursor(&file), 1).unwrap(), [(id, file.clone())]);
+        let too_deep = format!("{file}/y");
+        assert!(matches!(files::parse_cursor(&cursor(&too_deep), 1), Err(Error::Api { code: "bad_request", .. })));
+        let full = "a".repeat(4096);
+        assert_eq!(clean_path(&full).unwrap(), full);
+        for bad in [too_deep, "a/".repeat(2000), format!("{full}a")] {
+            assert!(matches!(clean_path(&bad), Err(Error::Api { code: "bad_request", .. })));
+        }
+    }
+
+    #[test]
+    fn page_sizes_must_allow_forward_progress() {
+        assert!(matches!(super::page_size(0), Err(super::Error::Api { code: "bad_request", .. })));
+        assert_eq!(super::page_size(1).unwrap(), 1);
     }
 }

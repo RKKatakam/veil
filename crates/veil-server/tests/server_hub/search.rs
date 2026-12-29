@@ -7,7 +7,6 @@ use std::{
 use serde_json::Value;
 use veil_core::ObjectId;
 use veil_server::{
-    error::Error,
     perm::Viewer,
     query::{self, Ask},
     search::{self, index, GrepParams, Limits, SearchParams},
@@ -16,30 +15,9 @@ use veil_server::{
 
 use crate::{
     derived::{copy_for, policy, projections, random_history, text, viewers, Files, Hist, Rng},
+    query::{admin, all_paths, ask, norm, seeds},
     support::*,
 };
-
-fn seeds(default: &[u64]) -> Vec<u64> {
-    match std::env::var("VEIL_SEARCH_SEED").ok().and_then(|s| s.parse::<u64>().ok()) {
-        Some(s) => (s..s + default.len() as u64).collect(),
-        None => default.to_vec(),
-    }
-}
-
-fn admin() -> Viewer {
-    Viewer {
-        admin: true,
-        ..Viewer::default()
-    }
-}
-
-fn ask(th: &TestHub, h: &Hist, viewer: &Viewer) -> Ask {
-    Ask {
-        project: h.project(th),
-        viewer: viewer.clone(),
-        policy_version: 1,
-    }
-}
 
 fn warm_up(th: &TestHub, h: &Hist, viewer: &Viewer) {
     let tips: Vec<ObjectId> = h.branches.values().copied().collect();
@@ -49,17 +27,6 @@ fn warm_up(th: &TestHub, h: &Hist, viewer: &Viewer) {
 fn index(th: &TestHub, h: &Hist) -> index::Stats {
     h.derive(th);
     th.rt.block_on(index::update(&h.hub, h.id, None)).unwrap()
-}
-
-fn norm(r: veil_server::error::Result<Value>) -> String {
-    match r {
-        Ok(mut v) => {
-            v.as_object_mut().unwrap().remove("policy_version");
-            v.to_string()
-        }
-        Err(Error::Api { status, code, message }) => format!("error {status} {code} {message}"),
-        Err(e) => panic!("internal error: {e:?}"),
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -83,10 +50,10 @@ fn run(th: &TestHub, h: &Hist, a: &Ask, q: &S) -> Vec<String> {
             match (next, &mut q) {
                 (Some(n), S::Search(p, _)) => p.after = Some(n),
                 (Some(n), S::Grep(p, _)) => p.after = Some(n),
-                (None, _) => break,
+                (None, _) => return out,
             }
         }
-        out
+        panic!("search pagination did not finish, last request {q:?}")
     })
 }
 
@@ -168,14 +135,10 @@ fn without_echo(a: &str) -> String {
     }
 }
 
-fn all_paths(h: &Hist) -> BTreeSet<String> {
-    h.files.values().flat_map(|f| f.keys().map(|k| k.trim_end_matches('/').to_string())).collect()
-}
-
 #[test]
 fn search_projection_equivalence() {
     let th = TestHub::start();
-    for seed in seeds(&[301, 302, 303]) {
+    for seed in seeds("VEIL_SEARCH_SEED", &[301, 302, 303]) {
         let carol = 730_000 + seed as i64;
         let (policy_text, bindings) = policy(carol);
         let mut h = Hist::new(&th, &policy_text, &bindings);

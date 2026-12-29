@@ -13,18 +13,11 @@ use crate::support::*;
 
 fn reads_billing(api: &Api, token: &str, project: &str) -> bool {
     let access = api.get(Some(token), &format!("/v1/projects/{project}/access?path={BILL_DIR}"));
-    let tips = api.get(Some(token), &format!("/v1/projects/{project}/tips"));
-    let history = (tips.status == 200).then(|| {
-        let tip = tips.json()["branches"]["main"].as_str().unwrap().to_string();
-        api.post_json(Some(token), &format!("/v1/projects/{project}/history"), &json!({"tips": [tip]}))
-    });
-    let sees = history.as_ref().is_some_and(|h| h.status == 200 && has_marker(&[("history".into(), h.body.clone())], DESC_MARK));
-    assert!(
-        matches!(access.status, 200 | 404 | 401 | 403),
-        "unexpected answer {}: {}",
-        access.status,
-        String::from_utf8_lossy(&access.body)
-    );
+    let tip = api.tips(Some(token), project).unwrap().branches["main"];
+    let history = api.history(token, project, &[tip]);
+    assert!(history.snapshot_frames().iter().any(|(id, _)| *id == tip));
+    let sees = has_marker(&[("history".into(), history.body)], DESC_MARK);
+    assert!(matches!(access.status, 200 | 404), "{access:?}");
     assert_eq!(access.status == 200, sees, "the access route and projected history disagree");
     sees
 }
@@ -117,7 +110,7 @@ fn every_access_change_reaches_every_server_at_the_next_request() {
     }
     sql(&a, &format!("DELETE FROM project_admins WHERE project_id = {pid}"));
     for api in apis {
-        assert!(api.tips(Some(&admin), &p.name).is_none_or(|t| !t.admin), "no longer an admin");
+        assert!(!api.tips(Some(&admin), &p.name).unwrap().admin, "no longer an admin");
         let r = api.post_json(Some(&admin), &format!("/v1/projects/{}/groups/ops", p.name), &json!({}));
         assert_eq!(r.status, 403, "creating a group needs an admin");
     }
@@ -158,6 +151,7 @@ fn revocation_under_load_refuses_every_later_request() {
                 while !stop.load(Ordering::SeqCst) {
                     let at = Instant::now();
                     let r = api.get(Some(&fin), &format!("/v1/projects/{name}/access?path={BILL_DIR}"));
+                    assert!(matches!(r.status, 200 | 404), "{r:?}");
                     seen.lock().unwrap().push((i, at, r.status == 200));
                 }
             }));

@@ -1,4 +1,4 @@
-//! The landing lease's liveness lock (BUG-1970, cause 2; `docs/HUB.md` §13.32 item 13).
+//! The landing lease's advisory lock lets another server detect a lost session early.
 
 use sqlx::{Connection, PgConnection, PgPool};
 
@@ -84,7 +84,6 @@ mod tests {
     #[test]
     fn keys_are_stable_and_per_branch_and_epoch() {
         assert_eq!(key(7, "main", 3), (branch_key(7, "main"), 3));
-        assert_eq!(branch_key(7, "main"), branch_key(7, "main"));
         assert_ne!(branch_key(7, "main"), branch_key(8, "main"));
         assert_ne!(branch_key(7, "main"), branch_key(7, "dev"));
         assert_eq!(epoch_key(1 << 31), 0);

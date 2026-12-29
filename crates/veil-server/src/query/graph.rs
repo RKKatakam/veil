@@ -2,8 +2,8 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BinaryHeap, HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,11 +24,7 @@ use crate::{
     Hub,
 };
 
-/// The universal root's id (computed once).
-pub fn root() -> ObjectId {
-    static ROOT: OnceLock<ObjectId> = OnceLock::new();
-    *ROOT.get_or_init(sync::root_snapshot_id)
-}
+pub use crate::sync::root_snapshot_id as root;
 
 const LEVELS: [i64; 3] = [16, 256, 4096];
 
@@ -327,23 +323,7 @@ impl<'a> G<'a> {
 
     /// The first-parent ancestor of `x` (or `x`) at depth `d`; `None` when `d` is deeper than `x`.
     pub fn at_depth(&self, x: ObjectId, d: i64) -> Result<Option<ObjectId>> {
-        let mut x = x;
-        let mut row = self.get(&x)?;
-        if d > row.depth || d < 0 {
-            return Ok(None);
-        }
-        while row.depth > d {
-            let mut next = row.skip[0];
-            for i in (1..row.skip.len()).rev() {
-                if self.get(&row.skip[i])?.depth >= d {
-                    next = row.skip[i];
-                    break;
-                }
-            }
-            x = next;
-            row = self.get(&x)?;
-        }
-        Ok(Some(x))
+        crate::derive::graph::at_depth(x, d, |id| self.get(id), |row| (row.depth, row.skip.as_slice()))
     }
 
     /// Where a walk that may pass over one-parent snapshots of generation above `floor` goes from `x`: `x` itself if it is a merge, the root, or at or below `floor`; else the first snapshot down its first-parent line that is. Every snapshot passed over has one parent and a generation above `floor`. Jumps along a merge-free run (`down` says where it ends) through the jump table: a long line costs tens of rows, not one per snapshot.
@@ -415,102 +395,16 @@ impl<'a> G<'a> {
         if self.is_ancestor(b, a)? {
             return Ok(vec![b]);
         }
-        let (ga, gb) = (self.get(&a)?.generation, self.get(&b)?.generation);
-        let mut paint = Paint::default();
-        paint.push(self, a, A)?;
-        paint.push(self, b, B)?;
-        let mut found = Vec::new();
-        while paint.live > 0 {
-            let Some((_, x)) = paint.heap.pop() else { break };
-            paint.popped(x);
-            let mut f = paint.flags[&x];
-            if f & (A | B) == A | B && f & STALE == 0 {
-                found.push(x);
-                f |= STALE;
-                paint.set(x, f);
-            }
-            for p in self.get(&x)?.parents.clone() {
-                let p = match f {
-                    A => self.run_end(p, gb)?,
-                    B => self.run_end(p, ga)?,
-                    _ => p,
-                };
-                let pf = paint.flags.get(&p).copied().unwrap_or(0);
-                if pf & f != f {
-                    paint.set(p, pf | f);
-                    paint.push(self, p, 0)?;
-                }
-            }
-        }
+        let found = crate::derive::graph::paint_down(
+            a, b, |x| Ok(self.get(x)?.generation), |x| Ok(self.get(x)?.parents.clone()),
+            |p, floor| self.run_end(p, floor),
+        )?;
         self.reduce(found)
     }
 
-    /// `ids` without any that is an ancestor of another, sorted, deduplicated.
-    pub fn reduce(&self, mut ids: Vec<ObjectId>) -> Result<Vec<ObjectId>> {
-        ids.sort();
-        ids.dedup();
-        let mut out = Vec::new();
-        for (i, x) in ids.iter().enumerate() {
-            let mut below = false;
-            for (j, y) in ids.iter().enumerate() {
-                if i != j && self.is_ancestor(*x, *y)? {
-                    below = true;
-                    break;
-                }
-            }
-            if !below {
-                out.push(*x);
-            }
-        }
-        Ok(out)
-    }
-}
-
-const A: u8 = 1;
-const B: u8 = 2;
-const STALE: u8 = 4;
-
-#[derive(Default)]
-struct Paint {
-    heap: BinaryHeap<(i64, ObjectId)>,
-    flags: HashMap<ObjectId, u8>,
-    queued: HashMap<ObjectId, usize>,
-    live: usize,
-}
-
-impl Paint {
-    fn stale(&self, x: &ObjectId) -> bool {
-        self.flags.get(x).copied().unwrap_or(0) & STALE != 0
-    }
-
-    fn push(&mut self, g: &G, x: ObjectId, with: u8) -> Result<()> {
-        if with != 0 {
-            let f = self.flags.get(&x).copied().unwrap_or(0) | with;
-            self.set(x, f);
-        }
-        let q = self.queued.entry(x).or_default();
-        if *q == 0 && self.flags.get(&x).copied().unwrap_or(0) & STALE == 0 {
-            self.live += 1;
-        }
-        *self.queued.get_mut(&x).unwrap() += 1;
-        self.heap.push((g.get(&x)?.generation, x));
-        Ok(())
-    }
-
-    fn popped(&mut self, x: ObjectId) {
-        let q = self.queued.get_mut(&x).unwrap();
-        *q -= 1;
-        if *q == 0 && !self.stale(&x) {
-            self.live -= 1;
-        }
-    }
-
-    fn set(&mut self, x: ObjectId, f: u8) {
-        let queued = self.queued.get(&x).copied().unwrap_or(0) > 0;
-        if queued && !self.stale(&x) && f & STALE != 0 {
-            self.live -= 1;
-        }
-        self.flags.insert(x, f);
+    /// Remove ancestors of other entries and return the remaining ids in order.
+    pub fn reduce(&self, ids: Vec<ObjectId>) -> Result<Vec<ObjectId>> {
+        crate::derive::graph::reduce_by(ids, |a, b| self.is_ancestor(a, b))
     }
 }
 
@@ -540,21 +434,7 @@ pub async fn extend_rows(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, tip
 
 /// Read a push's new `snapshots` into the object cache, sixteen at a time, for the fills that will walk them one after another (BUG-1943: a fill learns each snapshot's id from the one above it, so by itself it reads them one round trip at a time: 11 s for 10,000 from an object store). Only a head start: a snapshot not read here is read by the walk.
 pub async fn read_ahead(hub: &Arc<Hub>, project: i64, snapshots: Vec<ObjectId>) {
-    for chunk in snapshots.chunks(2048) {
-        hub.objects.prefetch(project, chunk).await;
-        let mut set = tokio::task::JoinSet::new();
-        let mut it = chunk.iter().copied();
-        loop {
-            while set.len() < 16 {
-                let Some(id) = it.next() else { break };
-                let hub = hub.clone();
-                set.spawn(async move { hub.objects.get(project, &id).await.is_ok() });
-            }
-            if set.join_next().await.is_none() {
-                break;
-            }
-        }
-    }
+    prefetch_objects(hub, project, snapshots, false).await;
 }
 
 /// How far a fill is, for the queries that give up waiting for it (their `warming` answer says it, and a client waits on while it changes):
@@ -759,8 +639,6 @@ struct Walk<'w, 'g, 'a> {
     /// Projected ids known to have rows, and known not to have them yet.
     present: HashSet<ObjectId>,
     absent: HashSet<ObjectId>,
-    /// Rows computed by this walk.
-    rows: HashMap<ObjectId, Arc<VRow>>,
     /// Rows not written yet, parents first, with their change ids.
     pending: Vec<(ObjectId, Arc<VRow>, ChangeId)>,
     /// Snapshots awaiting batched tree prefetch and diff (not in `pending` until their file history is computed).
@@ -788,7 +666,6 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             pmap,
             present: HashSet::new(),
             absent: HashSet::new(),
-            rows: HashMap::new(),
             pending: Vec::new(),
             to_diff: Vec::new(),
             inline_cap: false,
@@ -819,7 +696,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
     }
 
     fn has(&mut self, p: &ObjectId) -> Result<bool> {
-        if self.rows.contains_key(p) || self.present.contains(p) {
+        if self.present.contains(p) {
             return Ok(true);
         }
         if self.absent.contains(p) {
@@ -830,7 +707,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
     }
 
     fn known(&self, p: &ObjectId) -> bool {
-        self.rows.contains_key(p) || self.present.contains(p) || self.absent.contains(p)
+        self.present.contains(p) || self.absent.contains(p)
     }
 
     fn snapshot(&mut self, x: &ObjectId) -> Result<Arc<Snapshot>> {
@@ -975,11 +852,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             }
             let mut parents = Vec::with_capacity(want.len());
             for q in &want {
-                let r = match self.rows.get(q) {
-                    Some(r) => r.clone(),
-                    None => self.g.get(q)?,
-                };
-                parents.push((*q, r));
+                parents.push((*q, self.g.get(q)?));
             }
             let mut vrow = VRow::compute(&ps, &parents, x);
             if vrow.flags & FLAG_EMBARGO_LINE == 0 {
@@ -1028,7 +901,8 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             }
             let row = Arc::new(vrow);
             self.g.keep(px, row.clone());
-            self.rows.insert(px, row.clone());
+            self.absent.remove(&px);
+            self.present.insert(px);
             if self.files && !self.inline_cap {
                 self.to_diff.push((px, row, ps.change_id, s.tree, s.parents.first().copied()));
                 if self.to_diff.len() >= DIFF_BATCH {
@@ -1042,7 +916,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
                 if self.inline_cap && (self.pending.len() >= 16 || self.fill.pending.len() >= 64) {
                     return Err(bad("inline fill exceeded cap"));
                 }
-                if self.pending.len() >= ROWS_PER_STATEMENT || self.fill.pending.len() >= 4 * ROWS_PER_STATEMENT {
+                if self.pending.len() >= ROWS_PER_STATEMENT {
                     self.flush()?;
                 }
             }
@@ -1091,7 +965,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             batch_trees.insert(p, self.g.snapshot(&p)?.tree);
         }
 
-        if !self.admin && self.t.has_rules() {
+        if self.t.has_rules() {
             let view = self.t.view();
             let mut seen_rule: HashSet<(String, ObjectId)> = HashSet::new();
             let mut frontier: Vec<(String, ObjectId)> = Vec::new();
@@ -1123,7 +997,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
                     }
                 }
                 if !missing.is_empty() {
-                    rt.block_on(prefetch_trees_async(hub, project, missing));
+                    rt.block_on(prefetch_objects(hub, project, missing, true));
                 }
                 if let Some(p) = &self.progress {
                     p.step();
@@ -1188,7 +1062,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
                 }
             }
             if !missing.is_empty() {
-                rt.block_on(prefetch_trees_async(hub, project, missing));
+                rt.block_on(prefetch_objects(hub, project, missing, true));
             }
             if let Some(p) = &self.progress {
                 p.step();
@@ -1199,37 +1073,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
                 let tb = self.t.cached_tree(&b);
                 let oe = ta.as_deref().map(|t| t.entries.as_slice()).unwrap_or_default();
                 let ne = tb.as_deref().map(|t| t.entries.as_slice()).unwrap_or_default();
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < oe.len() || j < ne.len() {
-                    let (o, n) = match (oe.get(i), ne.get(j)) {
-                        (Some(x), Some(y)) => match x.name.cmp(&y.name) {
-                            std::cmp::Ordering::Less => {
-                                i += 1;
-                                (Some(x), None)
-                            }
-                            std::cmp::Ordering::Greater => {
-                                j += 1;
-                                (None, Some(y))
-                            }
-                            std::cmp::Ordering::Equal => {
-                                i += 1;
-                                j += 1;
-                                (Some(x), Some(y))
-                            }
-                        },
-                        (Some(x), None) => {
-                            i += 1;
-                            (Some(x), None)
-                        }
-                        (None, Some(y)) => {
-                            j += 1;
-                            (None, Some(y))
-                        }
-                        (None, None) => break,
-                    };
-                    if o == n {
-                        continue;
-                    }
+                for (_, o, n) in crate::derive::changes::differing_entries(oe, ne) {
                     let od = o.filter(|e| e.kind == EntryKind::Dir).map(|e| e.id);
                     let nd = n.filter(|e| e.kind == EntryKind::Dir).map(|e| e.id);
                     let sub = match (od, nd) {
@@ -1288,9 +1132,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
             self.fill.prefetch_stored(self.g, &keys)?;
         }
         for (px, row, cid, ch) in ready.drain(..) {
-            if !row.withheld() {
-                self.fill.add_changes(self.g, px, &row, ch)?;
-            }
+            self.fill.add_changes(self.g, px, &row, ch)?;
             self.pending.push((px, row, cid));
             if self.pending.len() >= ROWS_PER_STATEMENT || self.fill.pending.len() >= 4 * ROWS_PER_STATEMENT {
                 self.flush()?;
@@ -1335,18 +1177,7 @@ impl<'w, 'g, 'a> Walk<'w, 'g, 'a> {
     }
 }
 
-fn tree_weight(t: &veil_core::object::Tree) -> usize {
-    let heap: usize = t
-        .entries
-        .iter()
-        .map(|e| e.name.capacity() + if e.visibility.is_public() { 0 } else { 64 })
-        .sum();
-    128 + std::mem::size_of::<veil_core::object::Tree>()
-        + t.entries.capacity() * std::mem::size_of::<veil_core::TreeEntry>()
-        + heap
-}
-
-async fn prefetch_trees_async(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>) {
+async fn prefetch_objects(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>, trees: bool) {
     use veil_core::object::Object;
     for chunk in ids.chunks(PREFETCH_CHUNK) {
         hub.objects.prefetch(project, chunk).await;
@@ -1357,6 +1188,10 @@ async fn prefetch_trees_async(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>) 
                 let Some(id) = it.next() else { break };
                 let hub = hub.clone();
                 set.spawn(async move {
+                    if !trees {
+                        let _ = hub.objects.get(project, &id).await;
+                        return;
+                    }
                     let ck = hub.objects.tree_key(project, &id);
                     if hub.trees.get(&ck).is_some() {
                         return;
@@ -1368,7 +1203,7 @@ async fn prefetch_trees_async(hub: &Arc<Hub>, project: i64, ids: Vec<ObjectId>) 
                         return;
                     };
                     if let Ok(Object::Tree(t)) = Object::decode(&raw) {
-                        let w = tree_weight(&t);
+                        let w = sync::tree_weight(&t);
                         hub.trees.insert_scoped(ck, project, (Arc::new(t), enc), w);
                     }
                 });
@@ -1499,7 +1334,6 @@ pub(crate) async fn write_prepared_memo(
     let now = veil_core::now_millis();
     for k in &memo.keys {
         if !k.projections.is_empty() {
-            let vks: Vec<&str> = k.projections.iter().map(|_| k.vk.as_str()).collect();
             let reals: Vec<String> = k.projections.iter().map(|(r, _, _)| r.hex()).collect();
             let projs: Vec<String> = k.projections.iter().map(|(_, p, _)| p.hex()).collect();
             let collapsed: Vec<bool> = k.projections.iter().map(|(_, _, c)| *c).collect();
@@ -1517,7 +1351,6 @@ pub(crate) async fn write_prepared_memo(
             .bind(&collapsed)
             .fetch_all(&mut **tx)
             .await?;
-            let _ = vks;
             let mut mismatch = false;
             let want: HashMap<&str, &str> = reals.iter().map(String::as_str).zip(projs.iter().map(String::as_str)).collect();
             for (r, p) in &stored {
@@ -1532,12 +1365,8 @@ pub(crate) async fn write_prepared_memo(
                 continue;
             }
         }
-        if !k.files.is_empty() {
-            FileFill::write_rows_tx(tx, project_id, &k.vk, &k.files).await?;
-        }
-        if !k.graph.is_empty() {
-            G::write_rows_tx(tx, project_id, &k.vk, &k.graph, true).await?;
-        }
+        FileFill::write_rows_tx(tx, project_id, &k.vk, &k.files).await?;
+        G::write_rows_tx(tx, project_id, &k.vk, &k.graph, true).await?;
     }
     Ok((fallback, skip_vks))
 }
@@ -1558,7 +1387,30 @@ pub(crate) fn cache_prepared_memo(hub: &Hub, project_id: i64, memo: &PreparedMem
     }
 }
 
-type Fills = HashMap<(i64, String, bool), (Fill, Progress)>;
+type Fills = HashMap<(i64, String, bool), RunningFill>;
+
+struct RunningFill {
+    rx: Fill,
+    progress: Progress,
+    /// A prefill caller does not wait and recheck its tips. Keep them for the next walk.
+    joined: HashSet<ObjectId>,
+}
+
+impl RunningFill {
+    fn join(&mut self, tips: &[ObjectId]) -> (Fill, Progress, bool) {
+        self.joined.extend(tips.iter().copied());
+        (self.rx.clone(), self.progress.clone(), false)
+    }
+
+    fn follow_up(mut self, walking: &[ObjectId]) -> Vec<ObjectId> {
+        if !self.joined.is_empty() {
+            for tip in walking {
+                self.joined.remove(tip);
+            }
+        }
+        self.joined.into_iter().collect()
+    }
+}
 
 /// The query API's state in one server process.
 pub struct State {
@@ -1579,9 +1431,7 @@ pub struct State {
     /// Versions blamed (computed, not read kept) here: the tests count them, to show no version is blamed twice.
     pub blame_steps: std::sync::atomic::AtomicU64,
     /// Background viewer-graph fill tasks currently running on this server ([`stop`]).
-    at_work: std::sync::atomic::AtomicUsize,
-    /// Notified when `at_work` reaches zero.
-    idle: tokio::sync::Notify,
+    tasks: Arc<crate::limits::BackgroundTasks>,
 }
 
 type Fill = watch::Receiver<Option<std::result::Result<(), crate::error::Answer>>>;
@@ -1597,25 +1447,7 @@ impl Default for State {
             fill_reads: std::sync::atomic::AtomicU64::new(0),
             jobs: super::files::Jobs::default(),
             blame_steps: std::sync::atomic::AtomicU64::new(0),
-            at_work: std::sync::atomic::AtomicUsize::new(0),
-            idle: tokio::sync::Notify::new(),
-        }
-    }
-}
-
-struct AtWork(Arc<Hub>);
-
-impl AtWork {
-    fn new(hub: &Arc<Hub>) -> Self {
-        hub.query.at_work.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        AtWork(hub.clone())
-    }
-}
-
-impl Drop for AtWork {
-    fn drop(&mut self) {
-        if self.0.query.at_work.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            self.0.query.idle.notify_waiters();
+            tasks: Default::default(),
         }
     }
 }
@@ -1627,24 +1459,9 @@ fn stopping(hub: &Hub) -> Result<()> {
     }
 }
 
-const STOP_WAIT: Duration = Duration::from_secs(10);
-
 /// Wait for every active background viewer-graph fill task on `hub` to exit after `landing::stop` has flagged shutdown (BUG-2635).
 pub async fn stop(hub: &Arc<Hub>) {
-    let until = tokio::time::Instant::now() + STOP_WAIT;
-    loop {
-        let notified = hub.query.idle.notified();
-        if hub.query.at_work.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            return;
-        }
-        if tokio::time::timeout_at(until, notified).await.is_err() {
-            let left = hub.query.at_work.load(std::sync::atomic::Ordering::SeqCst);
-            if left > 0 {
-                eprintln!("veil-server: {left} viewer-graph fills still at work at the stop");
-            }
-            return;
-        }
-    }
+    hub.query.tasks.wait("viewer-graph fills").await;
 }
 
 impl State {
@@ -1799,12 +1616,12 @@ fn start_or_join(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, t
     }
     let key = (project.id, vk.to_string(), files);
     let mut fills = hub.query.fills.lock().unwrap();
-    if let Some((rx, progress)) = fills.get(&key) {
-        return (rx.clone(), progress.clone(), false);
+    if let Some(fill) = fills.get_mut(&key) {
+        return fill.join(tips);
     }
     let (tx, rx) = watch::channel(None);
     let progress = Progress::default();
-    fills.insert(key.clone(), (rx.clone(), progress.clone()));
+    fills.insert(key.clone(), RunningFill { rx: rx.clone(), progress: progress.clone(), joined: HashSet::new() });
     {
         let mut started = hub.query.started.lock().unwrap();
         let n = started.entry(project.id).or_default();
@@ -1815,7 +1632,7 @@ fn start_or_join(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, t
     }
     drop(fills);
     let (hub, project, viewer, tips, at) = (hub.clone(), project.clone(), viewer.clone(), tips.to_vec(), progress.clone());
-    let at_work = AtWork::new(&hub);
+    let at_work = hub.query.tasks.start();
     tokio::spawn(async move {
         let _at_work = at_work;
         let r = match files {
@@ -1828,7 +1645,11 @@ fn start_or_join(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &str, t
             }
             other => other.answer(),
         });
-        hub.query.fills.lock().unwrap().remove(&key);
+        let finished = hub.query.fills.lock().unwrap().remove(&key).expect("the running fill");
+        let queued = finished.follow_up(&tips);
+        if !queued.is_empty() && !hub.landing.stopping() {
+            start_or_join(&hub, &project, &viewer, &key.1, &queued, files);
+        }
         let rows_done = !files && out.is_ok();
         let _ = tx.send(Some(out));
         if rows_done && !hub.landing.stopping() {
@@ -1905,11 +1726,7 @@ async fn leased_fill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &st
             }
         })
     });
-    let r = if hub.landing.stopping() {
-        Err(stopping(hub).unwrap_err())
-    } else {
-        walk_tips(hub, project, viewer, tips, true, progress, None).await.map(|_| ())
-    };
+    let r = walk_tips(hub, project, viewer, tips, true, progress, None).await.map(|_| ());
     if let Some(renew) = renew {
         renew.abort();
         let gone = sqlx::query("DELETE FROM view_fills WHERE project_id = $1 AND view_key = $2 AND holder = $3")
@@ -1923,4 +1740,18 @@ async fn leased_fill(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, vk: &st
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joined_prefills_queue_each_extra_tip_once() {
+        let [a, b] = [1, 2].map(|i| ObjectId([i; 32]));
+        let mut fill = RunningFill { rx: watch::channel(None).1, progress: Progress::default(), joined: HashSet::new() };
+        fill.join(&[a, b]);
+        fill.join(&[b]);
+        assert_eq!(fill.follow_up(&[a]), [b]);
+    }
 }

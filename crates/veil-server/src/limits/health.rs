@@ -45,7 +45,7 @@ pub struct Counts {
 }
 
 impl Counts {
-    fn add(&mut self, o: &Counts) {
+    pub(super) fn add(&mut self, o: &Counts) {
         self.requests += o.requests;
         self.rate_limited += o.rate_limited;
         self.busy += o.busy;
@@ -103,21 +103,19 @@ impl Health {
 
     /// Add `c` to `project`'s counts.
     pub fn record(&self, project: i64, c: &Counts) {
-        let minute = self.minute();
         let mut m = self.shards[project.rem_euclid(SHARDS as i64) as usize].lock().unwrap();
         let w = m.entry(project).or_default();
-        w.roll(minute);
+        w.roll(self.minute());
         w.total.add(c);
         w.this.add(c);
     }
 
     /// Since the start, and over the last whole minute.
     pub fn read(&self, project: i64) -> (Counts, Counts) {
-        let minute = self.minute();
         let mut m = self.shards[project.rem_euclid(SHARDS as i64) as usize].lock().unwrap();
         match m.get_mut(&project) {
             Some(w) => {
-                w.roll(minute);
+                w.roll(self.minute());
                 (w.total, w.last)
             }
             None => Default::default(),
@@ -164,7 +162,11 @@ impl LayerCounts {
 
 /// Count a hit or a miss of `layer` for the request being served (nothing outside a request).
 pub fn hit(layer: Layer, hit: bool) {
-    super::record_layer_hit(layer, hit);
+    let _ = super::REQUEST.try_with(|r| {
+        if let Some(l) = &r.layers {
+            l.hit(layer, hit);
+        }
+    });
 }
 
 #[derive(Serialize)]

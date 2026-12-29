@@ -1,4 +1,4 @@
-//! Signing in (`docs/HUB.md` §4.3): challenge-response with the device's Ed25519 identity key, then a session token.
+//! Signing in: challenge-response with the device's Ed25519 identity key, then a session token.
 
 use axum::{
     extract::{FromRequestParts, State},
@@ -64,7 +64,7 @@ pub struct Person {
     pub name: String,
     /// The signed-in device's Ed25519 key (hex).
     pub device_key: String,
-    /// Set when the session is an agent session (`docs/HUB.md` §13.27): every request is checked as the person's, then narrowed.
+    /// Set when the session is an agent session: every request is checked as the person's, then narrowed.
     pub agent: Option<Arc<AgentGrant>>,
 }
 
@@ -185,14 +185,14 @@ pub async fn challenge(State(hub): State<HubState>, Json(req): Json<ChallengeReq
     }))
 }
 
-fn normal_host(h: &str) -> String {
+pub(crate) fn normal_host(h: &str) -> String {
     h.trim().trim_end_matches(":443").to_ascii_lowercase()
 }
 
 pub async fn login(State(hub): State<HubState>, headers: HeaderMap, Json(req): Json<LoginRequest>) -> Result<Json<Session>> {
     let token = hex::encode(veil_core::crypto::random_bytes::<32>());
     let session = token_hash(&token);
-    let (person_name, expires_at) = finish_login(&hub, &headers, req, session, hub.session_ttl_ms, "login").await?;
+    let (person_name, expires_at) = finish_login(&hub, &headers, req, session).await?;
     Ok(Json(Session {
         token,
         person: person_name,
@@ -227,8 +227,6 @@ async fn finish_login(
     headers: &HeaderMap,
     req: LoginRequest,
     session: String,
-    ttl_ms: i64,
-    audit_action: &str,
 ) -> Result<(String, i64)> {
     if !valid_key(&req.key) {
         return Err(Error::bad_request("key must be an Ed25519 public key in lowercase hex"));
@@ -236,25 +234,19 @@ async fn finish_login(
     answered_challenge(hub, headers, &req.key, SIG_CONTEXT_HUB_LOGIN, &req.hub, &req.challenge, &req.signature).await?;
     let now = veil_core::now_millis();
     let ident = veil_core::identity::parse_public_identity(&req.identity).map_err(|_| Error::bad_request("invalid public identity"))?;
-    if ident.signing_hex().as_deref() != Some(req.key.as_str()) || ident.is_unbound() {
-        return Err(Error::bad_request("the public identity does not belong to this key, or has no binding"));
-    }
     let public_identity = match (ident.signing_hex(), ident.binding_hex()) {
-        (Some(sk), Some(b)) => format!("{}{}{}", ident.member_id(), sk, b),
+        (Some(sk), Some(b)) if sk == req.key => format!("{}{}{}", ident.member_id(), sk, b),
         _ => return Err(Error::bad_request("the public identity does not belong to this key, or has no binding")),
     };
     let fingerprint = veil_core::hub::wire::device_fingerprint(&ident).unwrap_or_default();
-    let key = req.key.clone();
-    let name = req.name.clone();
-    let expires_at = now + ttl_ms;
+    let expires_at = now.checked_add(hub.session_ttl_ms)
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("session lifetime exceeds timestamp range")))?;
     let mut attempt = 0;
     let outcome = loop {
         attempt += 1;
-        let (key, name, public_identity, fingerprint, session) =
-            (key.clone(), name.clone(), public_identity.clone(), fingerprint.clone(), session.clone());
-        let r = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
-            let key = key.clone();
-            let name = name.clone();
+        let r = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, |c| {
+            let key = req.key.clone();
+            let name = req.name.clone();
             let public_identity = public_identity.clone();
             let fingerprint = fingerprint.clone();
             let session = session.clone();
@@ -282,7 +274,7 @@ async fn finish_login(
         prune_pending(&hub.db, name).await;
     }
     let (device, person, person_name) = outcome.map_err(|name| pending(&name))?;
-    crate::audit(&hub.db, None, Some(person), audit_action, &format!("device {device}")).await;
+    crate::audit(&hub.db, None, Some(person), "login", &format!("device {device}")).await;
     Ok((person_name, expires_at))
 }
 
@@ -293,14 +285,17 @@ async fn signed_in(
     public_identity: &str,
     fingerprint: &str,
 ) -> Result<Result<(i64, i64, String), String>> {
-    let row: Option<(i64, i64, String, bool, bool)> = sqlx::query_as(
-        "SELECT d.id, p.id, p.name, d.pending, d.browser FROM devices d JOIN people p ON p.id = d.person_id \
-         WHERE d.signing_key = $1 AND d.removed_at IS NULL",
+    let row: Option<(i64, i64, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT d.id, p.id, p.name, d.pending, d.browser, d.removed_at IS NOT NULL FROM devices d JOIN people p ON p.id = d.person_id \
+         WHERE d.signing_key = $1 FOR UPDATE OF d",
     )
     .bind(key)
     .fetch_optional(&mut *c)
     .await?;
-    if let Some((device, person, name, pending, browser)) = row {
+    if let Some((device, person, name, pending, browser, removed)) = row {
+        if removed {
+            return Err(Error::unauthorized("this device is not registered because it was removed; sign in with another device"));
+        }
         if browser {
             return Err(Error::unauthorized("browser devices sign in with a passkey in the web client"));
         }
@@ -595,7 +590,7 @@ impl Caller {
         crate::web::current_may_be_web()
     }
 
-    /// Refuse an action that S25's no-secrets web client may never perform (secret key rings, secret shares, raw object streams, device/invite management, or minting child sessions).
+    /// Refuse raw key rings, shares, object streams, device and invite management, and child sessions in a browser. Projects may separately enable the restricted web secret routes.
     pub fn not_web(&self) -> Result<()> {
         if self.may_be_web() {
             return Err(Error::new(
@@ -639,7 +634,24 @@ impl Caller {
     }
 }
 
-/// `POST /v1/sessions/agent`: an agent session from the caller's own session (`docs/HUB.md` §13.27). It lasts at most 12 hours and never past the session it is made from, works in one project the person can see, and is never wider than its person: narrowing only takes away. Nothing is shown to anyone but the caller, and only the token's hash is kept.
+fn parent_hash(headers: &HeaderMap) -> Result<String> {
+    headers
+        .get("authorization")
+        .and_then(|a| a.to_str().ok())
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .map(token_hash)
+        .ok_or_else(|| Error::unauthorized("expected a bearer token"))
+}
+
+fn child_lifetime(seconds: Option<i64>, default_ms: i64, max_ms: i64) -> Result<i64> {
+    match seconds {
+        None => Ok(default_ms),
+        Some(s) if s > 0 => Ok(s.saturating_mul(1000).min(max_ms)),
+        Some(_) => Err(Error::bad_request("seconds must be positive")),
+    }
+}
+
+/// `POST /v1/sessions/agent`: an agent session from the caller's own session. It lasts at most 12 hours and never past the session it is made from, works in one project the person can see, and is never wider than its person: narrowing only takes away. Nothing is shown to anyone but the caller, and only the token's hash is kept.
 pub async fn agent_session(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -651,14 +663,6 @@ pub async fn agent_session(
     req.attribution.validate().map_err(Error::bad_request)?;
     let only = normalize_only(&req.only).map_err(Error::bad_request)?;
     let (project, viewer) = crate::perm::open(&hub, &req.project, &caller).await?;
-    let mut narrowed_viewer = viewer.clone();
-    if !only.is_empty() {
-        narrowed_viewer.only = Some(Arc::new(only.clone()));
-    }
-    narrowed_viewer.agent = true;
-    if !project.view(&narrowed_viewer).sees_anything() && !project.participant(&narrowed_viewer) {
-        return Err(Error::forbidden("this narrowing can see nothing in this project"));
-    }
     if req.runner {
         let view = project.view(&viewer);
         for p in &only {
@@ -667,18 +671,10 @@ pub async fn agent_session(
             }
         }
     }
-    let parent = headers
-        .get("authorization")
-        .and_then(|a| a.to_str().ok())
-        .and_then(|a| a.strip_prefix("Bearer "))
-        .map(token_hash)
-        .ok_or_else(|| Error::unauthorized("expected a bearer token"))?;
+    let parent = parent_hash(&headers)?;
+    let tested = crate::ci::tested_for(&hub, &project, &viewer, &project.default_branch).await?;
     let now = veil_core::now_millis();
-    let want = match req.seconds {
-        None => MAX_AGENT_SESSION_MS,
-        Some(s) if s > 0 => s.saturating_mul(1000).min(MAX_AGENT_SESSION_MS),
-        Some(_) => return Err(Error::bad_request("seconds must be positive")),
-    };
+    let want = child_lifetime(req.seconds, MAX_AGENT_SESSION_MS, MAX_AGENT_SESSION_MS)?;
     let token = format!("{AGENT_TOKEN_PREFIX}{}", hex::encode(veil_core::crypto::random_bytes::<32>()));
     let attribution = serde_json::to_string(&req.attribution).map_err(|e| Error::Other(e.into()))?;
     let only_json = (!only.is_empty()).then(|| serde_json::to_string(&only)).transpose().map_err(|e| Error::Other(e.into()))?;
@@ -702,7 +698,6 @@ pub async fn agent_session(
     .fetch_optional(&hub.db)
     .await?;
     let expires_at = expires_at.ok_or_else(|| Error::unauthorized("session expired or unknown; sign in again"))?;
-    let tested = crate::ci::tested_for(&hub, &project, &viewer, &project.default_branch).await?;
     crate::audit(&hub.db, Some(project.id), Some(me.id), "agent session", &format!("for {}", req.attribution.agent.escape_debug())).await;
     Ok(Json(AgentSession {
         token,
@@ -716,7 +711,7 @@ pub async fn agent_session(
     }))
 }
 
-/// `POST /v1/sessions/web`: mint a short-lived `web-` session derived from a person's device session (`docs/HUB.md` §13.39). Lasts at most 4 hours and never past its parent session; ending the parent session or removing the device ends it immediately across all servers.
+/// `POST /v1/sessions/web`: mint a short-lived `web-` session derived from a person's device session. Lasts at most 4 hours and never past its parent session; ending the parent session or removing the device ends it immediately across all servers.
 pub async fn web_session(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -730,18 +725,9 @@ pub async fn web_session(
     } else {
         serde_json::from_slice(&body).map_err(|e| Error::bad_request(format!("invalid web session request: {e}")))?
     };
-    let parent = headers
-        .get("authorization")
-        .and_then(|a| a.to_str().ok())
-        .and_then(|a| a.strip_prefix("Bearer "))
-        .map(token_hash)
-        .ok_or_else(|| Error::unauthorized("expected a bearer token"))?;
+    let parent = parent_hash(&headers)?;
     let now = veil_core::now_millis();
-    let want = match req.seconds {
-        None => veil_core::hub::web::DEFAULT_WEB_SESSION_MS,
-        Some(s) if s > 0 => s.saturating_mul(1000).min(veil_core::hub::web::MAX_WEB_SESSION_MS),
-        Some(_) => return Err(Error::bad_request("seconds must be positive")),
-    };
+    let want = child_lifetime(req.seconds, veil_core::hub::web::DEFAULT_WEB_SESSION_MS, veil_core::hub::web::MAX_WEB_SESSION_MS)?;
     let token = format!(
         "{}{}",
         veil_core::hub::web::WEB_TOKEN_PREFIX,
@@ -774,7 +760,7 @@ pub async fn web_session(
     }))
 }
 
-/// `POST /v1/sessions/web-enroll`: mint a short-lived single-use browser enrollment code from a person's confirmed `vl` device (`docs/HUB.md` §13.40).
+/// `POST /v1/sessions/web-enroll`: mint a short-lived single-use browser enrollment code from a person's confirmed `vl` device.
 pub async fn web_enroll_session(
     State(hub): State<HubState>,
     headers: HeaderMap,
@@ -793,12 +779,7 @@ pub async fn web_enroll_session(
             return Err(Error::bad_request("label is at most 64 characters"));
         }
     }
-    let parent = headers
-        .get("authorization")
-        .and_then(|a| a.to_str().ok())
-        .and_then(|a| a.strip_prefix("Bearer "))
-        .map(token_hash)
-        .ok_or_else(|| Error::unauthorized("expected a bearer token"))?;
+    let parent = parent_hash(&headers)?;
     if req.signature.is_empty() || req.challenge.is_empty() {
         return Err(Error::unauthorized("an enrollment code is asked for with the device's signature (`vl web`)"));
     }
@@ -813,11 +794,7 @@ pub async fn web_enroll_session(
     )
     .await?;
     let now = veil_core::now_millis();
-    let want = match req.seconds {
-        None => veil_core::hub::web::DEFAULT_WEB_ENROLL_MS,
-        Some(s) if s > 0 => s.saturating_mul(1000).min(veil_core::hub::web::MAX_WEB_ENROLL_MS),
-        Some(_) => return Err(Error::bad_request("seconds must be positive")),
-    };
+    let want = child_lifetime(req.seconds, veil_core::hub::web::DEFAULT_WEB_ENROLL_MS, veil_core::hub::web::MAX_WEB_ENROLL_MS)?;
     let code = format!(
         "{}{}",
         veil_core::hub::web::WEB_ENROLL_PREFIX,

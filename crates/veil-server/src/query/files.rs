@@ -157,7 +157,7 @@ impl Fill {
     }
 
     /// Record pre-computed changes `ch` for projected snapshot `id` (row `row`).
-    pub(crate) fn add_changes(&mut self, g: &G, id: ObjectId, row: &VRow, ch: Vec<veil_core::hub::project::Change>) -> Result<()> {
+    pub(super) fn add_changes(&mut self, g: &G, id: ObjectId, row: &VRow, ch: Vec<veil_core::hub::project::Change>) -> Result<()> {
         if row.withheld() {
             return Ok(());
         }
@@ -246,11 +246,10 @@ impl Fill {
         if at == super::graph::root() {
             return Ok(None);
         }
+        let d = g.get(&at)?.depth;
         let Some(&low) = self.fresh.get(&at) else {
-            let d = g.get(&at)?.depth;
             return self.intro_stored(g, at, path, key, d);
         };
-        let d = g.get(&at)?.depth;
         if let Some(v) = self.known.get(key) {
             let end = v.partition_point(|&(dd, _)| dd <= d);
             for &(dd, c) in v[..end].iter().rev() {
@@ -354,12 +353,18 @@ pub struct Files<'g, 'a> {
     windows: RefCell<HashMap<String, Window>>,
     /// About the bytes of the rows its windows hold (a blame job counts them against its bound: BUG-1219).
     loaded: std::cell::Cell<usize>,
-    /// Start windows at page size `PAGES[1]` (512 rows) instead of `PAGES[0]` (64) when a blame job has ample memory budget.
+    /// Use the largest page (10,000 rows) on every read when a blame job has ample memory.
     fast_pages: std::cell::Cell<bool>,
 }
 
-fn top_of(depth: i64) -> (i64, ObjectId) {
-    (depth.saturating_add(1), ObjectId([0; 32]))
+fn empty_window(depth: i64) -> Window {
+    Window {
+        top: (depth.saturating_add(1), ObjectId([0; 32])),
+        rows: Vec::new(),
+        at: HashMap::new(),
+        done: false,
+        pages: 0,
+    }
 }
 
 impl<'g, 'a> Files<'g, 'a> {
@@ -430,16 +435,7 @@ impl<'g, 'a> Files<'g, 'a> {
         let fresh = ws.get(&key).is_none_or(|w| w.top.0 <= depth);
         if fresh {
             self.loaded.set(self.loaded.get() + 256 + key.len());
-            ws.insert(
-                key.clone(),
-                Window {
-                    top: top_of(depth),
-                    rows: Vec::new(),
-                    at: HashMap::new(),
-                    done: false,
-                    pages: 0,
-                },
-            );
+            ws.insert(key.clone(), empty_window(depth));
         }
         std::cell::RefMut::map(ws, |ws| ws.get_mut(&key).unwrap())
     }
@@ -467,13 +463,7 @@ impl<'g, 'a> Files<'g, 'a> {
         let mut w = self.window(path, depth);
         let last = w.rows.last().map(|(d, _, _)| *d).unwrap_or(w.top.0);
         if !w.at.contains_key(&id) && !w.done && last > depth.saturating_add(REANCHOR) {
-            *w = Window {
-                top: top_of(depth),
-                rows: Vec::new(),
-                at: HashMap::new(),
-                done: false,
-                pages: 0,
-            };
+            *w = empty_window(depth);
         }
         loop {
             if let Some(&i) = w.at.get(&id) {
@@ -518,12 +508,14 @@ fn renamed_from(t: &Trees, row: &VRow, path: &str) -> Result<Option<String>> {
     let (now, before) = t.roots_of(row)?;
     let ch = t.changes(before, now, "")?;
     let (from, _, _) = changes::sources_with(&t.g.cx.src, &ch, &|| t.g.tick())?;
-    let (pairs, _) = trees::pairs(&ch, &from);
-    Ok(ch
-        .iter()
-        .position(|c| c.path == path)
-        .and_then(|i| pairs[i])
-        .and_then(|(s, _, rename)| rename.then(|| ch[s].path.clone())))
+    Ok(rename_source(&ch, &from, path))
+}
+
+fn rename_source(ch: &[veil_core::hub::project::Change], from: &[Vec<changes::From>], path: &str) -> Option<String> {
+    let (pairs, _) = trees::pairs(ch, from);
+    let i = ch.iter().position(|c| c.path == path)?;
+    let (s, _, rename) = pairs[i]?;
+    rename.then(|| ch[s].path.clone())
 }
 
 /// A version of a file: the snapshot that introduced it, its depth there, and the path.
@@ -553,22 +545,14 @@ fn texty(e: &Option<TreeEntry>) -> bool {
     e.as_ref().is_some_and(|e| e.kind == EntryKind::File && e.visibility.is_public() && e.size <= MAX_TEXT_BYTES)
 }
 
-fn parents_of(f: &Files, t: &Trees, v: &Version, c: &FChange, follow: bool, renames: &mut HashMap<ObjectId, Option<String>>) -> Result<Vec<Option<Version>>> {
+fn parents_of(f: &Files, t: &Trees, v: &Version, c: &FChange, follow: bool) -> Result<Vec<Option<Version>>> {
     let mut out: Vec<Option<Version>> = c
         .prev
         .iter()
         .map(|p| p.map(|(depth, id)| Version { id, depth, path: v.path.clone() }))
         .collect();
     if follow && c.old.is_none() && !out.is_empty() {
-        let from = match renames.get(&v.id) {
-            Some(r) => r.clone(),
-            None => {
-                let r = renamed_from(t, &*f.g.get(&v.id)?, &v.path)?;
-                renames.insert(v.id, r.clone());
-                r
-            }
-        };
-        if let Some(q) = from {
+        if let Some(q) = renamed_from(t, &*f.g.get(&v.id)?, &v.path)? {
             let qc = f.find(&q, v.depth, v.id)?.ok_or_else(|| bad("a rename's source has no row"))?;
             let q: Arc<str> = Arc::from(q);
             out[0] = qc.prev.first().copied().flatten().map(|(depth, id)| Version { id, depth, path: q });
@@ -615,6 +599,10 @@ fn spacing(versions: u64, bytes: usize) -> u64 {
 const BATCH_BYTES: usize = 4 << 20;
 const BATCH_BLAMES: usize = 64;
 
+fn batch_full(count: usize, bytes: usize, limit: usize) -> bool {
+    count >= BATCH_BLAMES || bytes >= limit
+}
+
 fn too_large() -> Error {
     Error::new(StatusCode::UNPROCESSABLE_ENTITY, "too_wide", "this file's blame is larger than the server keeps for one blame")
 }
@@ -638,6 +626,12 @@ struct Node {
 
 type Done = Option<(Arc<Text>, Arc<Blame>)>;
 
+/// A followed blame depends on the rename algorithm. Ignore older memos and too-wide
+/// results without changing file-history keys, origin dictionaries or per-view quotas.
+fn blame_key(key: String, follow: bool) -> String {
+    if follow { format!("f2-{key}") } else { key }
+}
+
 /// One viewer's blames: a blame job's work (S14 cycle 3), or a request's reading of a kept blame. Everything a job holds is in memory, within [`BlameLimits::held`]; nothing but kept blames outlives it.
 pub struct Blamer<'f, 'g, 'a, 'h, 'b> {
     pub f: &'f Files<'g, 'a>,
@@ -653,7 +647,6 @@ pub struct Blamer<'f, 'g, 'a, 'h, 'b> {
     path_bytes: usize,
     /// What an answer shows of each snapshot the job's blames name.
     metas: HashMap<ObjectId, Arc<Meta>>,
-    renames: HashMap<ObjectId, Option<String>>,
     /// A job's lease: once it is not live, the job stops at its next version (BUG-1307).
     pub lease: Option<Arc<Lease>>,
     /// The path keys of the versions the walk reached: a too-wide record names them, and is dropped when blames of any of them are kept (BUG-1412).
@@ -676,7 +669,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             path_keys: HashMap::new(),
             path_bytes: 0,
             metas: HashMap::new(),
-            renames: HashMap::new(),
             lease: None,
             reached: HashSet::new(),
             writes: Vec::new(),
@@ -687,7 +679,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
 
     /// Is `v`'s blame kept? (The kept versions of the path are read at once, in one statement.)
     pub fn is_kept(&mut self, v: &Version) -> Result<bool> {
-        let key = path_key(&v.path);
+        let key = blame_key(path_key(&v.path), self.follow);
         if !self.kept.contains_key(&key) {
             let g = self.f.g;
             let cx = g.cx;
@@ -707,9 +699,8 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
     }
 
     fn side_bytes(&self) -> usize {
-        let renames: usize = self.renames.values().map(|r| 96 + r.as_ref().map_or(0, |r| r.len())).sum();
         let kept: usize = self.kept.iter().map(|(k, s)| 96 + k.len() + s.len() * 48).sum();
-        self.f.loaded_bytes() + renames + kept + self.path_bytes + self.metas.len() * 512
+        self.f.loaded_bytes() + kept + self.path_bytes + self.metas.len() * 512
     }
 
     fn stopped(&self) -> Result<()> {
@@ -753,7 +744,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             )
             .bind(cx.project())
             .bind(g.vk)
-            .bind(path_key(&v.path))
+            .bind(blame_key(path_key(&v.path), self.follow))
             .bind(self.follow)
             .bind(v.id.hex())
             .fetch_optional(&cx.hub().db)
@@ -777,7 +768,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         let change = self.f.find(&v.path, v.depth, v.id)?.ok_or_else(|| bad(format!("no row for a version at {}", v.id.short())))?;
         let kept = texty(&change.new) && self.is_kept(v)?;
         let parents = if texty(&change.new) && !kept {
-            parents_of(self.f, self.t, v, &change, self.follow, &mut self.renames)?
+            parents_of(self.f, self.t, v, &change, self.follow)?
         } else {
             Vec::new()
         };
@@ -835,7 +826,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             for p in std::iter::once(&v.path).chain(parents.iter().flatten().map(|p| &p.path)) {
                 if paths.insert(Arc::as_ptr(p) as *const u8) {
                     path_bytes += 32 + p.len();
-                    if self.reached.insert(path_key(p)) {
+                    if self.reached.insert(blame_key(path_key(p), self.follow)) {
                         path_bytes += 96;
                     }
                 }
@@ -869,21 +860,19 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                 (Some(b), Some(t)) if t.lines.len() == b.lines.len() => Some((t, Arc::new(b))),
                 (Some(_), Some(_)) => return Err(bad("a kept blame does not match its version")),
                 (_, None) => None,
-                (None, Some(_)) => return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, "warming", "this blame is being prepared; try again in a few seconds")),
+                (None, Some(_)) => return Err(warming()),
             };
             if let Some((t, b)) = &out {
                 held += t.weight() + b.weight();
             }
             done.insert(v.clone(), out);
-            if held + done.capacity() * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes() > self.limits.held {
-                return Err(too_wide());
-            }
+            self.after_version(held, done.capacity())?;
         }
         let unkept: Vec<Version> = order.into_iter().filter(|v| !nodes[v].kept).collect();
         const CHUNK: usize = 2500;
         const WORKERS: usize = 32;
         let src = &self.t.g.cx.src;
-        let load_raw = |e: &Option<TreeEntry>| -> Result<Option<(ObjectId, bytes::Bytes)>> {
+        let load_text = |e: &Option<TreeEntry>, previous: Option<&Text>| -> Result<Option<Arc<Text>>> {
             if !texty(e) {
                 return Ok(None);
             }
@@ -896,7 +885,11 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             if body_len as u64 > MAX_TEXT_BYTES {
                 return Ok(None);
             }
-            Ok(Some((e.id, raw.slice(10..))))
+            let bytes = raw.slice(10..);
+            Ok(match previous {
+                Some(parent) => Text::try_plain_from_parent(e.id, bytes, parent),
+                None => Text::try_plain(e.id, bytes),
+            })
         };
         let mut gens: HashMap<ObjectId, i64> = HashMap::new();
         if self.limits.held >= 4 << 20 && !unkept.is_empty() {
@@ -911,6 +904,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             generation: 0,
         });
         let mut pending_keeps: Vec<(Version, Arc<Blame>)> = Vec::new();
+        let mut checkpoint_bytes = 0usize;
         let max_chunk = if self.limits.held >= 32 << 20 { 5000 } else if self.limits.held >= 4 << 20 { CHUNK } else { 512 };
         let mut idx = 0usize;
         let mut chain_last: Option<Version> = None;
@@ -945,7 +939,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                 } else {
                     chunk_text_est + sz
                 };
-                let budget_used = held + done.capacity() * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes();
+                let budget_used = self.usage(held + checkpoint_bytes, done.capacity());
                 if end > idx && budget_used + est > self.limits.held.saturating_sub(self.limits.held / 8) {
                     break;
                 }
@@ -1017,10 +1011,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                 let mut prev_text: Option<Arc<Text>> = parent_done.clone();
                 for e in &entries {
                     self.stopped()?;
-                    let t = load_raw(e)?.and_then(|(id, bytes)| match &prev_text {
-                        Some(bt) => Text::try_plain_from_parent(id, bytes, bt),
-                        None => Text::try_plain(id, bytes),
-                    });
+                    let t = load_text(e, prev_text.as_deref())?;
                     if let Some(ref tr) = t {
                         prev_text = Some(tr.clone());
                     }
@@ -1053,13 +1044,20 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     diffs_by_max[trigger].push(di);
                 }
                 let aborted = std::sync::atomic::AtomicBool::new(false);
-                let progress = (std::sync::Mutex::new(0u64), std::sync::Condvar::new());
+                let progress = (std::sync::Mutex::new(()), std::sync::Condvar::new());
                 let notify_progress = || {
-                    let mut g = progress.0.lock().unwrap();
-                    *g = g.wrapping_add(1);
+                    let _guard = progress.0.lock().unwrap();
                     progress.1.notify_all();
                 };
                 let lease_ref = self.lease.as_deref();
+                let cancelled = || {
+                    if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
+                        aborted.store(true, std::sync::atomic::Ordering::Release);
+                        notify_progress();
+                        return true;
+                    }
+                    false
+                };
                 let steps_counter = &self.f.g.cx.hub().query.blame_steps;
                 let base_ref = &parent_done;
                 let specs_ref = &diff_specs;
@@ -1090,9 +1088,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                         crate::spawn_scoped(s, || {
                             let mut prev_text: Option<Arc<Text>> = base_ref.clone();
                             loop {
-                                if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
-                                    aborted.store(true, std::sync::atomic::Ordering::Release);
-                                    notify_progress();
+                                if cancelled() {
                                     return;
                                 }
                                 let i = next_i.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1101,9 +1097,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                 }
                                 if all_linear {
                                     while i > diffs_done.load(std::sync::atomic::Ordering::Acquire) + WORKERS * 2 {
-                                        if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
-                                            aborted.store(true, std::sync::atomic::Ordering::Release);
-                                            notify_progress();
+                                        if cancelled() {
                                             return;
                                         }
                                         let g = progress.0.lock().unwrap();
@@ -1115,15 +1109,8 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                         let _ = progress.1.wait_timeout(g, Duration::from_millis(5)).unwrap();
                                     }
                                 }
-                                let r = load_raw(&entries[i]).map(|opt| {
-                                    opt.and_then(|(id, bytes)| match &prev_text {
-                                        Some(bt) => Text::try_plain_from_parent(id, bytes, bt),
-                                        None => Text::try_plain(id, bytes),
-                                    })
-                                });
-                                if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
-                                    aborted.store(true, std::sync::atomic::Ordering::Release);
-                                    notify_progress();
+                                let r = load_text(&entries[i], prev_text.as_deref());
+                                if cancelled() {
                                     return;
                                 }
                                 let meta_res = match r {
@@ -1142,9 +1129,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                 let _ = out_meta[i].set(meta_res);
                                 notify_progress();
                                 for &di in &by_max_ref[i] {
-                                    if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
-                                        aborted.store(true, std::sync::atomic::Ordering::Release);
-                                        notify_progress();
+                                    if cancelled() {
                                         return;
                                     }
                                     let (vi, _, p_idx, ref done_pt) = specs_ref[di];
@@ -1155,9 +1140,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                     };
                                     if let (Some(pt), Some(text)) = (parent_opt, child_opt) {
                                         let m = crate::derive::blame::diff_parent(&pt, &text);
-                                        if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
-                                            aborted.store(true, std::sync::atomic::Ordering::Release);
-                                            notify_progress();
+                                        if cancelled() {
                                             return;
                                         }
                                         *out_d[di].lock().unwrap() = Some(m);
@@ -1169,8 +1152,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                     diffs_done.fetch_add(1, std::sync::atomic::Ordering::Release);
                                     notify_progress();
                                 }
-                                if aborted.load(std::sync::atomic::Ordering::Acquire) || lease_ref.is_some_and(|l| !l.live()) {
-                                    aborted.store(true, std::sync::atomic::Ordering::Release);
+                                if cancelled() {
                                     return;
                                 }
                                 if is_text {
@@ -1200,7 +1182,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     self.stopped()?;
                 }
                 let parents = nodes[v].parents.clone();
-                let mut single_taken: Option<(Version, Done)> = None;
+                let mut single_taken: Option<Done> = None;
                 if parents.len() == 1 {
                     if let Some(p) = &parents[0] {
                         if nodes[p].left == 1 && p != start {
@@ -1209,7 +1191,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                     held -= t.weight() + b.weight();
                                 }
                                 nodes.get_mut(p).unwrap().left = 0;
-                                single_taken = Some((p.clone(), d));
+                                single_taken = Some(d);
                             }
                         }
                     }
@@ -1230,7 +1212,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                             self.meta(&v.id)?
                         };
                         let me: Origin = (v.id, self.intern(&v.path), meta_for_v);
-                        let b: Arc<Blame> = if let Some((ref p, Some((_, mut pb_arc)))) = single_taken.take() {
+                        let b: Arc<Blame> = if let Some(Some((_, mut pb_arc))) = single_taken {
                             if let Some(pm) = pre_maps[vi][0].take() {
                                 let pb_mut = Arc::make_mut(&mut pb_arc);
                                 crate::derive::blame::step_mapped_in_place(pb_mut, &me, n_lines, &pm, &mut chain_counts);
@@ -1238,7 +1220,6 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                             } else {
                                 let inputs = [None];
                                 let (b, _) = crate::derive::blame::step_mapped_with_counts(&me, n_lines, &inputs, &mut chain_counts);
-                                let _ = p;
                                 Arc::new(b)
                             }
                         } else {
@@ -1262,6 +1243,9 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                         let should_keep = *v == *start || (b.vd.is_multiple_of(CHECKPOINT) && b.vd.is_multiple_of(spacing(computed, b.stored_estimate())));
                         if should_keep {
                             if self.limits.held >= 4 << 20 {
+                                // Reserve the full in-memory blame before the next step can
+                                // copy it on write, even if its encoding is just one range.
+                                checkpoint_bytes += b.weight();
                                 pending_keeps.push((v.clone(), b.clone()));
                             } else if !self.keep(v, &b) && *v == *start {
                                 return Err(too_large());
@@ -1292,17 +1276,15 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     }
                 }
                 done.insert(v.clone(), out);
-                if held + done.capacity() * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes() > self.limits.held && !self.writes.is_empty() {
-                    self.write()?;
+                let last = idx == unkept.len() && vi + 1 == slice.len();
+                let drain = !pending_keeps.is_empty()
+                    && (last
+                        || batch_full(pending_keeps.len(), checkpoint_bytes, self.batch_bytes())
+                        || self.usage(held + checkpoint_bytes, done.capacity()) > self.limits.held);
+                if !drain {
+                    self.after_version(held + checkpoint_bytes, done.capacity())?;
+                    continue;
                 }
-                if held + done.capacity() * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes() > self.limits.held {
-                    return Err(too_wide());
-                }
-                if self.writes.len() >= BATCH_BLAMES || self.pending_bytes >= self.batch_bytes() {
-                    self.write()?;
-                }
-            }
-            if !pending_keeps.is_empty() && (idx == unkept.len() || pending_keeps.len() >= BATCH_BLAMES) {
                 self.stopped()?;
                 let mut needed_ids: Vec<ObjectId> = Vec::new();
                 for (_, kb) in &pending_keeps {
@@ -1318,9 +1300,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     let mut db_ids: Vec<String> = Vec::new();
                     for &id in &needed_ids {
                         if let std::collections::hash_map::Entry::Vacant(e) = gens.entry(id) {
-                            if id == super::graph::root() {
-                                e.insert(0);
-                            } else if let Some(g) = self.f.g.cached_generation(&id) {
+                            if let Some(g) = self.f.g.cached_generation(&id) {
                                 e.insert(g);
                             } else {
                                 db_ids.push(id.hex());
@@ -1378,7 +1358,13 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     }
                 }
                 for (kv, kb) in &mut pending_keeps {
+                    // A live checkpoint is already in held. Drop its second reference
+                    // while replacing the metadata so this does not copy its line map.
+                    if done.contains_key(kv) {
+                        checkpoint_bytes -= kb.weight();
+                    }
                     if kb.origins.iter().any(|(_, _, m)| Arc::ptr_eq(m, &dummy_meta)) {
+                        let text = done.remove(kv).flatten().map(|(t, _)| t);
                         let b_mut = Arc::make_mut(kb);
                         for (oid, _, m) in &mut b_mut.origins {
                             if Arc::ptr_eq(m, &dummy_meta) {
@@ -1387,19 +1373,14 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                                 }
                             }
                         }
-                        if let Some(Some((_, ref mut done_b))) = done.get_mut(kv) {
-                            *done_b = kb.clone();
+                        if let Some(text) = text {
+                            done.insert(kv.clone(), Some((text, kb.clone())));
                         }
                     }
                 }
+                self.after_version(held + checkpoint_bytes, done.capacity())?;
                 let encoded: Vec<Vec<u8>> = if pending_keeps.len() == 1 {
-                    let p_keys = &self.path_keys;
-                    vec![pending_keeps[0].1.encode(|p| {
-                        p_keys
-                            .get(&(p.as_ptr()))
-                            .cloned()
-                            .unwrap_or_else(|| path_key(p))
-                    })]
+                    vec![self.encode(&pending_keeps[0].1)]
                 } else {
                     let mut pk_by_str: HashMap<&str, &str> = HashMap::with_capacity(self.paths.len());
                     for (s, arc) in &self.paths {
@@ -1435,19 +1416,32 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
                     if !self.keep_encoded(&kv, &kb, raw) && kv == *start {
                         return Err(too_large());
                     }
-                    if held + done.capacity() * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes() > self.limits.held && !self.writes.is_empty() {
-                        self.write()?;
+                    if !done.contains_key(&kv) {
+                        checkpoint_bytes -= kb.weight();
                     }
-                    if held + done.capacity() * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes() > self.limits.held {
-                        return Err(too_wide());
-                    }
-                    if self.writes.len() >= BATCH_BLAMES || self.pending_bytes >= self.batch_bytes() {
-                        self.write()?;
-                    }
+                    drop(kb);
+                    self.after_version(held + checkpoint_bytes, done.capacity())?;
                 }
             }
         }
         Ok(done.remove(start).flatten())
+    }
+
+    fn usage(&self, held: usize, done_capacity: usize) -> usize {
+        held + done_capacity * (std::mem::size_of::<(Version, Done)>() + 1) + self.pending_bytes + self.side_bytes()
+    }
+
+    fn after_version(&mut self, held: usize, done_capacity: usize) -> Result<()> {
+        if self.usage(held, done_capacity) > self.limits.held {
+            self.write()?;
+            if self.usage(held, done_capacity) > self.limits.held {
+                return Err(too_wide());
+            }
+        }
+        if batch_full(self.writes.len(), self.pending_bytes, self.batch_bytes()) {
+            self.write()?;
+        }
+        Ok(())
     }
 
     fn one_kept(&self) -> usize {
@@ -1458,15 +1452,12 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
         BATCH_BYTES.min(self.limits.held / 4).min(self.one_kept())
     }
 
+    fn encode(&self, b: &Blame) -> Vec<u8> {
+        b.encode(|p| self.path_keys.get(&p.as_ptr()).cloned().unwrap_or_else(|| path_key(p)))
+    }
+
     fn keep(&mut self, v: &Version, b: &Blame) -> bool {
-        let p_keys = &self.path_keys;
-        let raw = b.encode(|p| {
-            p_keys
-                .get(&(p.as_ptr()))
-                .cloned()
-                .unwrap_or_else(|| path_key(p))
-        });
-        self.keep_encoded(v, b, raw)
+        self.keep_encoded(v, b, self.encode(b))
     }
 
     fn keep_encoded(&mut self, v: &Version, b: &Blame, raw: Vec<u8>) -> bool {
@@ -1500,7 +1491,7 @@ impl<'f, 'g, 'a, 'h, 'b> Blamer<'f, 'g, 'a, 'h, 'b> {
             .get(&(Arc::as_ptr(&v.path) as *const u8))
             .cloned()
             .unwrap_or_else(|| path_key(&v.path));
-        self.writes.push((vk, v.id, raw, named.join(",")));
+        self.writes.push((blame_key(vk, self.follow), v.id, raw, named.join(",")));
         true
     }
 
@@ -1803,6 +1794,13 @@ impl Slots {
         (rx.await.expect("a blame slot"), true)
     }
 
+    async fn take_for(self: &Arc<Self>, who: Requester, ticket: &Ticket) -> Result<(Slot, bool)> {
+        tokio::select! {
+            s = self.take(who) => Ok(s),
+            _ = ticket.wake.notified() => Err(warming()),
+        }
+    }
+
     fn give(me: Arc<Self>) {
         let mut guard = me.state.lock().unwrap();
         let st = &mut *guard;
@@ -1841,11 +1839,15 @@ impl Lease {
     }
 
     pub fn live(&self) -> bool {
-        !self.lost.load(std::sync::atomic::Ordering::Relaxed) && veil_core::now_millis() < self.until.load(std::sync::atomic::Ordering::Relaxed)
+        self.live_at(veil_core::now_millis())
+    }
+
+    fn live_at(&self, now: i64) -> bool {
+        !self.lost.load(std::sync::atomic::Ordering::Relaxed) && now < self.until.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-fn warming() -> Error {
+pub(super) fn warming() -> Error {
     Error::new(StatusCode::SERVICE_UNAVAILABLE, "warming", "this blame is being prepared; try again in a few seconds")
 }
 
@@ -1862,7 +1864,7 @@ pub async fn wait_for_blame(
     seeded_window: Option<(Window, usize)>,
 ) -> Result<JobEnd> {
     let vk = project.view(viewer).key();
-    let key: JobKey = (project.id, vk, path_key(&start.path), follow, start.id);
+    let key: JobKey = (project.id, vk, blame_key(path_key(&start.path), follow), follow, start.id);
     let joined = hub.query.jobs.waiting.lock().unwrap().jobs.get(&key).map(|e| e.rx.clone());
     let mut rx = match joined {
         Some(rx) => {
@@ -1909,8 +1911,7 @@ pub async fn wait_for_blame(
     let done = async { rx.wait_for(|d| d.is_some()).await.ok().and_then(|d| d.clone()) };
     match tokio::time::timeout_at(deadline.into(), done).await {
         Ok(Some(end)) => Ok(end),
-        Ok(None) => Err(warming()),
-        Err(_) => Err(warming()),
+        _ => Err(warming()),
     }
 }
 
@@ -2138,10 +2139,7 @@ async fn leased_job(
     let mut since = i64::MAX;
     let r: Result<Outcome> = async {
         let who: Requester = viewer.person;
-        let (_slot, waited_slot) = tokio::select! {
-            s = hub.query.jobs.slots.take(who) => s,
-            _ = ticket.wake.notified() => return Err(warming()),
-        };
+        let (_slot, waited_slot) = hub.query.jobs.slots.take_for(who, ticket).await?;
         if waited_lease || waited_slot {
             seeded_window = None;
         }
@@ -2186,10 +2184,9 @@ async fn leased_job(
     .await;
     renew.abort();
     let r = match r {
-        Ok(Outcome::TooWide(message, reached)) => {
-            record_too_wide(hub, key, limits, &reached, since).await?;
-            Err(Error::Api { status: StatusCode::UNPROCESSABLE_ENTITY, code: "too_wide", message })
-        }
+        Ok(Outcome::TooWide(message, reached)) => record_too_wide(hub, key, limits, &reached, since)
+            .await
+            .and(Err(Error::Api { status: StatusCode::UNPROCESSABLE_ENTITY, code: "too_wide", message })),
         Ok(Outcome::Done(kept)) => Ok(kept),
         Err(e) => Err(e),
     };
@@ -2206,9 +2203,14 @@ async fn leased_job(
     r
 }
 
+fn blame_line(raw: &[u8]) -> &[u8] {
+    raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw)
+}
+
 /// The JSON of blame `b` of `text` (path `path` at snapshot `rev`): lines `after + 1` on, at most `n`, each with its origin, and the changes they name, newest first (the viewer's generations).
 #[allow(clippy::too_many_arguments)]
 pub fn blame_json(_g: &G, rev: ObjectId, path: &str, follow: bool, text: &Text, b: &Blame, after: usize, n: usize) -> Result<Value> {
+    let n = super::page_size(n)?;
     let total = text.lines.len();
     let from = after.min(total);
     let to = from.saturating_add(n).min(total);
@@ -2219,9 +2221,7 @@ pub fn blame_json(_g: &G, rev: ObjectId, path: &str, follow: bool, text: &Text, 
         let (o, l) = b.lines[i];
         let (id, p, m) = &b.origins[o as usize];
         named.entry(*id).or_insert_with(|| m.clone());
-        let raw = text.line(i);
-        let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let raw = blame_line(text.line(i));
         lines.push(json!({
             "line": i + 1,
             "text": std::str::from_utf8(raw).unwrap_or(""),
@@ -2312,6 +2312,22 @@ pub fn history_page(
     frontier: usize,
     snapshot_json: impl Fn(&ObjectId, &veil_core::object::Snapshot) -> Value,
 ) -> Result<(Value, Vec<Version>)> {
+    try_history_page(f, t, starts, follow, super::page_size(n)?, page_bytes, work, frontier, |id, s| Ok(snapshot_json(id, s)))
+}
+
+/// The query renderer also reads parents and may hit the deadline while doing so.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_history_page(
+    f: &Files,
+    t: &Trees,
+    starts: Vec<Version>,
+    follow: bool,
+    n: usize,
+    page_bytes: usize,
+    work: u64,
+    frontier: usize,
+    snapshot_json: impl Fn(&ObjectId, &veil_core::object::Snapshot) -> Result<Value>,
+) -> Result<(Value, Vec<Version>)> {
     let g = f.g;
     let invalid = || Error::bad_request("invalid cursor");
     let mut heap: BinaryHeap<(i64, ObjectId, Arc<str>, i64)> = BinaryHeap::new();
@@ -2322,17 +2338,15 @@ pub fn history_page(
             heap.push((r.generation, v.id, v.path, v.depth));
         }
     }
-    let mut renames = HashMap::new();
     let mut frontier_bytes: usize = heap.iter().map(|(_, _, p, _)| 66 + 2 * p.len()).sum();
     let begin = g.work();
     let mut entries = Vec::new();
     let mut bytes = 0usize;
-    let mut took = false;
     while entries.len() < n && g.work() - begin < work {
         let Some((_, id, path, depth)) = heap.peek().cloned() else { break };
         let v = Version { id, depth, path };
         let c = f.find(&v.path, v.depth, v.id)?.ok_or_else(invalid)?;
-        let parents = parents_of(f, t, &v, &c, follow, &mut renames)?;
+        let parents = parents_of(f, t, &v, &c, follow)?;
         let fresh: Vec<Version> = {
             let mut seen = HashSet::new();
             parents.iter().flatten().filter(|p| !queued.contains(&(p.id, p.path.clone())) && seen.insert((p.id, p.path.clone()))).cloned().collect()
@@ -2343,14 +2357,13 @@ pub fn history_page(
         }
         heap.pop();
         frontier_bytes = frontier_bytes - cursor_bytes(&v) + grows;
-        took = true;
         for p in fresh {
             queued.insert((p.id, p.path.clone()));
             let r = g.get(&p.id)?;
             heap.push((r.generation, p.id, p.path, p.depth));
         }
         let s = g.snapshot(&v.id)?;
-        let mut e = snapshot_json(&v.id, &s);
+        let mut e = snapshot_json(&v.id, &s)?;
         let from = match (&c.old, &c.new) {
             (None, Some(_)) if follow => parents.first().cloned().flatten().filter(|p| p.path != v.path).map(|p| p.path),
             _ => None,
@@ -2375,7 +2388,7 @@ pub fn history_page(
     }
     let mut rest: Vec<Version> = heap.into_iter().map(|(_, id, path, depth)| Version { id, depth, path }).collect();
     rest.sort();
-    if !took && n > 0 && !rest.is_empty() {
+    if entries.is_empty() && !rest.is_empty() {
         return Err(Error::bad_request("this file history is too wide to page (more open lines than a cursor holds)"));
     }
     Ok((
@@ -2467,23 +2480,17 @@ mod tests {
         let (_, t3) = w2.insert(key(3), rx(), Some(2));
         t0.computing.store(true, std::sync::atomic::Ordering::Relaxed);
         t1.computing.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (gone, _) = w2.admit(Some(99), per2, all2).unwrap().expect("a waiting job gives its place");
-        assert_eq!(gone, key(3), "newest non-computing job of the requester with the most waiting gives its place");
-        assert!(!t0.refused() && !t1.refused() && !t_few.refused() && !t2.refused() && t3.refused());
-
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let slots = Arc::new(Slots::new(1));
             let held = slots.take(Some(1)).await;
-            let cancel = Arc::new(tokio::sync::Notify::new());
-            let (slots2, cancel2) = (slots.clone(), cancel.clone());
-            let displaced = tokio::spawn(async move {
-                tokio::select! {
-                    _ = slots2.take(Some(2)) => panic!("displaced waiter should not take a slot"),
-                    _ = cancel2.notified() => "warming",
-                }
-            });
-            tokio::task::yield_now().await;
+            let mut displaced = Box::pin(slots.take_for(Some(2), &t3));
+            tokio::select! {
+                biased;
+                _ = &mut displaced => panic!("no free slot"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(slots.state.lock().unwrap().queues.contains_key(&Some(2)));
             let order = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (slots3, order3) = (slots.clone(), order.clone());
             let third = tokio::spawn(async move {
@@ -2492,8 +2499,11 @@ mod tests {
                 drop(s);
             });
             tokio::task::yield_now().await;
-            cancel.notify_one();
-            assert_eq!(displaced.await.unwrap(), "warming");
+            let (gone, _) = w2.admit(Some(99), per2, all2).unwrap().expect("a waiting job gives its place");
+            assert_eq!(gone, key(3), "newest non-computing job of the requester with the most waiting gives its place");
+            assert!(!t0.refused() && !t1.refused() && !t_few.refused() && !t2.refused() && t3.refused());
+            let result = tokio::time::timeout(Duration::from_secs(1), displaced).await.expect("displacement must wake the waiter");
+            assert!(matches!(result, Err(Error::Api { code: "warming", .. })));
             drop(held);
             third.await.unwrap();
             assert_eq!(*order.lock().unwrap(), [3]);
@@ -2503,11 +2513,68 @@ mod tests {
 
     #[test]
     fn a_lease_not_renewed_is_not_live() {
-        let now = veil_core::now_millis();
-        assert!(Lease::new(now, JOB_LEASE).live());
-        assert!(!Lease::new(now - (JOB_LEASE - JOB_LEASE / 6).as_millis() as i64, JOB_LEASE).live());
-        let l = Lease::new(now, JOB_LEASE);
-        l.lost.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(!l.live());
+        let start = 123_456;
+        let lease = Lease::new(start, JOB_LEASE);
+        assert_eq!(lease.until.load(std::sync::atomic::Ordering::Relaxed) - start, 100_000);
+        assert!(lease.live_at(start + 99_999));
+        assert!(!lease.live_at(start + 100_000));
+        lease.lost.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!lease.live_at(start));
+    }
+
+    #[test]
+    fn blame_strips_only_lf_and_crlf_terminators() {
+        let text = Text::new(ObjectId([0; 32]), &b"one\r\ntwo\nthree\r\r\nfour\r"[..]);
+        assert_eq!(blame_line(text.line(0)), b"one");
+        assert_eq!(blame_line(text.line(1)), b"two");
+        assert_eq!(blame_line(text.line(2)), b"three\r");
+        assert_eq!(blame_line(text.line(3)), b"four\r");
+    }
+
+    #[test]
+    fn compact_checkpoint_encodings_do_not_hide_large_line_maps() {
+        let blame = Blame {
+            vd: CHECKPOINT,
+            coarse: false,
+            origins: vec![(ObjectId([1; 32]), Arc::from("a"), Arc::new(Meta {
+                change_id: "change".into(), author: "a".into(), timestamp: 0, summary: String::new(), generation: 1,
+            }))],
+            lines: (1..=MAX_LINES as u32).map(|n| (0, n)).collect(),
+        };
+        assert_eq!(spacing(320, blame.stored_estimate()), CHECKPOINT);
+        assert!(!batch_full(1, blame.stored_estimate(), BATCH_BYTES));
+        assert!(batch_full(1, blame.weight(), BATCH_BYTES));
+    }
+
+    #[test]
+    fn followed_blame_ignores_legacy_memos_and_too_wide_records() {
+        let key = path_key("x");
+        assert_eq!(blame_key(key.clone(), false), key);
+        assert_ne!(blame_key(key.clone(), true), key);
+    }
+
+    #[test]
+    fn two_renames_in_one_snapshot_have_distinct_origins_at_a_merge() {
+        use crate::derive::blame::step;
+        use veil_core::hub::project::Change;
+
+        let changes = [("a", 1), ("b", 2), ("oldA", 1), ("oldB", 2)].map(|(p, i)| {
+            let entry = TreeEntry { kind: EntryKind::File, size: 2, ..TreeEntry::dir(p, ObjectId([i; 32])) };
+            let (old, new) = if p.starts_with("old") { (Some(entry), None) } else { (None, Some(entry)) };
+            Change { path: p.to_string(), old, new }
+        });
+        let source = |p: &str| vec![changes::From { path: p.to_string(), score: 100 }];
+        let from = [source("oldA"), source("oldB"), vec![], vec![]];
+        let [a, b] = ["a", "b"].map(|p| rename_source(&changes, &from, p).unwrap());
+        assert_eq!((&*a, &*b), ("oldA", "oldB"));
+        let meta = Arc::new(Meta { change_id: String::new(), author: String::new(), timestamp: 0, summary: String::new(), generation: 0 });
+        let origin = |i, path: &str| (ObjectId([i; 32]), Arc::<str>::from(path), meta.clone());
+        let text = |bytes: &'static [u8]| Text::new(ObjectId::hash(bytes), bytes);
+        let (left, right, both) = (text(b"a\n"), text(b"b\n"), text(b"a\nb\n"));
+        let (bl, _) = step(&origin(1, &a), &left, &[]);
+        let (br, _) = step(&origin(1, &b), &right, &[]);
+        let (merged, _) = step(&origin(2, "x"), &both, &[Some((&left, &bl)), Some((&right, &br))]);
+        assert_eq!(merged.origin(0).1, "oldA");
+        assert_eq!(merged.origin(1).1, "oldB");
     }
 }

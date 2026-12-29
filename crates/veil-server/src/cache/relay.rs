@@ -109,25 +109,28 @@ mod tests {
 
     type Kept = Vec<(ObjectId, Vec<u8>)>;
 
-    fn run(r: &mut Relay, body: &[u8], step: usize) -> (Vec<u8>, Vec<ObjectId>, Kept) {
+    fn run(r: &mut Relay, body: &[u8], step: usize, expected: &[(ObjectId, Vec<u8>)]) -> (Vec<u8>, Vec<ObjectId>, Kept) {
         let (mut out, mut named, mut keep, mut kept) = (Vec::new(), Vec::new(), None, Vec::new());
+        let mut prefix = Vec::new();
         for c in body.chunks(step) {
             let mut rest = c;
             while let Some(next) = r.feed(&mut rest, &mut out, &mut keep, &mut kept).unwrap() {
-                assert!(!out.ends_with(&next.id.0));
+                assert_eq!(out, prefix, "before announcing frame {}", named.len());
+                let (id, raw) = &expected[named.len()];
+                assert_eq!(next.id, *id);
+                put_frame(&mut prefix, id, raw);
                 if next.keeping {
                     keep = Some(Keeping { id: next.id, bytes: Vec::new(), share: None });
                 }
                 named.push(next.id);
             }
         }
-        r.feed(&mut &[][..], &mut out, &mut keep, &mut kept).unwrap();
         (out, named, kept.into_iter().map(|k| (k.id, k.bytes)).collect())
     }
 
     #[test]
     fn frames_pass_in_chunks_of_any_size_once_each() {
-        let objs: Vec<(ObjectId, Vec<u8>)> = [&b"veil:blob\na"[..], b"", &[7u8; 5000], b"veil:blob\nb"]
+        let objs: Vec<(ObjectId, Vec<u8>)> = [&b"veil:blob\na"[..], b"", &[7u8; 5000], b"veil:blob\nb", b"veil:blob\nkept"]
             .iter()
             .map(|r| (ObjectId::hash(r), r.to_vec()))
             .collect();
@@ -137,16 +140,16 @@ mod tests {
         }
         put_frame(&mut body, &objs[1].0, &objs[1].1);
         for step in [1, 3, 35, 36, 37, 1000, body.len()] {
-            let mut r = Relay::new([objs[0].0].into(), [objs[0].0, objs[1].0, objs[2].0].into(), 4096);
-            let (out, named, kept) = run(&mut r, &body, step);
+            let mut r = Relay::new([objs[0].0].into(), [objs[0].0, objs[1].0, objs[2].0, objs[4].0].into(), 4096);
+            let (out, named, kept) = run(&mut r, &body, step, &objs[1..]);
             assert!(r.whole(), "{step}");
             let got: Vec<ObjectId> = read_frames(&out).unwrap().into_iter().map(|f| f.0).collect();
-            assert_eq!(got, vec![objs[1].0, objs[2].0, objs[3].0], "{step}");
+            assert_eq!(got, vec![objs[1].0, objs[2].0, objs[3].0, objs[4].0], "{step}");
             assert_eq!(named, got, "{step}");
-            assert_eq!(kept, vec![objs[1].clone()], "{step}");
+            assert_eq!(kept, vec![objs[1].clone(), objs[4].clone()], "{step}");
         }
         let mut r = Relay::new(HashSet::new(), HashSet::new(), 0);
-        run(&mut r, &body[..40], 40);
+        run(&mut r, &body[..40], 40, &objs);
         assert!(!r.whole(), "cut inside a frame");
         let mut bad = vec![0u8; 32];
         bad.extend_from_slice(&u32::MAX.to_be_bytes());

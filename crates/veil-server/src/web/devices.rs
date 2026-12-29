@@ -4,9 +4,10 @@ use std::fmt::Write as _;
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::{header, HeaderMap, HeaderValue},
-    response::Response,
+    response::{IntoResponse, Response},
+    Json,
 };
 
 use crate::{
@@ -14,27 +15,38 @@ use crate::{
     error::{Error, Result},
     web::{
         html::{clear_session_cookie_value, esc, page_shell, redirect_see_other, PageCtx},
-        session::{current_csrf, parse_form, require_current_csrf},
+        session::{accepts_json, current_csrf, parse_form, require_current_csrf},
     },
     HubState,
 };
 
-const LISTED: i64 = 200;
+const LISTED: usize = 400;
+
+#[derive(serde::Deserialize)]
+pub struct DevicesQuery {
+    pub page: Option<u32>,
+}
 
 /// `GET /devices`: the signed-in person's devices and passkeys.
-pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller) -> Result<Response> {
+pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller, Query(q): Query<DevicesQuery>) -> Result<Response> {
+    let page = q.page.unwrap_or(1).max(1);
     let me = caller.person_only()?.clone();
     let csrf = current_csrf();
     type Row = (String, Option<String>, bool, bool, bool, Option<String>, Option<String>, Option<i64>, String);
-    let rows: Vec<Row> = sqlx::query_as(
+    let mut rows: Vec<Row> = sqlx::query_as(
         "SELECT d.signing_key, d.fingerprint, d.browser, d.prf_supported, d.pending, w.credential_id, w.label, w.created_at, d.public_identity \
          FROM devices d LEFT JOIN webauthn_credentials w ON w.device_id = d.id \
-         WHERE d.person_id = $1 AND d.removed_at IS NULL AND (d.browser OR NOT d.pending) ORDER BY d.browser DESC, d.id LIMIT $2",
+         WHERE d.person_id = $1 AND d.removed_at IS NULL AND (d.browser OR NOT d.pending) \
+         ORDER BY d.browser DESC, (d.signing_key = $2) DESC, d.id DESC LIMIT $3 OFFSET $4",
     )
     .bind(me.id)
-    .bind(2 * LISTED)
+    .bind(&me.device_key)
+    .bind(LISTED as i64 + 1)
+    .bind(i64::from(page - 1) * LISTED as i64)
     .fetch_all(&hub.db)
     .await?;
+    let more = rows.len() > LISTED;
+    rows.truncate(LISTED);
     let waiting: Vec<Option<String>> = sqlx::query_scalar(
         "SELECT fingerprint FROM devices WHERE person_id = $1 AND removed_at IS NULL AND pending AND NOT browser ORDER BY id DESC LIMIT $2",
     )
@@ -49,7 +61,9 @@ pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller) -> 
 
     body.push_str("<h3>Browsers (passkeys)</h3>");
     let browsers: Vec<&Row> = rows.iter().filter(|r| r.2).collect();
-    if browsers.is_empty() {
+    if browsers.is_empty() && page > 1 {
+        body.push_str("<p>No browsers on this page.</p>");
+    } else if browsers.is_empty() {
         body.push_str("<p class=\"muted\">No browser is enrolled. Run <code>vl web</code> on a computer where you are signed in.</p>");
     } else {
         body.push_str("<table class=\"listing\"><tbody>");
@@ -103,6 +117,16 @@ pub async fn devices_page_route(State(hub): State<HubState>, caller: Caller) -> 
     }
     body.push_str("</tbody></table>");
     body.push_str("<p class=\"muted\">Remove a <code>vl</code> device (a lost laptop) with <code>vl identity remove FINGERPRINT</code> on another of your devices; <code>vl identity list</code> shows this list too.</p>");
+    if page > 1 || more {
+        body.push_str("<div class=\"pager\">");
+        if page > 1 {
+            let _ = write!(body, "<a class=\"btn\" href=\"/devices?page={}\">← Previous devices</a>", page - 1);
+        }
+        if more {
+            let _ = write!(body, "<a class=\"btn\" href=\"/devices?page={}\">More devices →</a>", u64::from(page) + 1);
+        }
+        body.push_str("</div>");
+    }
     body.push_str("</div></div>");
 
     Ok(page_shell(
@@ -160,14 +184,18 @@ pub async fn remove_browser_route(State(hub): State<HubState>, caller: Caller, h
     crate::api::queue_key_requests_for_person(&hub.db, me.id).await?;
     crate::audit(&hub.db, None, Some(me.id), "remove browser device", &format!("{} ({}): {fingerprint}", me.name, me.id)).await;
 
-    if key != me.device_key {
-        return Ok(redirect_see_other("/devices"));
+    let signed_out = key == me.device_key;
+    let mut resp = if accepts_json(&headers) {
+        Json(serde_json::json!({ "removed": fingerprint, "signed_out": signed_out })).into_response()
+    } else {
+        redirect_see_other(if signed_out { "/login" } else { "/devices" })
+    };
+    if signed_out {
+        resp.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&clear_session_cookie_value()).map_err(|e| Error::Other(e.into()))?,
+        );
     }
-    let mut resp = redirect_see_other("/login");
-    resp.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&clear_session_cookie_value()).map_err(|e| Error::Other(e.into()))?,
-    );
     Ok(resp)
 }
 

@@ -32,7 +32,7 @@ pub const MAX_TEXT_BYTES: u64 = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Doc {
     pub path: String,
-    /// The entry's id (a blob, a secret's sealed object, a sealed folder…); zero in name segments.
+    /// The entry's id (for example a blob or a sealed file's object), zero in name segments.
     pub id: ObjectId,
     pub size: u64,
     pub flags: u8,
@@ -154,8 +154,8 @@ fn encode_header(docs: &[Doc], dead: &[String]) -> Vec<u8> {
 fn append_gram(table: &mut Vec<u8>, postings: &mut Vec<u8>, g: u32, list: &[u32]) {
     let start = postings.len() as u32;
     let mut last = 0u32;
-    for (i, &d) in list.iter().enumerate() {
-        put_varint(postings, if i == 0 { d } else { d - last });
+    for &d in list {
+        put_varint(postings, d - last);
         last = d;
     }
     put_u32(table, g);
@@ -177,6 +177,8 @@ fn finish_encoded(mut out: Vec<u8>, gram_count: u32, table: Vec<u8>, postings: V
 pub struct Segment {
     pub docs: Vec<Doc>,
     by_path: HashMap<String, u32>,
+    /// Plain files excluded from grep (large or binary), in document order.
+    pub(super) skipped: Vec<u32>,
     pub dead: HashSet<String>,
     /// `(trigram, offset, length, count)`, sorted by trigram.
     grams: Vec<(u32, u32, u32, u32)>,
@@ -219,13 +221,18 @@ impl Segment {
         let n = r.u32()? as usize;
         let mut docs = Vec::with_capacity(n.min(raw.len() / 45));
         let mut weight = 0usize;
-        for _ in 0..n {
+        let mut skipped = Vec::new();
+        for o in 0..n {
             let path = r.str()?;
             let id = ObjectId(r.take(32)?.try_into().unwrap());
             let size = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
             let flags = r.take(1)?[0];
             weight += 2 * path.len() + 120;
-            docs.push(Doc { path, id, size, flags });
+            let doc = Doc { path, id, size, flags };
+            if flags & (KIND_MASK | SEALED) == KIND_FILE && !doc.searchable() {
+                skipped.push(o as u32);
+            }
+            docs.push(doc);
         }
         let nd = r.u32()? as usize;
         let mut dead = HashSet::with_capacity(nd.min(raw.len() / 4));
@@ -240,16 +247,36 @@ impl Segment {
             grams.push((r.u32()?, r.u32()?, r.u32()?, r.u32()?));
         }
         let postings = r.0.to_vec();
-        for &(_, off, len, _) in &grams {
-            if off as usize + len as usize > postings.len() {
+        let mut end = 0;
+        let mut prev = None;
+        for &(g, off, len, count) in &grams {
+            if prev.is_some_and(|p| p >= g) || off != end || count == 0 || count > len {
+                return Err(corrupt());
+            }
+            prev = Some(g);
+            end = off.checked_add(len).ok_or_else(corrupt)?;
+            let bytes = postings.get(off as usize..end as usize).ok_or_else(corrupt)?;
+            let mut list = Posts { bytes, pos: 0, last: 0 };
+            for i in 0..count {
+                let last = list.last;
+                let ordinal = list.next().ok_or_else(corrupt)?;
+                if ordinal as usize >= n || (i > 0 && ordinal <= last) {
+                    return Err(corrupt());
+                }
+            }
+            if list.pos != bytes.len() {
                 return Err(corrupt());
             }
         }
+        if end as usize != postings.len() {
+            return Err(corrupt());
+        }
         let by_path = docs.iter().enumerate().map(|(i, d)| (d.path.clone(), i as u32)).collect();
-        weight += grams.len() * 16 + postings.len() + 256;
+        weight += grams.len() * 16 + postings.len() + skipped.capacity() * 4 + 256;
         Ok(Segment {
             docs,
             by_path,
+            skipped,
             dead,
             grams,
             postings,
@@ -277,23 +304,7 @@ impl Segment {
 
     /// The ordinals of the documents holding trigram `g`, sorted.
     pub fn postings(&self, g: u32) -> Vec<u32> {
-        let Ok(i) = self.grams.binary_search_by_key(&g, |e| e.0) else { return Vec::new() };
-        let (_, off, len, count) = self.grams[i];
-        let mut out = Vec::with_capacity(count as usize);
-        let bytes = &self.postings[off as usize..(off + len) as usize];
-        let (mut v, mut shift, mut last) = (0u32, 0u32, 0u32);
-        for &b in bytes {
-            v |= ((b & 0x7f) as u32) << shift;
-            if b & 0x80 == 0 {
-                last = if out.is_empty() { v } else { last + v };
-                out.push(last);
-                v = 0;
-                shift = 0;
-            } else {
-                shift += 7;
-            }
-        }
-        out
+        self.posts(g).into_iter().flatten().collect()
     }
 
     /// Ordinals of the documents holding every trigram of `want` (sorted, distinct): `None` when `want` is empty (no narrowing).
@@ -359,7 +370,6 @@ pub struct Posts<'a> {
     bytes: &'a [u8],
     pos: usize,
     last: u32,
-    first: bool,
 }
 
 impl Iterator for Posts<'_> {
@@ -370,10 +380,12 @@ impl Iterator for Posts<'_> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
+            if shift == 28 && b > 0x0f {
+                return None;
+            }
             v |= ((b & 0x7f) as u32) << shift;
             if b & 0x80 == 0 {
-                self.last = if self.first { v } else { self.last + v };
-                self.first = false;
+                self.last = self.last.checked_add(v)?;
                 return Some(self.last);
             }
             shift += 7;
@@ -391,7 +403,6 @@ impl Segment {
             bytes: &self.postings[off as usize..(off + len) as usize],
             pos: 0,
             last: 0,
-            first: true,
         })
     }
 
@@ -445,18 +456,11 @@ impl<'a> Holding<'a> {
     }
 
     fn advance(&mut self, i: usize, to: u32, b: &Budget) -> Result<Option<u32>> {
-        let mut n = 0;
         while self.heads[i] < to {
-            match self.lists[i].next() {
-                Some(v) => self.heads[i] = v,
-                None => {
-                    b.step(n)?;
-                    return Ok(None);
-                }
-            }
-            n += 1;
+            let Some(v) = self.lists[i].next() else { return Ok(None) };
+            b.step(1)?;
+            self.heads[i] = v;
         }
-        b.step(n)?;
         Ok(Some(self.heads[i]))
     }
 
@@ -483,6 +487,7 @@ impl<'a> Holding<'a> {
                         return Ok(None);
                     }
                 }
+                b.step(1)?;
                 if self.advance(i, self.lo, b)?.is_none() {
                     self.done = true;
                     return Ok(None);
@@ -582,7 +587,6 @@ pub fn merge(inputs: &[Arc<Segment>], newer: &dyn Fn(&str) -> bool, oldest: bool
                     bytes: &s.postings[off as usize..(off + len) as usize],
                     pos: 0,
                     last: 0,
-                    first: true,
                 };
                 for o in p {
                     if let Some(mapped) = map[i].get(o as usize).copied().flatten() {
@@ -687,78 +691,83 @@ mod tests {
     #[test]
     fn streaming_merge_matches_reference_encoding() {
         let mut segs = Vec::new();
-        for seg_idx in 0..4usize {
+        let mut live = std::collections::BTreeMap::new();
+        let mut deleted = HashSet::new();
+        let mut added = 0;
+        for (seg_idx, delete) in [23, 0, 8, 5].into_iter().enumerate() {
             let mut b = Builder::default();
-            let mut items: Vec<(String, String)> = (0..18usize)
+            let path = |slot: usize| format!("dir_{}/file_{slot:02}.rs", slot % 4);
+            let mut items: Vec<_> = (0..8usize)
                 .map(|j| {
                     let slot = (j * 3 + seg_idx * 5) % 24;
-                    let path = format!("dir_{}/file_{slot:02}.rs", slot % 4);
                     let body = format!("common_token seg_{seg_idx}_item_{j} slot_{slot:02} alpha_{}", (slot * 7) % 11);
-                    (path, body)
+                    (path(slot), body)
                 })
                 .collect();
             items.sort_by(|a, b| tree_cmp(&a.0, &b.0));
-            items.dedup_by(|a, b| a.0 == b.0);
-            for (path, body) in items {
-                b.add(doc(&path), &grams(body.as_bytes()));
+            for (p, body) in items {
+                b.add(doc(&p), &grams(body.as_bytes()));
+                deleted.remove(&p);
+                live.insert(p, body);
+                added += 1;
             }
-            b.delete(format!("dir_{}/file_{:02}.rs", seg_idx % 4, (seg_idx * 7 + 1) % 24));
+            let gone = path(delete);
+            if seg_idx == 3 {
+                assert!(live.contains_key("dir_1/file_05.rs"));
+            }
+            live.remove(&gone);
+            b.delete(gone.clone());
+            deleted.insert(gone);
             segs.push(Arc::new(Segment::decode(&b.encode()).unwrap()));
         }
+        let newer = |p: &str| p.ends_with("03.rs");
+        live.retain(|p, _| !newer(p));
         for oldest in [false, true] {
-            let newer = |p: &str| p.ends_with("03.rs");
             let (got_raw, got_dropped) = merge(&segs, &newer, oldest);
-            let mut kept: Vec<(usize, u32)> = Vec::new();
-            let mut seen: HashSet<&str> = HashSet::new();
-            let mut ref_dropped = 0u64;
-            for (i, s) in segs.iter().enumerate().rev() {
-                for (o, d) in s.docs.iter().enumerate() {
-                    if newer(&d.path) || segs[i + 1..].iter().any(|n| n.shadows(&d.path)) || seen.contains(d.path.as_str()) {
-                        ref_dropped += 1;
-                    } else {
-                        seen.insert(&d.path);
-                        kept.push((i, o as u32));
-                    }
+            let mut expected = Builder::default();
+            for (p, body) in &live {
+                expected.add(doc(p), &grams(body.as_bytes()));
+            }
+            if !oldest {
+                for p in &deleted {
+                    expected.delete(p.clone());
                 }
             }
-            kept.sort_by(|a, b| tree_cmp(&segs[a.0].docs[a.1 as usize].path, &segs[b.0].docs[b.1 as usize].path));
-            let mut map: Vec<Vec<Option<u32>>> = segs.iter().map(|s| vec![None; s.docs.len()]).collect();
-            let mut docs = Vec::with_capacity(kept.len());
-            for (n, (i, o)) in kept.iter().enumerate() {
-                map[*i][*o as usize] = Some(n as u32);
-                docs.push(segs[*i].docs[*o as usize].clone());
-            }
-            let mut gram_map: HashMap<u32, Vec<u32>> = HashMap::new();
-            for (i, s) in segs.iter().enumerate() {
-                for &(g, _, _, _) in &s.grams {
-                    let list: Vec<u32> = s.postings(g).into_iter().filter_map(|o| map[i][o as usize]).collect();
-                    if !list.is_empty() {
-                        gram_map.entry(g).or_default().extend(list);
-                    }
-                }
-            }
-            let mut gram_vec: Vec<(u32, Vec<u32>)> = gram_map.into_iter().collect();
-            for (_, l) in &mut gram_vec {
-                l.sort_unstable();
-            }
-            gram_vec.sort_unstable_by_key(|g| g.0);
-            let mut dead: Vec<String> = if oldest {
-                Vec::new()
-            } else {
-                segs.iter().flat_map(|s| s.dead.iter()).filter(|p| !seen.contains(p.as_str())).cloned().collect()
-            };
-            dead.sort_by(|a, b| tree_cmp(a, b));
-            dead.dedup();
-            let header = encode_header(&docs, &dead);
-            let mut table = Vec::new();
-            let mut postings = Vec::new();
-            for (g, l) in &gram_vec {
-                append_gram(&mut table, &mut postings, *g, l);
-            }
-            let ref_raw = finish_encoded(header, gram_vec.len() as u32, table, postings);
-            assert_eq!(got_dropped, ref_dropped);
-            assert_eq!(got_raw, ref_raw, "oldest={oldest}: streaming merge must match reference encoding byte-for-byte");
+            let merged = Segment::decode(&got_raw).unwrap();
+            assert!(merged.find("dir_1/file_05.rs").is_none());
+            assert_eq!(merged.dead.contains("dir_1/file_05.rs"), !oldest);
+            assert_eq!(got_dropped, (added - live.len()) as u64);
+            assert_eq!(got_raw, expected.encode(), "oldest={oldest}: streaming merge must match reference encoding byte-for-byte");
         }
+    }
+
+    #[test]
+    fn zero_ordinal_and_multibyte_delta() {
+        let mut b = Builder::default();
+        let g = grams(b"abc");
+        for n in 0..=128 {
+            b.add(doc(&format!("{n:03}")), if n == 0 || n == 128 { &g } else { &[] });
+        }
+        let raw = b.encode();
+        assert!(raw.ends_with(&[0, 0x80, 1]));
+        let s = Segment::decode(&raw).unwrap();
+        assert_eq!(s.postings(g[0]), [0, 128]);
+        assert_eq!(s.posts(g[0]).unwrap().collect::<Vec<_>>(), [0, 128]);
+    }
+
+    #[test]
+    fn long_posting_skip_polls_before_reaching_the_cursor() {
+        let mut b = Builder::default();
+        let g = grams(b"abc");
+        for n in 0..10_000 {
+            b.add(doc(&format!("{n:05}")), &g);
+        }
+        let s = Segment::decode(&b.encode()).unwrap();
+        let budget = Budget::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let mut h = Holding::new(&s, &g, 9_000, 10_000);
+        assert!(h.next(&budget).is_err());
+        assert_eq!(budget.steps.get(), 4096);
+        assert_eq!(h.lists[0].pos, 4096);
     }
 
     #[test]
@@ -800,6 +809,13 @@ mod tests {
         for n in [0, MAGIC.len(), MAGIC.len() + 3, raw.len() - 1] {
             assert!(Segment::decode(&raw[..n]).is_err(), "{n}");
         }
+        let mut bad = raw.clone();
+        *bad.last_mut().unwrap() = 0x80;
+        assert!(Segment::decode(&bad).is_err());
+        let mut bad = raw.clone();
+        let last_count = bad.len() - grams(b"abcdef").len() - 4;
+        bad[last_count..last_count + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(Segment::decode(&bad).is_err());
         assert!(Segment::decode(b"veil-derived search-segment 1\n\xff\xff\xff\xff").is_err());
     }
 }

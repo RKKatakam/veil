@@ -76,10 +76,7 @@ pub struct State {
     sweeping: Mutex<HashMap<i64, bool>>,
     /// Dedicated fair permit pool for upload-container sweeping (decoupled from `hub.derive.permits` so sweeping never starves history derivation).
     permits: Arc<crate::limits::fair::FairPool<i64>>,
-    /// Sweeper tasks currently running on this server ([`stop`]).
-    at_work: std::sync::atomic::AtomicUsize,
-    /// Notified when `at_work` reaches zero.
-    idle: tokio::sync::Notify,
+    tasks: Arc<crate::limits::BackgroundTasks>,
     /// Sweep passes completed (for tests).
     pub runs: AtomicU64,
     /// Sweeper passes that discarded or deleted containers (for tests).
@@ -91,49 +88,16 @@ impl Default for State {
         State {
             sweeping: Mutex::new(HashMap::new()),
             permits: crate::limits::fair::FairPool::new(2, 1),
-            at_work: std::sync::atomic::AtomicUsize::new(0),
-            idle: tokio::sync::Notify::new(),
+            tasks: Default::default(),
             runs: AtomicU64::new(0),
             sweeps: AtomicU64::new(0),
         }
     }
 }
 
-struct AtWork(Arc<Hub>);
-
-impl AtWork {
-    fn new(hub: &Arc<Hub>) -> Self {
-        hub.pack_gc.at_work.fetch_add(1, Ordering::SeqCst);
-        AtWork(hub.clone())
-    }
-}
-
-impl Drop for AtWork {
-    fn drop(&mut self) {
-        if self.0.pack_gc.at_work.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.pack_gc.idle.notify_waiters();
-        }
-    }
-}
-
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Wait for every active background upload-container sweeper task on `hub` to exit after `landing::stop` has flagged shutdown (BUG-2635).
 pub async fn stop(hub: &Arc<Hub>) {
-    let until = tokio::time::Instant::now() + STOP_WAIT;
-    loop {
-        let notified = hub.pack_gc.idle.notified();
-        if hub.pack_gc.at_work.load(Ordering::SeqCst) == 0 {
-            return;
-        }
-        if tokio::time::timeout_at(until, notified).await.is_err() {
-            let left = hub.pack_gc.at_work.load(Ordering::SeqCst);
-            if left > 0 {
-                eprintln!("veil-server: {left} upload-container sweepers still at work at the stop");
-            }
-            return;
-        }
-    }
+    hub.pack_gc.tasks.wait("upload-container sweepers").await;
 }
 
 /// Sweep `project`'s abandoned `STAGED` and `DISCARDED` upload containers as each becomes due, until none is left. Non-blocking; at most one task per project on this server.
@@ -150,7 +114,7 @@ pub fn schedule_sweep(hub: &Arc<Hub>, project: i64) {
         sweeping.insert(project, false);
     }
     let hub = hub.clone();
-    let at_work = AtWork::new(&hub);
+    let at_work = hub.pack_gc.tasks.start();
     tokio::spawn(async move {
         let _at_work = at_work;
         loop {
@@ -158,7 +122,15 @@ pub fn schedule_sweep(hub: &Arc<Hub>, project: i64) {
                 hub.pack_gc.sweeping.lock().unwrap().remove(&project);
                 return;
             }
-            let wait = match sweep_due(&hub, project).await {
+            let due = tokio::select! {
+                biased;
+                _ = hub.landing.wait_stop() => {
+                    hub.pack_gc.sweeping.lock().unwrap().remove(&project);
+                    return;
+                }
+                due = sweep_due(&hub, project) => due,
+            };
+            let wait = match due {
                 Ok(None) => {
                     let mut sweeping = hub.pack_gc.sweeping.lock().unwrap();
                     let again = sweeping.entry(project).or_insert(false);
@@ -203,7 +175,7 @@ pub fn schedule_sweep(hub: &Arc<Hub>, project: i64) {
 async fn sweep_due(hub: &Hub, project: i64) -> Result<Option<i64>> {
     const _: () = assert!(LISTED == 1);
     let (discarded, jobs, upload): (Option<i64>, i64, Option<i64>) = sqlx::query_as(
-        "SELECT min(discarded_at) FILTER (WHERE state = $2), count(*) FILTER (WHERE state = $3 AND person_id IS NULL), \
+        "SELECT min(COALESCE(discarded_at, created_at)) FILTER (WHERE state = $2), count(*) FILTER (WHERE state = $3 AND person_id IS NULL), \
          min(created_at) FILTER (WHERE state = $3 AND person_id IS NOT NULL) FROM packs WHERE project_id = $1 AND state <> 1",
     )
     .bind(project)
@@ -223,19 +195,30 @@ async fn sweep_due(hub: &Hub, project: i64) -> Result<Option<i64>> {
 }
 
 /// Every [`SWEEP_SCAN`], starting at server start-up, start a sweeper ([`schedule_sweep`]) on every project with abandoned staged uploads or discarded containers to sweep.
-pub async fn sweep_scan(hub: Arc<Hub>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    loop {
-        if hub.landing.stopping() {
-            return;
-        }
-        for project in projects_to_sweep(&hub).await.unwrap_or_default() {
-            schedule_sweep(&hub, project);
-        }
-        tokio::select! {
-            biased;
-            _ = hub.landing.wait_stop() => return,
-            _ = stop.changed() => return,
-            _ = tokio::time::sleep(SWEEP_SCAN) => {}
+pub fn sweep_scan(hub: Arc<Hub>, mut stop: tokio::sync::watch::Receiver<bool>) -> impl std::future::Future<Output = ()> {
+    // Register at construction, before the caller spawns the scan.
+    let at_work = hub.pack_gc.tasks.start();
+    async move {
+        let _at_work = at_work;
+        while !hub.landing.stopping() {
+            let projects = tokio::select! {
+                biased;
+                _ = hub.landing.wait_stop() => return,
+                _ = stop.changed() => return,
+                projects = projects_to_sweep(&hub) => projects.unwrap_or_default(),
+            };
+            for project in projects {
+                if hub.landing.stopping() {
+                    return;
+                }
+                schedule_sweep(&hub, project);
+            }
+            tokio::select! {
+                biased;
+                _ = hub.landing.wait_stop() => return,
+                _ = stop.changed() => return,
+                _ = tokio::time::sleep(SWEEP_SCAN) => {}
+            }
         }
     }
 }
@@ -255,81 +238,78 @@ pub async fn projects_to_sweep(hub: &Hub) -> Result<Vec<i64>> {
     .await?)
 }
 
+// A cancelled lock or unlock query leaves the session's lock state unknown.
+struct SweepConnection {
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    reusable: bool,
+}
+
+impl Drop for SweepConnection {
+    fn drop(&mut self) {
+        if !self.reusable {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 /// Run one bounded sweep of abandoned `STAGED` upload containers and `DISCARDED` containers on `project`. Never touches `LISTED` packs or project objects.
 pub async fn sweep_project(hub: &Arc<Hub>, project: i64, opts: SweepOptions) -> Result<SweepReport> {
+    let skipped = SweepReport { skipped: true, ..SweepReport::default() };
     if hub.landing.stopping() {
-        return Ok(SweepReport {
-            skipped: true,
-            ..SweepReport::default()
-        });
+        return Ok(skipped);
     }
     let hub = hub.clone();
-    let at_work = AtWork::new(&hub);
+    let at_work = hub.pack_gc.tasks.start();
     tokio::spawn(async move {
         let _at_work = at_work;
         tokio::select! {
             biased;
-            _ = hub.landing.wait_stop() => {
-                return Ok(SweepReport {
-                    skipped: true,
-                    ..SweepReport::default()
-                });
-            }
+            _ = hub.landing.wait_stop() => return Ok(skipped),
             _ = hub.limits.derive_turn() => {}
         }
         let permit = tokio::select! {
             biased;
-            _ = hub.landing.wait_stop() => {
-                return Ok(SweepReport {
-                    skipped: true,
-                    ..SweepReport::default()
-                });
-            }
+            _ = hub.landing.wait_stop() => return Ok(skipped),
             p = hub.pack_gc.permits.acquire(project) => p,
         };
-        let mut lock_conn = tokio::select! {
+        let conn = tokio::select! {
             biased;
-            _ = hub.landing.wait_stop() => {
-                return Ok(SweepReport {
-                    skipped: true,
-                    ..SweepReport::default()
-                });
-            }
+            _ = hub.landing.wait_stop() => return Ok(skipped),
             c = hub.derive.db.acquire() => c?,
         };
+        let mut lock = SweepConnection { conn, reusable: false };
         let lock_key = LOCK_BASE ^ project;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(lock_key)
-            .fetch_one(&mut *lock_conn)
+            .fetch_one(&mut *lock.conn)
             .await?;
         if !got {
-            return Ok(SweepReport {
-                skipped: true,
-                ..SweepReport::default()
-            });
+            lock.reusable = true;
+            return Ok(skipped);
         }
         let res = if hub.landing.stopping() {
-            Ok(SweepReport {
-                skipped: true,
-                ..SweepReport::default()
-            })
+            Ok(skipped)
         } else {
             let now_ms = opts.now_ms();
             let mut report = SweepReport::default();
             async {
-                sweep_staged(&hub, project, now_ms, opts.staged_grace_ms, &mut report).await?;
+                let staged = sweep_staged(&hub, project, now_ms, opts.staged_grace_ms, &mut report).await;
                 if !hub.landing.stopping() {
                     sweep_discarded(&hub, project, now_ms, opts.pack_grace_ms, MAX_SWEEP_PER_PASS, &mut report).await?;
                 }
-                Ok(report)
+                staged.map(|()| report)
             }
             .await
         };
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
             .bind(lock_key)
-            .execute(&mut *lock_conn)
+            .fetch_one(&mut *lock.conn)
             .await;
-        drop((lock_conn, permit));
+        lock.reusable = matches!(unlocked, Ok(true));
+        drop((lock, permit));
+        if !unlocked? {
+            return Err(Error::Other(anyhow::anyhow!("project {project} sweep lock was not held")));
+        }
         if res.as_ref().is_ok_and(|r| !r.skipped) {
             hub.pack_gc.runs.fetch_add(1, Ordering::Relaxed);
         }
@@ -349,18 +329,49 @@ async fn sweep_staged(
     let cutoff = now_ms.saturating_sub(staged_grace_ms.max(0));
     const _: () = assert!(STAGED == 0);
     let stale: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM packs WHERE project_id = $1 AND state = 0 AND (person_id IS NULL OR created_at <= $2)",
+        "SELECT name FROM packs WHERE project_id = $1 AND state = 0 AND (person_id IS NULL OR created_at <= $2) LIMIT $3",
     )
     .bind(project)
     .bind(cutoff)
+    .bind(MAX_SWEEP_PER_PASS as i64)
     .fetch_all(&hub.db)
     .await?;
-    if !stale.is_empty() {
-        let arcs: Vec<Arc<str>> = stale.iter().map(|s| Arc::<str>::from(s.as_str())).collect();
-        hub.objects.discard(project, &arcs).await.map_err(Error::Other)?;
-        report.staged_packs_swept += arcs.len();
+    let mut failure = None;
+    for chunk in stale.chunks(AT_ONCE) {
+        if hub.landing.stopping() {
+            break;
+        }
+        let names: Vec<Arc<str>> = chunk.iter().map(|s| Arc::from(s.as_str())).collect();
+        let gone = hub.objects.packs().mark_discarded(project, &names, false).await?;
+        report.staged_packs_swept += gone.len();
+        hub.objects.packs().tombstone(project, &gone);
+        if !hub.landing.stopping() {
+            // A failed or interrupted deletion is retried from DISCARDED.
+            delete_chunk(hub, project, &gone, &mut failure).await;
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
+}
+
+async fn delete_chunk(hub: &Arc<Hub>, project: i64, chunk: &[String], failure: &mut Option<Error>) -> Vec<String> {
+    let mut deletes = tokio::task::JoinSet::new();
+    for name in chunk {
+        let (hub, name) = (hub.clone(), name.clone());
+        deletes.spawn(async move { hub.objects.delete_key(&pack::key(project, &name)).await.map(|()| name) });
+    }
+    let mut deleted = Vec::with_capacity(chunk.len());
+    while let Some(result) = deletes.join_next().await {
+        match result {
+            Ok(Ok(name)) => deleted.push(name),
+            Ok(Err(e)) => {
+                failure.get_or_insert(Error::Other(e));
+            }
+            Err(e) => {
+                failure.get_or_insert_with(|| Error::Other(e.into()));
+            }
+        }
+    }
+    deleted
 }
 
 async fn sweep_discarded(
@@ -373,49 +384,41 @@ async fn sweep_discarded(
 ) -> Result<()> {
     let cutoff = now_ms.saturating_sub(pack_grace_ms.max(0));
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM packs WHERE project_id = $1 AND state = $2 AND COALESCE(discarded_at, $4) <= $3 LIMIT $5",
+        "SELECT name FROM packs WHERE project_id = $1 AND state = $2 AND COALESCE(discarded_at, created_at) <= $3 LIMIT $4",
     )
     .bind(project)
     .bind(DISCARDED)
     .bind(cutoff)
-    .bind(now_ms)
     .bind(max_sweep as i64)
     .fetch_all(&hub.db)
     .await?;
 
-    if rows.is_empty() {
-        return Ok(());
-    }
-
-    let mut deleted_names: Vec<String> = Vec::with_capacity(rows.len());
-    let mut arcs: Vec<Arc<str>> = Vec::with_capacity(rows.len());
+    let mut deleted_names = Vec::with_capacity(rows.len());
+    let mut failure = None;
     for chunk in rows.chunks(AT_ONCE) {
-        hub.limits.derive_turn().await;
-        let mut deletes = tokio::task::JoinSet::new();
-        for name in chunk {
-            let (hub, k) = (hub.clone(), pack::key(project, name));
-            deletes.spawn(async move { hub.objects.delete_key(&k).await });
+        tokio::select! {
+            biased;
+            _ = hub.landing.wait_stop() => break,
+            _ = hub.limits.derive_turn() => {}
         }
-        while let Some(r) = deletes.join_next().await {
-            r.map_err(|e| Error::Other(e.into()))?.map_err(Error::Other)?;
+        if hub.landing.stopping() {
+            break;
         }
-        for name in chunk {
-            arcs.push(Arc::<str>::from(name.as_str()));
-            deleted_names.push(name.clone());
-        }
+        deleted_names.extend(delete_chunk(hub, project, chunk, &mut failure).await);
     }
-    hub.objects.forget_packs(project, &arcs);
-
-    let swept = sqlx::query("DELETE FROM packs WHERE project_id = $1 AND name = ANY($2) AND state = $3")
-        .bind(project)
-        .bind(&deleted_names)
-        .bind(DISCARDED)
-        .execute(&hub.db)
-        .await?;
-    if swept.rows_affected() > 0 {
-        hub.commits.count(crate::db::Commit::PackGc);
+    if !deleted_names.is_empty() {
+        let arcs: Vec<Arc<str>> = deleted_names.iter().map(|s| Arc::from(s.as_str())).collect();
+        hub.objects.forget_packs(project, &arcs);
+        let swept = sqlx::query("DELETE FROM packs WHERE project_id = $1 AND name = ANY($2) AND state = $3")
+            .bind(project)
+            .bind(&deleted_names)
+            .bind(DISCARDED)
+            .execute(&hub.db)
+            .await?;
+        if swept.rows_affected() > 0 {
+            hub.commits.count(crate::db::Commit::PackGc);
+        }
+        report.discarded_packs_swept += swept.rows_affected() as usize;
     }
-
-    report.discarded_packs_swept += deleted_names.len();
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }

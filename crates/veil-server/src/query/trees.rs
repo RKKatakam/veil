@@ -1,6 +1,6 @@
 //! Projected trees for one viewer (milestone S13): the trees of their projected history (`hub::project::Projector`), read by path, listed and diffed. A hidden path and a missing one are the same thing here: the projected tree simply does not hold it, so both get the same answer by the same code path (phase-3 design §3.3, step 3).
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use serde_json::{json, Value};
 use veil_core::{
@@ -15,8 +15,9 @@ use veil_core::{
 
 use super::graph::{VRow, G};
 use crate::{
-    derive::changes,
+    derive::changes::{self, join},
     error::{Error, Result},
+    landing::edits,
 };
 
 /// Most bytes of one version of a file that a diff shows lines of.
@@ -42,26 +43,27 @@ impl Default for DiffLimits {
 
 /// A path as the routes take it: relative to the project root, `/` separated, no empty, `.` or `..` part; a trailing `/` is dropped. `""` is the root.
 pub fn clean_path(p: &str) -> Result<String> {
+    // A file may be one component below the deepest legal directory.
+    clean(p, MAX_TREE_DEPTH + 1)
+}
+
+pub(super) fn clean_dir(p: &str) -> Result<String> {
+    clean(p, MAX_TREE_DEPTH)
+}
+
+fn clean(p: &str, max_parts: usize) -> Result<String> {
     let p = p.strip_suffix('/').unwrap_or(p);
     let invalid = || Error::bad_request("invalid path: relative to the project root, '/'-separated, without '.' or '..' parts");
     if p.is_empty() {
         return Ok(String::new());
     }
-    if p.len() > 4096 || p.split('/').count() > MAX_TREE_DEPTH {
+    if p.len() > 4096 || p.split('/').count() > max_parts {
         return Err(invalid());
     }
     if p.split('/').any(|c| matches!(c, "" | "." | "..") || c.contains('\0')) {
         return Err(invalid());
     }
     Ok(p.to_string())
-}
-
-fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
 }
 
 /// One viewer's projected trees.
@@ -151,6 +153,33 @@ impl<'g, 'a> Trees<'g, 'a> {
         Ok((now, before))
     }
 
+    /// Compare a merge with its parents combined in the projected graph. Log and show
+    /// can establish a clean tree merge without reading blobs. Overlapping content
+    /// edits and ambiguous bases require a full client merge.
+    pub(super) fn matches_merge(&self, parents: &[ObjectId], tree: ObjectId) -> Result<Option<bool>> {
+        let projected = |id: &ObjectId| self.root_of(&*self.g.get(id)?);
+        let mut merged = projected(&parents[0])?;
+        for (i, p) in parents.iter().enumerate().skip(1) {
+            let other = projected(p)?;
+            if merged == other {
+                continue;
+            }
+            let mut bases = Vec::new();
+            for prev in &parents[..i] {
+                bases.extend(self.g.merge_bases(*prev, *p)?);
+            }
+            let bases = self.g.reduce(bases)?;
+            let [base] = bases.as_slice() else { return Ok(None) };
+            let mut made = HashMap::new();
+            let Some(id) = merge_disjoint(self, projected(base)?, merged, other, &mut made)? else { return Ok(None) };
+            if i + 1 < parents.len() {
+                self.pr.borrow_mut().created.extend(made.into_iter().map(|(id, (raw, t))| (id, (t, raw))));
+            }
+            merged = id;
+        }
+        Ok(Some(merged == tree))
+    }
+
     /// Does `path` (not the root) differ between projected trees `a` and `b`? Walked down both at once, stopping where they meet: a change elsewhere costs a tree or two.
     pub fn differs_at(&self, a: ObjectId, b: ObjectId, path: &str) -> Result<bool> {
         let (mut a, mut b) = (a, b);
@@ -177,12 +206,7 @@ impl<'g, 'a> Trees<'g, 'a> {
                 (None, Some(eb)) => {
                     return Ok(self.entry_at(eb.id, &parts[i + 1..].join("/"))?.is_some());
                 }
-                (Some(ea), Some(eb)) => {
-                    if ea == eb {
-                        return Ok(false);
-                    }
-                    (a, b) = (ea.id, eb.id);
-                }
+                (Some(ea), Some(eb)) => (a, b) = (ea.id, eb.id),
             }
         }
         Ok(false)
@@ -372,6 +396,34 @@ impl<'g, 'a> Trees<'g, 'a> {
     }
 }
 
+fn merge_disjoint(
+    src: &dyn TreeSource,
+    base: ObjectId,
+    ours: ObjectId,
+    theirs: ObjectId,
+    made: &mut HashMap<ObjectId, (Vec<u8>, Arc<Tree>)>,
+) -> Result<Option<ObjectId>> {
+    if theirs == base || ours == theirs {
+        return Ok(Some(ours));
+    }
+    if ours == base {
+        return Ok(Some(theirs));
+    }
+    let mut apply = Vec::new();
+    for edit in edits::edit_set(src, theirs, base)? {
+        let one = std::slice::from_ref(&edit);
+        if edits::fast_path(src, base, ours, one)?.is_none() {
+            apply.push(edit);
+        } else if edits::fast_path(src, theirs, ours, one)?.is_some() {
+            return Ok(None);
+        }
+    }
+    if apply.is_empty() {
+        return Ok(Some(ours));
+    }
+    Ok(edits::apply(src, ours, &apply, made)?.ok())
+}
+
 /// An added file's best source: `(source index, score, rename)`.
 pub type Pair = (usize, u32, bool);
 
@@ -395,8 +447,8 @@ pub fn pairs(changes: &[Change], from: &[Vec<changes::From>]) -> (Vec<Option<Pai
 impl TreeSource for Trees<'_, '_> {
     fn node(&self, id: &ObjectId) -> veil_core::Result<Node> {
         self.g.tick().map_err(crate::error::Error::into_veil)?;
-        if let Some((t, _)) = self.pr.borrow().created.get(id) {
-            return Ok(Node::Tree(t.clone(), TreeEncoding::Json));
+        if let Some((t, raw)) = self.pr.borrow().created.get(id) {
+            return Ok(Node::Tree(t.clone(), Object::tree_encoding(raw).unwrap_or(TreeEncoding::Binary)));
         }
         self.g.cx.src.node(id)
     }
@@ -417,10 +469,46 @@ pub fn entry_json(e: Option<&TreeEntry>) -> Value {
 }
 
 pub fn kind_name(k: EntryKind) -> &'static str {
-    match k {
-        EntryKind::File => "file",
-        EntryKind::Dir => "dir",
-        EntryKind::Conflict => "conflict",
-        EntryKind::Symlink => "symlink",
+    k.name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Projected(HashMap<ObjectId, Arc<Tree>>);
+
+    impl TreeSource for Projected {
+        fn node(&self, id: &ObjectId) -> veil_core::Result<Node> {
+            Ok(Node::Tree(self.0[id].clone(), TreeEncoding::Binary))
+        }
+    }
+
+    impl Projected {
+        fn add(&mut self, files: &[(&str, u8)]) -> ObjectId {
+            let mut tree = Tree::default();
+            for &(name, content) in files {
+                tree.insert(TreeEntry { kind: EntryKind::File, ..TreeEntry::dir(name, ObjectId([content; 32])) });
+            }
+            let raw = Object::Tree(tree.clone()).encode_with(TreeEncoding::Binary);
+            let id = ObjectId::hash(&raw);
+            self.0.insert(id, Arc::new(tree));
+            id
+        }
+    }
+
+    #[test]
+    fn clean_merge_matches_the_combined_tree() {
+        let mut src = Projected::default();
+        let base = src.add(&[("shared", 1)]);
+        let ours = src.add(&[("a", 2), ("shared", 1)]);
+        let theirs = src.add(&[("b", 3), ("shared", 1)]);
+        let both = src.add(&[("a", 2), ("b", 3), ("shared", 1)]);
+        let conflict = src.add(&[("a", 4), ("shared", 1)]);
+        let merge = |other| merge_disjoint(&src, base, ours, other, &mut HashMap::new()).unwrap();
+        assert_eq!(merge(theirs), Some(both));
+        assert_eq!(merge(both), Some(both));
+        assert_eq!(merge(conflict), None);
     }
 }

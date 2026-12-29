@@ -74,14 +74,20 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     assert!(String::from_utf8_lossy(&up_denied.body).contains("quota_exceeded"));
 
     // Verify per-tenant rate limit (max_rate_per_second = 2) triggers 429 under burst.
-    let mut saw_429 = false;
-    for _ in 0..25 {
-        if api.get(Some(&owner.token()), &format!("/v1/projects/{p1}/tips")).status == 429 {
-            saw_429 = true;
-            break;
+    // Give the two-per-second bucket a full refill after the quota probe.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let tips = format!("/v1/projects/{p1}/tips");
+    let owner_token = owner.token();
+    assert_eq!(api.get(Some(&owner_token), &tips).status, 200, "an owner with budget reads tips");
+    let limited = (0..25).find_map(|_| {
+        let r = api.get(Some(&owner_token), &tips);
+        match r.status {
+            200 => None,
+            429 => Some(r),
+            _ => panic!("unexpected tips reply: {r:?}"),
         }
-    }
-    assert!(saw_429, "tenant rate limit (2 rps) should trigger 429");
+    }).expect("tenant rate limit (2 rps) should trigger 429");
+    assert_eq!(limited.json()["code"], "rate_limited");
 
     let raised = api.put_json(
         Some(&owner.token()),
@@ -93,13 +99,23 @@ fn tenant_isolation_and_quotas_enforce_limits_without_leaking_existence() {
     assert_eq!(r2_ok.status, 200, "second project after raise: {}", String::from_utf8_lossy(&r2_ok.body));
 
     // Uploading duplicate frames in one request deduplicates storage accounting to 1 object.
+    let usage = || {
+        let r = api.get(Some(&owner_token), &format!("/v1/tenants/{slug}/usage"));
+        assert_eq!(r.status, 200, "{r:?}");
+        r.json()
+    };
+    let before = usage();
+    assert_eq!(before["object_count"], 0);
+    let encoded = veil_core::hub::encoding::encode(&blob_raw).len() as i64;
     let up_ok = api.upload(&owner.token(), &p1, &[(blob_id, blob_raw.clone()), (blob_id, blob_raw)]);
     assert_eq!(up_ok.status, 200, "upload after raise: {}", String::from_utf8_lossy(&up_ok.body));
 
-    let usage = api.get(Some(&owner.token()), &format!("/v1/tenants/{slug}/usage"));
-    assert_eq!(usage.status, 200, "usage: {}", String::from_utf8_lossy(&usage.body));
-    let u: serde_json::Value = serde_json::from_slice(&usage.body).unwrap();
+    let uploaded = up_ok.json();
+    let receipts = uploaded["receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|r| r.as_str().is_some_and(|s| !s.is_empty())));
+    let u = usage();
     assert_eq!(u["projects"], 2);
     assert_eq!(u["object_count"], 1);
-    assert!(u["stored_bytes"].as_i64().unwrap_or(0) >= 512);
+    assert_eq!(u["stored_bytes"].as_i64().unwrap() - before["stored_bytes"].as_i64().unwrap(), encoded);
 }

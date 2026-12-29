@@ -1,4 +1,4 @@
-//! CI through the API and `main@tested` (`docs/HUB.md` §13.35; `docs/design/server/phase-4-agent-scale.md` §4.6, §4.7, §5.2):
+//! CI through the API and `main@tested`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -96,7 +96,7 @@ pub async fn post_check_route(
         validate_log(l).map_err(Error::bad_request)?;
     }
 
-    let Some(real_id) = resolve_snapshot(&hub, &project, &viewer, &req.snapshot).await? else {
+    let Some(real_id) = sync::resolve_exact_for(&hub, &project, &viewer, &req.snapshot).await? else {
         return Err(Error::not_found("no such snapshot in your view of this project"));
     };
     let proj_id = req.snapshot;
@@ -143,6 +143,12 @@ pub async fn post_check_route(
         let project_for_tx = project_for_tx.clone();
         let rules_for_tx = rules_for_tx.clone();
         Box::pin(async move {
+            // Serialize admission, ownership changes and retention together.
+            // A runner's log and row quotas span snapshots of this project.
+            sqlx::query("SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(pid)
+                .fetch_one(&mut *c)
+                .await?;
             let existing: Option<(i64, String, bool)> = sqlx::query_as(
                 "SELECT runner_id, session_paths, admin_only FROM checks WHERE project_id = $1 AND snapshot = $2 AND name = $3",
             )
@@ -151,27 +157,20 @@ pub async fn post_check_route(
             .bind(&name)
             .fetch_optional(&mut *c)
             .await?;
-            if let Some((ex_runner, ex_paths_json, ex_admin_only)) = &existing {
-                if !counts {
-                    let roles = load_poster_roles(&mut *c, pid, &[*ex_runner]).await?;
-                    let (ex_adm, ex_grps) = roles.get(ex_runner).cloned().unwrap_or_default();
-                    let ex_paths: Vec<String> = serde_json::from_str(ex_paths_json).unwrap_or_default();
-                    if stored_check_counts(
-                        &project_for_tx,
-                        *ex_runner,
-                        ex_adm,
-                        &ex_grps,
-                        &ex_paths,
-                        *ex_admin_only,
-                        &rules_for_tx,
-                        &name,
-                    ) {
-                        return Err(Error::forbidden(
-                            "only an admin or someone who may write every path this check covers may replace its result",
-                        ));
-                    }
-                }
+            let replacing_counting = if let Some((poster, paths, admin_only)) = &existing {
+                let roles = load_poster_roles(&mut *c, pid, &[*poster]).await?;
+                let (admin, groups) = roles.get(poster).cloned().unwrap_or_default();
+                let paths: Vec<String> = serde_json::from_str(paths).unwrap_or_default();
+                stored_check_counts(&project_for_tx, *poster, admin, &groups, &paths, *admin_only, &rules_for_tx, &name)
             } else {
+                false
+            };
+            if replacing_counting && !counts {
+                return Err(Error::forbidden(
+                    "only an admin or someone who may write every path this check covers may replace its result",
+                ));
+            }
+            if existing.is_none() || (counts && !replacing_counting) {
                 let tip_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checks WHERE project_id = $1 AND snapshot = $2")
                     .bind(pid)
                     .bind(&real_hex)
@@ -204,6 +203,8 @@ pub async fn post_check_route(
                         "a snapshot keeps at most {MAX_CHECKS_PER_SNAPSHOT} distinct checks"
                     )));
                 }
+            }
+            if existing.as_ref().is_none_or(|(owner, _, _)| *owner != runner_id) {
                 let runner_tip_count: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM checks WHERE project_id = $1 AND snapshot = $2 AND runner_id = $3")
                         .bind(pid)
@@ -266,7 +267,7 @@ pub async fn post_check_route(
                 "UPDATE checks SET log = NULL \
                  WHERE project_id = $1 AND snapshot = $2 AND log IS NOT NULL AND name IN ( \
                      SELECT name FROM ( \
-                         SELECT name, SUM(LENGTH(log)) OVER (ORDER BY updated_at DESC, name) AS kept \
+                         SELECT name, SUM(OCTET_LENGTH(log)) OVER (ORDER BY updated_at DESC, name) AS kept \
                          FROM checks WHERE project_id = $1 AND snapshot = $2 AND log IS NOT NULL \
                      ) t WHERE kept > $3 \
                  )",
@@ -281,7 +282,7 @@ pub async fn post_check_route(
                 "UPDATE checks SET log = NULL \
                  WHERE project_id = $1 AND runner_id = $2 AND log IS NOT NULL AND (snapshot, name) IN ( \
                      SELECT snapshot, name FROM ( \
-                         SELECT snapshot, name, SUM(LENGTH(log)) OVER (ORDER BY updated_at DESC, snapshot, name) AS kept \
+                         SELECT snapshot, name, SUM(OCTET_LENGTH(log)) OVER (ORDER BY updated_at DESC, snapshot, name) AS kept \
                          FROM checks WHERE project_id = $1 AND runner_id = $2 AND log IS NOT NULL \
                      ) t WHERE kept > $3 \
                  )",
@@ -423,18 +424,34 @@ pub async fn tested_route(
 }
 
 async fn tested_real(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, branch: &str) -> Result<Option<ObjectId>> {
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT t.snapshot, b.hidden_for_embargo FROM tested t \
-         JOIN branches b ON b.project_id = t.project_id AND b.name = t.branch \
-         WHERE t.project_id = $1 AND t.branch = $2 AND t.lineage = b.lineage",
+    // A push refresh is best effort. Repair a missed advance on an explicit
+    // @tested read when the current tip already has passing checks.
+    let read = || sqlx::query_as::<_, (Option<String>, Option<String>, bool)>(
+        "SELECT t.snapshot, b.hidden_for_embargo, \
+                b.hidden_for_embargo IS NULL AND t.snapshot IS DISTINCT FROM b.target AND \
+                EXISTS (SELECT 1 FROM checks c WHERE c.project_id = b.project_id AND c.snapshot = b.target AND c.state = 'pass') \
+         FROM branches b LEFT JOIN tested t ON b.project_id = t.project_id AND b.name = t.branch AND t.lineage = b.lineage \
+         WHERE b.project_id = $1 AND b.name = $2",
     )
     .bind(project.id)
     .bind(branch)
-    .fetch_optional(&hub.db)
-    .await?;
-    let Some((hex, hidden)) = row else {
-        return Ok(None);
-    };
+    .fetch_optional(&hub.db);
+    let mut row = read().await?;
+    if matches!(row, Some((_, _, true))) {
+        advance_tested(hub, project).await?;
+        row = read().await?;
+    }
+    let row = row.and_then(|(hex, hidden, _)| hex.map(|id| (id, hidden)));
+    visible_snapshot(hub, project, viewer, row).await
+}
+
+async fn visible_snapshot(
+    hub: &Arc<Hub>,
+    project: &Project,
+    viewer: &Viewer,
+    row: Option<(String, Option<String>)>,
+) -> Result<Option<ObjectId>> {
+    let Some((hex, hidden)) = row else { return Ok(None) };
     if let Some(eid) = hidden {
         if !crate::embargo::can_see(hub, project, viewer, &eid).await? {
             return Ok(None);
@@ -563,21 +580,6 @@ pub(crate) fn can_see_check(project: &Project, viewer: &Viewer, session_paths: &
     session_paths.iter().all(|p| view.read(p) && viewer.within_narrowing(p))
 }
 
-async fn resolve_snapshot(
-    hub: &Arc<Hub>,
-    project: &Project,
-    viewer: &Viewer,
-    id: &ObjectId,
-) -> Result<Option<ObjectId>> {
-    let Some(real) = sync::resolve_exact_for(hub, project, viewer, id).await? else {
-        return Ok(None);
-    };
-    if sync::projected(hub, project, viewer, real).await? != *id {
-        return Ok(None);
-    }
-    Ok(Some(real))
-}
-
 async fn resolve_rev_for_read(
     hub: &Arc<Hub>,
     project: &Project,
@@ -585,25 +587,12 @@ async fn resolve_rev_for_read(
     rev: &str,
 ) -> Result<(ObjectId, Vec<ObjectId>)> {
     let rev = rev.trim();
-    if rev.is_empty() || rev.len() > 255 {
+    if rev.is_empty() {
         return Err(Error::not_found("no such revision that you can see"));
-    }
-    if let Some(branch) = rev.strip_suffix("@tested") {
-        let Some(real) = tested_real(hub, project, viewer, branch).await? else {
-            return Err(Error::not_found(format!("branch '{branch}' has no tested snapshot yet")));
-        };
-        let proj_id = sync::projected(hub, project, viewer, real).await?;
-        let mut out = vec![real];
-        if let Some(r) = resolve_snapshot(hub, project, viewer, &proj_id).await? {
-            if !out.contains(&r) {
-                out.push(r);
-            }
-        }
-        return Ok((proj_id, out));
     }
     if rev.len() == 64 {
         if let Ok(id) = ObjectId::from_hex(rev) {
-            let Some(real) = resolve_snapshot(hub, project, viewer, &id).await? else {
+            let Some(real) = sync::resolve_exact_for(hub, project, viewer, &id).await? else {
                 return Err(Error::not_found("no such revision that you can see"));
             };
             let mut out = vec![real];
@@ -615,12 +604,16 @@ async fn resolve_rev_for_read(
             return Ok((id, out));
         }
     }
-    let Some(tip) = visible_branch_tip(hub, project, viewer, rev).await? else {
-        return Err(Error::not_found("no such revision that you can see"));
+    let tip = if let Some(branch) = rev.strip_suffix("@tested") {
+        tested_real(hub, project, viewer, branch).await?
+            .ok_or_else(|| Error::not_found(format!("branch '{branch}' has no tested snapshot yet")))?
+    } else {
+        visible_branch_tip(hub, project, viewer, rev).await?
+            .ok_or_else(|| Error::not_found("no such revision that you can see"))?
     };
     let proj_id = sync::projected(hub, project, viewer, tip).await?;
     let mut out = vec![tip];
-    if let Some(r) = resolve_snapshot(hub, project, viewer, &proj_id).await? {
+    if let Some(r) = sync::resolve_exact_for(hub, project, viewer, &proj_id).await? {
         if !out.contains(&r) {
             out.push(r);
         }
@@ -653,258 +646,168 @@ async fn visible_branch_tip(hub: &Arc<Hub>, project: &Project, viewer: &Viewer, 
     .bind(branch)
     .fetch_optional(&hub.db)
     .await?;
-    let Some((target, hidden)) = row else { return Ok(None) };
-    if let Some(eid) = hidden {
-        if !crate::embargo::can_see(hub, project, viewer, &eid).await? {
-            return Ok(None);
-        }
-    }
-    let Some(real) = ObjectId::from_hex(&target).ok() else {
-        return Ok(None);
-    };
-    if crate::embargo::is_withheld_from_viewer(hub, project, viewer, &real).await? {
-        return Ok(None);
-    }
-    Ok(Some(real))
+    visible_snapshot(hub, project, viewer, row).await
 }
 
-const MAX_TESTED_WALK: usize = 1024;
+/// Read the underived prefix directly, retaining only the newest winner and
+/// its distance from the tip. From a derived snapshot onward, use the graph's
+/// first-parent jumps to verify candidates, including those on other branches.
+fn newest_pass(
+    graph: &crate::derive::graph::Graph<'_>,
+    mut tip: ObjectId,
+    prior: Option<(ObjectId, i64)>,
+    eligible: &BTreeMap<ObjectId, Option<i64>>,
+) -> Result<Option<(ObjectId, i64)>> {
+    if eligible.is_empty() {
+        return Ok(None);
+    }
+    let floor = prior.map_or(0, |(_, d)| d);
+    let mut winner = None;
+    let mut steps = 0;
+    let base = loop {
+        if prior.is_some_and(|(id, _)| tip == id) {
+            break floor;
+        }
+        if tip == sync::root_snapshot_id() {
+            break 0;
+        }
+        if steps % 1024 == 0 {
+            if let Some(row) = graph.row(&tip)? {
+                if winner.is_some() {
+                    break row.depth;
+                }
+                let mut candidates = Vec::new();
+                for (&id, &depth) in eligible {
+                    // Derivation may have progressed since the check query.
+                    let depth = match depth {
+                        Some(d) => d,
+                        None => match graph.row(&id)? {
+                            Some(r) => r.depth,
+                            None => continue,
+                        },
+                    };
+                    if depth > floor && depth <= row.depth {
+                        candidates.push((depth, id));
+                    }
+                }
+                candidates.sort_unstable();
+                for (depth, id) in candidates.into_iter().rev() {
+                    if graph.at_depth(tip, depth)? == Some(id) {
+                        return Ok(Some((id, depth)));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        if winner.is_none() && eligible.contains_key(&tip) {
+            winner = Some((tip, steps));
+        }
+        let snap = graph.cx.src.snapshot(&tip)?;
+        steps += 1;
+        let Some(parent) = snap.parents.first() else { break 0 };
+        tip = *parent;
+    };
+    Ok(winner.map(|(id, distance)| (id, base + steps - distance)))
+}
 
 /// Re-evaluate `<branch>@tested` for every branch of `project`, advancing `tested` monotonically to the newest snapshot on the branch's first-parent chain whose required checks have all passed.
 pub async fn advance_tested(hub: &Arc<Hub>, project: &Project) -> Result<()> {
-    let branches: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT name, target, lineage FROM branches WHERE project_id = $1 AND hidden_for_embargo IS NULL ORDER BY name",
-    )
-    .bind(project.id)
-    .fetch_all(&hub.db)
-    .await?;
-    if branches.is_empty() {
+    let rules = default_branch_rules(hub, project).await?;
+    if rules.required_checks.is_empty() {
         return Ok(());
     }
-    let default_tip = branches
-        .iter()
-        .find(|(n, _, _)| n == &project.default_branch)
-        .and_then(|(_, t, _)| ObjectId::from_hex(t).ok());
-
-    let cur_tested: Vec<(String, i64, String, i64)> =
-        sqlx::query_as("SELECT branch, lineage, snapshot, depth FROM tested WHERE project_id = $1")
-            .bind(project.id)
-            .fetch_all(&hub.db)
-            .await?;
-    let cur_map: BTreeMap<String, (i64, ObjectId, i64)> = cur_tested
-        .into_iter()
-        .filter_map(|(b, l, s, d)| Some((b, (l, ObjectId::from_hex(&s).ok()?, d))))
-        .collect();
-
-    let branches_for_walk = branches.clone();
-    let cur_for_walk = cur_map.clone();
-    let (rules, mut chains, deep_pending) = sync::blocking(hub, project.id, move |src| {
-        let rules = crate::landing::rules(src, default_tip)?;
-        let root = sync::root_snapshot_id();
-        let mut chains: BTreeMap<String, (i64, Vec<(ObjectId, i64)>)> = BTreeMap::new();
-        let mut deep_pending: Vec<(String, i64, ObjectId, Vec<ObjectId>)> = Vec::new();
-        for (name, target_hex, lineage) in branches_for_walk {
-            if !rules.required_checks.get(&name).is_some_and(|r| !r.is_empty()) {
-                continue;
-            }
-            let Ok(target) = ObjectId::from_hex(&target_hex) else { continue };
-            let stop_at = cur_for_walk.get(&name).and_then(|(l, s, d)| (*l == lineage).then_some((*s, *d)));
-            let mut above = Vec::new();
-            let mut cur = target;
-            let mut base_depth = None;
-            let mut hit_cap = false;
-            loop {
-                if let Some((stop_snap, stop_depth)) = stop_at {
-                    if cur == stop_snap {
-                        base_depth = Some(stop_depth);
-                        break;
-                    }
-                }
-                if cur == root {
-                    base_depth = Some(0);
-                    break;
-                }
-                if above.len() >= MAX_TESTED_WALK {
-                    hit_cap = true;
-                    break;
-                }
-                let Ok(snap) = src.snapshot(&cur) else { break };
-                above.push(cur);
-                match snap.parents.first().copied() {
-                    Some(p) => cur = p,
-                    None => {
-                        base_depth = Some(0);
-                        break;
-                    }
-                }
-            }
-            if let Some(d0) = base_depth {
-                let len = above.len() as i64;
-                let with_depths: Vec<(ObjectId, i64)> = above
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, id)| (id, d0 + (len - i as i64)))
-                    .collect();
-                chains.insert(name, (lineage, with_depths));
-            } else if hit_cap {
-                deep_pending.push((name, lineage, cur, above));
-            }
-        }
-        Ok((rules, chains, deep_pending))
-    })
-    .await?;
-
-    if !deep_pending.is_empty() {
-        let curs: Vec<String> = deep_pending.iter().map(|(_, _, cur, _)| cur.hex()).collect();
-        let known: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
-            "SELECT snapshot, depth FROM graph WHERE project_id = $1 AND snapshot = ANY($2)",
-        )
-        .bind(project.id)
-        .bind(&curs)
-        .fetch_all(&hub.db)
-        .await?
-        .into_iter()
-        .collect();
-        let mut need_walk: Vec<(String, i64, ObjectId, Vec<ObjectId>)> = Vec::new();
-        for (name, lineage, cur, above) in deep_pending {
-            if let Some(&d0) = known.get(&cur.hex()) {
-                let len = above.len() as i64;
-                let with_depths: Vec<(ObjectId, i64)> = above
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, id)| (id, d0 + (len - i as i64)))
-                    .collect();
-                chains.insert(name, (lineage, with_depths));
-            } else {
-                need_walk.push((name, lineage, cur, above));
-            }
-        }
-        if !need_walk.is_empty() {
-            let cur_for_deep = cur_map.clone();
-            let resolved = sync::blocking(hub, project.id, move |src| {
-                let root = sync::root_snapshot_id();
-                let mut out = Vec::new();
-                for (name, lineage, mut cur, above) in need_walk {
-                    let stop_at = cur_for_deep.get(&name).and_then(|(l, s, d)| (*l == lineage).then_some((*s, *d)));
-                    let mut extra: i64 = 0;
-                    let mut d0: Option<i64> = None;
-                    loop {
-                        if let Some((stop_snap, stop_depth)) = stop_at {
-                            if cur == stop_snap {
-                                d0 = Some(stop_depth + extra);
-                                break;
-                            }
-                        }
-                        if cur == root {
-                            d0 = Some(extra);
-                            break;
-                        }
-                        let Ok(snap) = src.snapshot(&cur) else { break };
-                        extra += 1;
-                        match snap.parents.first().copied() {
-                            Some(p) => cur = p,
-                            None => {
-                                d0 = Some(extra);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(d0) = d0 {
-                        let len = above.len() as i64;
-                        let with_depths: Vec<(ObjectId, i64)> = above
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, id)| (id, d0 + (len - i as i64)))
-                            .collect();
-                        out.push((name, lineage, with_depths));
-                    }
-                }
-                Ok(out)
-            })
-            .await?;
-            for (name, lineage, with_depths) in resolved {
-                chains.insert(name, (lineage, with_depths));
-            }
-        }
-    }
-
-    let mut all_cands: HashSet<String> = HashSet::new();
-    for (_, chain) in chains.values() {
-        for (id, _) in chain {
-            all_cands.insert(id.hex());
-        }
-    }
-    if all_cands.is_empty() {
-        return Ok(());
-    }
-    let cand_vec: Vec<String> = all_cands.into_iter().collect();
-    type CheckRow = (String, String, String, i64, String, bool);
+    let names: Vec<_> = rules.required_checks.values().flatten().collect::<BTreeSet<_>>().into_iter().cloned().collect();
+    // Look up retained passes, not a fixed-size prefix of each branch. A
+    // late pass or a fast-forward can put the winner arbitrarily far back.
+    type CheckRow = (String, String, i64, String, bool, Option<i64>);
     let check_rows: Vec<CheckRow> = sqlx::query_as(
-        "SELECT snapshot, name, state, runner_id, session_paths, admin_only FROM checks WHERE project_id = $1 AND snapshot = ANY($2)",
+        "SELECT c.snapshot, c.name, c.runner_id, c.session_paths, c.admin_only, g.depth \
+         FROM checks c LEFT JOIN graph g ON g.project_id = c.project_id AND g.snapshot = c.snapshot \
+         WHERE c.project_id = $1 AND c.state = 'pass' AND c.name = ANY($2)",
     )
     .bind(project.id)
-    .bind(&cand_vec)
+    .bind(&names)
     .fetch_all(&hub.db)
     .await?;
-
-    let people: Vec<i64> = check_rows.iter().map(|r| r.3).collect::<HashSet<_>>().into_iter().collect();
-    let roles = if people.is_empty() {
-        BTreeMap::new()
-    } else {
-        let mut conn = hub.db.acquire().await?;
-        load_poster_roles(&mut conn, project.id, &people).await?
-    };
-
-    let mut by_snap: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (snap, name, state, runner_id, paths_json, admin_only) in check_rows {
-        let (adm, grps) = roles.get(&runner_id).cloned().unwrap_or_default();
-        let paths: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
-        if !stored_check_counts(project, runner_id, adm, &grps, &paths, admin_only, &rules, &name) {
-            continue;
-        }
-        by_snap.entry(snap).or_default().insert(name, state);
+    if check_rows.is_empty() {
+        return Ok(());
     }
+    let people: Vec<i64> = check_rows.iter().map(|r| r.2).collect::<HashSet<_>>().into_iter().collect();
+    let roles = load_poster_roles(&mut *hub.db.acquire().await?, project.id, &people).await?;
+    let mut passes: BTreeMap<ObjectId, (Option<i64>, HashSet<String>)> = BTreeMap::new();
+    for (snap, name, runner_id, paths_json, admin_only, depth) in check_rows {
+        let Ok(id) = ObjectId::from_hex(&snap) else { continue };
+        let (adm, grps) = &roles[&runner_id];
+        let paths: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
+        if stored_check_counts(project, runner_id, *adm, grps, &paths, admin_only, &rules, &name) {
+            passes.entry(id).or_insert_with(|| (depth, HashSet::new())).1.insert(name);
+        }
+    }
+    let branches: Vec<_> = rules.required_checks.keys().cloned().collect();
+    type Branch = (String, String, i64, Option<String>, Option<i64>);
+    let rows: Vec<Branch> = sqlx::query_as(
+        "SELECT b.name, b.target, b.lineage, t.snapshot, t.depth FROM branches b \
+         LEFT JOIN tested t ON t.project_id = b.project_id AND t.branch = b.name AND t.lineage = b.lineage \
+         WHERE b.project_id = $1 AND b.name = ANY($2) AND b.hidden_for_embargo IS NULL",
+    )
+    .bind(project.id)
+    .bind(&branches)
+    .fetch_all(&hub.db)
+    .await?;
+    let winners = crate::derive::read(hub, project.id, move |graph| {
+        let mut winners = Vec::new();
+        for (branch, target, lineage, tested, depth) in rows {
+            let Ok(tip) = ObjectId::from_hex(&target) else { continue };
+            let required = &rules.required_checks[&branch];
+            let prior = tested.and_then(|hex| ObjectId::from_hex(&hex).ok()).zip(depth);
+            let eligible: BTreeMap<_, _> = passes.iter()
+                .filter(|(_, (_, names))| required.iter().all(|name| names.contains(name)))
+                .map(|(&id, (depth, _))| (id, *depth))
+                .collect();
+            if let Some((winner, depth)) = newest_pass(graph, tip, prior, &eligible)? {
+                winners.push((branch, lineage, winner, depth));
+            }
+        }
+        Ok(winners)
+    }).await?;
 
     let now = veil_core::now_millis();
     let mut moved = false;
-    for (branch, (lineage, chain)) in chains {
-        let Some(reqs) = rules.required_checks.get(&branch).filter(|r| !r.is_empty()) else {
-            continue;
-        };
-        let passed = chain.into_iter().find(|(id, _)| {
-            let Some(states) = by_snap.get(&id.hex()) else { return false };
-            reqs.iter().all(|r| states.get(r).map(String::as_str) == Some("pass"))
-        });
-        if let Some((winner, depth)) = passed {
-            let (pid, winner) = (project.id, winner.hex());
-            let changed = crate::db::transaction(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
-                let (branch, winner) = (branch.clone(), winner.clone());
-                Box::pin(async move {
-                    let res = sqlx::query(
-                        "INSERT INTO tested (project_id, branch, lineage, snapshot, depth, updated_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6) \
-                         ON CONFLICT (project_id, branch) DO UPDATE \
-                         SET lineage = EXCLUDED.lineage, \
-                             snapshot = EXCLUDED.snapshot, \
-                             depth = EXCLUDED.depth, \
-                             updated_at = EXCLUDED.updated_at \
-                         WHERE (tested.lineage = EXCLUDED.lineage AND tested.depth < EXCLUDED.depth) \
-                            OR tested.lineage < EXCLUDED.lineage",
-                    )
-                    .bind(pid)
-                    .bind(&branch)
-                    .bind(lineage)
-                    .bind(&winner)
-                    .bind(depth)
-                    .bind(now)
-                    .execute(&mut *c)
-                    .await?;
-                    Ok(res.rows_affected() > 0)
-                })
+    for (branch, lineage, winner, depth) in winners {
+        let (pid, winner) = (project.id, winner.hex());
+        let changed = crate::db::transaction_untracked(&hub.db, crate::db::Isolation::ReadCommitted, move |c| {
+            let (branch, winner) = (branch.clone(), winner.clone());
+            Box::pin(async move {
+                // A concurrent force move or branch recreation invalidates the walk.
+                let current = sqlx::query("SELECT 1 FROM branches WHERE project_id = $1 AND name = $2 AND lineage = $3 FOR SHARE")
+                    .bind(pid).bind(&branch).bind(lineage).fetch_optional(&mut *c).await?;
+                if current.is_none() {
+                    return Ok(false);
+                }
+                let res = sqlx::query(
+                    "INSERT INTO tested (project_id, branch, lineage, snapshot, depth, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (project_id, branch) DO UPDATE \
+                     SET lineage = EXCLUDED.lineage, \
+                         snapshot = EXCLUDED.snapshot, \
+                         depth = EXCLUDED.depth, \
+                         updated_at = EXCLUDED.updated_at \
+                     WHERE (tested.lineage = EXCLUDED.lineage AND tested.depth < EXCLUDED.depth) \
+                        OR tested.lineage < EXCLUDED.lineage",
+                )
+                .bind(pid)
+                .bind(&branch)
+                .bind(lineage)
+                .bind(&winner)
+                .bind(depth)
+                .bind(now)
+                .execute(&mut *c)
+                .await?;
+                Ok(res.rows_affected() > 0)
             })
-            .await?;
-            moved |= changed;
-        }
+        })
+        .await?;
+        moved |= changed;
     }
     if moved {
         hub.caches.tips_moved(project.id);

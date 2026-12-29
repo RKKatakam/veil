@@ -1,4 +1,4 @@
-//! The landing service (milestone S17; `docs/HUB.md` §13.19; `docs/design/server/phase-4-agent-scale.md` §4.1–4.6).
+//! Landing queues, branch services, waiter limits and stack selection.
 
 pub mod edits;
 pub mod lease_lock;
@@ -44,7 +44,7 @@ pub struct Submitter {
     pub epochs: crate::caches::Epochs,
 }
 
-/// What satisfied (or must satisfy) the protected-branch review gate when this stack was submitted (`BUG-1880`). Stored on `stack[0]` so it survives S18 content-merges (`merge_stack`), which rewrite merged blob IDs while keeping the submitted change's review identity.
+/// What satisfied (or must satisfy) the protected-branch review gate when this stack was submitted (`BUG-1880`). Stored on `stack[0]` so it survives content merges, which rewrite merged blob IDs while keeping the submitted change's review identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewClaim {
     /// Submitted via `POST /prs/{id}/land` for `id` at `revision` (`patch`).
@@ -64,6 +64,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn comparison_parent(&self, snapshot: &veil_core::object::Snapshot) -> Option<ObjectId> {
+        if snapshot.parents.get(1..).is_some_and(|others| others.contains(&self.base)) {
+            Some(self.base)
+        } else {
+            snapshot.parents.first().copied()
+        }
+    }
+
     pub fn plain(id: ObjectId, base: ObjectId) -> Entry {
         Entry { id, base, review: None }
     }
@@ -99,45 +107,31 @@ struct EncodedStackWithClaim {
 /// A stack as its queue row holds it: `[snapshot, base]` pairs, or an object carrying [`ReviewClaim`] (`BUG-1880`; `patch` is split so `pack_gc` never scans it as a 64-hex `ObjectId`).
 pub fn encode_stack(stack: &[Entry]) -> String {
     let rows: Vec<[String; 2]> = stack.iter().map(|e| [e.id.hex(), e.base.hex()]).collect();
-    match stack.first().and_then(|e| e.review.as_ref()) {
-        None => serde_json::to_string(&rows).unwrap_or_default(),
-        Some(ReviewClaim::Pr { id, revision, patch }) => serde_json::to_string(&EncodedStackWithClaim {
-            entries: rows,
-            pr: Some(id.clone()),
-            rev: Some(*revision),
-            embargo: None,
-            patch: split_non_object_hex(patch),
-        })
-        .unwrap_or_default(),
-        Some(ReviewClaim::Patch { patch }) => serde_json::to_string(&EncodedStackWithClaim {
-            entries: rows,
-            pr: None,
-            rev: None,
-            embargo: None,
-            patch: split_non_object_hex(patch),
-        })
-        .unwrap_or_default(),
-        Some(ReviewClaim::Embargo { embargo, patch }) => serde_json::to_string(&EncodedStackWithClaim {
-            entries: rows,
-            pr: None,
-            rev: None,
-            embargo: Some(embargo.clone()),
-            patch: split_non_object_hex(patch),
-        })
-        .unwrap_or_default(),
-    }
+    let (pr, rev, embargo, patch) = match stack.first().and_then(|e| e.review.as_ref()) {
+        None => return serde_json::to_string(&rows).unwrap_or_default(),
+        Some(ReviewClaim::Pr { id, revision, patch }) => (Some(id.clone()), Some(*revision), None, patch),
+        Some(ReviewClaim::Patch { patch }) => (None, None, None, patch),
+        Some(ReviewClaim::Embargo { embargo, patch }) => (None, None, Some(embargo.clone()), patch),
+    };
+    serde_json::to_string(&EncodedStackWithClaim {
+        entries: rows,
+        pr,
+        rev,
+        embargo,
+        patch: split_non_object_hex(patch),
+    })
+    .unwrap_or_default()
 }
 
 /// [`encode_stack`]'s inverse.
 pub fn decode_stack(text: &str) -> Result<Vec<Entry>> {
     let hex = |s: &str| ObjectId::from_hex(s).map_err(|e| Error::Other(e.into()));
+    let entries = |rows: &[[String; 2]]| {
+        rows.iter().map(|[s, b]| Ok(Entry::plain(hex(s)?, hex(b)?))).collect::<Result<Vec<_>>>()
+    };
     if text.trim_start().starts_with('{') {
         let parsed: EncodedStackWithClaim = serde_json::from_str(text).map_err(|e| Error::Other(e.into()))?;
-        let mut out: Vec<Entry> = parsed
-            .entries
-            .iter()
-            .map(|[s, b]| Ok(Entry::plain(hex(s)?, hex(b)?)))
-            .collect::<Result<_>>()?;
+        let mut out = entries(&parsed.entries)?;
         let patch = join_non_object_hex(&parsed.patch);
         let claim = match (parsed.pr, parsed.rev, parsed.embargo) {
             (Some(id), Some(revision), _) => ReviewClaim::Pr { id, revision, patch },
@@ -150,7 +144,7 @@ pub fn decode_stack(text: &str) -> Result<Vec<Entry>> {
         Ok(out)
     } else {
         let rows: Vec<[String; 2]> = serde_json::from_str(text).map_err(|e| Error::Other(e.into()))?;
-        rows.iter().map(|[s, b]| Ok(Entry::plain(hex(s)?, hex(b)?))).collect()
+        entries(&rows)
     }
 }
 
@@ -240,32 +234,22 @@ pub(crate) async fn snapshot_author(
     if a.is_some() {
         return Ok(a);
     }
-    let server_key = hub.identity.verifying_hex();
-    let key = crate::sync::blocking(hub, project, move |src| Ok(src.snapshot(&x)?.signature.as_ref().map(|g| g.key.clone()))).await?;
-    let Some(k) = key else { return Ok(None) };
-    if k != server_key {
-        let p: Option<i64> = sqlx::query_scalar("SELECT person_id FROM devices WHERE signing_key = $1")
-            .bind(&k)
+    let signature = |id| crate::sync::blocking(hub, project, move |src| Ok(src.snapshot(&id)?.signature.as_ref().map(|g| g.key.clone())));
+    let Some(mut key) = signature(x).await? else { return Ok(None) };
+    if key == hub.identity.verifying_hex() {
+        let orig: Option<String> = sqlx::query_scalar("SELECT origin_id FROM origins WHERE project_id = $1 AND real_id = $2")
+            .bind(project)
+            .bind(x.hex())
             .fetch_optional(&hub.db)
             .await?;
-        return Ok(p);
+        let Some(orig) = orig.and_then(|o| ObjectId::from_hex(&o).ok()) else { return Ok(None) };
+        let Some(original_key) = signature(orig).await? else { return Ok(None) };
+        key = original_key;
     }
-    let orig: Option<String> = sqlx::query_scalar("SELECT origin_id FROM origins WHERE project_id = $1 AND real_id = $2")
-        .bind(project)
-        .bind(x.hex())
+    Ok(sqlx::query_scalar("SELECT person_id FROM devices WHERE signing_key = $1")
+        .bind(key)
         .fetch_optional(&hub.db)
-        .await?;
-    if let Some(orig) = orig.and_then(|o| ObjectId::from_hex(&o).ok()) {
-        let okey = crate::sync::blocking(hub, project, move |src| Ok(src.snapshot(&orig)?.signature.as_ref().map(|g| g.key.clone()))).await?;
-        if let Some(ok) = okey {
-            let p: Option<i64> = sqlx::query_scalar("SELECT person_id FROM devices WHERE signing_key = $1")
-                .bind(&ok)
-                .fetch_optional(&hub.db)
-                .await?;
-            return Ok(p);
-        }
-    }
-    Ok(None)
+        .await?)
 }
 
 /// The rules of a project: `.veilrules` at its default branch's tip `default_tip` (real), if it has one.
@@ -344,17 +328,13 @@ pub struct Stats {
 
 type Waiting = (Vec<(u64, oneshot::Sender<LandResult>)>, Option<(i64, String)>);
 
-struct Running {
-    wake: Arc<Notify>,
-}
-
 /// The landing services this server runs, and the submitters waiting here.
 pub struct Services {
     /// This server's name as a lease holder (random per start).
     holder: String,
-    running: Mutex<HashMap<(i64, String), Running>>,
-    /// When a service here last failed to take a branch's lease (another server holds it): not tried again sooner than [`RETRY_LEASE`].
-    held_elsewhere: Mutex<HashMap<(i64, String), Instant>>,
+    running: Mutex<HashMap<(i64, String), Arc<Notify>>>,
+    /// A service that lost its lease holds this key only during its retry delay.
+    held_elsewhere: Mutex<std::collections::HashSet<(i64, String)>>,
     /// Each waiting ticket: where its answers go, and (once its request waits) the branch it lands on, for that branch's poller.
     waiters: Mutex<HashMap<String, Waiting>>,
     /// O(1) count of active waiters across all tickets (avoids scanning the whole `waiters` map on every submit).
@@ -403,7 +383,7 @@ impl Default for Services {
             locks: lease_lock::Session::new(&holder),
             holder,
             running: Mutex::new(HashMap::new()),
-            held_elsewhere: Mutex::new(HashMap::new()),
+            held_elsewhere: Mutex::default(),
             waiters: Mutex::new(HashMap::new()),
             waiters_count: std::sync::atomic::AtomicUsize::new(0),
             next_waiter: AtomicU64::new(1),
@@ -500,20 +480,20 @@ pub fn ensure(hub: &Arc<Hub>, project: i64, branch: &str) {
     {
         let running = s.running.lock().unwrap();
         if let Some(r) = running.get(&key) {
-            r.wake.notify_one();
+            r.notify_one();
             return;
         }
     }
-    if s.held_elsewhere.lock().unwrap().get(&key).is_some_and(|t| t.elapsed() < RETRY_LEASE) {
+    if s.held_elsewhere.lock().unwrap().contains(&key) {
         return;
     }
     let wake = Arc::new(Notify::new());
     {
         let mut running = s.running.lock().unwrap();
-        if running.contains_key(&key) {
+        if s.stopping() || running.contains_key(&key) {
             return;
         }
-        running.insert(key.clone(), Running { wake: wake.clone() });
+        running.insert(key.clone(), wake.clone());
     }
     let hub = hub.clone();
     tokio::spawn(async move {
@@ -526,13 +506,17 @@ pub fn ensure(hub: &Arc<Hub>, project: i64, branch: &str) {
             }
         };
         if held_elsewhere {
-            hub.landing.held_elsewhere.lock().unwrap().insert(key.clone(), Instant::now());
+            hub.landing.held_elsewhere.lock().unwrap().insert(key.clone());
         }
         hub.landing.running.lock().unwrap().remove(&key);
-        if !hub.landing.stopping() && service::has_ready(&hub, project, &key.1).await.unwrap_or(false) {
-            if held_elsewhere {
-                tokio::time::sleep(RETRY_LEASE).await;
+        if held_elsewhere {
+            tokio::select! {
+                _ = tokio::time::sleep(RETRY_LEASE) => {}
+                _ = hub.landing.wait_stop() => {}
             }
+            hub.landing.held_elsewhere.lock().unwrap().remove(&key);
+        }
+        if !hub.landing.stopping() && service::has_ready(&hub, project, &key.1).await.unwrap_or(false) {
             ensure(&hub, project, &key.1);
         }
     });
@@ -543,11 +527,10 @@ const STOP_WAIT: Duration = Duration::from_secs(15);
 /// Stop this server's landing services for a clean stop (BUG-1970): none starts again; each running one commits the batch it is committing (or that batch fails), builds no other, and gives its lease up (`expires_at = 0`, its fencing epoch kept: whoever takes it next has a later one, and this server lands nothing more), so another server takes the branch over at once instead of after the lease runs out. Waits for them, at most `STOP_WAIT` (a crash, or a service still running then, relies on the lease's expiry).
 pub async fn stop(hub: &Arc<Hub>) {
     let s = &hub.landing;
-    s.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = s.stop_tx.send(true);
+    s.signal_stop();
     let until = Instant::now() + STOP_WAIT;
     loop {
-        let wakes: Vec<Arc<Notify>> = s.running.lock().unwrap().values().map(|r| r.wake.clone()).collect();
+        let wakes: Vec<Arc<Notify>> = s.running.lock().unwrap().values().cloned().collect();
         if wakes.is_empty() {
             return;
         }
@@ -563,6 +546,11 @@ pub async fn stop(hub: &Arc<Hub>) {
 }
 
 impl Services {
+    fn signal_stop(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop_tx.send_replace(true);
+    }
+
     /// Is this server stopping ([`stop`])?
     pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
@@ -644,32 +632,7 @@ pub async fn seen(hub: &Arc<Hub>, project: &crate::perm::Project, viewer: &crate
     if !r.landed_since.is_empty() {
         let mut since = Vec::with_capacity(r.landed_since.len());
         for x in &r.landed_since {
-            let px = crate::sync::projected(hub, project, viewer, *x).await?;
-            if !viewer.admin || view.is_narrowed() {
-                let y = *x;
-                let (p0, touches_visible) = crate::sync::blocking(hub, project.id, {
-                    let (p, v) = (project.clone(), viewer.clone());
-                    move |src| {
-                        let s = src.snapshot(&y)?;
-                        let Some(p0) = s.parents.first().copied() else { return Ok((None, false)) };
-                        let ps = src.snapshot(&p0)?;
-                        let view = p.view(&v);
-                        let step = edits::edit_set(src, s.tree, ps.tree)?;
-                        let vis = step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path));
-                        Ok((Some(p0), vis))
-                    }
-                })
-                .await?;
-                if !touches_visible {
-                    continue;
-                }
-                if let Some(p0) = p0 {
-                    let pp0 = crate::sync::projected(hub, project, viewer, p0).await?;
-                    if px == pp0 {
-                        continue;
-                    }
-                }
-            }
+            let Some(px) = visible_change(hub, project, viewer, *x).await? else { continue };
             if !since.contains(&px) {
                 since.push(px);
             }
@@ -679,8 +642,67 @@ pub async fn seen(hub: &Arc<Hub>, project: &crate::perm::Project, viewer: &crate
     Ok(r)
 }
 
+/// Project a visible change and exclude steps collapsed into the parent.
+/// The caller is responsible for excluding withheld snapshots.
+pub(crate) async fn visible_change(
+    hub: &Arc<Hub>,
+    project: &crate::perm::Project,
+    viewer: &crate::perm::Viewer,
+    real: ObjectId,
+) -> Result<Option<ObjectId>> {
+    let projected = crate::sync::projected(hub, project, viewer, real).await?;
+    if viewer.admin && viewer.only.is_none() {
+        return Ok(Some(projected));
+    }
+    let (p, v) = (project.clone(), viewer.clone());
+    let parent = crate::sync::blocking(hub, project.id, move |src| {
+        let s = src.snapshot(&real)?;
+        let Some(&parent) = s.parents.first() else { return Ok(None) };
+        let view = p.view(&v);
+        let step = edits::edit_set(src, s.tree, src.snapshot(&parent)?.tree)?;
+        Ok(step.iter().any(|c| view.read(&c.path) && view.within_narrowing(&c.path)).then_some(parent))
+    })
+    .await?;
+    let Some(parent) = parent else { return Ok(None) };
+    let previous = crate::sync::projected(hub, project, viewer, parent).await?;
+    Ok((previous != projected).then_some(projected))
+}
+
 /// The outcome of `ticket` as stored (real snapshots: [`seen`]), if it is `person`'s.
 pub async fn read(hub: &Hub, project: i64, person: i64, ticket: &str) -> Result<Option<(String, LandResult)>> {
+    read_result(hub, project, person, ticket, false).await
+}
+
+/// The same real result as a live ticket event, before projection for this subscriber.
+pub(crate) async fn read_event(hub: &Hub, project: i64, person: i64, ticket: &str) -> Result<Option<(String, LandResult)>> {
+    read_result(hub, project, person, ticket, true).await
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+struct EventFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_change_id: Option<veil_core::ChangeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_onto: Option<ObjectId>,
+}
+
+impl EventFields {
+    fn apply(self, mut r: LandResult) -> LandResult {
+        r.change_id = r.change_id.or(self.event_change_id);
+        r.onto = r.onto.or(self.event_onto);
+        r
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredResult<T> {
+    #[serde(flatten)]
+    result: T,
+    #[serde(flatten)]
+    event: EventFields,
+}
+
+async fn read_result(hub: &Hub, project: i64, person: i64, ticket: &str, event: bool) -> Result<Option<(String, LandResult)>> {
     let row: Option<(String, String, Option<String>, i64)> =
         sqlx::query_as("SELECT branch, state, result, merges FROM landing_queue WHERE ticket = $1 AND project_id = $2 AND person_id = $3")
             .bind(ticket)
@@ -694,6 +716,10 @@ pub async fn read(hub: &Hub, project: i64, person: i64, ticket: &str) -> Result<
             let mut q = queued(ticket);
             q.merges = merges as u32;
             q
+        }
+        (_, Some(r)) if event => {
+            let stored: StoredResult<LandResult> = serde_json::from_str(&r).map_err(|e| Error::Other(e.into()))?;
+            stored.event.apply(stored.result)
         }
         (_, Some(r)) => serde_json::from_str(&r).map_err(|e| Error::Other(e.into()))?,
     };
@@ -719,83 +745,46 @@ pub fn queued(ticket: &str) -> LandResult {
     }
 }
 
+struct WaitGuard<'a> {
+    counts: &'a Mutex<HashMap<i64, usize>>,
+    id: i64,
+}
+
+impl<'a> WaitGuard<'a> {
+    fn acquire(counts: &'a Mutex<HashMap<i64, usize>>, id: i64, limit: usize) -> Option<Self> {
+        let mut by_id = counts.lock().unwrap();
+        let n = by_id.entry(id).or_default();
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(Self { counts, id })
+    }
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut by_id = self.counts.lock().unwrap();
+        let n = by_id.get_mut(&self.id).expect("registered waiter");
+        *n -= 1;
+        if *n == 0 {
+            by_id.remove(&self.id);
+        }
+    }
+}
+
 /// Wait for `w`'s outcome until `deadline`: from the service here as soon as it commits; else from the branch's poller here, which reads the rows of the branch finished since it last looked, in one statement (every 250 ms while another server runs the branch's service, every 5 s as a fallback while this one does): its cost follows the landings, never the number of waiters (BUG-1108). Gives the request's bulkhead places back before waiting (BUG-1635), so the waiters here are bounded by [`MAX_WAITING`] instead: past it, the answer is the row as it is now (`queued` and its ticket, for `vl land --status`), without a wait.
 pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w: Waiter, deadline: tokio::time::Instant) -> Result<LandResult> {
-    let over_person = {
-        let mut by_p = hub.landing.waiting_by_person.lock().unwrap();
-        let n = by_p.entry(person).or_insert(0);
-        if *n >= MAX_WAITING_PER_PERSON {
-            true
-        } else {
-            *n += 1;
-            false
-        }
-    };
-    struct PersonWaitGuard<'a> {
-        s: &'a Services,
-        person: i64,
-        active: bool,
-    }
-    impl Drop for PersonWaitGuard<'_> {
-        fn drop(&mut self) {
-            if self.active {
-                let mut by_p = self.s.waiting_by_person.lock().unwrap();
-                if let Some(n) = by_p.get_mut(&self.person) {
-                    *n = n.saturating_sub(1);
-                    if *n == 0 {
-                        by_p.remove(&self.person);
-                    }
-                }
-            }
-        }
-    }
-    let _person_guard = PersonWaitGuard {
-        s: &hub.landing,
-        person,
-        active: !over_person,
-    };
-    let over_project = {
-        let mut by_proj = hub.landing.waiting_by_project.lock().unwrap();
-        let n = by_proj.entry(project).or_insert(0);
-        if *n >= MAX_WAITING_PER_PROJECT {
-            true
-        } else {
-            *n += 1;
-            false
-        }
-    };
-    struct ProjectWaitGuard<'a> {
-        s: &'a Services,
-        project: i64,
-        active: bool,
-    }
-    impl Drop for ProjectWaitGuard<'_> {
-        fn drop(&mut self) {
-            if self.active {
-                let mut by_proj = self.s.waiting_by_project.lock().unwrap();
-                if let Some(n) = by_proj.get_mut(&self.project) {
-                    *n = n.saturating_sub(1);
-                    if *n == 0 {
-                        by_proj.remove(&self.project);
-                    }
-                }
-            }
-        }
-    }
-    let _project_guard = ProjectWaitGuard {
-        s: &hub.landing,
-        project,
-        active: !over_project,
-    };
-    if over_person
-        || over_project
+    let person_slot = WaitGuard::acquire(&hub.landing.waiting_by_person, person, MAX_WAITING_PER_PERSON);
+    let project_slot = WaitGuard::acquire(&hub.landing.waiting_by_project, project, MAX_WAITING_PER_PROJECT);
+    if person_slot.is_none()
+        || project_slot.is_none()
         || hub.landing.waiters_count.load(std::sync::atomic::Ordering::Relaxed) > MAX_WAITING
     {
         let out = match read(hub, project, person, &w.ticket).await? {
             Some((_, r)) => r,
             None => queued(&w.ticket),
         };
-        hub.landing.forget(&w.ticket, w.id);
         return Ok(out);
     }
     crate::limits::leave_gates();
@@ -804,7 +793,6 @@ pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w
     }
     if let Some((_, r)) = read(hub, project, person, &w.ticket).await? {
         if r.state != LandState::Queued {
-            hub.landing.forget(&w.ticket, w.id);
             return Ok(r);
         }
     }
@@ -816,7 +804,6 @@ pub async fn wait(hub: &Arc<Hub>, project: i64, person: i64, branch: &str, mut w
             None => queued(&w.ticket),
         },
     };
-    hub.landing.forget(&w.ticket, w.id);
     Ok(out)
 }
 
@@ -888,8 +875,8 @@ fn poll(hub: &Arc<Hub>, project: i64, branch: &str) {
 pub use service::build_both_ways;
 
 /// Unregister a waiter whose submit failed.
-pub fn abandon(hub: &Hub, w: Waiter) {
-    hub.landing.forget(&w.ticket, w.id);
+pub fn abandon(_hub: &Hub, w: Waiter) {
+    drop(w);
 }
 
 /// `POST …/land`: build and check the change as a push (an uploaded `snapshot`) or an API commit (`edits` on `base`) is, queue it in the same commit, and answer with its ticket: at once with `wait: false`, else once it is decided (up to [`WAIT`]). `Err`: the branch's queue is full for this submitter, who is told when to come back (`limits::pressure`).
@@ -1137,7 +1124,6 @@ const NEAR_WALK: usize = 256;
 
 struct Link {
     id: ObjectId,
-    held: bool,
     /// It is theirs to land (seen whole, not landed already).
     lands: bool,
     /// Whether it is on the branch was not decided while the line was read (the derived graph is behind the tip).
@@ -1317,7 +1303,7 @@ pub async fn stack_for_embargo(
                 return too_many();
             }
         }
-        line.push(Link { id: x, held, lands, unknown });
+        line.push(Link { id: x, lands, unknown });
         if let Some(p) = ends {
             floor = p;
             break;
@@ -1326,7 +1312,7 @@ pub async fn stack_for_embargo(
     }
     if !reached_tip {
         for i in 0..line.len() {
-            if line[i].unknown && line[i].held && anc.has(line[i].id).await? {
+            if line[i].unknown && anc.has(line[i].id).await? {
                 floor = line[i].id;
                 line.truncate(i);
                 break;
@@ -1346,7 +1332,7 @@ pub async fn stack_for_embargo(
     Ok(Ok(Judged { stack, lineage, branch: true, skipped }))
 }
 
-/// The one rule of every tip an agent session sets (`sync::agent_tip`), for a landing stack `judged` up to real `to` on `branch` (BUG-1636): judged from the stack's base (the parent of its first change, which the service diffs against to apply the stack on the tip) to `to`, before the landing is queued. With `per_branch` (a push to a protected branch), a narrowing refusal comes back as `Ok(Some(NARROWED_MOVE))` for the branch's `BranchResult`; on `POST …/land` (`per_branch == false`), every refusal is `403 agent_session`, matching `sync::agent_tip_of` and `changes`.
+/// The one rule of every tip an agent session sets (`sync::agent_tip`), for a landing stack `judged` up to real `to` on `branch` (BUG-1636): judged from the stack's base (the parent of its first change, which the service diffs against to apply the stack on the tip) to `to`, before the landing is queued. With `per_branch` (a push to a protected branch), a narrowing refusal comes back as `Ok(Some(NARROWED_MOVE))` for the branch's `BranchResult`; on `POST …/land` (`per_branch == false`), every refusal is `403 agent_session`, matching `sync::agent_tip_of_in` and `changes`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_stack(
     hub: &Arc<Hub>,
@@ -1368,11 +1354,7 @@ pub(crate) async fn agent_stack(
             None
         } else if let Some(e) = entries.first() {
             let s = src.snapshot(&e.id)?;
-            Some(if s.parents.get(1..).is_some_and(|o| o.contains(&e.base)) {
-                e.base
-            } else {
-                s.parents.first().copied().unwrap_or_else(crate::sync::root_snapshot_id)
-            })
+            Some(e.comparison_parent(&s).unwrap_or_else(crate::sync::root_snapshot_id))
         } else {
             return Ok(None);
         };
@@ -1382,11 +1364,7 @@ pub(crate) async fn agent_stack(
         }
         for e in &entries {
             let s = src.snapshot(&e.id)?;
-            let against = if s.parents.get(1..).is_some_and(|o| o.contains(&e.base)) {
-                e.base
-            } else {
-                s.parents.first().copied().unwrap_or_else(crate::sync::root_snapshot_id)
-            };
+            let against = e.comparison_parent(&s).unwrap_or_else(crate::sync::root_snapshot_id);
             if let Some(r) = crate::sync::agent_tip(src, &view, default, Some(against), e.id)? {
                 return Ok(Some(r));
             }
@@ -1444,9 +1422,6 @@ async fn classify_read(
         let s = src.snapshot(&x)?;
         if s.conflicts.iter().any(|c| view.read(c)) {
             return Ok(Err(UNRESOLVED.to_string()));
-        }
-        if v.admin {
-            return Ok(Ok(Class::Whole));
         }
         let own = edits::edit_set(src, s.tree, src.snapshot(&against)?.tree)?;
         let readable = own.iter().filter(|c| view.read(&c.path)).count();
@@ -1680,16 +1655,7 @@ impl Ancestry {
                 Ok(edits::edit_set(src, s.tree, src.snapshot(&base)?.tree)?.into_iter().map(|c| (c.path, c.new)).collect())
             };
             let (a, b) = (own(x)?, own(r)?);
-            Ok(a.iter().all(|p| {
-                b.iter().any(|q| {
-                    p.0 == q.0
-                        && match (&p.1, &q.1) {
-                            (None, None) => true,
-                            (Some(e), Some(f)) => e.same_content(f),
-                            _ => false,
-                        }
-                })
-            }))
+            Ok(a.iter().all(|p| b.iter().any(|q| p.0 == q.0 && edits::same(p.1.as_ref(), q.1.as_ref()))))
         })
         .await?;
         Ok(if same { Landed::Same } else { Landed::Other })
@@ -1862,10 +1828,66 @@ pub fn rules_changed(src: &Source, new: &ObjectId, tip: Option<&ObjectId>) -> Re
         None => None,
     };
     let after = at(new)?;
-    Ok(match (after, before) {
-        (None, None) => false,
-        (Some(a), Some(b)) => !a.same_content(&b),
-        _ => true,
-    })
+    Ok(!edits::same(after.as_ref(), before.as_ref()))
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_reaches_a_late_subscriber() {
+        let services = Services::default();
+        services.signal_stop();
+        tokio::time::timeout(Duration::from_millis(1), services.wait_stop()).await.unwrap();
+    }
+
+    #[test]
+    fn wait_guards_bound_each_id_and_release_only_acquired_slots() {
+        let counts = Mutex::default();
+        let guard = WaitGuard::acquire(&counts, 1, 1).unwrap();
+        assert!(WaitGuard::acquire(&counts, 1, 1).is_none());
+        assert!(WaitGuard::acquire(&counts, 2, 1).is_some());
+        assert_eq!(counts.lock().unwrap().len(), 1);
+        drop(guard);
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_metadata_leaves_ticket_status_unchanged() {
+        let mut result = queued("ticket");
+        result.state = LandState::Landed;
+        let event = EventFields {
+            event_change_id: Some(veil_core::ChangeId::ROOT),
+            event_onto: Some(ObjectId::hash(b"tip")),
+        };
+        let json = serde_json::to_string(&StoredResult { result: &result, event }).unwrap();
+        let status: LandResult = serde_json::from_str(&json).unwrap();
+        assert_eq!((status.change_id, status.onto), (None, None));
+        let stored: StoredResult<LandResult> = serde_json::from_str(&json).unwrap();
+        let replay = stored.event.apply(stored.result);
+        assert_eq!((replay.change_id, replay.onto), (event.event_change_id, event.event_onto));
+        let legacy: StoredResult<LandResult> = serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(legacy.event.apply(legacy.result).onto, None);
+    }
+
+    #[test]
+    fn claimed_and_unclaimed_stacks_round_trip() {
+        let patch = "a".repeat(64);
+        for claim in [
+            None,
+            Some(ReviewClaim::Pr { id: "1".into(), revision: 2, patch: patch.clone() }),
+            Some(ReviewClaim::Embargo { embargo: "private".into(), patch: patch.clone() }),
+            Some(ReviewClaim::Patch { patch: patch.clone() }),
+        ] {
+            let mut first = Entry::plain(ObjectId::hash(b"first"), ObjectId::hash(b"base"));
+            first.review = claim;
+            let next = Entry::plain(ObjectId::hash(b"next"), first.id);
+            let stack = [first, next];
+            let json = encode_stack(&stack);
+            assert!(!json.contains(&patch));
+            assert_eq!(decode_stack(&json).unwrap(), stack);
+        }
+    }
+}
