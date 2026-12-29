@@ -1,6 +1,4 @@
-# Nightly (and on demand): the deep property tests and the benchmarks, on
-# Linux and macOS. Benchmarks only print their numbers (no thresholds):
-# shared runners are too noisy to gate on; compare runs by eye.
+# Deep property tests and release-mode unit tests for the benchmark harness.
 name: Nightly
 
 on:
@@ -44,33 +42,43 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Property test modules in core_props plus any other proptest test files.
       - name: Property tests (PROPTEST_CASES=${{ env.PROPTEST_CASES }})
         shell: bash
         run: |
           set -euo pipefail
           status=0
-          for file in crates/veil-core/tests/core_props/*.rs; do
-            [ -f "$file" ] || continue
-            grep -q 'proptest' "$file" || continue
-            crate=$(basename "$(dirname "$(dirname "$(dirname "$file")")")")
-            test=$(basename "$(dirname "$file")")
-            module=$(basename "$file" .rs)
-            echo "::group::$crate --test $test $module::"
-            cargo test --release --locked -p "$crate" --test "$test" -- "$module::" || status=1
+          suite() {
+            echo "::group::cargo test $*"
+            if ! cargo test --release --locked "$@" --color never | tee props.txt ||
+               ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' props.txt; then
+              echo "::error::Property suite failed or ran no tests ($*)"
+              status=1
+            fi
             echo "::endgroup::"
-          done
+          }
+          suite -p veil-core --test core_props
+          suite -p veil-core --test core_format tree_encoding::
+          suite -p veil-core --test core_engine sandbox::
+          suite -p veil-core --lib hub::project::tests::props::
+          suite -p veil-core --lib pack::tests::head_props::
+          suite -p veil-core --lib --features ruzstd pack::tests::pure_decoder::
+          suite -p vl --bin vl hooks::tests::
+          suite -p vl --bin vl hub::tests::
+          suite -p vl --bin vl api::text::tests::
+          suite -p veil-server --lib landing::edits::tests::
           exit "$status"
       - name: Keep proptest regressions
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proptest-regressions-${{ matrix.os }}
-          path: crates/*/tests/**/*.proptest-regressions
+          path: |
+            crates/**/*.proptest-regressions*
+            crates/**/proptest-regressions/**
           if-no-files-found: ignore
 
   bench:
-    name: benchmarks (${{ matrix.os }})
+    name: veil-bench unit tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -88,8 +96,10 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build and verify veil-bench
+      - name: Build and test veil-bench
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --release --locked -p veil-bench
           cargo test --release --locked -p veil-bench 2>&1 | tee bench.txt
       - name: Summary
@@ -99,7 +109,7 @@ jobs:
           OS: ${{ matrix.os }}
         run: |
           {
-            echo "### Benchmarks on $OS"
+            echo "### veil-bench unit tests on $OS"
             echo '```text'
             cat bench.txt 2>/dev/null || echo "(no output)"
             echo '```'

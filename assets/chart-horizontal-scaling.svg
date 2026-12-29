@@ -119,5 +119,5 @@
   <text x="604.0" y="366.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#cbd5e1" text-anchor="start">YB 3n: 42</text>
   <text x="684.0" y="366.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" font-weight="700" fill="#34d399" text-anchor="start">YB 6n: 0 ✓</text>
   <text x="774.0" y="366.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600" fill="#fbbf24" text-anchor="start">PG: 118</text>
-  <text x="28.0" y="411.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="400" fill="#64748b" text-anchor="start">GCP Spot VMs (us-central1-a): 3× e2-standard-32 servers + HAProxy + MinIO NVMe + 8-vCPU YB nodes (or 1× 56-vCPU PG). Full tables: docs/BENCHMARKS.md.</text>
+  <text x="28.0" y="411.0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.2" font-weight="400" fill="#64748b" text-anchor="start">GCP Spot · us-central1-a · 3× e2-standard-32 servers + HAProxy + MinIO NVMe + 8-vCPU YB nodes or 1× 56-vCPU PG. See docs/BENCHMARKS.md at c75ac931227f.</text>
 </svg>

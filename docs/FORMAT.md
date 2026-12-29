@@ -15,7 +15,10 @@ All integers are little-endian unless noted. "JSON" means exactly what
 
 ## 1. Versioning model
 
-There is one **repository format**, a number in `.veil/repo.json`:
+The `format` number in `.veil/repo.json` determines whether a client
+can read the repository. The table gives the first release designated
+to support each format. `min_vl` supplies a hint in errors about newer
+formats. Preview builds can support a format before that release.
 
 | format | first vl | what it adds |
 |---|---|---|
@@ -26,12 +29,17 @@ There is one **repository format**, a number in `.veil/repo.json`:
 | 5 | 1.0.0 | symlink tree entries (flag bit 7 and a kind byte, §3.7) and conflict terms (§3.6), annotated tags (`veil:atag`, §3.8; `Tag.annotation`) |
 | 6 | 1.1.0 | the lock-free op log: heads in `.veil/op_heads/` instead of `.veil/op_head`, operations gain `workspace` and `rewritten` (§2, §5 "Format 6"). Snapshot attribution came with format 10, the `partial` marker with format 9 |
 | 7 | 1.1.0 | key rings of ring format 4: invites, shares by members, a member's removal of their own device, and every ring but `team` naming its project (`docs/HUB.md` §13.12). No object encoding changes; the upgrade 6 → 7 rewrites nothing |
-| 8 | 1.1.0 | **only secret files are encrypted.** Removed: sealed descriptions and tag messages (`{"sealed": …}`), cloaked tags and workspaces (`cloak` in views), snapshots on cloaked lines (`Snapshot.cloak`), embargoed tree entries (tier 2) and fallback versions (flag bit 3), sealed directories, embargo keys. Embargo records are plain (embargo record format 2). Decoders refuse what only those wrote; `vl upgrade` brings 6 and 7 to 8 when none of it is there (§5). Formats 1 to 5 are no longer opened |
+| 8 | 1.1.0 | **only secret files are encrypted.** Removed: sealed descriptions and tag messages (`{"sealed": …}`), cloaked tags and workspaces (`cloak` in views), snapshots on cloaked lines (`Snapshot.cloak`), embargoed tree entries (tier 2) and fallback versions (flag bit 3), sealed directories, embargo keys. Embargo records are plain (embargo record format 2). Decoders refuse the removed encodings. Upgrading from 6 or 7 requires the checks in §5. Formats 1 to 5 are no longer opened |
 | 9 | 1.1.0 | **a thin clone** (S3, `docs/HUB.md` §13.21): format 8 plus the `partial` marker in `repo.json` and the cache area `.veil/cache/`. Only `vl clone` of S3's release wrote it, for a thin clone; a format-9 repository always has the marker, and the marker without a format of at least 9 is refused as corrupt |
 | 10 | 1.2.0 | agent attribution and attempts on snapshots: `Snapshot.agent`, `abandoned` and `attempts` (§3.3); everything format 9 has, so a thin clone is now format 10 with the `partial` marker. No other encoding changes; the upgrades 8 → 10 and 9 → 10 rewrite nothing, and keep a thin clone's marker (§5 "Format 10"). First read by 1.2.0, not 1.1.0: builds that already call themselves 1.1.0 read only up to format 9 (BUG-1379) |
 
+* **Concurrent operations.** Local writers can publish independent heads.
+  If merging their views requires rebasing a snapshot, the merge can
+  depend on the signing identity. Veil serializes publication of the
+  merge so processes with different identities reuse the first published
+  result, including its signed rebases.
 * `vl init` writes the newest format (`repo::REPO_FORMAT`, 10), and so do
-  clones (thin ones with the `partial` marker) and remotes; this release
+  clones (thin ones with the `partial` marker) and bare repositories. This build
   opens formats 8 to 10 (`repo::MIN_REPO_FORMAT` to `repo::MAX_REPO_FORMAT`).
   A format-8 or 9 repository is read and written as it is, and refuses to
   store a format-10 snapshot ("upgrade it with `vl upgrade`"), so it never
@@ -69,19 +77,19 @@ not be understood.
 
 | Path / structure | Encoding | Version | Synced? | Notes |
 |---|---|---|---|---|
-| `.veil/repo.json` | pretty JSON `{format, repo_id, remotes, min_vl?, partial?}` | `format` | no | written last by `init`, rewritten atomically by `upgrade` (commit point). `partial: {remote, cache_limit}` (unknown fields refused) marks a thin clone, format 9 only: objects neither store holds are fetched from `remote`'s server when read, into the cache area, kept under `cache_limit` bytes. A remote may be a Veil server (`veil://host[:port]/project` or `https://…`); a server remote cloned with `--only DIR` has `"only": "DIR"` (absent otherwise, so earlier files keep their bytes; an older vl ignores the field and cannot use a server remote) |
+| `.veil/repo.json` | pretty JSON `{format, repo_id, remotes, min_vl?, partial?}` | `format` | no | written last by `init`, rewritten atomically by `upgrade` (commit point). `partial: {remote, cache_limit}` (unknown fields refused) marks a thin clone. Format 9 requires it and format 10 permits it. Missing objects are fetched on demand from `remote` into the cache, whose size limit is `cache_limit` bytes. A remote may be a Veil server (`veil://host[:port]/project` or `https://…`); a server remote cloned with `--only DIR` has `"only": "DIR"` (absent otherwise, so earlier files keep their bytes; an older vl ignores the field and cannot use a server remote) |
 | objects (§3) | `tag ‖ payload`, id = BLAKE3 | tag + encoding byte | yes | loose: `.veil/objects/ab/cdef…` (the canonical bytes) |
-| `.veil/cache/` (format 9) | an object store of its own: loose `ab/cdef…` and `pack/` as in `.veil/objects/` | as objects | no | a thin clone's trees and files fetched from the server, the only area ever evicted (least recently written first, never what a workspace's working copy or the checkout record pins). Snapshots and everything this repository makes go to `.veil/objects/` only. Losing it loses nothing: it is fetched again |
+| `.veil/cache/` (thin clones from format 9) | an object store of its own: loose `ab/cdef…` and `pack/` as in `.veil/objects/` | as objects | no | a thin clone's trees and files fetched from the server, the only area ever evicted (least recently written first, never what a workspace's working copy or the checkout record pins). Snapshots and everything this repository makes go to `.veil/objects/` only. Losing it loses nothing: it is fetched again |
 | — blob | `veil:blob\n` ‖ bytes | none needed: any bytes are valid | yes | a new blob encoding would be a new tag |
 | — tree | `veil:tree\n` ‖ `{` JSON (v1) or `0x02` binary (v2) | encoding byte | yes | §3 |
 | — snapshot | `veil:snap\n` ‖ `{` JSON (v1) | encoding byte | yes | canonical (§3.3). `conflicts` lists conflicted paths; from format 4 it is an index the engine keeps (every conflict entry of the tree, plus marker conflicts carried from older formats), same field and encoding |
 | — conflict (format 4) | `veil:conf\n` ‖ `0x04` ‖ binary terms (§3.6) | encoding byte | yes | refused below format 4; plaintext (ids and labels only, never content); one with a symlink term refused below format 5 |
-| — annotated tag (format 5) | `veil:atag\n` ‖ `{` canonical JSON (§3.8) | encoding byte | yes, with its tag | refused below format 5; plaintext (a sealed message, which only formats 7 and earlier wrote, is refused) |
+| — annotated tag (format 5) | `veil:atag\n` ‖ `{` canonical JSON (§3.8) | encoding byte | Local to the clone when using the Hub | Plain text. A sealed message from formats 7 and earlier is refused |
 | — sealed (formats 1–2) | `veil:seal\n` ‖ u16 **big-endian** label length ‖ label ‖ nonce[24] ‖ XChaCha20-Poly1305 ciphertext | tag | yes | the plaintext is another object's encoding; nonce derived from the plaintext (legacy, CRYPTO.md C1L); written by format-1/2 repositories only, read wherever an upgraded repository holds one |
 | — sealed (format 3) | `veil:sea2\n` ‖ u16 **big-endian** label length ‖ label ‖ SIV[16] ‖ AES-SIV ciphertext | tag | yes | AES-SIV-CMAC-512 under `HKDF-SHA256(scope key)`, AD = `[label]` (CRYPTO.md C1); refused below format 3 |
 | packs `.veil/objects/pack/pack-<sum>.pack` | `VEILPAK1` ‖ count u32 ‖ entries ‖ BLAKE3 | magic digit | no (sync sends canonical objects) | entry kinds 0 stored, 1 zstd, 2 delta; 3–15 reserved. A delta is a zstd frame read with its base as a raw-content dictionary; above 2 MiB of base plus object it is written with the base as a *prefix* and long-distance matching (BUG-290), with a window of at most 2^27, which every zstd decoder accepts by default: the same bytes to every reader, so no new version. Builds without the zstd C library (WASM, ARCHITECTURE.md §13) write kind 0 only and read 1 and 2 with a pure-Rust decoder (a delta's base given to it as a formatted dictionary: a fixed header, then the base); no new version either |
 | pack indexes `pack-<sum>.idx` | `VEILIDX1` ‖ count ‖ fanout ‖ ids ‖ offsets ‖ lengths ‖ pack sum ‖ BLAKE3 | magic digit | no | |
-| operations `.veil/ops/<id>` | JSON `Operation {parents, timestamp, user, description, view, manual_undo?, undo_of?, redo_of?, workspace?, rewritten?, restore_of?}`, id = BLAKE3 of the bytes | repository format | no (device/repository-local) | `manual_undo` (absent unless set) marks an operation whose effect lies outside the view; `undo_of` / `redo_of` (absent unless set, hex operation ids) mark an undo and a redo, so repeated undos go further back (BUG-247). Older readers ignore all three (an older `vl undo` then treats an undo as a plain operation, as it always did); operations written before them have none, so no version bump or upgrade step. Format 5: a view's tags may carry `annotation` (hex id of a `veil:atag`) and the view `remote_release_tags` (`"<remote>/<name>"` → atag id); both omitted when absent or empty, so earlier views keep their bytes, and an operation using either is refused below format 5 (`OpStore::put`), so a format-4 vl never meets one (it refuses the repository and the remote by format before reading a view). Format 6: `workspace` (the workspace the command was run for; absent for repository-wide commands) and `rewritten` (hex snapshot id → its replacements, empty for abandoned; omitted when empty) come after `redo_of`, so every earlier operation keeps its bytes and id; an operation using either is refused below format 6 (`OpStore::put`). A view's workspaces may carry `id` (32 random hex digits, made when the workspace is created; omitted when absent, so earlier views keep their bytes): device-local state of a workspace (its `ws exec` sandbox and layers) belongs to the id, not the name. Older readers ignore it; one that rewrites a view drops it, and the workspace's sandbox then starts afresh (its old files set aside whole); no version bump. A merge of concurrent operations has several `parents` (sorted), `user` `"veil"`, `description` `merge N concurrent operations` and the largest of its parents' timestamps, so every process merging the same heads writes the same bytes. `restore_of` (absent unless set, a hex operation id; after `rewritten`, so earlier operations keep their bytes and ids) marks an op restore and the operation whose view it restored: a merge of concurrent operations reads from it which operations the restore took back (BUG-1434). Older readers ignore it; a restore written before it names the restored operation in its description (`restore to operation <id prefix>`), which a merge reads instead; no version bump. |
+| operations `.veil/ops/<id>` | JSON `Operation {parents, timestamp, user, description, view, manual_undo?, undo_of?, redo_of?, workspace?, rewritten?, restore_of?}`, id = BLAKE3 of the bytes | repository format | no (device/repository-local) | `manual_undo` (absent unless set) marks an operation whose effect lies outside the view; `undo_of` / `redo_of` (absent unless set, hex operation ids) mark an undo and a redo, so repeated undos go further back (BUG-247). Older readers ignore all three (an older `vl undo` then treats an undo as a plain operation, as it always did); operations written before them have none, so no version bump or upgrade step. From format 5, a tag may carry `annotation` (hex id of a `veil:atag`). Omitting it preserves the encoding of plain tags. Format 6: `workspace` (the workspace the command was run for; absent for repository-wide commands) and `rewritten` (hex snapshot id → its replacements, empty for abandoned; omitted when empty) come after `redo_of`, so every earlier operation keeps its bytes and id; an operation using either is refused below format 6 (`OpStore::put`). A view's workspaces may carry `id` (32 random hex digits, made when the workspace is created; omitted when absent, so earlier views keep their bytes): device-local state of a workspace (its `ws exec` sandbox and layers) belongs to the id, not the name. Older readers ignore it; one that rewrites a view drops it, and the workspace's sandbox then starts afresh (its old files set aside whole); no version bump. A merge of concurrent operations has several `parents` (sorted), `user` `"veil"`, `description` `merge N concurrent operations` and the largest of its parents' timestamps. Publication follows the concurrency rule in §1. `restore_of` (absent unless set, a hex operation id; after `rewritten`, so earlier operations keep their bytes and ids) marks an op restore and the operation whose view it restored: a merge of concurrent operations reads from it which operations the restore took back (BUG-1434). Older readers ignore it; a restore written before it names the restored operation in its description (`restore to operation <id prefix>`), which a merge reads instead; no version bump. |
 | `.veil/op_head` | hex id | fixed | no | formats 1–5: the single head, moved under the repository lock. At format 6 it is not written; if present (a format-5 writer racing the upgrade) it is read as one more head, merged by the next command and removed |
 | `.veil/op_heads/<id>` (format 6) | empty files named by a 64-digit lowercase hex operation id | repository format | no | the heads of the op log. A transaction publishes its operation, creates its head file (`create_new`, durable) and then removes its parents' head files; readers drop a head that is an op-graph ancestor of another (a crash between those steps). Several heads are concurrent operations, which the next command merges. Any other entry is ignored (and noted by `fsck`). A remote has exactly one, written under its lock. Format-5 readers never look here (they refuse the repository by format) |
 | transaction staging `.veil/objects/incoming/tx-<owner>/ab/cdef…` (format 6) | loose objects, as in `.veil/objects/` | none | no | a transaction's new objects until it publishes them (a barrier, then renames into place). A transaction with 256 or more new file contents (blobs, sealed or not; on disk) publishes them as one ordinary pack in `objects/pack/` instead (the `.pack` durable before its `.idx`); its trees and snapshots stay loose; nothing new on disk, every version reads it. `<owner>` = `<host hash>-<boot hash>-<pid>-<pid start>-<ms>-<random>`: removed by `Repo::open` only once its owner is provably gone (`lock::owner_gone`). Never read by anyone but its transaction. Older clients never list `incoming/` |
@@ -101,10 +109,10 @@ not be understood.
 | — wrapped key (in a ring change) | JSON: legacy `{ephemeral, sealed}` or HPKE `{hpke, enc, ct}` | shape + `hpke` suite string | yes | legacy written by format 1–2, HPKE by format 3 (CRYPTO.md C3/C3L); unknown fields or suites refused |
 | — member binding (in a genesis member or grant) | `"binding": hex(Ed25519 signature)`, after `signing_key`; absent when not recorded | ring format 3 | yes | written from repository format 3 only (CRYPTO.md C4); a ring with one must say format 3, so format-1/2 repositories and older vl never receive it. Added to ring format 3 before any release wrote that format; the format-3 fixtures predate it and carry none |
 | embargo records `.veil/meta/embargoes/<id>.json` | pretty JSON `EmbargoRecord {format, id, scope, until, released_at, created}`, plain | `format` (2; format 1, without the field, held an embargo key) | yes | readers reject any format but 2: format 1 only in a repository before format 8 (`vl upgrade` refuses it), a newer one as `Unsupported`. Released when `released_at` is set or `until` has passed |
-| team-vault records `.veil/meta/vault/<scope>/<id>.json` | compact JSON `VaultRecord {format, scope, sealed, timestamp, signature}`; `sealed` is the JSON envelope (C2) of the padded JSON `{name, value, since}` under label `vault:<scope>#<key-id>`; `<id>` = hex BLAKE3 of the file, which must be exactly the canonical encoding | `format` (1); unknown fields refused | yes, team remotes only | immutable, never rewritten: a write adds a record, compaction deletes superseded ones (ARCHITECTURE §3). A newer `format`, unknown fields or a non-canonical file make the record not count, with a warning; nothing is rewritten. Older vl never read, write or relay the directory, so no repository format change |
+| team-vault records `.veil/meta/vault/<scope>/<id>.json` | compact JSON `VaultRecord {format, scope, sealed, timestamp, signature}`; `sealed` is the JSON envelope (C2) of the padded JSON `{name, value, since}` under label `vault:<scope>#<key-id>`; `<id>` = hex BLAKE3 of the file, which must be exactly the canonical encoding | `format` (1); unknown fields refused | engine team transfers only, never via the Hub | immutable, never rewritten: a write adds a record, compaction deletes superseded ones (ARCHITECTURE §3). A newer `format`, unknown fields or a non-canonical file make the record not count, with a warning; nothing is rewritten. Older vl never read, write or relay the directory, so no repository format change |
 | staged embargo releases `.veil/local/releases/<id>.json` | pretty JSON `{released_at}` | none: invalid content is ignored (the embargo stays unreleased) | no (device-local) | written by `vl embargo release`, moved into the record by the next push, deleted by `vl undo` (BUG-109) |
 | team-vault value history `.veil/local/vault-history/<scope>.json` | compact JSON `{names: {<name hash>: {<value hash>: <generation>}}}`: keyed BLAKE3 (key `derive_key(TEAM_VAULT_HISTORY, local vault key)`, CRYPTO.md C12) of each name, and of each value it held, with the first key generation that value was sealed under; at most 256 values per name | none: unreadable content reads as empty | no (device-local) | new in this release (BUG-521); no repository format change. Only makes `since` of later writes, and `--exposed-to`, more conservative; losing it forgets what this device saw. An older vl ignores it |
-| secret shares `.veil/local/secret-shares.json` | compact JSON `{received: {"<sharer>\u0000<path>": <share record>}, seen?: {"<sharer>\u0000<path>": <version>}, made?: {"<path>\u0000<recipient>": {id, version}}}`: the last version of each share this clone wrote (ciphertext for this device, as the server served it), the newest genuine version it saw (written or not), and the shares this clone made (the share id, the last version it sealed). Every change is made under an exclusive lock of `.veil/local/secret-shares.lock` (empty, `flock`ed), re-read there | none: unreadable content reads as empty | no (device-local) | new in this release (`docs/HUB.md` §13.17): refuses an older version, tells the copy this clone wrote from the person's own edit, and is the only list of shares the background pass seals again for new devices (BUG-1060, BUG-1063, BUG-1066). Its presence also starts the background pass in a clone that holds no key. An older vl ignores it |
+| secret shares `.veil/local/secret-shares.json` | compact JSON `{received: {"<sharer>\u0000<path>": <share record>}, pending?: {"<sharer>\u0000<path>": <share record>}, seen?: {"<sharer>\u0000<path>": <version>}, made?: {"<path>\u0000<recipient>": {id, version}}}` | Missing file means empty state. An unreadable or malformed file stops the update or snapshot | no (device-local) | The client rereads the file under `.veil/local/secret-shares.lock` before each update. It saves `pending` before writing a delivery and keeps the previous `received` record until the new receipt is durable. Both protect untracked copies on the next snapshot. `seen` remembers the newest genuine version. The background pass uses `made` to share with newly confirmed devices. |
 | held share copies `.veil/local/secret-shares-held/<share id>[-<n>]` | the file's bytes | none | no (device-local) | a received copy moved out of the working copy before a snapshot, because this device would now record it (it gained the folder's key); never written over (the next free `-<n>`) |
 | secret share record (on the Veil server, `GET/POST /v1/projects/{p}/shares`) | JSON `ShareRecord {format, project, path, sharer, recipient, version, at, signer, sealed, wraps: [{device, key}], signature}`: `sealed` is the hex C2 envelope of the file under the version's key, label `share:<id>#<version>`; each `key` a C3 HPKE wrap (`{hpke, enc, ct}`) of that key to `device` (`veil1…`); `signature` Ed25519 (context `hub-share`) by `signer` over the record without `signature` (`ShareRecord::signing_body`) | `format` (1); unknown fields refused | through the server only | new in this release (CRYPTO.md C14). Not part of a repository, so no repository format change; the server stores it in `secret_shares`, with a quota row per person and project in `secret_share_quota` (migration 9) |
 | `vl run` default scopes `.veil/local/run-scopes.json` | compact JSON `{scopes: [<scope>…]}` | none | no (device-local) | new in this release, written by `vl run --remember` (BUG-520). Missing: `vl run` loads no team vault unless `--scope` is given. An older vl ignores it (and loads every scope) |
@@ -123,13 +131,13 @@ not be understood.
 | lock `.veil/lock`, `.veil/lock.steal` | JSON lock info (legacy: `"<pid> <millis>"`) | none: unknown fields are ignored, unparseable content is reclaimed only after a full unchanged lease | no | transient; a live holder rewrites it every 2.5 s, so an older reader never steals a newer holder's lock |
 | gc pending `.veil/objects/gc/pending` | `VEILGCP1` ‖ count u32 ‖ (id, ms)* ‖ BLAKE3 | magic | no | damaged/unknown reads as empty: only restarts the grace period |
 | gc keep markers `.veil/objects/gc/keep/<id>` | empty files | none | no | |
-| upgrade journal `.veil/upgrade.json` | pretty JSON `{from, to, started, done[]}` | — | no | present only during `vl upgrade` |
+| upgrade journal `.veil/upgrade.json` | pretty JSON `{from, to, started, done[]}` | — | no | Created after verification for a format change. Kept across interruptions until the upgrade finishes |
 | public identity (what `vl identity show` prints and `vl scope grant` takes) | `veil1` ‖ hex(X25519 32) ‖ hex(Ed25519 32) ‖ hex(binding 64); the short `veil1` ‖ hex(X25519) is a member id; the earlier `veil1` ‖ hex(X25519) ‖ hex(Ed25519) still parses, but a grant refuses it | length | no (pasted between people) | the binding is deterministic, so the string never changes |
 | server sessions `$VEIL_HOME/hub.json` | JSON `{servers: {"host:port": {ca?, token?, expires_at, person?, hub_key?}}}`, mode 0600 | none | no (device-local) | written by `vl login` and when a session is renewed; `ca` is a self-signed server's certificate (PEM) given to `vl login --ca` |
-| server metadata (`veil-server`) | PostgreSQL/YugabyteDB schema, `crates/veil-server/migrations/` | `schema_migrations.version` (1) | no | migrations are applied in order, never edited once shipped; the object store holds Veil objects under `p/<project>/ab/cdef…` (their id), each as its **encoding** (S27, `docs/HUB.md` §13.15): the canonical bytes themselves (first byte `v`; every object stored before S27), or `z` ‖ one zstd frame of them that declares its size. A server from before S27 cannot read a `z` object (it fails the hash check), so a server is never rolled back past S27 on data it wrote |
+| server metadata (`veil-server`) | PostgreSQL/YugabyteDB schema, `crates/veil-server/migrations/` | `schema_migrations.version` (one row per applied migration) | no | migrations are applied in order, never edited once shipped; the object store holds Veil objects under `p/<project>/ab/cdef…` (their id), each as its **encoding** (S27, `docs/HUB.md` §13.15): the canonical bytes themselves (first byte `v`; every object stored before S27), or `z` ‖ one zstd frame of them that declares its size. A server from before S27 cannot read a `z` object (it fails the hash check), so a server is never rolled back past S27 on data it wrote |
 | server wire frames | `id [32] ‖ len u32be ‖ object`; **encoded frames** (S27) carry an encoding in place of the object | `Tips::revision` (2: uploads may be encoded), `Accept: application/x-veil-encoded-frames` (answers may be encoded) | — | a plain frame is an encoded frame, so either side reads the other's; an older side is never sent what it can't read |
 | identity `$VEIL_HOME/identity.json`, `retired/` | legacy JSON `{name, public, secret, signing?}` (signing key derived); format 2 `{format: 2, name, public, signing, encryption_secret, signing_secret}` (independent keys) | `format` (absent = legacy) | no | outside the repository; new identities are format 2 whatever the repository format; format 2 has no `secret` so older vl refuse it; readers reject `format > 2` |
-| `.veilpolicy` | text, one rule per line | grammar is fail-safe: unknown tiers isolate | yes (it is a tracked file) | **access lines** (the Veil server, S1): a line whose fields after the pattern are all `public` or group/person names (lowercase letters, digits, `-`, `_`, `.`; never a tier word) is an access line, a plain `public` rule on the device. Older vl read such a line as an unknown tier and isolate its pattern: fail-safe, never a leak. New repositories get `cloak team` lines for shared secrets (`vl init`; `vl upgrade --sync-secrets` adds them) |
+| `.veilpolicy` | text, one rule per line | grammar is fail-safe: unknown tiers isolate | yes (it is a tracked file) | **access lines** (the Veil server, S1): a line whose fields after the pattern are all `public` or group/person names (lowercase letters, digits, `-`, `_`, `.`; never a tier word) is an access line, a plain `public` rule on the device. Older vl read such a line as an unknown tier and isolate its pattern: fail-safe, never a leak. When creating a policy, `vl init` writes `cloak rule` lines for shared secrets. `vl upgrade --sync-secrets` adds missing rules. The last matching access line selects a key if it names a group or person. Otherwise the admins’ `team` key applies |
 
 Signed bodies have their own fixed encodings and must never change: the ring
 change body (`RingChange::signing_body`), the team-vault record body
@@ -358,15 +366,16 @@ atag = "veil:atag\n" ‖ canonical JSON, exactly what serde_json writes for
 * Canonical (a re-encoding must give the same bytes) and closed: unknown
   fields are refused. `name` passes the tag-name rules; the message is at
   most 1 MiB, the tagger at most 1 KiB without control characters.
-* `signature`: Ed25519 over the atag's unsigned id, context `tag`
-  (CRYPTO.md C5). A view's `Tag.annotation` must name an atag of the same
-  `name` and `target` (`Atag::verify`): a push refuses a tag whose
-  annotation is missing, not an atag, or names another tag or target, and
-  a pull receives such a tag without its annotation (with a warning).
-* The message is plain text (formats 7 and earlier could seal a cloaked
-  tag's message, `{"sealed": envelope}`; format 8 refuses it). Push sends
-  an atag only with its tag, after the tag's checks (tags on
-  embargo-withheld history stay here, their atags with them).
+* The optional `signature` covers the atag's unsigned id in the `tag`
+  context (CRYPTO.md C5). `Tag.annotation` must name an atag with the
+  same `name` and `target` (`Atag::verify`). Messages are plain text.
+  Format 8 retired the sealed tag messages of earlier writers.
+* The Hub's branch protocol carries only the target. To preserve the
+  annotation and signature locally, `vl push` refuses a selection that
+  includes an annotated tag. Use `vl push --tag main` to send only a
+  plain branch. The engine's path-remote fixture can transfer an atag
+  with its tag. That transfer rejects invalid annotations on push and
+  drops them with a warning on pull.
 * gc keeps every atag a retained view names and its target.
 
 ## 4. Rules for changing a format
@@ -379,10 +388,10 @@ atag = "veil:atag\n" ‖ canonical JSON, exactly what serde_json writes for
    tag), must be canonical, must keep the empty tree in format 1, and needs
    a new repository format that enables writing it. Readers keep reading
    every old encoding forever.
-3. **A new repository format** bumps `REPO_FORMAT`, adds a row to
-   `min_vl_for_format` and to the table in §1, a transition in
-   `upgrade::transition_steps` (idempotent steps; may be empty), and the
-   `put_raw` rule for what the new format permits.
+3. **A new repository format** bumps `REPO_FORMAT` and adds a row to
+   `min_vl_for_format` and the table in §1. Add any required idempotent
+   steps in `upgrade::upgrade` and update the `put_raw` rule for the
+   new format.
 4. **Rings and embargo records** may only change their `format` together
    with the repository format; readers reject other ones (fail closed: no
    keys, no release). **Team-vault records** are immutable and never
@@ -397,67 +406,51 @@ atag = "veil:atag\n" ‖ canonical JSON, exactly what serde_json writes for
 
 ## 5. Migrations: `vl upgrade`
 
-Decision (until format 8): **existing repositories keep working
-read-compatibly.** `vl upgrade` was the explicit opt-in to what a newer
-format adds (format 2: binary trees, a faster `vl status`). Format 8 is the
-exception, below.
+Run this command in the local repository you want to upgrade.
 
 ```text
 vl upgrade [--dry-run] [--force]
 ```
 
-1. Checks the repository's format (6 to 10; anything else is refused before
-   any lock is taken, so nothing changes) and, below format 8, that it
-   holds nothing format 8 removed (see "Format 8"). Then takes the gc
-   lease and the repository lock (a dry run takes none and writes nothing)
-   and writes the journal `.veil/upgrade.json`.
-2. **verify**: the removed-content check again, under the lock, then
-   `fsck`, and counts trees by encoding. Any corruption stops the upgrade
-   before anything changes (`--force` overrides).
-3. No format transition from 6 on rewrites anything: no object, operation
-   or id changes.
-4. **set-format**: rewrites `repo.json` with the new format and `min_vl`,
-   atomically and durably. This is the commit point: before it the
-   repository is entirely the old format, after it entirely the new one.
-5. Steps that need the new format. `3:hpke-ring-keys`: for every scope this
-   identity administers whose current key was ever wrapped with the legacy
-   box, append a signed `Rotate` (a new generation, HPKE-wrapped to every
-   member, carrying the previous key). Idempotent; a non-admin gets a note
-   naming who can finish it; skipped for `--remote` (no identity). A
-   member whose key is a low-order point gets no key and is named in a
-   note; any other scope that cannot be rotated becomes a note too, never an
-   error after the commit point (only I/O errors stop the step, and it
-   resumes).
-6. Removes the journal.
+This build creates format 10 and opens formats 8–10. A repository at 8
+or 9 can keep its current format until it needs a format-10 feature.
+Formats 6 and 7 require the [format 8 checks](#format-8-only-secret-files-are-encrypted)
+before upgrading. For formats 1–5, first use a client from before format 8
+to reach format 7.
 
-Each finished step is journaled before the next starts, so `vl upgrade`
-after a crash resumes (it skips verification if it already passed, and
-notices a commit point already reached). Old data is never removed. A bare
-repository (`vl -R DIR upgrade`) is upgraded structurally, without opening
-sealed content.
+1. **Check the repository.** The upgrader checks the format, known
+   configuration fields and thin-clone marker. Before taking locks for a
+   format 6 or 7 upgrade, it looks for content that format 8 removed.
+   It then takes the GC lease and repository lock, rereads the configuration
+   and validates any existing journal against it.
+2. **Verify.** The upgrader counts trees by encoding, repeats the
+   removed-content check when required and runs `fsck`. Only after
+   verification passes does it create `.veil/upgrade.json` with `verify`
+   recorded. A refusal creates no new journal. `--force` overrides
+   corruption reported by `fsck` but cannot override the removed-content
+   check.
+3. **Set the format.** An atomic, durable rewrite of `repo.json` sets
+   `format` and `min_vl`. This is the commit point. The upgrader records
+   `set-format` in the journal. The transition preserves existing objects,
+   operations, ids and snapshot signatures.
+4. **Update legacy key rings if needed.** When a scope admin runs
+   `vl upgrade`, the `3:hpke-ring-keys` step handles any current key
+   that once had a legacy wrap.
+   The upgrader appends a signed rotation, keeping the previous key
+   available for history. It reports scopes or members it could not
+   update. A bare repository upgraded with `vl -R DIR upgrade` has no
+   identity for rotation.
+5. **Finish.** The upgrader removes the journal. After a crash, rerun
+   `vl upgrade`. A valid journal lets the upgrader skip completed work,
+   including a format change already visible in `repo.json`. An
+   inconsistent journal or unsupported target stops recovery.
 
-An upgrade from format 3 (to 4) runs `3:hpke-ring-keys` too when one of
-this identity's rings still needs it. In a repository that is already at
-the newest format, `vl upgrade` still runs `3:hpke-ring-keys` when one of
-this identity's rings needs it (a fresh
-clone of an upgraded remote, or a clone a non-admin upgraded), and says so:
-"Moved the key rings of this repository (format 3) to HPKE key wrapping".
-Otherwise it reports "already at format 3", with a note for each scope
-still waiting for its admin.
+A dry run previews the steps without taking the upgrade locks or writing
+the journal or configuration. At the current format, a pending ring
+rotation can also run independently of a format change.
 
-### Consequences
-
-* **Object ids, change ids, signatures.** Unchanged. Nothing is rewritten,
-  so every snapshot keeps its id, its signature stays valid, and change ids
-  are untouched. Only objects written after the upgrade use binary trees.
-* **Remotes.** A format-1 remote keeps working for everyone until something
-  binary would be pushed to it; then the push fails and names the fix. The
-  order for a team is: everyone installs vl ≥ 1.0, then `vl upgrade
-  --remote origin`, then members upgrade their clones when they like.
-  Pulling from a format-1 remote into a format-2 repository always works; a
-  format-1 clone refuses to pull binary trees ("run `vl upgrade`").
-* **Downgrades** are not supported: an older vl refuses a format-2
-  repository with a message naming the release it needs.
+Upgrade each clone locally. Downgrades are unsupported. Older clients
+refuse a repository whose format is newer than they understand.
 
 ### Format 10 (agent attribution and attempts)
 
@@ -524,8 +517,8 @@ signed records) and folders. Format 8 removes all of it.
   its path in this snapshot, a renamed secret that format 8 keeps sealed), the view of every retained operation
   (cloaked tags and workspaces, which an undo could bring back) and every
   embargo record (one holding a key). If it finds nothing, the upgrade
-  writes `repo.json` and nothing else: every object, operation and id
-  stays. If it finds anything, it **refuses before anything is written**
+  changes the format in `repo.json` and preserves every object,
+  operation and id. If it finds anything, it **refuses before anything is written**
   and names each thing (path, snapshot, tag, workspace or embargo record);
   `--dry-run` lists them and exits 1.
 * **A repository that holds removed content** (keys or not) stays at its
@@ -542,7 +535,13 @@ signed records) and folders. Format 8 removes all of it.
   trees, legacy sealed objects, legacy key wraps, marker conflicts) are
   still read.
 
-### Format 7 (key rings of ring format 4)
+### Historical transitions through format 7
+
+The following notes describe earlier releases, including their path
+remotes and upgrade steps. Current commands and supported input formats
+are listed at the start of §5.
+
+#### Format 7 (key rings of ring format 4)
 
 * **Nothing is rewritten** (`6 → 7` has no step): rings keep their format
   until a change needs ring format 4 (an invite, a share by a member, a
@@ -567,7 +566,7 @@ signed records) and folders. Format 8 removes all of it.
   --rule-keys` (admins), which lists every secret and who will hold its key
   first (`docs/HUB.md` §13.12, "Migration").
 
-### Format 6 (the lock-free op log)
+#### Format 6 (the lock-free op log)
 
 * **Steps.** `5 → 6` runs `5->6:op-heads` before the commit point: the
   operation `op_head` names gets its head file in `op_heads/` (harmless to
@@ -591,7 +590,7 @@ signed records) and folders. Format 8 removes all of it.
   would read only `op_head` and silently fork the log. Lock-free pushes and
   pulls work against format-5 remotes (the remote's side is unchanged).
 
-### Format 5 (symlinks, annotated tags)
+#### Format 5 (symlinks, annotated tags)
 
 * **Nothing is rewritten** (`4 → 5` has no step): a format-4 snapshot never
   holds a link (links were never recorded), so every object, operation,
@@ -611,7 +610,7 @@ signed records) and folders. Format 8 removes all of it.
   them: a gitlink entry is now `Unsupported` and such an atag corrupt; a
   leftover `remote_release_tags` or `colocated` key is ignored.
 
-### Format 4 (first-class conflicts)
+#### Format 4 (first-class conflicts)
 
 * **Decision: conflicts recorded before the upgrade stay as they are.** A
   format-3 merge wrote markers into the file and listed the path on the
@@ -627,7 +626,7 @@ signed records) and folders. Format 8 removes all of it.
   repository uses format 4, which needs a newer vl"), and a conflict entry
   or object met elsewhere as `Unsupported`.
 
-### Format 3 (standard cryptography)
+#### Format 3 (standard cryptography)
 
 * **Nothing is re-sealed.** Sealed objects written before the upgrade keep
   the legacy construction, their bytes and their ids; re-sealing would
@@ -636,13 +635,11 @@ signed records) and folders. Format 8 removes all of it.
   changed content is sealed with AES-SIV. For the security review this
   means pre-upgrade history stays under the legacy constructions forever
   (CRYPTO.md §5).
-* **Rings.** The upgrading admin's rotation makes each ring format 3. A
-  remote or clone at format 2 refuses it (and AES-SIV objects) with "run
-  `vl upgrade`". The order for a team is the
-  one above: everyone installs this vl, the shared repository is upgraded, one
-  admin upgrades and pushes (others pull before upgrading, so the rotation
-  is not made twice: two admins rotating concurrently diverge the ring, as
-  any concurrent admin edits do).
+* **Rings.** The upgrading admin's rotation made each ring format 3.
+  A format-2 remote or clone refused these rings and AES-SIV objects.
+  Teams upgraded their shared repository first, then had one admin
+  upgrade and push. The others pulled before upgrading to avoid two
+  admins rotating the same ring concurrently.
 * **Identities** created by this release have independent signing keys
   (identity format 2). Existing identity files keep their derived key
   (`vl identity show` says "legacy") and keep working everywhere; an
@@ -650,62 +647,55 @@ signed records) and folders. Format 8 removes all of it.
 
 ## 6. Compatibility fixtures
 
-`crates/veil-core/tests/fixtures/format-N/` holds the repositories that the
-release introducing format N wrote, generated once by `generate.sh` and never
-regenerated (from format 3 on, `generate.sh <vl> <out> <format-(N-1)>`, which
-adds `home-dave`, a legacy identity granted to the scope, and `upgraded/`,
-the previous set after `vl upgrade` with one more commit pushed, mixing old
-and new constructions; from format 4 also a merge with conflict entries at
-the tag `conflicted`, one resolved with `vl resolve`; from format 5 also
-symlinks, public and sealed, a link/file conflict and annotated tags,
-written through the engine by `write_format_5_extras` in
-`format_compat.rs`; from format 6 also concurrent operations, written last
-by `write_format_6_extras`: a merge whose side carries `rewritten` and
-`workspace`, and two heads left unmerged): three identities (`home-alice`, `home-bob`, `home-carol`), the
-project `alice/` (packed and loose objects, through format 7 a cloaked directory, a ring with
-a grant, a revocation and a rotation (key generation 2), a released and an
-unreleased embargo, through format 7 a cloaked tag, a vault, gc pending list, pruned ops,
-stat cache and checkout state), and its `team-remote/` and
-`public-mirror/`. The identity files are test-only keys.
+The [fixture sets](../crates/veil-core/tests/fixtures/README.md) preserve
+what earlier writers produced. Each test copies any `format-N/` tree into a
+temporary directory and unpacks the matching `format-N.json.zst` archive
+there when present. Generate a new set only for a new format.
 
-From format 8 on, `alice/` holds no cloaked tag, workspace or directory:
-its sealed file is the secret `secrets/.env.notes`, its sealed link
-`secrets/.env.current`, its embargoed work an ordinary workspace, and
-`upgraded/` is skipped (the format-7 set cannot be upgraded: it holds what
-format 8 removed).
+Each set contains test-only keys for Alice, Bob and Carol, Alice's
+project, a `team-remote/` and a `public-mirror/`. The project exercises
+packed and loose objects, key rotation and revocation, embargoes, a
+vault, GC, pruned operations, the stat cache and checkout state.
 
-From format 10 on, `alice/` also holds `agent-work`: on the released fix, a
-change committed with `VEIL_AGENT…` set whose version lists one attempt
-(`vl attempt drop`), pushed to both remotes; `upgraded/` is the format-8
-set after `vl upgrade` (8 → 10). Format 9 has no set: it is only ever a
-thin clone, made from a server (the server's `thin` tests upgrade one to 10).
+* Format 3 added `home-dave` and `upgraded/`, a copy of the previous set
+  after an upgrade and another commit.
+* Format 4 added merge conflicts at the tag `conflicted` and a resolution.
+* Format 5 added public and sealed symlinks, a link/file conflict and
+  annotated tags (`write_format_5_extras` in `format_compat.rs`).
+* Format 6 added concurrent operations, including a merge carrying
+  `rewritten` and `workspace`, and two heads left unmerged
+  (`write_format_6_extras`).
+* Format 7 added a project-bound ring with an invitation, shares and
+  a member's removal of their own device (`write_format_7_extras`).
+* Format 8 removed cloaked tags, workspaces and directories. Its sealed
+  file is `secrets/.env.notes` and its sealed link is `secrets/.env.current`.
+  The format-7 set contains retired encodings so the format-8 set has no
+  `upgraded/` directory.
+* Format 9 exists only as a thin clone. The test in
+  `crates/veil-core/tests/core_sync/thin.rs` checks that an upgrade to 10
+  preserves its marker, cached objects and on-demand fetching.
+* Format 10 added `agent-work` with attribution and a discarded attempt
+  (`vl attempt drop`), pushed to both fixture remotes. Its `upgraded/`
+  directory holds a copy of the format-8 set upgraded to 10.
 
-`tests/core_format/format_compat.rs` and `crates/vl/tests/cli_basic/upgrade_cli.rs` check that
-this build:
+The core format, thin-clone and CLI upgrade tests check compatibility
+with these sets.
 
-* opens, reads (as the admin, a member, a revoked member and an outsider),
-  verifies signatures, rings, embargo records and the vault, and `fsck`s
-  the format-8 set and its remotes; finds nothing sealed but secret files;
-  finds neither the unreleased embargo's fix nor a secret on either remote;
-  reads its links, link conflict and annotated tags as each identity's
-  audience allows;
-* refuses every set before format 8, by opening, `fsck` and `vl upgrade`,
-  with what to do, and leaves it byte for byte unchanged: formats 1 to 5
-  as no longer read, formats 6 and 7 naming what they hold that format 8
-  removed (`--dry-run` lists it);
-* upgrades a format-6 or format-7 repository that holds none of it,
-  rewriting nothing;
-* opens the format-10 set and its remotes, reads `agent-work`'s
-  attribution and attempt, verifies their signatures and `fsck`s them;
-  keeps a format-8 or 9 repository working while it refuses to store a
-  format-10 snapshot, and upgrades it to 10 rewriting nothing;
-* refuses newer repository formats, object encodings, flag bits, object
-  kinds, pack versions, ring and embargo-record formats as `Unsupported`.
+* The format-8 tests exercise access as an admin, a member, a revoked
+  member and an outsider. They check signatures, rings, embargoes, the
+  vault, symlinks, conflicts, annotated tags and `fsck` results.
+* The earlier fixture sets must be refused without changing their bytes.
+  The format-6 and format-7 sets contain retired data. Separate clean
+  repositories at those formats must upgrade without rewriting objects.
+* The format-10 tests read and verify the attribution and attempt on
+  `agent-work` in the project and its fixture remotes. The upgrade tests
+  check that older readers reject format-10 snapshots and that upgrading
+  preserves existing ids.
 
-Two checks make format changes impossible to miss:
+Two additional checks cover the fixture inventory and object bytes.
 
 * `every_repository_format_has_a_fixture_set` fails unless every format from
-  1 to `REPO_FORMAT` has a fixture set at that format;
+  1 to `REPO_FORMAT` except format 9 has a fixture set at that format.
 * `encodings_match_the_golden_file` pins the bytes of every object encoding
   in `tests/fixtures/encodings.txt` (blob, empty tree, JSON and binary
   trees, root and full snapshots with a signature, sealed, sealed with

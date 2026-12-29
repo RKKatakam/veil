@@ -14,9 +14,9 @@
 
 ## Install
 
-See the [Install section of the README](../../README.md#install): release
-binaries, the installer script, Homebrew and Cargo, for Linux and macOS.
-Then check the machine:
+On Linux or macOS, [build from source](../../README.md#install) with
+Rust 1.89 or later and a C compiler. Check your installation with
+the following commands.
 
 ```sh
 vl --version
@@ -78,15 +78,19 @@ Initialized Veil repository in /tmp/vdoc/hello/.veil
 `vl init [path]` creates:
 
 * `.veil/`, the repository (never edit it by hand);
-* a `.veilpolicy` file, if there is none, with comments explaining the
-  visibility tiers and two rules (`target/` and `node_modules/` are
-  ignored). It is an ordinary tracked file. See
-  [Permissions and visibility](../VISIBILITY.md);
+* a tracked `.veilpolicy` file, if there is none. The default policy ignores
+  `target/` and `node_modules/` and encrypts shared secrets before syncing.
+  See [Permissions and visibility](../VISIBILITY.md).
 * a scope called `team`, with you as its only member and admin, used by
   `vl cloak` by default.
 
-It also records whatever is already in the directory, except secrets: a
-`.env` or a key file is listed as `local-only` instead.
+The initial snapshot includes existing files according to the policy.
+With the default policy, Veil encrypts `.env`, `.env.*`, `.envrc`,
+`*.tfstate` and `*.tfstate.*` on your device. Each `cloak rule` entry
+uses the key for the last matching access line if it names a group or
+person. Otherwise the admins' `team` key applies. Personal SSH keys and,
+by default, `*.pem` and `*.key` files stay local. Use `vl ls` to check a
+file's tier before pushing.
 
 To work on an existing Veil repository, `vl clone` it rather than running
 `vl init` (see [`vl clone`](../reference/clone.md)).
@@ -162,7 +166,7 @@ $ vl log
 | `vl log [-n N]` | The snapshot graph: change id, author, signature, time, tags and workspaces, snapshot id, description |
 | `vl show [REV] [--stat]` | One snapshot's metadata and diff |
 | `vl describe -m MSG [-r REV]` | Set the description of a change (default `@`). Does not start a new change |
-| `vl commit -m MSG [--no-advance]` | Describe `@`, then start a new, empty change on top of it. **Moves tags that pointed at the parent** to the committed change (with `--no-advance`, none) |
+| `vl commit -m MSG [--no-advance]` | Describe `@`, then start a new, empty change on top. Plain tags on its first parent advance to the committed change unless you pass `--no-advance`. Release tags stay put |
 | `vl new [REVS…] [-m MSG]` | Start a new change on top of `REVS` (default `@`); with several revisions, a merge. Moves no tags |
 | `vl ls [-r REV] [PATHS…]`, `vl cat PATH [-r REV]` | List a snapshot's files with their tier (public, cloaked, isolated, …), or print one |
 
@@ -182,20 +186,24 @@ creates none: make one when you want a name, for example for pushing.
 
 ```text
 $ vl tag set main -r @-
-Tag main → uzpxpkxz c85c3154 First version
+Tag main → yltznuyx 53414202 Greet the world
 $ vl tag list
 main: yltznuyx 53414202 Greet the world
 ```
 
-* A tag **follows its change** when that change is rewritten (`describe`,
+* A plain tag **follows its change** when that change is rewritten (`describe`,
   `rebase`, `squash`).
-* `vl commit` moves every tag that pointed at the parent of `@` onto the
-  committed change. That is how `main` moved above. `vl merge` moves tags
-  that pointed at the change merged into. Pulls fast-forward tags.
-* Nothing else moves a tag. `vl tag set` refuses to move one backwards or
-  sideways unless you pass `--allow-backwards`.
-* Tag names are plain: `vl push` sends each as a branch that everyone who
-  may read the project sees.
+* `vl commit` advances plain tags on the first parent of `@`, such as
+  `main`, unless you pass `--no-advance`. Annotated release tags stay on
+  their original snapshots. `vl merge` advances plain tags on the change
+  merged into. Pulls can fast-forward plain tags.
+* `vl tag set` refuses to move a plain tag backwards or sideways unless
+  you pass `--allow-backwards`. Replacing an annotated tag requires
+  `--force`.
+* The Hub carries plain tags as branches. Readers of the project see
+  their names. An annotated release tag and its signature stay local.
+  A Hub push that selects a release tag fails. Select a plain tag with
+  `vl push --tag main` to push that branch on its own.
 
 ## Change ids and snapshot ids
 

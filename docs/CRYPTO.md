@@ -52,7 +52,7 @@ review covers exactly what ships:
 ## 2. Constructions
 
 Legend: **(F3)** written by repository format 3 and later; **(legacy)**
-read forever, written only by format-1/2 repositories (see §5); **(all)**
+retained for reading objects and wraps from formats 1 and 2 (see §5); **(all)**
 every format.
 
 ### C1. Sealed objects: AES-SIV (F3)
@@ -115,8 +115,7 @@ This is a homemade SIV: a PRF of the plaintext used as the nonce of a
 nonce-based AEAD, under the same key. It is plausibly sound (it is the
 "SIV from a PRF and an IV-based scheme" pattern), but it is not a
 standardised mode and has no proof in its exact form. It is the main reason
-format 3 exists. It is still **read** everywhere, and still **written** by
-repositories at format 1 or 2 (so that older vl can read them), see §5.
+format 3 exists. Readers still accept these objects in upgraded repositories (see §5).
 
 ### C2. Random-nonce envelopes: XChaCha20-Poly1305 (all)
 
@@ -195,7 +194,7 @@ encoded `{"ephemeral": hex, "sealed": {scope, nonce, ciphertext}}`. ECIES
 in shape, with a non-standard KDF. Until this change it did not reject
 low-order recipient points (BUG-010, reopened: wraps made that way before
 the fix publish their key to anyone; `vl fsck` does not detect them yet).
-Read forever; written only into format-1/2 repositories.
+Readers still accept these wraps in rings inherited from formats 1 and 2.
 
 ### C4. Identities and signing keys
 
@@ -250,8 +249,8 @@ Read forever; written only into format-1/2 repositories.
 
 `Ed25519(signing_key, SIG_PREFIX ‖ context ‖ 0x00 ‖ payload)`, contexts
 `snapshot`, `ring-change`, `member-binding`, `vault-entry`, `tag`,
-`hub-login`, `hub-device`, `hub-invite`, `hub-grant`, `hub-request`,
-`hub-web-enroll`, and the
+`hub-login`, `hub-device`, `hub-invite`, `hub-share`, `hub-grant`,
+`hub-request`, `hub-pr-review`, `hub-web-enroll`, and the
 retired `embargo` and `embargo-release` (signed embargo records, formats 7
 and earlier; reserved, never reused) (see the
 domains table). Payloads are fixed encodings (FORMAT.md §2, "signed bodies never
@@ -274,6 +273,11 @@ against the ring log (ARCHITECTURE §3).
   older atag of the same name and target, signed then, stays valid: a
   release tag is immutable, so replaying it restores what the signer
   signed.
+* **CLI PR reviews (`hub-pr-review`).** The reviewer's device signs the
+  project name, PR id, patch id and verdict (`approve` or
+  `request-changes`), in that order. Each field ends with a zero byte,
+  including the verdict (`hub::pr::review_message`). The Hub checks the
+  signature against the current patch. The comment body is separate.
 * **Read grants (`hub-grant`) and requests under them (`hub-request`).**
   A grant's payload is its JSON body, and the signature is over those
   bytes exactly as sent: the receiver verifies them, then parses them, and
@@ -305,22 +309,21 @@ against the ring log (ARCHITECTURE §3).
   without NUL, so the MAC input is unambiguous. Freshness is TOFU (threat
   model).
 
-### C7. Embargoes — removed (format 8)
+### C7. Embargo encryption retired in format 8
 
 Embargoes are permissions, not cryptography. Formats 7 and earlier sealed an
 embargoed merge's changed content under a random embargo key, wrapped that
 key under the scope key (label `embargo-wrap:<id>`), signed the record
 (contexts `embargo`, `embargo-release`) and published the key on release.
-Format 8 has none of it: an embargo record is plain (`EmbargoRecord
-{format: 2, id, scope, until, released_at, created}`), the embargoed merge
-and the history it brings in are withheld from every push until the
-release, and who may see them before it is a permission the server
-enforces (`docs/VISIBILITY.md`). The labels and signature contexts stay
-reserved in `domains.rs` and are never reused. What the client still
-guarantees without cryptography: nothing of an unreleased embargo leaves
-the repository through `vl` (ARCHITECTURE.md §7). What it no longer does:
-judge who may release (BUG-108); a release in a record a remote hands over
-is taken as it is, so the remote (the Veil server) is the authority.
+From format 8 on, the record is plain (`EmbargoRecord
+{format: 2, id, scope, until, released_at, created}`). A push can send
+the merge and its history to the Hub **before release**. The Hub stores
+the code in plain text on a hidden branch and enforces
+[embargo and folder permissions](VISIBILITY.md#hidden-changes-embargoes).
+Secret files keep their usual encryption. For scope `team`, the client
+holds the branch back locally if it cannot confirm a Hub group named
+`team`. The Hub authorizes release. The retired labels and signature
+contexts remain reserved in `domains.rs`.
 
 ### C8. Device-local vault key (all)
 
@@ -454,6 +457,12 @@ which stores it, cannot.
 
 ### C12. Team-vault records (all)
 
+The Hub does not sync team-vault records. `vl secret set --scope` and
+`vl secret rm --scope` change the scope’s vault in this clone. The sync
+behavior below applies to the engine's repository transfer used by the
+debug path-remote fixture. The Hub separately supports sharing a secret
+file with a person (C14).
+
 * **Construction.** C2 (XChaCha20-Poly1305, random nonce) under the
   scope's current generation key, label `vault:<scope>#<key-id>`, over the
   JSON `{name, value, since}` padded with spaces to a multiple of 128 bytes.
@@ -495,11 +504,9 @@ which stores it, cannot.
     here and, on the next push, on the remote (BUG-522).
   * **Stale rings** (BUG-524). A member who has not pulled a revocation
     seals under the generation their ring calls current, which the revoked
-    member holds. `vl secret set --scope` first fast-forwards the ring from
-    the team remotes (and warns when none answers); push re-seals the
-    pusher's own records sealed under an older generation than the remote
-    ring's current one before sending them. What stays: a record that
-    reaches a remote another way (an older vl, a relay) is only *detected*.
+    member holds. The engine's team-vault transfer re-seals a writer's
+    own stale records before sending them. For a record that reaches
+    a remote another way (an older vl, a relay), it can only warn.
     A record sealed under generation g, timestamped after generation g+1
     started and readable by a member revoked in between, is flagged on
     pull and in `vl secret list` (to set again), and counts as exposed
@@ -554,8 +561,7 @@ are distinct and pins their exact bytes.
 | `SIG_CONTEXT_HUB_INVITE` | `hub-invite` | Ed25519 context (a join under an invite, by the invite's key, over `person ‖ 0 ‖ X25519 ‖ Ed25519` of the joining device, HUB.md §13.12) | C5, C13 |
 | `SIG_CONTEXT_HUB_SHARE` | `hub-share` | Ed25519 context (one version of a person-to-person secret share, by the sharing device, over `ShareRecord::signing_body`, HUB.md §13.17) | C5, C14 |
 | `SIG_CONTEXT_HUB_WEB_ENROLL` | `hub-web-enroll` | Ed25519 context (a device asking for a browser enrollment code with `vl web`, over `hub ‖ 0 ‖ challenge` as `hub-login`, HUB.md §13.40) | C5 |
-| `HUB_VIEW_KEY` | `veil 2026 hub view-key v1` | BLAKE3 `derive_key` mode as a hash | server: projection cache key (not secret) |
-
+| `SIG_CONTEXT_HUB_PR_REVIEW` | `hub-pr-review` | Ed25519 context for a CLI review over `hub::pr::review_message` | C5 |
 | `SIG_CONTEXT_HUB_GRANT` | `hub-grant` | Ed25519 context (a server's read grant, by its grant key, over the grant's JSON body as sent, HUB.md §13.16) | C5 |
 | `SIG_CONTEXT_HUB_REQUEST` | `hub-request` | Ed25519 context (a device's request under a read grant, over grant hash ‖ time ‖ BLAKE3 of the ids, HUB.md §13.16) | C5 |
 | `HUB_VIEW_KEY` | `veil 2026 hub view-key v1` | BLAKE3 `derive_key` mode as a hash | server: projection cache key. Never sent to a client: it hashes every access line's path, hidden ones included, so a client holding it could confirm guesses of hidden folder names (BUG-1080) |
@@ -608,65 +614,32 @@ Signature contexts never contain NUL and are followed by `0x00`, so
 |---|---|---|---|---|
 | 1, 2 | C1L `veil:seal` | C3L | 0/1 (legacy), 2 | (older vl) derived signing key |
 | 3 to 7 | C1 `veil:sea2` | C3 HPKE | 3 once it holds an HPKE wrap (4 for invites and shares, format 7) | independent signing key |
-| 8 | C1 `veil:sea2`, for secret files only | C3 HPKE | 3, 4 | independent signing key |
+| 8 to 10 | C1 `veil:sea2`, for secret files only | C3 HPKE | 3, 4 | independent signing key |
 
-Format 5 adds no construction: a sealed symlink target is a sealed blob
-(C1), and an annotated tag's signature a C5 signature in the new context
-`tag`. Format 8 adds none either: it removes every use of encryption but
-secret files (FORMAT.md §5), and opens only format 8.
+The first two rows describe historical writers. This build opens repository
+formats 8–10 and creates format 10. See [format upgrades](FORMAT.md#5-migrations-vl-upgrade)
+for the checks required before a repository at format 6 or 7 can move to
+10. Formats 1–5 require an older client first.
 
-* **Readers** read every construction an upgraded repository can hold:
-  `veil:seal` and `veil:sea2` objects, legacy and HPKE wraps, legacy and
-  new identity files.
-* **Writers** write the constructions of their **repository format**, as
-  for tree encodings (FORMAT.md §1); this release writes format 8 only, so
-  C1 and C3. Identity files are
-  device-local, so new identities always get independent keys.
-* **Refusals** (`Unsupported`, "upgrade it with `vl upgrade` / `vl upgrade
-  --remote <name>`"): a format-1/2 repository refuses `veil:sea2` objects
-  (`ObjectStore::check_storable`, called by `put_raw` and by the pack sink
-  of incremental sync) and rings that hold HPKE wraps (`Keychain::save_ring`,
-  so push and pull merges too). `fsck` reports either as corruption. An older
-  vl refuses `veil:sea2` (unknown object kind), ring format 3 (no keys from
-  that ring) and identity format 2 (missing `secret`).
-* **`vl upgrade` to 3** runs `verify` and then `set-format`, the commit
-  point. After that it runs `3:hpke-ring-keys`: for every scope this
-  identity administers whose current key was ever wrapped with C3L, it
-  appends a signed `Rotate` change. The rotation starts a new generation
-  whose key is HPKE-wrapped to every current member and carries the
-  previous key (C2), so history stays readable. A member who is not an
-  admin gets a note asking an admin to run `vl upgrade` or `vl scope
-  rotate`. A remote (`--remote`, no identity; SSH remotes over SFTP) is
-  upgraded structurally; its rings move to HPKE when an upgraded admin
-  pushes. The step is idempotent and journaled (resumes after a crash; the
-  `crash.rs` sweep covers 1→3 and 2→3). It also runs on its own in a
-  repository already at format 3 whenever one of this identity's rings is
-  pending (BUG-071: a fresh clone of an upgraded remote, or a clone a
-  non-admin upgraded). A scope it cannot rotate becomes a note; it never
-  blocks the upgrade after its commit point.
-* **Nothing is re-sealed.** Re-sealing history would change object ids, so
-  every tree and snapshot above them, every snapshot signature and change
-  id would change. Unchanged sealed files also keep
-  their existing sealing when re-snapshotted (`matches_encoding` compares
-  plaintext), so they keep their ids.
+* **Objects.** Current writers use C1 for secret files, including sealed
+  symlink targets. Format 8 retired the other uses of sealed objects.
+  The reader still handles both `veil:seal` and `veil:sea2` in upgraded
+  repositories. Re-sealing old objects would change their ids and the
+  signed history that refers to them. An unchanged file can keep its
+  original encoding across snapshots.
+* **Key rings.** Current writers wrap new keys with C3. A ring log may
+  still contain C3L wraps. If a scope's current key has such a wrap,
+  an admin can run `vl upgrade` to append a signed rotation. The step
+  retains its historical name `3:hpke-ring-keys` and can run even when
+  the repository is already at format 10. The new generation carries the
+  previous key (C2), keeping history readable.
+* **Identities.** Existing device-local identity files still work. Newly
+  created identities have independent signing keys (C4).
 
-**What this means for the review.** After an upgrade, a repository holds
-both constructions:
-
-* Every object sealed before the upgrade stays C1L forever, under keys
-  whose wraps in the ring log are C3L. If C1L or C3L were broken, that
-  history would be exposed, because the legacy wraps are published in the
-  append-only ring and cannot be withdrawn.
-* Content sealed **after** the upgrade is C1 under a generation key that
-  was only ever HPKE-wrapped. Its confidentiality does not depend on C1L or
-  C3L. The exception is unchanged files, which keep their old sealing until
-  they change.
-* A scope whose admin has not yet upgraded keeps sealing new content under
-  a C3L-wrapped key (C1 for objects, if the repository is format 3).
-
-So the review must still cover C1L and C3L as read paths and as the
-protection of pre-upgrade history. Rotating every scope and re-committing
-every file would get new content off them, never old content.
+A repository first written at format 1 or 2 can retain its old sealed
+objects and key wraps indefinitely. A repository format upgrade alone
+does not imply that every scope has rotated or that history has been
+re-encrypted. Both legacy read paths remain part of the review.
 
 ## 6. Tests
 
@@ -688,8 +661,8 @@ every file would get new content off them, never old content.
   all-zero enc, wrong scope, wrong recipient, unknown suite, unknown
   fields), legacy wraps, identity files (damaged, mixed, newer).
 * **Cross-version and migration** (`tests/core_format/format_compat.rs`).
-  * The format-8 set reads, verifies and `fsck`s, with only C1/C3 and a
-    member with a legacy identity, and seals nothing but secret files.
+  * The format-8 set reads, verifies and passes `fsck`. Its snapshots
+    seal only secret files.
   * Every older set is refused unchanged (formats 1 to 5 as no longer
     read; 6 and 7 naming what they hold that format 8 removed).
   * Until format 8 these suites also checked the 1→3 and 2→3 upgrades

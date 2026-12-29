@@ -51,7 +51,7 @@ matches() {
 # Cargo and dist accept, and only characters that are inert in a Ruby
 # string, a URL and a shell word.
 num='(0|[1-9][0-9]*)'
-ident='[0-9A-Za-z-]+'
+ident="($num|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 matches "$tag" "v$num\\.$num\\.$num(-$ident(\\.$ident)*)?" || {
   # (Not echoed: it is untrusted, and on a runner `::` lines are commands.)
   echo "error: the tag is not a release tag (v1.2.3 or v1.2.3-rc.1)" >&2

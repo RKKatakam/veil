@@ -129,6 +129,25 @@ if [[ -z "$CASE_ID" ]]; then
     exit 2
 fi
 
+score() {
+    SCORE_ARGS=(--cases "$CASES_FILE" --case "$CASE_ID" --findings "$FINDINGS_FILE" --line-tolerance "$TOLERANCE")
+    if [[ -n "$MANUAL_CSV" ]]; then
+        SCORE_ARGS+=(--manual-csv "$MANUAL_CSV")
+    fi
+    python3 "$SCRIPT_DIR/score.py" "${SCORE_ARGS[@]}"
+}
+
+if [[ -n "$REVIEWER_CMD" && -z "$FINDINGS_FILE" ]]; then
+    echo "error: --cmd requires --findings <output-path>" >&2
+    exit 2
+fi
+
+# A saved report needs only the cases file, even in a shallow checkout.
+if [[ -n "$FINDINGS_FILE" && -z "$REVIEWER_CMD" && -z "$PROMPT_OUT" && "$QUIET_PROMPT" = 1 ]]; then
+    score
+    exit 0
+fi
+
 if [[ ! -f "$SKILL_FILE" ]]; then
     echo "error: veil-review skill file not found at $SKILL_FILE" >&2
     exit 2
@@ -155,18 +174,28 @@ PY
 }
 
 mkdir -p "$REPO_ROOT/.scratch"
-SAFE_ID="${CASE_ID//[^A-Za-z0-9_.-]/_}"
-WT_DIR="$REPO_ROOT/.scratch/review-eval-${SAFE_ID}-$$"
+# Case identifiers reveal the expected outcome. Only the outer results
+# directory uses them, never the prompt or the reviewer's working directory.
+RUN_DIR=$(mktemp -d "$REPO_ROOT/.scratch/review-eval.XXXXXXXX")
+WT_DIR="$RUN_DIR/checkout"
+CREATED=0
+REPORT_TMP=""
+PREVIOUS=""
 
 cleanup() {
-    if [[ -d "$WT_DIR" ]]; then
-        git -C "$REPO_ROOT" worktree remove --force "$WT_DIR" >/dev/null 2>&1 || rm -rf "$WT_DIR"
-        git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+    if [[ -n "$REPORT_TMP" ]]; then rm -f -- "$REPORT_TMP"; fi
+    if [[ -n "$PREVIOUS" ]]; then echo "Previous report preserved at $PREVIOUS" >&2; fi
+    if [[ "$CREATED" = 1 ]]; then
+        git -C "$REPO_ROOT" worktree remove --force "$WT_DIR" || return 1
     fi
+    rmdir "$RUN_DIR" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 git -C "$REPO_ROOT" worktree add --quiet --detach "$WT_DIR" "$HEAD_SHA"
+CREATED=1
 
 COMMIT_LOG="$(git -C "$WT_DIR" log --oneline "${BASE_SHA}..${HEAD_SHA}")"
 DIFF_STAT="$(git -C "$WT_DIR" diff --stat "${BASE_SHA}..${HEAD_SHA}")"
@@ -213,18 +242,23 @@ elif [[ "$QUIET_PROMPT" -eq 0 && -z "$REVIEWER_CMD" ]]; then
 fi
 
 if [[ -n "$REVIEWER_CMD" ]]; then
-    if [[ -z "$FINDINGS_FILE" ]]; then
-        echo "error: --cmd requires --findings <output-path>" >&2
-        exit 2
+    report_dir=$(dirname "$FINDINGS_FILE")
+    mkdir -p "$report_dir"
+    REPORT_TMP=$(mktemp "$report_dir/.review.XXXXXXXX")
+    # A failed rerun must leave the case missing in directory scoring.
+    # Keep the prior report accessible outside the recognized filenames.
+    if [[ -f "$FINDINGS_FILE" ]]; then
+        PREVIOUS=$(mktemp "$report_dir/.previous.XXXXXXXX")
+        mv -- "$FINDINGS_FILE" "$PREVIOUS"
     fi
-    mkdir -p "$(dirname "$FINDINGS_FILE")"
-    build_prompt | (cd "$WT_DIR" && bash -c "$REVIEWER_CMD") > "$FINDINGS_FILE"
+    build_prompt | (cd "$WT_DIR" && bash -c "$REVIEWER_CMD") > "$REPORT_TMP"
+    if [[ ! -s "$REPORT_TMP" ]]; then
+        echo "error: reviewer produced no output" >&2
+        exit 1
+    fi
+    mv -- "$REPORT_TMP" "$FINDINGS_FILE"
+    REPORT_TMP=""
+    if [[ -n "$PREVIOUS" ]]; then rm -f -- "$PREVIOUS"; PREVIOUS=""; fi
 fi
 
-if [[ -n "$FINDINGS_FILE" ]]; then
-    SCORE_ARGS=(--cases "$CASES_FILE" --case "$CASE_ID" --findings "$FINDINGS_FILE" --line-tolerance "$TOLERANCE")
-    if [[ -n "$MANUAL_CSV" ]]; then
-        SCORE_ARGS+=(--manual-csv "$MANUAL_CSV")
-    fi
-    python3 "$SCRIPT_DIR/score.py" "${SCORE_ARGS[@]}"
-fi
+if [[ -n "$FINDINGS_FILE" ]]; then score; fi

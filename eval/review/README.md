@@ -12,7 +12,7 @@ This directory evaluates Veil's code-review process (`.claude/skills/veil-review
 
 ## Rule 1: Tune on `tuning` Only
 
-**Never iterate onprompts, `.claude/skills/veil-review/SKILL.md`, or heuristics against `test`.**
+**Never iterate on prompts, `.claude/skills/veil-review/SKILL.md`, or heuristics against `test`.**
 
 - Use `--split tuning` (24 cases) for error analysis, prompt/skill edits, lens tuning, and scorer calibration.
 - Run `--split test` (12 fixed cases, stratified across `engine`, `cli`, `sandbox`, and `server`) only to measure whether a candidate reviewer change improves recall without raising false positives on controls.
@@ -76,21 +76,22 @@ Materialize a detached worktree at `head` under `.scratch/`, write the review pr
 
 ### 2. Run a Claude / Opus reviewer against the `test` split
 
-For each case in `test`, `eval/review/run.sh` creates `.scratch/review-eval-<id>-<pid>` at `head`, pipes the prompt to your reviewer command running inside that worktree, writes its output to `.scratch/results/<id>.md` (or `.jsonl`), and removes the worktree before moving to the next case:
+Start each evaluation in a fresh results directory. For each case in `test`, `eval/review/run.sh` creates a randomly named worktree under `.scratch/` at `head` and passes the prompt to your reviewer there. Only the results filename identifies the case. The script saves nonempty output after the reviewer exits successfully and removes its own worktree. If a reviewer command fails on a rerun, the script preserves the prior report under a hidden name and prints its location. Directory scoring then reports the case as missing.
 
 ```bash
-mkdir -p .scratch/results
+mkdir -p .scratch
+results=$(mktemp -d .scratch/review-results.XXXXXXXX) || exit 1
 
 for id in $(./eval/review/run.sh --list --split test | awk 'NR>1 {print $1}'); do
     ./eval/review/run.sh "$id" \
-        --findings ".scratch/results/${id}.md" \
-        --cmd 'claude -p --model claude-opus-4-6'
+        --findings "$results/${id}.md" \
+        --cmd 'claude -p --model claude-opus-4-6' || break
 done
 
 ./eval/review/score.py \
     --split test \
-    --findings .scratch/results \
-    --manual-csv .scratch/results/manual_grading.csv \
+    --findings "$results" \
+    --manual-csv "$results/manual_grading.csv" \
     -v
 ```
 
@@ -108,14 +109,18 @@ done
    {"case_id": "catch-2550", "stage": "final", "severity": "critical", "file": "crates/veil-core/src/oplog.rs", "line": 765, "description": "..."}
    ```
 
-Non-blocking items (`nit`, `pre-existing`, `out-of-scope`) are ignored. When stage tags are present, `score.py` reports recall on bug cases and false-positive counts on `control` cases separately for `raw`, `verified`, and `final` (using `final` for the overall end-to-end score).
+For an explicit clean JSON report use `{"case_id": "ctrl-sec1800", "findings": []}` or `{"case_id": "ctrl-sec1800", "no_findings": true}`. Per-case files can omit the ID, and any supplied ID must match the filename. A saved report can be scored without creating a worktree by running `./eval/review/run.sh <id> --quiet-prompt --findings <path>`.
+
+Coverage lists missing and invalid reports separately. Both are excluded from scoring and cause a nonzero exit. Use `--only-present` for a partial directory or aggregate file to skip absent cases. Invalid files still fail the run.
+
+Non-blocking items (`nit`, `pre-existing`, `out-of-scope`) are ignored. When stage tags are present, `score.py` reports recall on bug cases and false-positive counts on `control` cases separately for `raw`, `verified`, and `final` (using `final` for the overall end-to-end score). For a case mixing staged and untagged findings, only explicitly final findings count toward the overall score. Entirely untagged cases use all blocking findings.
 
 ### 4. Conservative Matching & Manual Grading CSV
 
 `score.py` auto-credits a bug case (`FOUND`) only when a blocking finding:
 1. Matches a path in `files`,
 2. Gives a line number within `--line-tolerance` (default `±50` lines) of `lines[file]`, and
-3. Shares sufficient normalized content stems and technical anchors (`identifiers` / backticked symbols) with `answer_key`.
+3. Shares sufficient normalized content stems and technical anchors (`identifiers` / backticked symbols) with `answer_key`, including evidence beyond the identifiers themselves.
 
 Partial matches (e.g., right file and line with unusual wording, right file without a line number, or strong description overlap citing a caller file) are **not** auto-credited; pass `--manual-csv <path>` to export them with a blank `human_match` column (`1` or `0`) for human adjudication.
 
